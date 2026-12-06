@@ -86,11 +86,12 @@ pub use projects::{
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
-    BOT_NOTICE_FOLD_WINDOW_MS, BOT_NOTICE_PROPOSAL_WAIT_MS, BOT_NOTICE_RECENT_MAX,
-    BotNoticeProposalPrompt, BotNoticeSample, BotNotices, ById, CiFailedCheck, CiFailureCategory,
-    CiFailureIdentity, CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt,
-    DecisionStatus, DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent,
-    ItemPhase, ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
+    AnalysisPublishState, AnalysisReportKind, BOT_NOTICE_FOLD_WINDOW_MS,
+    BOT_NOTICE_PROPOSAL_WAIT_MS, BOT_NOTICE_RECENT_MAX, BotNoticeProposalPrompt, BotNoticeSample,
+    BotNotices, ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget,
+    CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier,
+    DecisionView, FoldReason, GH_CI_RERUN, ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase,
+    ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
     OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, Said, SessionLiveVitals,
     SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };

@@ -488,3 +488,40 @@ async fn discovery_cached_capabilities_avoids_repeat_probe_rpcs() {
         "closed link must not return stale cached capabilities"
     );
 }
+
+#[tokio::test]
+async fn ordinary_upgrade_status_preserves_structured_failure_when_advertised() {
+    let fake = FakeNode::new("n_up_status");
+    let op = OperationId::new("nup_wire_1").unwrap();
+    let mut failure = NodeUpgradeFailure::new(
+        NodeUpgradeStep::Staging,
+        NodeUpgradeFailureCode::DownloadStall,
+        false,
+    );
+    failure.path = Some(NodeUpgradeTransferPath::Http);
+    failure.offset = Some(4096);
+    failure.total = Some(8192);
+    failure.duration_ms = Some(600_000);
+    let expected = NodeUpgradeState {
+        operation: op.clone(),
+        phase: "failed".into(),
+        version: "2.0.0".into(),
+        previous: Some("1.0.0".into()),
+        error: Some("download stalled at byte 4096".into()),
+        failure: Some(failure.clone()),
+        updated: Timestamp(12345),
+    };
+    fake.set_upgrade_state(expected.clone());
+
+    // Without the feature flag, Hub falls back to frozen upgrade_v1 (strips failure).
+    let w_v1 = wire(fake.clone(), 1);
+    let v1_state = w_v1.remote.upgrade_status(op.clone()).await.unwrap();
+    assert_eq!(v1_state.phase, "failed");
+    assert_eq!(v1_state.failure, None);
+
+    // With FEATURE_NODE_UPGRADE_STATUS advertised, ordinary mode preserves structured failure.
+    fake.set_features(vec![FEATURE_NODE_UPGRADE_STATUS.into()]);
+    let w_v2 = wire(fake, 2);
+    let v2_state = w_v2.remote.upgrade_status(op).await.unwrap();
+    assert_eq!(v2_state, expected);
+}

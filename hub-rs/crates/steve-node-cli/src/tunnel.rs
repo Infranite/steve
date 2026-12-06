@@ -23,6 +23,14 @@ impl Tunnel {
         let program = tailcat::program().ok_or_else(|| {
             anyhow!("this Hub is reached over tailcat, which is not installed here (or set STEVE_TAILCAT)")
         })?;
+        Self::open_with(&program, addr, port).await
+    }
+
+    pub(crate) async fn open_with(
+        program: &std::path::Path,
+        addr: &str,
+        port: u16,
+    ) -> Result<Tunnel> {
         let mut child = Command::new(program)
             .args(["forward", addr, &format!("0:{port}")])
             .stdin(std::process::Stdio::null())

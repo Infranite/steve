@@ -121,6 +121,8 @@ impl Backend for Sqlite<'_> {
         values: &Values,
         each: &mut dyn FnMut(&Row<'_>) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(feature = "testkit")]
+        crate::instrumentation::record_query_for_test();
         let meter =
             crate::instrumentation::QueryMeter::start(crate::instrumentation::SqlOp::Query, sql);
         let result = (|| {

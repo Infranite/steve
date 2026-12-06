@@ -222,11 +222,11 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         .collect();
     let res = send_router(&app, local, "/node/upgrades/nup_stale", &hdrs).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let skew: Value =
+    let skew: identity::UpgradeHttpRefusal =
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
             .unwrap();
-    assert_eq!(skew["error"], "clock_skew");
-    assert!(skew["hub_ms"].as_i64().is_some());
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew;
+    assert!(hub_ms > 0);
     let future = signed_headers(
         &h.svc.hub_id,
         node_a.as_str(),
@@ -249,11 +249,11 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         .collect();
     let res = send_router(&app, local, "/node/upgrades/nup_future", &hdrs).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let skew_future: Value =
+    let skew_future: identity::UpgradeHttpRefusal =
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
             .unwrap();
-    assert_eq!(skew_future["error"], "clock_skew");
-    assert!(skew_future["hub_ms"].as_i64().is_some());
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew_future;
+    assert!(hub_ms > 0);
 
     // 6b. Trusted-proxy ingress requires exactly `x-forwarded-proto: https`.
     let proxy_svc = nodes::from_vars(&h.store, h.fleet.clone(), |k| {
@@ -326,7 +326,7 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         StatusCode::FORBIDDEN
     );
 
-    // 7. Operations outside `staging`.
+    // 7. Operations outside `staging` owned by the authenticated Node return 409 Conflict.
     for (i, phase) in [
         "preparing",
         "staged",
@@ -351,7 +351,7 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         let sig = signed_headers(&h.svc.hub_id, node_a.as_str(), &op, now(), &id_a);
         let hdrs: Vec<(&str, &str)> = sig.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let res = send_router(&app, local, &format!("/node/upgrades/{op}"), &hdrs).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "phase {phase}");
+        assert_eq!(res.status(), StatusCode::CONFLICT, "phase {phase}");
     }
 
     // 8. Archive path outside `<data>/node-upgrades` is refused.
@@ -1035,5 +1035,264 @@ async fn db_transition_out_of_staging_without_board_signal_stops_http_stream() {
         ended_with_error || received < payload.len(),
         "DB transition out of staging must stop active stream (received {received} of {})",
         payload.len()
+    );
+}
+
+#[tokio::test]
+async fn progress_endpoint_requires_signed_staging_request() {
+    let h = Hub::start().await;
+    let (_id, _node) = h.paired("u1").await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/node/upgrades/nup_prog/progress", h.url()))
+        .json(&serde_json::json!({ "received": 100 }))
+        .send()
+        .await
+        .unwrap();
+    // Unauthenticated POST to /progress must be explicitly handled as 403 (not 404/405 unmounted).
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_separate_rate_limit()
+{
+    let h = Hub::start().await;
+    let (id_a, node_a) = h.paired("u1").await;
+    let (id_b, _node_b) = h.paired("u1").await;
+    let payload = vec![0x7au8; 2048];
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_prog_ok",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    let transfers = h.svc.fleet.upgrade_transfers();
+    transfers.begin("nup_prog_ok", payload.len() as u64);
+
+    let app = node_router(h.svc.clone());
+    let local: SocketAddr = "127.0.0.1:41010".parse().unwrap();
+    let send_progress = |op: &str, hdrs: &[(&str, &str)], body_bytes: Vec<u8>| {
+        let app = app.clone();
+        let uri = format!("/node/upgrades/{op}/progress");
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("content-type", "application/json");
+        for (k, v) in hdrs {
+            builder = builder.header(*k, *v);
+        }
+        let mut req = builder.body(Body::from(body_bytes)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(local));
+        async move { app.oneshot(req).await.unwrap() }
+    };
+    let prog_headers = |signer: &Identity, node_id: &str, op: &str, at: i64, rec: u64| {
+        let msg = identity::upgrade_progress_message(&h.svc.hub_id, node_id, op, at, rec);
+        let sig = signer.sign(&msg);
+        [
+            (identity::UPGRADE_FETCH_NODE_HEADER, node_id.to_string()),
+            (identity::UPGRADE_FETCH_AT_HEADER, at.to_string()),
+            (identity::UPGRADE_FETCH_SIG_HEADER, hex::encode(sig)),
+        ]
+    };
+
+    // Valid signed progress report returns 204 and updates TransferBoard snapshot.
+    let h1 = prog_headers(&id_a, node_a.as_str(), "nup_prog_ok", now(), 512);
+    let refs1: Vec<(&str, &str)> = h1.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r1 = send_progress("nup_prog_ok", &refs1, br#"{"received":512}"#.to_vec()).await;
+    assert_eq!(r1.status(), StatusCode::NO_CONTENT);
+    assert_eq!(transfers.snapshot("nup_prog_ok").unwrap().done, 512);
+
+    // Owner credentials refused (403).
+    let mut with_auth = refs1.clone();
+    with_auth.push(("authorization", "Bearer owner-tok"));
+    assert_eq!(
+        send_progress("nup_prog_ok", &with_auth, br#"{"received":512}"#.to_vec())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Wrong Node key refused (403).
+    let wrong_key = prog_headers(&id_b, node_a.as_str(), "nup_prog_ok", now(), 600);
+    let refs_wrong: Vec<(&str, &str)> = wrong_key.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(
+        send_progress("nup_prog_ok", &refs_wrong, br#"{"received":600}"#.to_vec())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Forged `received` differing from signed value refused (403 bad_signature).
+    assert_eq!(
+        send_progress("nup_prog_ok", &refs1, br#"{"received":1024}"#.to_vec())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Stale timestamp returns 403 typed ClockSkew JSON.
+    let stale = prog_headers(
+        &id_a,
+        node_a.as_str(),
+        "nup_prog_ok",
+        now() - identity::UPGRADE_FETCH_MAX_SKEW_MS - 10_000,
+        700,
+    );
+    let refs_stale: Vec<(&str, &str)> = stale.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r_stale = send_progress("nup_prog_ok", &refs_stale, br#"{"received":700}"#.to_vec()).await;
+    assert_eq!(r_stale.status(), StatusCode::FORBIDDEN);
+    let skew_refusal: identity::UpgradeHttpRefusal = serde_json::from_slice(
+        &axum::body::to_bytes(r_stale.into_body(), 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew_refusal;
+    assert!(hub_ms > 0);
+
+    // Non-staging operation owned by this Node returns 409 Conflict (consistent with GET); seeded
+    // after nup_prog_ok assertions so seed_upgrade_with_path does not abandon nup_prog_ok beforehand.
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_prog_done",
+        node_a.as_str(),
+        "staged",
+        &payload,
+    );
+    let non_staging = prog_headers(&id_a, node_a.as_str(), "nup_prog_done", now(), 100);
+    let refs_done: Vec<(&str, &str)> = non_staging.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(
+        send_progress("nup_prog_done", &refs_done, br#"{"received":100}"#.to_vec())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Exhausting POST /progress limiter (burst 5 -> 429 with Retry-After) must NOT throttle
+    // GET /node/upgrades/{op}.
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_rl_sep",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    transfers.begin("nup_rl_sep", payload.len() as u64);
+    let mut saw_429 = false;
+    for step in 1..=8u64 {
+        let ph = prog_headers(&id_a, node_a.as_str(), "nup_rl_sep", now(), step * 10);
+        let refs_ph: Vec<(&str, &str)> = ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = serde_json::to_vec(&json!({ "received": step * 10 })).unwrap();
+        let resp = send_progress("nup_rl_sep", &refs_ph, body).await;
+        let st = resp.status();
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            let ra = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .expect("429 response must include integer Retry-After header");
+            assert!(
+                (1..=identity::UPGRADE_HTTP_RATE_LIMIT_PER.as_secs()).contains(&ra),
+                "unexpected Retry-After seconds: {ra}"
+            );
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    assert!(saw_429, "progress bucket must enforce rate limit");
+    let get_hdrs = signed_headers(&h.svc.hub_id, node_a.as_str(), "nup_rl_sep", now(), &id_a);
+    let get_refs: Vec<(&str, &str)> = get_hdrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let get_resp = send_router(&app, local, "/node/upgrades/nup_rl_sep", &get_refs).await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+
+    // Malformed / unknown field / oversized / out_of_range payloads return 400 on a fresh op.
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_bad_prog",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    transfers.begin("nup_bad_prog", payload.len() as u64);
+    let bad_hdrs = prog_headers(&id_a, node_a.as_str(), "nup_bad_prog", now(), 999_999);
+    let bad_refs: Vec<(&str, &str)> = bad_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert_eq!(
+        send_progress("nup_bad_prog", &bad_refs, b"{bad".to_vec())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_progress("nup_bad_prog", &bad_refs, vec![b'a'; 300])
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_progress(
+            "nup_bad_prog",
+            &bad_refs,
+            br#"{"received":1,"extra":2}"#.to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_progress(
+            "nup_bad_prog",
+            &bad_refs,
+            br#"{"received":999999}"#.to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Owner Cookie credentials refused (403), and inactive TransferBoard (staging ended on board
+    // while DB check catches up) returns 409 on a dedicated op so nup_bad_prog stays under burst 5.
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_prog_inactive",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    transfers.begin("nup_prog_inactive", payload.len() as u64);
+    let fin_hdrs = prog_headers(&id_a, node_a.as_str(), "nup_prog_inactive", now(), 128);
+    let fin_refs: Vec<(&str, &str)> = fin_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut with_cookie = fin_refs.clone();
+    with_cookie.push(("cookie", "steve_session=fake"));
+    assert_eq!(
+        send_progress(
+            "nup_prog_inactive",
+            &with_cookie,
+            br#"{"received":128}"#.to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    transfers.finish_staging("nup_prog_inactive");
+    assert_eq!(
+        send_progress(
+            "nup_prog_inactive",
+            &fin_refs,
+            br#"{"received":128}"#.to_vec()
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
     );
 }

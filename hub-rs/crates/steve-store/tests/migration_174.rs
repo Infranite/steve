@@ -1,461 +1,526 @@
-//! 174: mark already-invalidated open decision cards due via `wait_deadline` so the startup
-//! `decisions.expire` sweep closes them through the normal expiry path without deleting rows.
+//! 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing
+//! `github_analysis` report rows so event invalidation uses a single indexed path without legacy
+//! carrier fallbacks or prefix range scans.
 
+mod common;
+
+use common::Events;
 use rusqlite::{Connection, params};
-use steve_store::{NoPublisher, Store, db};
-use steve_types::{BOT_NOTICE_PROPOSAL_WAIT_MS, GH_CI_RERUN};
+use steve_store::{BusEvent, FnPublisher, Store, db, github};
+use steve_types::{DomainEvent, WorkEvent};
 
-const START: i64 = 1_700_000_000_000;
-const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
+fn has_item_event_for(events: &[BusEvent], ws_id: &str, item_id: &str) -> bool {
+    events.iter().any(|ev| {
+        matches!(
+            ev,
+            BusEvent::Domain(DomainEvent::Work(WorkEvent::Item { ws, id }))
+                if ws.as_str() == ws_id && id.as_str() == item_id
+        )
+    })
+}
 
 #[test]
-fn migration_174_marks_stale_open_cards_due_and_is_idempotent() {
-    let before = db::MIGRATIONS
+fn migration_174_backfills_analysis_index_links_idempotently_and_enables_target_events() {
+    let idx = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("bot_notice_proposal") && sql.contains("ci_failure_proposal"))
-        .expect("174.sql registered in MIGRATIONS");
+        .position(|sql| sql.contains("'github_analysis_target'"))
+        .expect("174.sql migration backfilling github_analysis_target and github_analysis_repo");
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_174.sqlite3");
-    db::testkit::migrate_to(&path, before).unwrap();
+    db::testkit::migrate_to(&path, idx).unwrap();
 
-    let dead_long = START + SEVEN_DAYS_MS;
-    let dead_short = START + 3_600_000;
-
-    let bot_auto = serde_json::json!({
-        "code": "bot_notice_proposal",
-        "space_id": "sp_1",
-        "space_name": "Ops Alerts",
-        "sender_id": "bot_1",
-        "sender_name": "AlertBot",
-        "kind_key": "alarm",
-        "bot_notices": "auto",
-        "total_count": 3,
-        "first_at": START,
-        "last_at": START + 1000,
-        "recent": []
-    })
-    .to_string();
-    let bot_auto_short = bot_auto.clone();
-    let bot_item_long = serde_json::json!({
-        "code": "bot_notice_proposal",
-        "space_id": "sp_2",
-        "space_name": "Release Bot",
-        "sender_id": "bot_2",
-        "sender_name": "Rel",
-        "kind_key": "alarm",
-        "bot_notices": "item",
-        "total_count": 1,
-        "first_at": START,
-        "last_at": START,
-        "recent": []
-    })
-    .to_string();
-    let bot_item_short = bot_item_long.clone();
-
-    let pr_prompt = |number: i64, sha: &str| {
-        serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "Acme/Widget",
-            "target": { "kind": "pull_request", "number": number, "title": "Fix", "branch": "feat" },
-            "head_sha": sha,
-            "failed": [{ "name": "rust-test", "conclusion": "failure" }],
-            "category": "infrastructure",
-            "suggested_action": "rerun_failed_jobs"
-        })
-        .to_string()
-    };
-    let branch_prompt = |sha: &str| {
-        serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "acme/widget",
-            "target": { "kind": "branch", "name": "main" },
-            "head_sha": sha,
-            "failed": [{ "name": "ci-gate", "conclusion": "failure" }],
-            "category": "code_failure",
-            "suggested_action": "fix_code"
-        })
-        .to_string()
-    };
-
-    let expected_row_count;
+    // Seed workspace, connection/repo/PR/Issue rows, completed items, and pre-migration
+    // `github_analysis` rows without auxiliary index links.
     {
         let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         c.execute_batch(
-            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
-             INSERT INTO parties(id,workspace_id,type,name,created_by,created,updated)
-               VALUES('pty_1','default','org','Org','usr_1',1,1);
-             INSERT INTO accounts(id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,verified,confidence,source,source_label,created,updated)
-               VALUES('acc_1','default','github','github','pty_1','app_bot','bot','bot','bot',1,1.0,'connect','',1,1);
-             INSERT INTO connections(id,workspace_id,account_id,adapter,auth,granted_scopes,caps,disabled_caps,status,health,config,created_by,revision,created,updated)
-               VALUES('con_1','default','acc_1','github_app','none','[]','[]','[]','ok','{}','{}','usr_1',1,1,1);
-             INSERT INTO spaces(id,workspace_id,system_id,kind,external_id,name,created,updated)
-               VALUES('sp_msg','default','feishu','group','oc_1','Team',1,1);
-             INSERT INTO gh_repos(id,workspace_id,connection_id,gh_id,owner,name,full_name,default_branch,private,ingest,poll_state,settings,enabled,revision,created,updated)
-               VALUES
-                 ('ghr_1','default','con_1',1,'acme','widget','acme/widget','main',0,'poll','{\"default_branch_head_sha\":\"sha_main_live\"}','{}',1,1,1,1),
-                 ('ghr_2','default','con_1',2,'acme','failing-branch','acme/failing-branch','main',0,'poll','{\"default_branch_head_sha\":\"sha_main_still_bad\"}','{}',1,1,1,1);",
+            "INSERT INTO workspaces(id, name, created) VALUES ('ws_1', 'Test WS', 1);
+             INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated)
+               VALUES ('p_owner', 'ws_1', 'contact', 'Owner', 'owner', 1, 1);
+             INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, verified, confidence, source, source_label, created, updated)
+               VALUES ('acc_1', 'ws_1', 'github', 'code', 'p_owner', 'user', 'owner', 'owner', 'Owner', 1, 1.0, 'manual', 'test', 1, 1);
+             INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, created_by, created, updated)
+               VALUES ('conn_1', 'ws_1', 'acc_1', 'github', 'oauth', 'ok', 'owner', 1, 1);
+             INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, enabled, created, updated) VALUES
+               ('ghr_1', 'ws_1', 'conn_1', 101, 'acme', 'one', 'acme/one', 'main', 0, 1, 1, 1),
+               ('ghr_2', 'ws_1', 'conn_1', 102, 'acme', 'two', 'acme/two', 'main', 0, 1, 1, 1);
+             INSERT INTO gh_prs(id, workspace_id, repo_id, number, gh_id, title, url, state, draft, head_ref, head_sha, base_ref, author_login, created, updated) VALUES
+               ('ghp_10', 'ws_1', 'ghr_1', 10, 1010, 'Pre-carrier PR #10', 'https://github.com/acme/one/pull/10', 'open', 0, 'feat-10', 'sha_10_a', 'main', 'dev', 1, 1),
+               ('ghp_11', 'ws_1', 'ghr_1', 11, 1011, 'Carrier PR #11', 'https://github.com/acme/one/pull/11', 'open', 0, 'feat-11', 'sha_11_a', 'main', 'dev', 1, 1),
+               ('ghp_20', 'ws_1', 'ghr_2', 20, 1020, 'Already indexed PR #20', 'https://github.com/acme/two/pull/20', 'open', 0, 'feat-20', 'sha_20_a', 'main', 'dev', 1, 1);
+             INSERT INTO gh_issues(id, workspace_id, repo_id, number, title, url, state, author_login, created, updated) VALUES
+               ('ghi_30', 'ws_1', 'ghr_1', 30, 'Legacy Issue #30', 'https://github.com/acme/one/issues/30', 'open', 'dev', 1, 1);
+             INSERT INTO items(id, workspace_id, no, kind, title, phase, outcome, created, updated) VALUES
+               ('it_pr_pre_carrier', 'ws_1', 1, 'task', 'Pre-carrier PR report', 'closed', 'completed', 1, 1),
+               ('it_pr_carrier', 'ws_1', 2, 'task', 'Carrier PR report', 'closed', 'completed', 1, 1),
+               ('it_issue_legacy', 'ws_1', 3, 'task', 'Legacy Issue report', 'closed', 'completed', 1, 1),
+               ('it_already_indexed', 'ws_1', 4, 'task', 'Already indexed PR report', 'closed', 'completed', 1, 1),
+               ('it_bad_json', 'ws_1', 5, 'task', 'Bad JSON props', 'closed', 'completed', 1, 1),
+               ('it_scalar_subj', 'ws_1', 6, 'task', 'Scalar subject', 'closed', 'completed', 1, 1),
+               ('it_bad_kind', 'ws_1', 7, 'task', 'Unknown subject kind', 'closed', 'completed', 1, 1),
+               ('it_empty_repo', 'ws_1', 8, 'task', 'Empty repo_id', 'closed', 'completed', 1, 1),
+               ('it_float_num', 'ws_1', 9, 'task', 'Float number', 'closed', 'completed', 1, 1);",
         )
         .unwrap();
 
-        // Channel messages for fail/chan_message cases.
-        for (id, status, dec_id) in [
-            ("cm_sent", "sent", Some("d_fail_sent")),
-            ("cm_discarded", "discarded", Some("d_fail_discarded")),
-            ("cm_draft", "draft", Some("d_fail_draft")),
-            ("cm_relinked", "failed", Some("d_fail_current")),
-            ("cm_active", "unknown", Some("d_fail_active")),
-        ] {
-            c.execute(
-                "INSERT INTO chan_messages(id,workspace_id,space_id,direction,text,status,decision_id,created,seen_by)
-                 VALUES(?1,'default','sp_msg','out','hi',?2,?3,1,0)",
-                params![id, status, dec_id],
-            )
-            .unwrap();
-        }
-
-        // PRs and checks for CI cases.
-        c.execute_batch(
-            "INSERT INTO gh_prs(id,workspace_id,repo_id,number,gh_id,title,url,state,draft,head_ref,head_sha,base_ref,author_login,checks_state,review_state,created,updated) VALUES
-               ('pr_1','default','ghr_1',1,101,'Merged','','merged',0,'f1','sha_1','main','me','failure','none',1,1),
-               ('pr_2','default','ghr_1',2,102,'Closed','','closed',0,'f2','sha_2','main','me','failure','none',1,1),
-               ('pr_3','default','ghr_1',3,103,'Superseded','','open',0,'f3','sha_3_new','main','me','failure','none',1,1),
-               ('pr_4','default','ghr_1',4,104,'Passed','','open',0,'f4','sha_4','main','me','success','none',1,1),
-               ('pr_5','default','ghr_1',5,105,'StillFailing','','open',0,'f5','sha_5','main','me','failure','none',1,1);
-             INSERT INTO gh_checks(repo_id,workspace_id,head_sha,kind,ext_id,name,status,conclusion,url,updated,completed) VALUES
-               ('ghr_1','default','sha_main_live','check_run','chk_1','ci-gate','completed','failure','',10,10),
-               ('ghr_1','default','sha_main_live','check_run','chk_2','ci-gate','completed','success','',20,20),
-               ('ghr_2','default','sha_main_still_bad','check_run','chk_3','ci-gate','completed','failure','',10,10);",
+        let ins = "INSERT INTO links(workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'github', 1.0, ?8)";
+        // 1. Pre-carrier PR report (no carrier, no aux links)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_pre_carrier",
+                "github_analysis",
+                "event",
+                "ev_10",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":10,"head":"sha_10_a","base":"main"},"report":"r10"}"#,
+                150_i64
+            ],
         )
         .unwrap();
 
-        let insert_dec = |id: &str,
-                          kind: &str,
-                          subj_ty: &str,
-                          subj_id: &str,
-                          item_id: Option<&str>,
-                          q: &str,
-                          tpl: Option<&str>,
-                          deadline: i64| {
-            c.execute(
-                "INSERT INTO decisions
-                 (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-                 VALUES(?1,'default',?2,?3,?4,?5,?6,'{}','[]','open','steve',1,'owner',?7,?8,'close')",
-                params![id, kind, subj_ty, subj_id, item_id, q, START, deadline],
-            )
-            .unwrap();
-            if let Some(tpl_json) = tpl {
-                c.execute(
-                    "UPDATE decisions SET question_template = ?2 WHERE id = ?1",
-                    params![id, tpl_json],
+        // 2. Carrier PR report with TWO historical push rows (min created = 100) + carrier link, no aux links
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_analysis",
+                "event",
+                "ev_11_a",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":11,"head":"sha_11_old","base":"main"},"report":"r11a"}"#,
+                100_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_analysis",
+                "event",
+                "ev_11_b",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":11,"head":"sha_11_a","base":"main"},"report":"r11b"}"#,
+                250_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_pr_review_carrier",
+                "gh_pr_review",
+                "ghr_1:11",
+                "{}",
+                100_i64
+            ],
+        )
+        .unwrap();
+
+        // 3. Legacy Issue report (no aux links)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_issue_legacy",
+                "github_analysis",
+                "event",
+                "ev_30",
+                r#"{"subject":{"kind":"issue_triage","repo_id":"ghr_1","number":30},"report":"r30"}"#,
+                180_i64
+            ],
+        )
+        .unwrap();
+
+        // 4. Already-indexed PR report (created = 999 must stay untouched by ON CONFLICT DO NOTHING)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis",
+                "event",
+                "ev_20",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_2","number":20,"head":"sha_20_a","base":"main"},"report":"r20"}"#,
+                50_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis_target",
+                "gh_pr_review",
+                "ghr_2:20",
+                "{}",
+                999_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis_repo",
+                "gh_repo",
+                "ghr_2",
+                "{}",
+                999_i64
+            ],
+        )
+        .unwrap();
+
+        // 5. Invalid / non-matching rows that migration must safely skip
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_json",
+                "github_analysis",
+                "event",
+                "ev_bad_json",
+                "{not valid json",
+                300_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_scalar_subj",
+                "github_analysis",
+                "event",
+                "ev_scalar",
+                r#"{"subject":42,"report":"bad"}"#,
+                301_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_kind",
+                "github_analysis",
+                "event",
+                "ev_bad_kind",
+                r#"{"subject":{"kind":"other","repo_id":"ghr_1","number":1}}"#,
+                302_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_empty_repo",
+                "github_analysis",
+                "event",
+                "ev_empty_repo",
+                r#"{"subject":{"kind":"pr_review","repo_id":"","number":1}}"#,
+                303_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_float_num",
+                "github_analysis",
+                "event",
+                "ev_float",
+                r#"{"subject":{"kind":"issue_triage","repo_id":"ghr_1","number":9.5}}"#,
+                304_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "session",
+                "sess_1",
+                "github_analysis",
+                "event",
+                "ev_sess",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":99}}"#,
+                305_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_json",
+                "follows",
+                "event",
+                "ev_follows",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":98}}"#,
+                306_i64
+            ],
+        )
+        .unwrap();
+
+        let snapshot =
+            |conn: &Connection| -> Vec<(String, String, String, String, String, String, i64)> {
+                let mut st = conn
+                .prepare(
+                    "SELECT workspace_id, subject_type, subject_id, predicate, object_type, object_id, created
+                     FROM links
+                     ORDER BY workspace_id, subject_type, subject_id, predicate, object_type, object_id",
                 )
                 .unwrap();
-            }
-        };
+                st.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+            };
 
-        insert_dec(
-            "d_bot_auto",
-            "propose",
-            "item",
-            "ST-A",
-            Some("ST-A"),
-            "",
-            Some(&bot_auto),
-            dead_long,
-        );
-        insert_dec(
-            "d_bot_auto_short",
-            "propose",
-            "item",
-            "ST-A2",
-            Some("ST-A2"),
-            "",
-            Some(&bot_auto_short),
-            dead_short,
-        );
-        insert_dec(
-            "d_bot_item_long",
-            "propose",
-            "item",
-            "ST-B",
-            Some("ST-B"),
-            "",
-            Some(&bot_item_long),
-            dead_long,
-        );
-        insert_dec(
-            "d_bot_item_short",
-            "propose",
-            "item",
-            "ST-C",
-            Some("ST-C"),
-            "",
-            Some(&bot_item_short),
-            dead_short,
-        );
+        db::migrate(&c).unwrap();
+        let after_first = snapshot(&c);
 
-        insert_dec(
-            "d_fail_sent",
-            "fail",
-            "chan_message",
-            "cm_sent",
-            None,
-            "failed",
-            None,
-            dead_long,
+        // Re-running migration SQL must be strictly idempotent.
+        c.execute_batch(db::MIGRATIONS[idx]).unwrap();
+        let after_second = snapshot(&c);
+        assert_eq!(
+            after_first, after_second,
+            "migration 174 must be idempotent"
         );
-        insert_dec(
-            "d_fail_discarded",
-            "fail",
-            "chan_message",
-            "cm_discarded",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_draft",
-            "fail",
-            "chan_message",
-            "cm_draft",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_missing",
-            "fail",
-            "chan_message",
-            "cm_missing",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_old_link",
-            "fail",
-            "chan_message",
-            "cm_relinked",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_current",
-            "fail",
-            "chan_message",
-            "cm_relinked",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_active",
-            "fail",
-            "chan_message",
-            "cm_active",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
+        assert_eq!(db::compat(&c).unwrap().schema, db::SCHEMA_VERSION);
+        let fk_errors: i64 = c
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_errors, 0);
 
-        let p1 = pr_prompt(1, "sha_1");
-        let p2 = pr_prompt(2, "sha_2");
-        let p3 = pr_prompt(3, "sha_3_old");
-        let p4 = pr_prompt(4, "sha_4");
-        let p5 = pr_prompt(5, "sha_5");
-        let bm_sup = branch_prompt("sha_main_old");
-        let bm_passed = branch_prompt("sha_main_live");
-        let bm_bad_repo = serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "acme/failing-branch",
-            "target": { "kind": "branch", "name": "main" },
-            "head_sha": "sha_main_still_bad",
-            "failed": [{ "name": "ci-gate", "conclusion": "failure" }],
-            "category": "code_failure",
-            "suggested_action": "fix_code"
+        let aux_rows: Vec<(String, String, String, String, i64)> = after_first
+            .into_iter()
+            .filter(|(_, _, _, pred, _, _, _)| {
+                pred == github::ANALYSIS_TARGET_PREDICATE || pred == github::ANALYSIS_REPO_PREDICATE
+            })
+            .map(|(_, _, subj, pred, obj_t, obj_id, created)| (subj, pred, obj_t, obj_id, created))
+            .collect();
+
+        assert_eq!(
+            aux_rows,
+            vec![
+                (
+                    "it_already_indexed".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_2".into(),
+                    999,
+                ),
+                (
+                    "it_already_indexed".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_2:20".into(),
+                    999,
+                ),
+                (
+                    "it_issue_legacy".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    180,
+                ),
+                (
+                    "it_issue_legacy".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::ISSUE_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:30".into(),
+                    180,
+                ),
+                (
+                    "it_pr_carrier".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    100,
+                ),
+                (
+                    "it_pr_carrier".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:11".into(),
+                    100,
+                ),
+                (
+                    "it_pr_pre_carrier".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    150,
+                ),
+                (
+                    "it_pr_pre_carrier".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:10".into(),
+                    150,
+                ),
+            ]
+        );
+    }
+
+    let events = Events::default();
+    let sink = events.clone();
+    let store = Store::open(&path, FnPublisher(move |e| sink.0.lock().unwrap().push(e))).unwrap();
+    events.take();
+
+    // Pre-carrier PR report (11-18..12-02) receives WorkEvent::Item when PR head updates.
+    store
+        .write(|tx| {
+            github::upsert_pr(
+                tx,
+                &github::PrRow {
+                    id: "ghp_10".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 10,
+                    gh_id: 1010,
+                    title: "Pre-carrier PR #10".into(),
+                    url: "https://github.com/acme/one/pull/10".into(),
+                    state: "open".into(),
+                    draft: false,
+                    head_ref: "feat-10".into(),
+                    head_sha: "sha_10_b".into(),
+                    base_ref: "main".into(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    opened_by: "other".into(),
+                    body_excerpt: String::new(),
+                    checks_state: "none".into(),
+                    review_state: "none".into(),
+                    mergeable: None,
+                    item_id: None,
+                    link_source: None,
+                    created: 1,
+                    updated: 10,
+                    merged_at: None,
+                    closed_at: None,
+                },
+            )
         })
-        .to_string();
+        .unwrap();
+    let evs = events.take();
+    assert!(
+        has_item_event_for(&evs, "ws_1", "it_pr_pre_carrier"),
+        "pre-carrier PR report must emit WorkEvent::Item after migration 174"
+    );
 
-        insert_dec(
-            "d_ci_pr_merged",
-            "propose",
-            GH_CI_RERUN,
-            "k1",
-            None,
-            "",
-            Some(&p1),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_closed",
-            "propose",
-            "item",
-            "ST-P2",
-            Some("ST-P2"),
-            "",
-            Some(&p2),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_superseded",
-            "propose",
-            GH_CI_RERUN,
-            "k3",
-            None,
-            "",
-            Some(&p3),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_passed",
-            "propose",
-            "item",
-            "ST-P4",
-            Some("ST-P4"),
-            "",
-            Some(&p4),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_failing",
-            "propose",
-            GH_CI_RERUN,
-            "k5",
-            None,
-            "",
-            Some(&p5),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_superseded",
-            "propose",
-            GH_CI_RERUN,
-            "kb1",
-            None,
-            "",
-            Some(&bm_sup),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_passed",
-            "propose",
-            "item",
-            "ST-B2",
-            Some("ST-B2"),
-            "",
-            Some(&bm_passed),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_failing",
-            "propose",
-            GH_CI_RERUN,
-            "kb_bad",
-            None,
-            "",
-            Some(&bm_bad_repo),
-            dead_long,
-        );
-        // Bypass `decisions.question_template`'s `json_valid` CHECK constraint from 124.sql solely to
-        // seed a corrupt row and verify 174.sql's `json_valid(...)` guard skips it safely.
-        c.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
-        insert_dec(
-            "d_ci_bad_json",
-            "propose",
-            GH_CI_RERUN,
-            "k_bad",
-            None,
-            "",
-            Some("{not-json"),
-            dead_long,
-        );
-        c.pragma_update(None, "ignore_check_constraints", false)
-            .unwrap();
-
-        expected_row_count = c
-            .query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))
-            .unwrap();
-    }
-
-    let store = Store::open(&path, NoPublisher).unwrap();
-    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
-    drop(store);
-
-    let check_state = |db_path: &std::path::Path| {
-        let c = Connection::open(db_path).unwrap();
-        let total: i64 = c
-            .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            total, expected_row_count,
-            "174.sql must never delete decisions"
-        );
-
-        let bad_order: i64 = c
-            .query_row(
-                "SELECT count(*) FROM decisions WHERE wait_deadline < wait_started_at",
-                [],
-                |r| r.get(0),
+    // Carrier PR report receives WorkEvent::Item when PR closes.
+    store
+        .write(|tx| {
+            github::upsert_pr(
+                tx,
+                &github::PrRow {
+                    id: "ghp_11".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 11,
+                    gh_id: 1011,
+                    title: "Carrier PR #11".into(),
+                    url: "https://github.com/acme/one/pull/11".into(),
+                    state: "closed".into(),
+                    draft: false,
+                    head_ref: "feat-11".into(),
+                    head_sha: "sha_11_a".into(),
+                    base_ref: "main".into(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    opened_by: "other".into(),
+                    body_excerpt: String::new(),
+                    checks_state: "none".into(),
+                    review_state: "none".into(),
+                    mergeable: None,
+                    item_id: None,
+                    link_source: None,
+                    created: 1,
+                    updated: 10,
+                    merged_at: None,
+                    closed_at: Some(10),
+                },
             )
-            .unwrap();
-        assert_eq!(bad_order, 0, "wait_deadline >= wait_started_at must hold");
+        })
+        .unwrap();
+    let evs = events.take();
+    assert!(
+        has_item_event_for(&evs, "ws_1", "it_pr_carrier"),
+        "carrier PR report must emit WorkEvent::Item after migration 174"
+    );
 
-        let deadline_of = |id: &str| -> i64 {
-            c.query_row(
-                "SELECT wait_deadline FROM decisions WHERE id = ?1",
-                [id],
-                |r| r.get(0),
+    // Legacy Issue triage report receives WorkEvent::Item when issue closes.
+    store
+        .write(|tx| {
+            github::upsert_issue(
+                tx,
+                &github::IssueRow {
+                    id: "ghi_30".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 30,
+                    title: "Legacy Issue #30".into(),
+                    url: "https://github.com/acme/one/issues/30".into(),
+                    state: "closed".into(),
+                    labels: Vec::new(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    item_id: None,
+                    created: 1,
+                    updated: 10,
+                },
             )
-            .unwrap()
-        };
+        })
+        .unwrap();
+    let evs = events.take();
+    assert!(
+        has_item_event_for(&evs, "ws_1", "it_issue_legacy"),
+        "legacy Issue report must emit WorkEvent::Item after migration 174"
+    );
 
-        assert_eq!(
-            deadline_of("d_bot_auto"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
-        );
-        assert_eq!(deadline_of("d_bot_auto_short"), dead_short);
-        assert_eq!(
-            deadline_of("d_bot_item_long"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
-        );
-        assert_eq!(deadline_of("d_bot_item_short"), dead_short);
-
-        assert_eq!(deadline_of("d_fail_sent"), START);
-        assert_eq!(deadline_of("d_fail_discarded"), START);
-        assert_eq!(deadline_of("d_fail_draft"), START);
-        assert_eq!(deadline_of("d_fail_missing"), START);
-        assert_eq!(deadline_of("d_fail_old_link"), START);
-        assert_eq!(deadline_of("d_fail_current"), dead_long);
-        assert_eq!(deadline_of("d_fail_active"), dead_long);
-
-        assert_eq!(deadline_of("d_ci_pr_merged"), START);
-        assert_eq!(deadline_of("d_ci_pr_closed"), START);
-        assert_eq!(deadline_of("d_ci_pr_superseded"), START);
-        assert_eq!(deadline_of("d_ci_pr_passed"), START);
-        assert_eq!(deadline_of("d_ci_pr_failing"), dead_long);
-        assert_eq!(deadline_of("d_ci_br_superseded"), START);
-        assert_eq!(deadline_of("d_ci_br_passed"), START);
-        assert_eq!(deadline_of("d_ci_br_failing"), dead_long);
-        assert_eq!(deadline_of("d_ci_bad_json"), dead_long);
-    };
-
-    check_state(&path);
-
-    // Idempotency: re-running 174.sql directly changes zero rows and preserves state.
-    {
-        let c = Connection::open(&path).unwrap();
-        let before_total = c.total_changes();
-        c.execute_batch(db::MIGRATIONS[before]).unwrap();
-        assert_eq!(c.total_changes() - before_total, 0);
-    }
-    let store_again = Store::open(&path, NoPublisher).unwrap();
-    drop(store_again);
-    check_state(&path);
+    // Repo disable / delete emits WorkEvent::Item for all migrated reports in ghr_1.
+    store.write(|tx| github::delete_repo(tx, "ghr_1")).unwrap();
+    let evs = events.take();
+    assert!(has_item_event_for(&evs, "ws_1", "it_pr_pre_carrier"));
+    assert!(has_item_event_for(&evs, "ws_1", "it_pr_carrier"));
+    assert!(has_item_event_for(&evs, "ws_1", "it_issue_legacy"));
+    assert!(!has_item_event_for(&evs, "ws_1", "it_already_indexed"));
 }

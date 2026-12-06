@@ -63,6 +63,14 @@ export const hmIn = (ms: number, tz: string) => { const z = zoned(ms, tz); retur
 export const sameClock = (ms: number, a: string, b: string) => { const x = zoned(ms, a), y = zoned(ms, b); return x.day === y.day && x.hour === y.hour && x.minute === y.minute }
 /** the browser's own zone */
 export const browserTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" } catch { return "UTC" } }
+/** Resolve the effective IANA time zone shared by Chat left-rail "Done today" and right-rail "Today". */
+export function resolveTodayTz(tz?: string | null): string {
+  return tz?.trim() || browserTz()
+}
+/** Calendar day key ("YYYY-MM-DD") for `ms` in `tz` (falling back to the browser zone). */
+export function todayKeyIn(ms: number, tz?: string | null): string {
+  return dayIn(ms, resolveTodayTz(tz))
+}
 /** short GMT offset label for `tz` at `ms` (e.g., "GMT+8", "GMT-5"), derived purely from Hub-resolved `range.tz` */
 export function tzOffsetLabel(tz: string, ms: number): string {
   try {
