@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { DecisionCard } from "../../src/thread/decision-card"
 import { AccountView } from "../../src/channels/account"
@@ -18,4 +18,4 @@ function Fixture() {
   if (location.search.includes("account")) return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}><AccountView id="conn_bot" /></main></SidebarProvider>
   return <main style={{ maxWidth: 640, margin: "auto", padding: 20 }} className="flex flex-col gap-4">{orphans().map(({ i, w }) => <DecisionCard key={w.decision} i={i} w={w} showItem={false} />)}</main>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

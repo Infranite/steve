@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { AccountsSummarySection } from "../../src/accounts"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -41,4 +41,4 @@ function Fixture() {
   )
 }
 
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

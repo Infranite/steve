@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api } from "../../src/api"
 import { modelSetupApi } from "../../src/api/models"
@@ -31,4 +31,4 @@ function Fixture() {
   useStore()
   return <main className="mx-auto flex max-w-[720px] flex-col gap-4 p-6" data-fixture-state={st.onboard} data-meeting={meeting() ? "" : undefined}><Onboarding /></main>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

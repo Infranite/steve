@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { StrictMode } from "react"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -25,4 +25,4 @@ function Sheet() {
   return sh?.kind === "addDevice" ? <AddDeviceDialog key={JSON.stringify(sh.payload ?? {})} {...(sh.payload ?? {})} /> : null
 }
 const content = <SidebarProvider><Routed /><Sheet /></SidebarProvider>
-createRoot(document.getElementById("root")!).render(location.search.includes("strict") ? <StrictMode>{content}</StrictMode> : content)
+void mountFixture(location.search.includes("strict") ? <StrictMode>{content}</StrictMode> : content)
