@@ -1,4 +1,4 @@
--- 170: move per-member away summary threshold (`awayH`) and workspace notification read cursor (`notifySeen`) into `member_settings`.
+-- 172: move per-member away summary threshold (`awayH`) and workspace notification read cursor (`notifySeen`) into `member_settings`.
 
 CREATE TABLE member_settings (
     workspace_id TEXT NOT NULL,

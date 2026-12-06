@@ -136,7 +136,7 @@ try {
     await page.close()
   }
 
-  /* A5 + B2: Shared settings drafts (`quiet`, `noExecutor`) require workspace owner on apply/undo, while per-member (`awayH`) and non-owner settings (`depsAfter`) stay unlocked in the UI. */
+  /* A5 + B2: Shared owner settings (`quiet`, `noExecutor`) require workspace owner on apply/undo; per-member settings (`awayH`) require the drafter themselves on apply/undo (even workspace owners cannot apply/undo another user's `awayH` card); non-owner workspace settings (`depsAfter`) stay unlocked. */
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
     page.on("pageerror", e => errors.push(e.message))
@@ -147,11 +147,12 @@ try {
     assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), false)
     assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
     assert.equal(await cards.nth(0).locator("[data-proposal-owner-only]").count(), 0)
-    // 1: awayH applied -> per-member setting is not workspace-owner locked on UI
-    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
-    assert.equal(await cards.nth(1).locator("[data-proposal-owner-only]").count(), 0)
+    // 1: awayH applied by usr_bob -> locked for usr_carol (both compact line and expanded card)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /只对本人生效/)
     await cards.nth(1).locator("[data-proposal-open]").click()
-    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /只对本人生效/)
     // 2: quiet applied -> undo disabled
     assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), true)
     assert.match(await cards.nth(2).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
@@ -168,14 +169,41 @@ try {
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
     page.on("pageerror", e => errors.push(e.message))
+    await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=member&me=usr_bob&owner=0")
+    const cards = page.locator("[data-proposal]")
+    await cards.nth(4).waitFor()
+    // 0: awayH draft by usr_carol -> locked for usr_bob (and drop also locked for non-owner non-drafter)
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
+    assert.match(await cards.nth(0).locator("[data-proposal-owner-only]").innerText(), /只对本人生效/)
+    assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), true)
+    // 1: awayH applied by usr_bob -> unlocked for usr_bob (both compact line and expanded card)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-proposal-owner-only]").count(), 0)
+    await cards.nth(1).locator("[data-proposal-open]").click()
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-proposal-owner-only]").count(), 0)
+    await page.close()
+  }
+
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", e => errors.push(e.message))
     await page.goto(base + "/test/fixtures/config-cards.html?a5=1&wsRole=owner&me=usr_owner&owner=0")
     const cards = page.locator("[data-proposal]")
     await cards.nth(4).waitFor()
-    assert.equal(await page.locator("[data-proposal-owner-only]").count(), 0)
-    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), false)
-    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), false)
+    // 0 & 1: awayH cards by usr_carol / usr_bob -> still self-only locked even for workspace owner (drop stays enabled on card 0)
+    assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
+    assert.match(await cards.nth(0).locator("[data-proposal-owner-only]").innerText(), /只对本人生效/)
+    assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
+    assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
+    assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /只对本人生效/)
+    // 2, 3, 4: quiet / depsAfter / noExecutor -> unlocked for workspace owner
     assert.equal(await cards.nth(2).locator("[data-undo]").isDisabled(), false)
+    assert.equal(await cards.nth(2).locator("[data-proposal-owner-only]").count(), 0)
+    assert.equal(await cards.nth(3).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(3).locator("[data-proposal-owner-only]").count(), 0)
     assert.equal(await cards.nth(4).locator("[data-apply]").isDisabled(), false)
+    assert.equal(await cards.nth(4).locator("[data-proposal-owner-only]").count(), 0)
     await page.close()
   }
 

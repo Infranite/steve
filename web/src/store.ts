@@ -24,6 +24,7 @@ import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificatio
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
+import { WORKSPACE_SETTINGS_SCHEMA } from "./gen/settings-schema"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -693,29 +694,53 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
+type ProposalTargetCarrier = {
+  targetRef?: { kind?: string; id?: string } | null
+  target?: { kind?: string; id?: string } | string | null
+  patch?: Record<string, unknown> | null
+}
+function proposalTarget(p: ProposalTargetCarrier | null | undefined) {
+  if (!p) return undefined
+  return p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
+}
+
 export const WORKSPACE_OWNER_SETTINGS = new Set(["quiet", "noExecutor"])
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
+type WorkspaceSettingSchemaEntry = { readonly key: string; readonly scope: string }
+export const MEMBER_SCOPED_SETTINGS: ReadonlySet<string> = new Set(
+  (Object.values(WORKSPACE_SETTINGS_SCHEMA) as ReadonlyArray<ReadonlyArray<WorkspaceSettingSchemaEntry>>)
+    .flat()
+    .filter((spec) => spec.scope === "member")
+    .map((spec) => spec.key),
+)
+export const touchesMemberScopedSetting = (patch: Record<string, unknown> | null | undefined) =>
+  !!patch && Object.keys(patch).some((k) => MEMBER_SCOPED_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
 
-export function proposalRequiresInstanceAdmin(p: {
-  targetRef?: { kind?: string; id?: string } | null
-  target?: { kind?: string; id?: string } | string | null
-  patch?: Record<string, unknown> | null
-} | null | undefined): boolean {
-  if (!p) return false
-  const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
-  return target?.kind === "bot" && isMainBotId(target.id) && touchesMainBotModel(p.patch)
+export function proposalRequiresInstanceAdmin(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "bot" && isMainBotId(target.id) && touchesMainBotModel(p?.patch)
 }
 
-export function proposalRequiresWorkspaceOwner(p: {
-  targetRef?: { kind?: string; id?: string } | null
-  target?: { kind?: string; id?: string } | string | null
-  patch?: Record<string, unknown> | null
-} | null | undefined): boolean {
-  if (!p) return false
-  const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
-  return target?.kind === "models" || (target?.kind === "settings" && touchesWorkspaceOwnerSetting(p.patch))
+export function proposalRequiresWorkspaceOwner(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "models" || (target?.kind === "settings" && touchesWorkspaceOwnerSetting(p?.patch))
+}
+
+export function proposalTouchesMemberSetting(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "settings" && touchesMemberScopedSetting(p?.patch)
+}
+
+export function proposalMemberSettingLocked(p: (ProposalTargetCarrier & {
+  createdBy?: string | null
+  created_by?: string | null
+}) | null | undefined): boolean {
+  if (!proposalTouchesMemberSetting(p)) return false
+  const creator = (p?.createdBy ?? p?.created_by ?? "").trim()
+  if (!creator || UNATTRIBUTED_DRAFT_CREATORS.has(creator)) return true
+  return !st.me?.user_id || creator !== st.me.user_id
 }
 
 export function canDropProposal(p: {
@@ -751,7 +776,10 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
     const r = await call(api.apply(p.id))
     if (r) {
       set("applied")
-      const canUndo = (!proposalRequiresInstanceAdmin(x) || st.owner) && (!proposalRequiresWorkspaceOwner(x) || isWorkspaceOwner())
+      const canUndo =
+        (!proposalRequiresInstanceAdmin(x) || st.owner)
+        && (!proposalRequiresWorkspaceOwner(x) || isWorkspaceOwner())
+        && !proposalMemberSettingLocked(x)
       toast(t("core:toast.applied"), canUndo ? { action: { label: t("core:toast.undo"), onClick: () => void x.undo() } } : undefined)
     }
   }
