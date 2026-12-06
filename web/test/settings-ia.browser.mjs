@@ -382,6 +382,7 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
     if (p === "/api/nodes/tailcat") return json({ available: true, enabled: false, running: false })
     if (p === "/api/nodes/upgrade-default") return json({ policy: "auto" })
     if (p === "/api/nodes/context-default") return json({ load_owner_context: true })
+    if (p === "/api/node-context") return json({ owner_context: "on" })
     if (p === "/api/access") {
       return json({
         me: meUser.id,
@@ -1141,12 +1142,12 @@ try {
 
   // 2e. Must-fix #5a: DevicesHub & DevicesMap strictly gate the upgrade indicator on update.owner === true
   {
-    const { ctx, page, errors } = await openPage({ owner: true, updateOwner: true, width: 1512, hash: "/#/devices/hub" })
+    const { ctx, page, errors } = await openPage({ owner: true, updateOwner: true, width: 1512, hash: "/#/settings/devices" })
     try {
       await page.locator("[data-hub-management]").waitFor()
       await page.locator("[data-hub-update]").waitFor()
       assert.match(await page.locator("[data-hub-update]").innerText(), /0\.4\.13/)
-      await page.goto(base + "/#/devices")
+      await page.goto(base + "/test/fixtures/devices.html?updateOwner=true#/devices")
       await page.locator('[data-map-card="hub"]').waitFor()
       await page.locator('[data-map-card="hub"] [data-map-hub-update]').waitFor()
       assert.match(await page.locator('[data-map-card="hub"] [data-map-hub-update]').innerText(), /0\.4\.13/)
@@ -1155,15 +1156,22 @@ try {
       await ctx.close()
     }
   }
-  for (const updateOwnerCase of [{ owner: false, wsRole: "owner", updateOwner: false }, { owner: true, wsRole: "member", updateOwner: false }]) {
-    const { ctx, page, errors } = await openPage({ ...updateOwnerCase, width: 1512, hash: "/#/devices/hub" })
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, updateOwner: false, width: 1512, hash: "/#/settings/devices" })
     try {
       await page.locator("[data-hub-version]").waitFor()
       assert.equal(await page.locator("[data-hub-update]").count(), 0, "DevicesHub hides update indicator when update.owner=false")
-      await page.goto(base + "/#/devices")
+      await page.goto(base + "/test/fixtures/devices.html?updateOwner=false#/devices")
       await page.locator('[data-map-card="hub"]').waitFor()
-      assert.equal(await page.locator('[data-map-hub-update]').count(), 0, "DevicesMap hides update indicator when update.owner=false")
+      assert.equal(await page.locator("[data-map-hub-update]").count(), 0, "DevicesMap hides update indicator when update.owner=false")
       assert.equal((await page.locator('[data-map-card="hub"]').innerText()).includes("0.4.13"), false)
+      await page.goto(base + "/test/fixtures/devices.html?member&updateOwner=false#/devices")
+      await page.locator('[data-map-card="hub"]').waitFor()
+      assert.equal(await page.locator("[data-map-hub-update]").count(), 0, "DevicesMap hides update indicator for member when update.owner=false")
+      assert.equal((await page.locator('[data-map-card="hub"]').innerText()).includes("0.4.13"), false)
+      await page.goto(base + "/test/fixtures/devices.html?member&updateOwner=false#/devices/hub")
+      await page.locator("[data-hub-version]").waitFor()
+      assert.equal(await page.locator("[data-hub-update]").count(), 0, "DevicesHub hides update indicator for member when update.owner=false")
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()

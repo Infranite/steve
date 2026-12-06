@@ -12,6 +12,10 @@ import { AddDeviceDialog } from "../../src/devices-add"
 setPageWorkspace("fixture-workspace")
 st.owner = !location.search.includes("member")
 st.version = "0.2.112"
+const updateOwner = new URLSearchParams(location.search).get("updateOwner")
+if (updateOwner === "true" || updateOwner === "false") {
+  st.update = { version: "0.4.13", owner: updateOwner === "true" }
+}
 if (!location.hash) location.hash = "#/devices/nodes"
 /* the devices pages under their routes, as the app mounts them (a route change remounts the page) */
 function Routed() {
