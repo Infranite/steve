@@ -2,7 +2,7 @@ import { qc, scopeKey } from "../../src/data/sync"
 import { fixtureWorkspace, seedMessages } from "./view-data"
 /* ST-50: a long main conversation. The page has the latest messages; the test serves the 300 before them from
  * /api/views/page and /api/thread/search (see chat-history.browser.mjs). */
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ChatView } from "../../src/chat-view"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -22,4 +22,4 @@ function Fixture() {
   useStore()
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}><ChatView /></main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

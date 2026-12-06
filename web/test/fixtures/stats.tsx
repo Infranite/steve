@@ -3,7 +3,7 @@ import { fixtureBot, fixtureItem, fixtureProject, fixtureWait, seedItems } from 
  * ?theme=dark 切深色，?view=inbox 看待处理页，
  * ?view=item&id=ST-1 看一件事项的下钻（费用去向）。 */
 import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -37,4 +37,4 @@ function Fixture() {
   return <TooltipProvider delay={0}><SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{q.get("view") === "inbox" ? <InboxView /> : q.get("view") === "item" ? <StatsItemView id={q.get("id") ?? "ST-1"} /> : <StatsView />}</main><output hidden data-sheet={getSheet()?.kind ?? ""} data-hash={location.hash} /></SidebarProvider></TooltipProvider>
 }
 window.addEventListener("hashchange", () => emit())
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

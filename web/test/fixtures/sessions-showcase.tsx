@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { stats } from "../../src/api/stats"
@@ -6,7 +6,6 @@ import { api, type Shell } from "../../src/api"
 import type { DecisionView, ItemView, SessionView } from "../../src/gen"
 import { SidebarProvider, SidebarInset } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
-import { setLang } from "../../src/i18n"
 import { resetAppearance, setAppearance } from "../../src/themes"
 import { refresh, useStore } from "../../src/store"
 import { SessionsView } from "../../src/sessions-list"
@@ -24,7 +23,6 @@ if (q.has("large") || q.has("sysmono")) {
     ...(q.has("large") ? { typeSizes: { body: "xl", heading: "xl", meta: "xl", code: "xl" } } : {}),
   })
 }
-if (q.has("en")) void setLang("en")
 const now = Date.now(), H = 3_600_000
 const titles = ["重设计多 Bot 协作区的信息展示", "修复完全放开后工具仍反复请求审批", "独立审查权限切换及隔离安全", "修复协作工作流状态检测与异常卡误报", "独立审查状态判定及回归覆盖", "统一工作状态判定与异常恢复", "整合协作区与关系图待确认设计", "统一执行体完整边界并修复关闭权限状态", "独立审查协作区与关系图设计", "修正执行证据、暂停结果与周期身份", "修订协作区与关系图统一设计", "补齐会话页的搜索高亮", "迁移旧版通知到信号中心", "Apple 客户端的同步策略", "整理事项列表的工具栏"]
 const models = ["gpt-6.1-sol", "gpt-6.1-sol", "gpt-6.1-sol", "claude-opus-5-5", "gemini-4-carbon-high"]
@@ -101,4 +99,4 @@ function Fixture() {
   useStore()
   return <TooltipProvider><SidebarProvider><SidebarInset className="relative h-dvh min-w-0 overflow-hidden"><SessionsView /></SidebarInset><Toaster /></SidebarProvider></TooltipProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />, { lang: q.has("en") ? "en" : undefined })

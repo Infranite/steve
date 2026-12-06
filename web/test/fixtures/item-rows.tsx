@@ -1,12 +1,11 @@
 import { api } from "../../src/api"
 import { fixtureBot, fixtureItem, fixtureProject, fixtureWait, seedItems, seedSessions } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ItemRow } from "../../src/view-shared"
 import { ItemsView } from "../../src/items-list"
 import { SidebarInset, SidebarProvider } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
-import { setLang } from "../../src/i18n"
 import { resetAppearance, setAppearance } from "../../src/themes"
 import { st, useStore, type Item, type Wait } from "../../src/store"
 
@@ -19,7 +18,6 @@ if (q.has("large") || q.has("sysmono")) {
     ...(q.has("large") ? { typeSizes: { body: "xl", heading: "xl", meta: "xl", code: "xl" } } : {}),
   })
 }
-if (q.has("en")) void setLang("en")
 const containerW = Number(q.get("container")) || 0
 
 const now = Date.now()
@@ -122,7 +120,7 @@ function Fixture() {
   useStore()
   return <main style={{ maxWidth: containerW || 880, margin: "auto", padding: 20 }} className="flex flex-col">{rows.map((i) => <ItemRow key={i.id} i={i} />)}</main>
 }
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   <TooltipProvider>
     {q.has("groups") ? (
       <SidebarProvider>
@@ -132,4 +130,5 @@ createRoot(document.getElementById("root")!).render(
       </SidebarProvider>
     ) : <Fixture />}
   </TooltipProvider>,
+  { lang: q.has("en") ? "en" : undefined },
 )

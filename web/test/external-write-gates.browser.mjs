@@ -93,7 +93,6 @@ try {
       // Include a stale unavailable cap on the first scenario to prove #/accounts/:id filters via toggleSingleCap.
       caps = value === "allowed" ? ["msg.receive", "cal.write"] : ["msg.receive"]
       await page.goto(localized + "#/accounts/" + account)
-      await page.waitForFunction((l) => document.documentElement.lang === l, lang)
       await page.locator(`[data-service-write-policy="${value}"]`).waitFor()
       assert.match(await page.locator(`[data-service-write-policy="${value}"]`).innerText(), lang === "en" ? /Service write policy/ : /服务端写策略/)
       const toggle = page.locator('[data-cap-toggle="msg.send_as_user"]')

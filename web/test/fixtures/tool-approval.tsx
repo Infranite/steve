@@ -1,5 +1,5 @@
 import { fixtureDecisionAnswer, fixtureItem, fixtureItemDetail, fixtureWait, seedItems } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api } from "../../src/api"
@@ -18,4 +18,4 @@ const calls: unknown[] = (window.__calls = [])
 api.decide = async (id, choice, text) => { calls.push({ id, choice, text }); return fixtureDecisionAnswer({ id, kind: w.type, subject_type: w.subject, result: { choice } }) }
 api.item = async () => fixtureItemDetail({ id: i.id })
 function App() { useStore(); return <main className="mx-auto max-w-[640px] px-4 py-6"><DecisionCard i={i} /><Toaster /></main> }
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)
