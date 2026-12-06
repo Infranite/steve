@@ -37,7 +37,7 @@ function Onboarding() {
   return (
     <Page title={t("mail:shared.title")} sub={t("mail:list.onboardingSub")} max={640}>
       <ConnectPrompt icon={<MailIcon />} title={t("mail:list.onboardingTitle")} sub={t("mail:list.onboardingBody")} data-mail-onboarding
-        action={<Button onClick={() => go("#/integrations/mail")} data-mail-connect><PlusIcon />{t("mail:list.connect")}</Button>} />
+        action={<Button onClick={() => go("#/settings/connections/mail")} data-mail-connect><PlusIcon />{t("mail:list.connect")}</Button>} />
     </Page>
   )
 }

@@ -234,7 +234,7 @@ export function UpgradeSettings() {
         </Fold>
       </div>}
       {state && <div data-upgrade-services>
-        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/devices")}><Chevron /></Row>
+        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
         {owner && install?.home && ["managed", "local_release"].includes(install.kind) && <div className="px-3 pb-3 type-callout">
           <Fold label={t("pages:upgrade.services.terminal")} quiet>
             <p className="text-muted-foreground">{t("pages:upgrade.services.note")}</p>
@@ -423,7 +423,7 @@ function UpgradeWaiting({ drain, active = true }: { drain: NonNullable<UpdateOpe
       {drain.acp > 0 && <li>{t("pages:upgrade.drain.adapters", { count: drain.acp })}</li>}
       {!drain.blockers?.length && !drain.node && !running && !drain.acp && !drain.source_release_busy && <li>{t("pages:upgrade.drain.confirming")}</li>}
     </ul>}
-    {drain.node > 0 && <a href="#/devices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
+    {drain.node > 0 && <a href="#/settings/mydevices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
     <p className="text-muted-foreground">{t(active ? "pages:upgrade.drain.note" : "pages:upgrade.drain.timedOutNote")}</p>
   </div>
 }

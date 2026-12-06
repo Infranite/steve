@@ -232,7 +232,7 @@ function StatsTimezoneSection({ v, reload, wsOwner }: { v: Prices; reload: () =>
 /** the field a 400 names (`参数不对：prices[2].input`) → [row, column] */
 const badField = (msg: string): [number, string] | null => { const m = msg.match(/prices\[(\d+)\]\.(\w+)/); return m ? [Number(m[1]), m[2]] : null }
 
-export function StatsSettingsPane() {
+export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) {
   const t = useT()
   useShellStore()
   const wsOwner = isWorkspaceOwner()
@@ -242,9 +242,17 @@ export function StatsSettingsPane() {
   const [busy, setBusy] = useState(false)
   const [bad, setBad] = useState<[number, string] | null>(null)
   const [err, setErr] = useState("")
-  useEffect(() => { if (d.data) setRows(d.data.prices.map(toDraft)) }, [d.data])
-  if (d.loading || (d.data && !rows)) return <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-  if (d.error || !d.data) return <div className="type-callout text-muted-foreground" role="alert">{d.error?.message ?? ""}</div>
+  const valid = d.data && Array.isArray(d.data.prices) && Array.isArray(d.data.models) && Array.isArray(d.data.unpriced)
+  useEffect(() => { if (valid && d.data) setRows(d.data.prices.map(toDraft)) }, [valid, d.data])
+  if (d.loading || (valid && !rows)) return <div className="flex justify-center py-8"><Spinner className="size-5 text-muted-foreground" /></div>
+  if (d.error || !valid || !d.data) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role={embedded ? "status" : "alert"} data-stats-prices-error>
+        <span>{d.error?.message || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void reload()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
   const v = d.data, list = rows!, cols = COLS()
   const set = (i: number, k: keyof Draft, val: string) => { setBad(null); setErr(""); setRows(list.map((r, n) => (n === i ? { ...r, [k]: val } : r))) }
   const dirty = JSON.stringify(list) !== JSON.stringify(v.prices.map(toDraft))

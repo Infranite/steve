@@ -117,7 +117,7 @@ try {
       }
       await p.keyboard.press('Escape')
       await open('#/bots/scope-bot')
-      await p.locator('[data-slot=tabs-trigger]').filter({ hasText: lang === 'en' ? /^Settings$/ : /^设置$/ }).click()
+      await p.locator('[data-slot=tabs-trigger]').filter({ hasText: lang === 'en' ? /^Configuration$/ : /^配置$/ }).click()
       if (!before) await p.locator('[data-bot-name]').fill('Saved while local unavailable')
       await p.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
       await p.locator('[data-select=bot-harness]').click()

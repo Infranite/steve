@@ -18,16 +18,17 @@ import { NewRuleDialog } from "@/auto/new-rule"
 import { Schedules, NewScheduleDialog } from "@/auto/schedules"
 import { RuleView } from "@/auto/rule"
 import { SourceView } from "@/auto/source"
+import { SignalsView } from "@/signals"
 import { useT } from "@/i18n"
 
-type Tab = "rules" | "schedules" | "sources"
+type Tab = "rules" | "schedules" | "sources" | "signals"
 
 /** the whole #/auto/* route (App.tsx renders this for "auto") */
 export function AutoRoute({ b, c }: { b?: string; c?: string }) {
   const sub = (b ?? "").split("?")[0], id = (c ?? "").split("?")[0]
   if (sub === "rule" && id) return <RuleView key={id} id={id} />
   if (sub === "source" && id) return <SourceView key={id} adapter={id} />
-  return <AutomationView tab={(["rules", "schedules", "sources"].includes(sub) ? sub : "rules") as Tab} />
+  return <AutomationView tab={(["rules", "schedules", "sources", "signals"].includes(sub) ? sub : "rules") as Tab} />
 }
 
 /** event sources you can act on: IM lives in 群聊与私聊 */
@@ -44,30 +45,34 @@ export function AutomationView({ tab }: { tab: Tab }) {
   const stats = sig.data ? signalStatsOf(sig.data) : null
   const blockedGroups = blockedGroupsOf(sig.data)
   const pulse = stats ? (stats.total
-    ? <a href="#/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{[
+    ? <a href="#/auto/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{[
         t("auto:pulse.signals", { count: stats.total }),
         stats.need ? t("auto:pulse.need", { count: stats.need }) : "",
         stats.blocked ? t("auto:pulse.blocked", { count: stats.blocked }) : "",
         stats.failed ? t("auto:pulse.failed", { count: stats.failed }) : "",
       ].filter(Boolean).join(t("auto:pulse.sep"))}</a>
-    : <a href="#/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{t("auto:pulse.none")}</a>) : t("auto:sub")
+    : <a href="#/auto/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{t("auto:pulse.none")}</a>) : t("auto:sub")
   const fresh = flows.data && !flows.data.length && sch.data && !sch.data.length
   return (
     <Page title={t("auto:title")} sub={pulse} max={760}
       actions={tab === "rules" ? <Button size="sm" onClick={() => setDialog("rule")} data-new-rule><PlusIcon />{t("auto:newFlow")}</Button> : tab === "schedules" ? <Button size="sm" onClick={() => setDialog("schedule")} data-new-schedule><PlusIcon />{t("auto:newSchedule")}</Button> : undefined}
-      toolbar={<Segmented value={tab} onChange={(v) => go("#/auto/" + v)} options={[["rules", t("auto:tab.rules")], ["schedules", t("auto:tab.schedules")], ["sources", t("auto:tab.sources")]] as const} />}>
+      toolbar={<Segmented value={tab} onChange={(v) => go("#/auto/" + v)} options={[["rules", t("auto:tab.rules")], ["schedules", t("auto:tab.schedules")], ["sources", t("auto:tab.sources")], ["signals", t("auto:tab.signals")]] as const} />}>
       {dialog === "rule" && <NewRuleDialog onClose={() => setDialog(null)} />}
       {dialog === "schedule" && <NewScheduleDialog onClose={() => setDialog(null)} onSaved={() => void sch.reload()} />}
-      <div className="flex flex-col gap-8">
-        <BlockedNotice groups={blockedGroups} total={stats?.blocked ?? 0} />
-        <Attention tab={tab} flows={flows.data} schedules={sch.data} signals={sig.data} sources={src.data} />
-        {tab === "rules" && (fresh
-          ? <Guide accounts={realSources(src.data).reduce((n, s) => n + s.connections.length, 0)} onFlow={() => setDialog("rule")} onSchedule={() => setDialog("schedule")} />
-          : <FlowList L={flows} signals={sig.data} sources={src.data} onNew={() => setDialog("rule")} />)}
-        {tab === "rules" && <AllowPrivate />}
-        {tab === "schedules" && <Schedules L={sch} onNew={() => setDialog("schedule")} />}
-        {tab === "sources" && <SourceList L={src} />}
-      </div>
+      {tab === "signals" ? (
+        <SignalsView embedded />
+      ) : (
+        <div className="flex flex-col gap-8">
+          <BlockedNotice groups={blockedGroups} total={stats?.blocked ?? 0} />
+          <Attention tab={tab} flows={flows.data} schedules={sch.data} signals={sig.data} sources={src.data} />
+          {tab === "rules" && (fresh
+            ? <Guide accounts={realSources(src.data).reduce((n, s) => n + s.connections.length, 0)} onFlow={() => setDialog("rule")} onSchedule={() => setDialog("schedule")} />
+            : <FlowList L={flows} signals={sig.data} sources={src.data} onNew={() => setDialog("rule")} />)}
+          {tab === "rules" && <AllowPrivate />}
+          {tab === "schedules" && <Schedules L={sch} onNew={() => setDialog("schedule")} />}
+          {tab === "sources" && <SourceList L={src} />}
+        </div>
+      )}
     </Page>
   )
 }
@@ -87,7 +92,7 @@ function BlockedNotice({ groups, total }: { groups: BlockedSignalGroup[]; total:
       <Notice tone="attention" data-auto-blocked action={
         <span className="flex shrink-0 items-center gap-3 whitespace-nowrap">
           <a href={repairHref} className="steve-link" data-auto-blocked-repair>{repairLabel}</a>
-          <a href="#/signals?g=blocked" className="type-footnote text-muted-foreground hover:text-foreground hover:underline" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>
+          <a href="#/auto/signals?g=blocked" className="type-footnote text-muted-foreground hover:text-foreground hover:underline" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>
         </span>
       }>
         {reason ? t("auto:blocked.single", { count: total, reason }) : t("auto:blocked.singleNoReason", { count: total })}
@@ -95,7 +100,7 @@ function BlockedNotice({ groups, total }: { groups: BlockedSignalGroup[]; total:
     )
   }
   return (
-    <Notice tone="attention" data-auto-blocked action={<a href="#/signals?g=blocked" className="whitespace-nowrap steve-link" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>}>
+    <Notice tone="attention" data-auto-blocked action={<a href="#/auto/signals?g=blocked" className="whitespace-nowrap steve-link" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>}>
       <div>{t("auto:blocked.multiTitle", { count: total })}</div>
       <ul className="mt-1.5 flex flex-col gap-1">
         {groups.slice(0, 3).map((g, i) => {
@@ -119,7 +124,7 @@ function Attention({ tab, flows, schedules, signals, sources }: { tab: Tab; flow
   const t = useT()
   const xs: { key: string; text: string; href: string }[] = []
   const flowCounts = flowCountsMap(signals)
-  if (tab !== "rules") for (const f of flows ?? []) { const n = flowCounts.get(f.id)?.failed ?? 0; if (n) xs.push({ key: "f" + f.id, text: t("auto:attn.flowFailed", { name: f.name, count: n }), href: "#/signals?g=failed" }) }
+  if (tab !== "rules") for (const f of flows ?? []) { const n = flowCounts.get(f.id)?.failed ?? 0; if (n) xs.push({ key: "f" + f.id, text: t("auto:attn.flowFailed", { name: f.name, count: n }), href: "#/auto/signals?g=failed" }) }
   if (tab !== "schedules") for (const s of schedules ?? []) if (s.enabled && s.last?.status === "failed") xs.push({ key: "s" + s.id, text: t("auto:attn.scheduleFailed", { name: s.name }), href: "#/auto/schedules" })
   if (tab !== "sources") for (const s of realSources(sources)) {
     const bad = s.connections.filter((c) => c.status !== "ok").length
@@ -137,7 +142,7 @@ function Attention({ tab, flows, schedules, signals, sources }: { tab: Tab; flow
 function Guide({ accounts, onFlow, onSchedule }: { accounts: number; onFlow: () => void; onSchedule: () => void }) {
   const t = useT()
   const steps = [
-    { id: "accounts", done: accounts > 0, title: t("auto:guide.accounts"), sub: accounts ? t("auto:guide.accountsDone", { count: accounts }) : t("auto:guide.accountsSub"), act: accounts ? t("auto:guide.view") : t("auto:guide.connect"), on: () => go("#/accounts") },
+    { id: "accounts", done: accounts > 0, title: t("auto:guide.accounts"), sub: accounts ? t("auto:guide.accountsDone", { count: accounts }) : t("auto:guide.accountsSub"), act: accounts ? t("auto:guide.view") : t("auto:guide.connect"), on: () => go("#/settings/connections/accounts") },
     { id: "flow", done: false, title: t("auto:guide.flow"), sub: t("auto:guide.flowSub"), act: t("auto:guide.create"), on: onFlow },
     { id: "schedule", done: false, title: t("auto:guide.schedule"), sub: t("auto:guide.scheduleSub"), act: t("auto:guide.create"), on: onSchedule },
   ]
@@ -211,7 +216,7 @@ function SourceList({ L }: { L: HubQuery<Source[]> }) {
   /* connected ones first: a source without an account has nothing to show yet */
   const xs = realSources(L.data).sort((a, b) => Number(b.connections.length > 0) - Number(a.connections.length > 0))
   return (
-    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/accounts" className="steve-link" />, channels: <a href="#/channels" className="steve-link" /> }} />}>
+    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/settings/connections/accounts" className="steve-link" />, channels: <a href="#/channels" className="steve-link" /> }} />}>
       {xs.length ? <Panel>{xs.map((s) => {
         const bad = s.connections.filter((c) => c.status !== "ok").length, n24 = s.types.filter((x) => x.on).reduce((n, x) => n + x.n24, 0)
         const on = s.connections.length > 0

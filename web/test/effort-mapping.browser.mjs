@@ -153,7 +153,7 @@ const shot = async (name) => {
 try {
   await page.addInitScript(() => { localStorage.setItem('steve-lang', 'zh-CN') })
   await page.goto(base + '/#/bots/dev')
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
   const effortBtn = page.locator('[data-select="bot-effort"]')
   await effortBtn.waitFor()
@@ -177,7 +177,7 @@ try {
   assert.equal(patches[0].reasoning_effort, 'high', 'saves canonical level, not native xhigh')
 
   // 2) Switch to Antigravity gemini-pro-orchestrator-neon: explicit levels greyed out + model-decides note
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
   await page.locator('[data-select="bot-harness"]').scrollIntoViewIfNeeded()
   await page.locator('[data-select="bot-harness"]').click()

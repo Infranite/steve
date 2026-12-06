@@ -187,7 +187,7 @@ try {
     await dlg.waitFor()
     await dlg.locator('[data-gh-avail="alice-dev/personal-notes"]').click()
     await dlg.locator("[data-gh-add-go]").click()
-    await page.waitForFunction(() => location.hash.startsWith("#/github/ghr_7001"))
+    await page.waitForFunction(() => location.hash.startsWith("#/settings/connections/github/ghr_7001"))
 
     // Back to overview and link org repo via connection switcher
     await page.goto(base + "/#/github")
@@ -197,7 +197,7 @@ try {
     await page.getByRole("option", { name: "acme-org", exact: false }).click()
     await dlg.locator('[data-gh-avail="acme-org/core-app"]').click()
     await dlg.locator("[data-gh-add-go]").click()
-    await page.waitForFunction(() => location.hash.startsWith("#/github/ghr_7002"))
+    await page.waitForFunction(() => location.hash.startsWith("#/settings/connections/github/ghr_7002"))
     assert.deepEqual(linkCalls.map((c) => [c.connection_id, c.gh_id]), [
       ["con_personal", 7001],
       ["con_org", 7002],

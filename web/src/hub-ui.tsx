@@ -2,18 +2,16 @@
  * field (on the no-Hub, signed-out and cannot-connect screens, and in a dialog), the answer
  * to a pairing link, and the offer of the Hubs another page sent along. The list itself is `hubDirectory()`. */
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { CheckIcon, CircleAlertIcon, ChevronsUpDownIcon, NetworkIcon, PlusIcon, QrCodeIcon, ServerIcon, ServerOffIcon } from "lucide-react"
+import { CheckIcon, CircleAlertIcon, QrCodeIcon, ServerIcon, ServerOffIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { TextField } from "@/components/ui/input"
-import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "cn"
 import { answerOffer, appPairLink, claimPair, currentHub, dropPairRequest, hubDirectory, HubError, hubsOffer, nativeBridge, onArrival, pairAddresses, pairPlan, pairRequest, type HubEntry } from "@/hub"
 import { t as tr, useT } from "@/i18n"
 import { st, toast, useShellSelector } from "@/store"
-import { closeSheet, go, openSheet, Row, Section, Panel, Tile, Chevron, LIFT } from "@/ui"
+import { closeSheet, openSheet, LIFT } from "@/ui"
 
 /** why a Hub could not be used, in the page's words */
 export const hubErrorText = (e: unknown): string =>
@@ -21,7 +19,7 @@ export const hubErrorText = (e: unknown): string =>
     ? e.code === "api-mismatch" ? tr("shell:hub.apiMismatch", { version: e.version ?? "" }) : e.code === "bad-address" ? tr("shell:hub.badAddress") : e.code === "no-answer" ? tr("shell:hub.unreachable") : e.code === "no-session" ? tr("shell:hub.noSession") : tr("shell:hub.notSteve")
     : (e as Error)?.message || String(e)
 
-const hostOf = (u: string) => { try { return new URL(u).host } catch { return u } }
+export const hostOf = (u: string) => { try { return new URL(u).host } catch { return u } }
 
 /** re-renders when a pairing or an offer of Hubs arrives or is answered */
 function useArrival() {
@@ -47,7 +45,7 @@ export function useHubAddress(): string {
 }
 
 /** what is said under a Hub's name: its address when the name is not it, version, route, and whether it is signed in */
-function hubSub(h: HubEntry): string {
+export function hubSub(h: HubEntry): string {
   const route = h.route && ["loopback", "lan", "tailnet", "proxy", "public"].includes(h.route) ? tr(`pages:access.route.${h.route as "lan"}`) : h.route
   return [h.name !== hostOf(h.address) && h.name !== h.address ? hostOf(h.address) : "", h.version ?? "", route ?? "", h.signedIn === false ? tr("shell:hub.signedOut") : ""].filter(Boolean).join(" · ")
 }
@@ -63,54 +61,6 @@ export function HubLostBanner() {
       <span className="min-w-0 flex-1">{t("shell:hub.lost", { name })}</span>
       <Button size="xs" variant="ghost" onClick={() => openSheet("hubs")} data-hub-lost-switch>{t("shell:hub.other")}</Button>
     </div>
-  )
-}
-
-/** the sidebar's Hub switcher, under the workspace switcher */
-export function HubSwitcher() {
-  const t = useT(), { dir, hubs } = useHubs()
-  const cur = hubs?.find((h) => h.current)
-  const name = cur?.name ?? (dir.native ? "Hub" : hostOf(currentHub()))
-  const to = (h: HubEntry) => { if (!h.current) dir.switchTo(h).catch((e) => toast(hubErrorText(e))) }
-  return (
-    <SidebarMenuItem>
-      <DropdownMenu>
-        <DropdownMenuTrigger render={<SidebarMenuButton tooltip={t("shell:hub.tooltip", { name })} className="h-[30px] gap-2 rounded-lg px-1.5! type-callout text-muted-foreground hover:text-foreground" data-hub-switch />}>
-          <ServerIcon className="size-4! shrink-0 text-tertiary" strokeWidth={1.75} />
-          <span className="min-w-0 flex-1 truncate">{name}</span><ChevronsUpDownIcon className="size-3.5! text-tertiary" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-60">
-          {/* a label must sit inside a group: outside one, Base UI throws and blanks the page */}
-          <DropdownMenuGroup>
-            <DropdownMenuLabel className="type-label text-tertiary">Hub</DropdownMenuLabel>
-            {(hubs ?? []).map((h) => (
-              <DropdownMenuItem key={h.id} onClick={() => to(h)} data-hub-opt={h.address}>
-                <ServerIcon className="size-4 text-muted-foreground" strokeWidth={1.5} />
-                <span className="min-w-0 flex-1"><span className="block truncate">{h.name}</span>{hubSub(h) && <span className="block truncate type-footnote text-tertiary">{hubSub(h)}</span>}</span>
-                {h.current && <CheckIcon className="size-4 text-blue" />}
-              </DropdownMenuItem>))}
-          </DropdownMenuGroup>
-          {/* the Hub in use is managed on its devices page; the list of Hubs is this client's own */}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => go("#/devices")} data-hub-devices><NetworkIcon />{t("devices:switcher.devices")}</DropdownMenuItem>
-          <DropdownMenuItem onClick={() => openSheet("addDevice")} data-hub-add-device><PlusIcon />{t("devices:switcher.add")}</DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => openSheet("hubs")} data-hub-add><ServerIcon />{t("devices:switcher.hubs")}</DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </SidebarMenuItem>
-  )
-}
-
-/** the same two ways on 我的, where a phone has no sidebar: this Hub's devices page, and the list of Hubs */
-export function HubMore() {
-  const t = useT(), { hubs } = useHubs()
-  const cur = hubs?.find((h) => h.current)
-  return (
-    <Section label="Hub" data-more-hub><Panel>
-      <Row icon={<Tile I={NetworkIcon} />} title={t("devices:switcher.devices")} sub={t("devices:switcher.devicesSub")} onClick={() => go("#/devices")} data-more-devices><Chevron /></Row>
-      <Row icon={<Tile I={ServerIcon} />} title={cur?.name ?? t("devices:switcher.hubsRow")} sub={cur ? [hubSub(cur), t("devices:switcher.hubsRow")].filter(Boolean).join(" · ") : undefined} onClick={() => openSheet("hubs")} data-more-hubs><Chevron /></Row>
-    </Panel></Section>
   )
 }
 
