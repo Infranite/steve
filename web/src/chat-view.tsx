@@ -2,7 +2,8 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItems } from "@/store"
+import { getItems, isClosedReportItem } from "@/store"
+import { partitionDoneAndReports } from "@/analysis-report"
 import type { RFile } from "@/api"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
@@ -165,20 +166,30 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
 function Away({ from }: { from: number }) {
   const t = useT()
   const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
-  const done = getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch)
+  const { done, reports } = partitionDoneAndReports(
+    getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch),
+    isClosedReportItem,
+  )
   const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
   const name = (i: Item) => `${i.id} ${i.t}`
   const items: AwayItem[] = [
     ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),
     ...done.map((i) => ({ id: i.id, title: name(i), kind: "done" as const, detail: i.progress || undefined })),
   ]
-  if (!items.length) return null
+  if (!items.length && !reports.length) return null
   return (
     <div className="mt-6 w-full max-w-[560px] self-start" data-digest>
-      <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
-        labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
-          action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
-          collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
+      {items.length > 0 && (
+        <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
+          labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
+            action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
+            collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
+      )}
+      {reports.length > 0 && (
+        <div className="mt-1.5 px-1 type-footnote text-muted-foreground" data-digest-reports={reports.length}>
+          {t("pages:chatTodos.autoReports", { count: reports.length })}
+        </div>
+      )}
     </div>
   )
 }
@@ -302,11 +313,9 @@ export const ChatView = memo(function ChatView() {
     todosReady: false,
   })
   const userTz = useUserTimezone()?.effective || ""
-  const [agendaTz, setAgendaTz] = useState("")
-  const todayTz = resolveTodayTz(agendaTz || userTz)
+  const todayTz = resolveTodayTz(userTz)
 
   useEffect(() => {
-    setAgendaTz("")
     clearNoticesRequest()
   }, [wsId])
 
@@ -680,7 +689,7 @@ export const ChatView = memo(function ChatView() {
         <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
           onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
       </div>
-    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} tz={todayTz} onAgendaTz={setAgendaTz} /></div>
+    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} tz={todayTz} /></div>
   )
 })
 

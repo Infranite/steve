@@ -29,6 +29,7 @@ import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadVi
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
 import { itemDisplayStatusOf, itemState } from "./item-state"
+import { isClosedAnalysisReport } from "./analysis-report"
 
 /* ───────── view types (from the prototype) ───────── */
 export type Sess = { id: string; n: number; item: string | null; b: string | null; h?: string; harness?: string; nativeId?: string | null; cwd?: string; m?: string; reasoningEffort?: ReasoningEffort | null; effortMapping?: EffortMapping | null; contextKnown?: boolean; /** the context in tokens, as the harness reported it: used and the window's size */ ctxUsed?: number; ctxSize?: number; st: "run" | "wait" | "idle" | "ended"; title: string; dur: string; ctx: number; src: string; up: string; /** status updated (ms), not execution activity */ at?: number; from?: string | null; fork?: { s: string; at: number }; queue: RQueued[]; ro?: boolean; device: string; node?: string; queued: number; busy: boolean; /** its next turn waits for room on its device */ room?: SessionWaiting | null
@@ -1907,6 +1908,9 @@ export function setSetting(p: Record<string, string>, msg = t("common:state.save
 
 export const itemDisplayState = (item: Item) => itemState(item, itemRunning(item.id))
 export const itemDisplayStatus = (item: Item): Item["st"] => itemDisplayStatusOf(itemDisplayState(item))
+/** Single source of truth excluding closed GitHub analysis reports from "done" work surfaces. */
+export const isClosedReportItem = (item: Item): boolean =>
+  isClosedAnalysisReport(itemDisplayState(item).kind, item.analysisReport)
 
 /* ───────── relation graph model ───────── */
 export type GNode = { id: string; k: "item" | "sess" | "proj" | "missing"; title: string; st: string; n?: number; b?: string | null; project?: string | null; itemId?: string | null; group?: string; arch?: boolean; sourceAt?: number }

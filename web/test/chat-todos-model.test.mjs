@@ -526,7 +526,7 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
   assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
   assert.equal(snap.reportsToday?.length, 2, "snap.reportsToday must contain structured reports")
   assert.equal(snap.doneTodayCount, 2)
-  assert.equal(snap.doneTodayReportCount, 2)
+  assert.equal(snap.reportsTodayCount, 2)
 
   // Timezone parity check across UTC midnight:
   const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
@@ -552,4 +552,21 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
   })
   assert.deepEqual(builtLA.doneToday.map((r) => r.entityId), ["ST-TZ"])
   assert.deepEqual(builtSH.doneToday.map((r) => r.entityId), [])
+})
+
+test("todos model dueDay, isOverdue, and dueWhen respect explicit IANA tz", async () => {
+  const { dueDay, isOverdue, dueWhen } = await import("../src/todos/model.ts")
+  const moment = Date.UTC(2026, 11, 6, 20, 0) // 20:00 UTC on Dec 6 = 04:00 CST on Dec 7
+  const timedTodo = { due: Date.UTC(2026, 11, 6, 23, 30), due_date: null }
+  assert.equal(dueDay(timedTodo, "UTC"), "2026-12-06")
+  assert.equal(dueDay(timedTodo, "Asia/Shanghai"), "2026-12-07")
+
+  const dateOnlyTodo = { due: null, due_date: "2026-12-06" }
+  assert.equal(isOverdue(dateOnlyTodo, moment, "UTC"), false)
+  assert.equal(isOverdue(dateOnlyTodo, moment, "Asia/Shanghai"), true)
+
+  const whenUtc = dueWhen(timedTodo, moment, "UTC")
+  const whenSh = dueWhen(timedTodo, moment, "Asia/Shanghai")
+  assert.deepEqual(whenUtc, { rel: "today", day: "2026-12-06", time: "23:30", overdue: false })
+  assert.deepEqual(whenSh, { rel: "today", day: "2026-12-07", time: "07:30", overdue: false })
 })

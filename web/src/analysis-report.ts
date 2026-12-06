@@ -7,8 +7,6 @@ export type AnalysisReportTone = "done" | "fail" | "wait" | "run" | "neutral"
 export type AnalysisReportLabelKey = `views:analysisReport.full.${AnalysisReportKind}.${AnalysisPublishState}`
 export type AnalysisReportShortKey = `views:analysisReport.short.${AnalysisPublishState}`
 
-export type TranslateFn = (key: string, opts?: Record<string, unknown>) => string
-
 const TONE_MAP: Record<AnalysisPublishState, AnalysisReportTone> = {
   available: "neutral",
   approval: "wait",
@@ -51,20 +49,6 @@ export function analysisReportShortKey(state: AnalysisPublishState): AnalysisRep
   return `views:analysisReport.short.${state}`
 }
 
-export function formatAnalysisReportLabel(
-  t: TranslateFn,
-  report: Pick<ItemAnalysisReport, "kind" | "state">,
-): string {
-  return t(analysisReportLabelKey(report))
-}
-
-export function formatAnalysisReportShort(
-  t: TranslateFn,
-  report: Pick<ItemAnalysisReport, "state">,
-): string {
-  return t(analysisReportShortKey(report.state))
-}
-
 /**
  * Only show structured report publish status once the item lifecycle itself is completed (`done`).
  * Open / reopened items keep their live active lifecycle status so restarting a cycle stays honest.
@@ -74,6 +58,13 @@ export function closedAnalysisReport<T extends Pick<ItemAnalysisReport, "kind" |
   report?: T,
 ): T | undefined {
   return stateKind === "done" ? report : undefined
+}
+
+export function isClosedAnalysisReport(
+  stateKind: StateKind,
+  report?: Pick<ItemAnalysisReport, "kind" | "state">,
+): boolean {
+  return closedAnalysisReport(stateKind, report) !== undefined
 }
 
 /** Partition closed rows into real completed work vs structured GitHub analysis reports. */

@@ -1305,11 +1305,9 @@ function ItemChangesView({
 function TodayRightView({
   open,
   tz,
-  onAgendaTz,
 }: {
   open: boolean
   tz: string
-  onAgendaTz?: (tz: string) => void
 }) {
   const t = useT()
   const currentLang = lang()
@@ -1326,10 +1324,6 @@ function TodayRightView({
     setAgenda(null)
     setCalError(null)
   }, [wsId])
-
-  useEffect(() => {
-    onAgendaTz?.(agenda?.range?.tz || "")
-  }, [agenda?.range?.tz, onAgendaTz])
 
   const preModel = useMemo(
     () =>
@@ -1404,7 +1398,7 @@ function TodayRightView({
       <ScrollPane testAttr={{ "data-chat-right-panel": "today" }}>
         <div className="flex min-w-0 flex-col gap-4 px-4 pb-6 pt-3">
           {calError && (
-            <div className="rounded-md bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground">
+            <div className="py-1 type-footnote text-muted-foreground" data-chat-right-calendar-error>
               {t("pages:chatRight.today.calendarUnavailable")}
             </div>
           )}
@@ -1602,6 +1596,7 @@ function TodayRightView({
                 )}
               </div>
             ) : (
+              agenda !== null &&
               preModel.allDayEvents.length === 0 &&
               !calError && (
                 <div
@@ -1622,9 +1617,11 @@ function TodayRightView({
               })}
             </SectionLabel>
             {preModel.tomorrowEntries.length === 0 ? (
-              <Blank className="px-2 py-2 type-footnote">
-                {t("pages:chatRight.today.tomorrowEmpty")}
-              </Blank>
+              (agenda !== null || calError !== null) && (
+                <div className="py-1 type-footnote text-muted-foreground" data-chat-right-tomorrow-empty>
+                  {t("pages:chatRight.today.tomorrowEmpty")}
+                </div>
+              )
             ) : (
               <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
                 {preModel.tomorrowEntries.map((entry) => {
@@ -1681,7 +1678,7 @@ function TodayRightView({
             )}
           </section>
 
-          <NoticesSection onlyWhenActive={!noticesRequested} active={open} />
+          {noticesRequested && <NoticesSection active={open} />}
         </div>
       </ScrollPane>
     </>
@@ -1760,13 +1757,11 @@ export function ChatRightRail({
   onSelectTab,
   onClearTarget,
   tz,
-  onAgendaTz,
 }: {
   selectedTarget: SelectedChatTarget | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
   tz: string
-  onAgendaTz?: (tz: string) => void
 }) {
   const t = useT()
   const { railOpen, sheetOpen } = useRail()
@@ -1854,7 +1849,6 @@ export function ChatRightRail({
     <TodayRightView
       open={isWide ? railOpen : sheetOpen}
       tz={tz}
-      onAgendaTz={onAgendaTz}
     />
   )
 

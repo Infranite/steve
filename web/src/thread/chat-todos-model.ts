@@ -4,7 +4,7 @@ import { partitionDoneAndReports } from "../analysis-report.ts"
 import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
-import { byUrgency, isSnoozed, type Todo } from "../todos/model.ts"
+import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
 import type { SessionView } from "../gen/SessionView.ts"
@@ -125,7 +125,7 @@ export type ChatTodosSnapshot = {
   doneToday: ChatTodoRow[]
   reportsToday: ChatTodoRow[]
   doneTodayCount: number
-  doneTodayReportCount: number
+  reportsTodayCount: number
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -483,10 +483,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   /* 2. 我的待办 & 4a. 今日完成个人待办 */
   const openTodos: Todo[] = []
   const closedToday: ChatTodoRow[] = []
-  const todoDueDay = (td: Pick<Todo, "due" | "due_date">) =>
-    td.due_date ?? (td.due != null ? todayKeyIn(td.due, resolvedTz) : null)
-  const todoOverdue = (td: Pick<Todo, "due" | "due_date">) =>
-    td.due_date != null ? td.due_date < today : td.due != null && td.due < now
   for (const td of todos ?? []) {
     if (td.kind !== "todo") continue
     if (td.state === "done") {
@@ -524,8 +520,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
   }
   const todoUrgencyBucket = (td: Todo): number => {
-    if (todoOverdue(td)) return 0
-    const dd = todoDueDay(td)
+    if (isOverdue(td, now, resolvedTz)) return 0
+    const dd = dueDay(td, resolvedTz)
     if (dd != null && dd <= today) return 1
     return 2
   }
@@ -534,8 +530,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const linked = td.item_id ? itemById.get(td.item_id) : undefined
     const proj = projectInfo(linked?.project ?? null)
     const src = sourceKindForTodo(td)
-    const dd = todoDueDay(td)
-    const dueUrgent = dd != null && (todoOverdue(td) || dd <= today)
+    const dd = dueDay(td, resolvedTz)
+    const dueUrgent = dd != null && (isOverdue(td, now, resolvedTz) || dd <= today)
     const note = linked
       ? (linked.t ? `${linked.id} · ${linked.t}` : linked.id)
       : (td.matter?.title && td.matter.title !== src.label ? td.matter.title : "")
@@ -773,14 +769,14 @@ export function applyProjectFilterAndCap(
   })
 
   const doneTodayCount = built.doneToday.length
-  const doneTodayReportCount = built.reportsToday.length
+  const reportsTodayCount = built.reportsToday.length
 
   return {
     groups,
     doneToday: built.doneToday,
     reportsToday: built.reportsToday,
     doneTodayCount,
-    doneTodayReportCount,
+    reportsTodayCount,
     projects: built.projects,
     unattachedOpenCount: built.unattachedOpenCount,
     totalOpenCount: built.totalOpenCount,

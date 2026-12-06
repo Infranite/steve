@@ -4,8 +4,8 @@ import {
   analysisReportTone,
   analysisReportLabelKey,
   analysisReportShortKey,
-  formatAnalysisReportLabel,
-  formatAnalysisReportShort,
+  closedAnalysisReport,
+  isClosedAnalysisReport,
 } from "../src/analysis-report.ts"
 import zhViews from "../src/i18n/locales/zh-CN/views.ts"
 import enViews from "../src/i18n/locales/en/views.ts"
@@ -52,17 +52,19 @@ test("every analysis report kind and publish state has distinct non-misleading l
       assert.equal(typeof enFull, "string", `missing en key ${fullKey}`)
       assert.equal(typeof zhShort, "string", `missing zh-CN key ${shortKey}`)
       assert.equal(typeof enShort, "string", `missing en key ${shortKey}`)
-      assert.ok(zhFull.length > 0 && enFull.length > 0 && zhShort.length > 0 && enShort.length > 0)
+      assert.equal(enFull.length > 0 && zhFull.length > 0 && zhShort.length > 0 && enShort.length > 0, true)
       assert.equal(zhFull.includes("办完"), false, `${fullKey} must not say 办完`)
       assert.equal(zhFull.includes("已完成"), false, `${fullKey} must not say 已完成`)
       assert.equal(zhShort.includes("办完"), false, `${shortKey} must not say 办完`)
       assert.equal(zhShort.includes("已完成"), false, `${shortKey} must not say 已完成`)
       assert.notEqual(enFull, "Done", `${fullKey} must not say Done`)
       assert.notEqual(enShort, "Done", `${shortKey} must not say Done`)
-
-      const tZh = (k) => resolveKey(zhViews, k)
-      assert.equal(formatAnalysisReportLabel(tZh, report), zhFull)
-      assert.equal(formatAnalysisReportShort(tZh, report), zhShort)
     }
   }
+
+  assert.equal(isClosedAnalysisReport("done", { kind: "pr_review", state: "available" }), true)
+  assert.equal(isClosedAnalysisReport("run", { kind: "pr_review", state: "available" }), false)
+  assert.equal(isClosedAnalysisReport("fail", { kind: "pr_review", state: "available" }), false)
+  assert.equal(isClosedAnalysisReport("done", undefined), false)
+  assert.equal(closedAnalysisReport("done", undefined), undefined)
 })

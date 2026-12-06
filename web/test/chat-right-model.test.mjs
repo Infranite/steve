@@ -358,9 +358,6 @@ test("buildTodayTimelineModel renders schedule only (no doneMarkers), todayDay i
   assert.equal(model.timedEvents.length, 2)
   assert.equal(model.timedEvents[0].status, "past")
   assert.equal(model.timedEvents[1].status, "current")
-  assert.equal("doneMarkers" in model, false, "timeline model must not emit doneMarkers")
-  assert.equal("totalDoneCount" in model, false, "timeline model must not emit totalDoneCount")
-  assert.equal("totalReportCount" in model, false, "timeline model must not emit totalReportCount")
   assert.equal(model.tomorrowEntries.length, 2)
   assert.equal(model.tomorrowEntries[0].kind, "meeting")
   assert.equal(model.tomorrowEntries[1].kind, "todo")
@@ -551,7 +548,6 @@ test("today timeline preserves side-by-side and short min-height meeting layout 
 
   const m = buildTodayTimelineModel({ events, todos: [], nowMs, tz })
   assert.equal(m.todayDay, "2026-12-06")
-  assert.equal("doneMarkers" in m, false)
   assert.equal(m.timedEvents.length, 3)
 
   const evColLong = m.timedEvents.find((x) => x.id === "ev_col_long")
@@ -562,7 +558,4 @@ test("today timeline preserves side-by-side and short min-height meeting layout 
   assert.notEqual(evColLong?.col, evColShort?.col)
   assert.ok(evShort15 && evShort15.heightPx >= chatRightModel.TIMELINE_EVENT_MIN_HEIGHT_PX)
   assert.ok(evShort15 && evShort15.heightPx < chatRightModel.TIMELINE_EVENT_COMPACT_HEIGHT_PX)
-  assert.equal("besideMarker" in evColLong, false)
-  assert.equal("markerReserve" in evColLong, false)
-  assert.equal("DONE_MARKER_HEIGHT_PX" in chatRightModel, false)
 })

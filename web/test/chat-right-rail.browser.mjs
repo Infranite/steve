@@ -471,7 +471,6 @@ try {
     const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
     assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)
     assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "2", "sidebar items badge matches running + idle")
-    assert.equal(await page.locator('[data-chat-right-done-marker], [data-chat-right-done-cluster]').count(), 0, "done markers must never render on Today timeline")
     assert.equal((await page.locator('[data-rail-toggle]').innerText()).trim(), "今天", "right rail toggle must be named 今天")
     const headText1512 = (await page.locator('[data-rail-head]').innerText()).trim()
     assert.ok(headText1512.includes("今天"), `expected 今天 in rail header, got: ${headText1512}`)
@@ -488,9 +487,15 @@ try {
     await noHorizontalOverflow(page, "1512-today-light")
     if (shots) await page.screenshot({ path: `${shots}/1512-today-light.png` })
 
-    // Expanding left-rail 今天完成 and clicking ST-190 opens the completed item inside the right rail while staying on #/
+    // Expanding left-rail 今天完成: every done title stays out of Today right panel; clicking ST-190 opens its overview on #/
+    const todayPanelText492 = await page.locator('[data-chat-right-panel="today"]').innerText()
     await page.locator('[data-chat-todos-done-toggle]').click()
     await page.locator('[data-chat-todo-row="done:item:ST-190"]').waitFor()
+    const leftDoneTitles = await page.locator('[data-chat-todos-done-list] [data-chat-todo-row] a').allInnerTexts()
+    assert.ok(leftDoneTitles.length > 0, "expected completed titles in left rail")
+    for (const title of leftDoneTitles) {
+      assert.equal(todayPanelText492.includes(title.trim()), false, `done title ${title} must not appear in Today right panel`)
+    }
     await page.locator('[data-chat-todo-row="done:item:ST-190"] a').click()
     await page.locator('[data-chat-right-panel="overview"]').waitFor()
     assert.ok(page.url().endsWith("/#/"), "clicking done row must stay on chat")
@@ -1204,19 +1209,28 @@ try {
     ]
 
     const denseNow = at(0, 18, 30)
+    const denseNotifications = [
+      { id: "n_info_unread", kind: "system", level: "info", text: "工作区定时规则已同步", item_id: null, created: denseNow - 5 * 60_000 },
+      { id: "n_419", kind: "system", level: "fail", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000 },
+    ]
     const denseMessages = [
       { id: "m_notice_419", ws: "ws_c2", author: "steve", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000, meta: { notice: { kind: "system", level: "fail", ref: "n_419" } } },
     ]
     let denseEventsOverride = null
+    let denseSeenAt = null
+    let readNoticeCalls = 0
+    let readNoticeStatus = 200
     const commentDraftCalls = []
-    const mountDense = async (page) => {
-      await page.addInitScript(() => {
+    const mountDense = async (page, { preserveRailPref = false } = {}) => {
+      await page.addInitScript(({ preserve, seenAt }) => {
         localStorage.setItem("steve-lang", "zh-CN")
         localStorage.setItem("steve-onboarded", "1")
         localStorage.setItem("steve-theme", "light")
-        localStorage.removeItem("steve-chat-rail")
+        if (!preserve) localStorage.removeItem("steve-chat-rail")
+        if (seenAt != null) localStorage.setItem("steve-seen", String(seenAt))
+        else localStorage.removeItem("steve-seen")
         sessionStorage.removeItem("steve-chat-right-selection:ws_c2")
-      })
+      }, { preserve: preserveRailPref, seenAt: denseSeenAt })
       await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
         const req = route.request()
         const u = new URL(req.url())
@@ -1224,14 +1238,19 @@ try {
         const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
         if (p === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
         if (p === "/api/stream") return
-        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done" }, devices: [], runtimes: [], notifications: [{ id: "n_419", kind: "system", level: "info", text: "部署预检查已归档", item_id: null, created: denseNow - 15 * 60_000 }], notifySeen: denseNow })
+        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotifications, notifySeen: denseNow - 30 * 60_000 })
         if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: denseMessages, next: null, rev: 1 } } })
         if (p === "/api/views") return json({ rev: 1, views: [], missing: [] })
         if (p === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
         if (p === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
         if (p === "/api/plugins/themes") return json({ themes: [] })
         if (p === "/api/summary") return json({ ws: "ws_c2", workspace_name: ws.name, thinking: false, hold: null })
-        if (p === "/api/notifications") return json([{ id: "n_419", kind: "system", level: "info", text: "部署预检查已归档", item_id: null, created: denseNow - 15 * 60_000 }])
+        if (p === "/api/notifications") return json(denseNotifications)
+        if (p === "/api/notifications/read" && req.method() === "POST") {
+          readNoticeCalls += 1
+          if (readNoticeStatus >= 400) return json({ error: "read notifications unavailable" }, readNoticeStatus)
+          return json({ seen: denseNow })
+        }
         if (p === "/api/conversations/channels") return json({ channels: [] })
         if (p === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
         if (p === "/api/calendar/sources") return json([])
@@ -1275,7 +1294,6 @@ try {
 
     const assertScheduleLayout = async (page, label) => {
       const layout = await page.evaluate(() => {
-        const markerCount = document.querySelectorAll('[data-chat-right-done-marker], [data-chat-right-done-cluster]').length
         const events = [...document.querySelectorAll('[data-chat-right-today-event]')].map((el) => {
           const r = el.getBoundingClientRect()
           const titleEl = el.querySelector('[data-chat-right-event-title]')
@@ -1303,9 +1321,8 @@ try {
               (timeEl ? timeEl.scrollWidth > timeEl.clientWidth + 1 : true),
           }
         })
-        return { markerCount, events }
+        return { events }
       })
-      assert.equal(layout.markerCount, 0, `${label}: Today timeline must render zero done/report markers`)
       const rectsOverlap = (a, b) =>
         a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5
       assert.equal(layout.events.length, 4, `${label}: expected all 4 meetings on Today schedule`)
@@ -1380,9 +1397,21 @@ try {
       await assertFooterCounts("1280-footer")
       await page.setViewportSize({ width: 1440, height: 900 })
 
-      // Left-rail expandable 今天完成: real items in reverse-chronological order; reports folded separately at bottom
+      // Today panel never auto-renders notices or unread dot on initial load despite unread + pinned notifications
+      assert.equal(await page.locator('[data-chat-right-panel="today"] [data-rail-notices]').count(), 0, "Today must omit notices until requested")
+      assert.equal(await page.locator('[data-rail-toggle] [data-unread]').count(), 0, "Chat Today toggle must not show unread dot")
+      await page.waitForTimeout(300)
+      assert.equal(readNoticeCalls, 0, "readNotices must not fire when notices section is hidden")
+
+      // Left-rail expandable 今天完成: real items newest-first, none duplicated in Today right panel, and short report statuses fit without truncation at 1440px and 1280px
       await page.locator('[data-chat-todos-done-toggle]').click()
       await page.locator('[data-chat-todos-done-list]').waitFor()
+      const todayPanelTextDense = await page.locator('[data-chat-right-panel="today"]').innerText()
+      const denseDoneTitles = await page.locator('[data-chat-todos-done-list] > [data-chat-todo-row] a').allInnerTexts()
+      assert.equal(denseDoneTitles.length, 5)
+      for (const title of denseDoneTitles) {
+        assert.equal(todayPanelTextDense.includes(title.trim()), false, `left done item ${title} must never appear inside Today panel`)
+      }
       const doneRowIds = await page.evaluate(() =>
         [...document.querySelectorAll('[data-chat-todos-done-list] > [data-chat-todo-row]')].map((el) =>
           el.getAttribute("data-chat-todo-row"),
@@ -1398,19 +1427,103 @@ try {
       assert.ok(reportsToggleText.includes("自动生成 12 份报告"), `expected folded report row, got: ${reportsToggleText}`)
       await page.locator('[data-chat-todos-reports-toggle]').click()
       await page.locator('[data-chat-todos-reports-list]').waitFor()
-      const reportRowText = await page.locator('[data-chat-todo-row="done:item:ST-401"]').innerText()
-      assert.ok(reportRowText.includes("评审报告已生成 · 未发到 GitHub"), `folded report row must show truthful status: ${reportRowText}`)
+
+      const assertReportRowsFit = async (vpLabel) => {
+        const rows = await page.evaluate(() =>
+          [...document.querySelectorAll('[data-chat-todos-reports-list] > [data-chat-todo-row]')].map((el) => {
+            const status = el.querySelector('[data-chat-todo-report-status]')
+            const badge = el.querySelector('[data-chat-todo-project]')
+            return {
+              id: el.getAttribute("data-chat-todo-row"),
+              hasStatus: Boolean(status),
+              statusText: status?.textContent?.trim() ?? "",
+              className: status?.className ?? "",
+              overflow: status ? status.scrollWidth > status.clientWidth + 1 : true,
+              hasProjectBadge: Boolean(badge),
+            }
+          }),
+        )
+        assert.equal(rows.length, 12, `${vpLabel}: expected 12 report rows`)
+        for (const r of rows) {
+          assert.equal(r.hasStatus, true, `${vpLabel}: ${r.id} missing [data-chat-todo-report-status]`)
+          assert.ok(r.statusText.length > 0, `${vpLabel}: ${r.id} empty status`)
+          assert.equal(r.overflow, false, `${vpLabel}: ${r.id} report status truncated: ${JSON.stringify(r)}`)
+          assert.equal(r.hasProjectBadge, false, `${vpLabel}: ${r.id} must not repeat project badge`)
+        }
+        const availRow = rows.find((r) => r.id === "done:item:ST-401")
+        const failRow = rows.find((r) => r.id === "done:item:ST-415")
+        assert.equal(availRow?.statusText, "报告已生成 · 未发")
+        assert.equal(failRow?.statusText, "评论发送失败")
+        assert.ok(failRow?.className.includes("text-destructive"), `${vpLabel}: failed report must use destructive tone`)
+      }
+      await assertReportRowsFit("1440-reports")
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.locator('[data-chat-todos-reports-list]').waitFor()
+      await assertReportRowsFit("1280-reports")
+      await page.setViewportSize({ width: 1440, height: 900 })
+
       await page.locator('[data-chat-todo-row="done:item:ST-401"] a').click()
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
       await page.locator('[data-analysis-report-status="available"]').waitFor()
       await page.locator('[data-analysis-prepare-comment]').waitFor()
 
-      // Clear back to Today, verify NoticeLine "所有通知" opens wide inline rail (NEVER Sheet) with [data-rail-notices]
-      await page.locator('[data-chat-right-clear]').click()
-      await page.locator('[data-chat-right-panel="today"]').waitFor()
-      await page.locator('[data-notice-line] [data-notice-open]').click()
-      await page.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
-      assert.equal(await page.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
+      // Close rail ("0" pref) + HTTP 500 on /api/notifications/read:
+      // showNotices() opens wide inline rail without touching steve-chat-rail pref, stays open >3s, and calls readNotifications at most once!
+      {
+        const pNotices = await ctx.newPage()
+        pNotices.setDefaultTimeout(10_000)
+        await pNotices.clock.setFixedTime(denseNow)
+        pNotices.on("pageerror", (e) => errors.push(`dense-notices: ${e.message}`))
+        await pNotices.addInitScript(() => {
+          localStorage.setItem("steve-chat-rail", "0")
+        })
+        readNoticeStatus = 500
+        readNoticeCalls = 0
+        await mountDense(pNotices, { preserveRailPref: true })
+        await pNotices.goto(`${base}/#/`)
+        await pNotices.reload()
+        assert.equal(await pNotices.locator('[data-rail-notices]').count(), 0)
+        await pNotices.locator('[data-notice-line] [data-notice-open]').click()
+        await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
+        assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
+        assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
+        await pNotices.waitForTimeout(3100)
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, "requested notices must remain visible after 2.5s auto-read tick")
+        await pNotices.waitForTimeout(3000)
+        assert.equal(readNoticeCalls, 1, "HTTP 500 on readNotifications must not retry every 2.5s")
+        readNoticeStatus = 200
+        await pNotices.close()
+      }
+
+      // Away summary ([data-digest]): done count excludes reports and matches left-rail 今天完成 count
+      {
+        const pAway = await ctx.newPage()
+        pAway.setDefaultTimeout(10_000)
+        await pAway.clock.setFixedTime(denseNow)
+        pAway.on("pageerror", (e) => errors.push(`dense-away: ${e.message}`))
+        denseSeenAt = denseNow - 10 * 3600_000
+        await mountDense(pAway)
+        await pAway.goto(`${base}/#/`)
+        await pAway.locator('[data-digest]').waitFor()
+        const digestText = await pAway.locator('[data-digest]').innerText()
+        const footerCount = (await pAway.locator('[data-chat-todos-done-count]').innerText()).trim()
+        assert.equal(footerCount, "5")
+        assert.ok(
+          digestText.includes("5 件完成")
+            && digestText.includes("5 条进展")
+            && !digestText.includes("17 件")
+            && !digestText.includes("17 条")
+            && !digestText.includes("ST-410"),
+          `Away summary done count must exclude reports (expected 5, not 17), got: ${digestText}`,
+        )
+        assert.equal((await pAway.locator('[data-digest-reports="12"]').innerText()).trim(), "自动生成 12 份报告")
+        denseSeenAt = null
+        await pAway.close()
+      }
+      await page.evaluate(() => {
+        localStorage.removeItem("steve-chat-rail")
+        localStorage.removeItem("steve-seen")
+      })
 
       // 1120px overlay rail non-overlap as well
       await page.setViewportSize({ width: 1120, height: 800 })
@@ -1421,6 +1534,7 @@ try {
       await page.reload()
       await page.locator('[data-rail-toggle]').click()
       await page.locator('[data-rail-overlay="true"] [data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-rail-overlay="true"] [data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
       await assertScheduleLayout(page, "1120-overlay-today")
 
       // Zero meetings today collapses 09:00-19:00 grid into single line "今天没有日程"
@@ -1447,23 +1561,31 @@ try {
       await page.goto(`${base}/#/items`)
       await page.locator('[data-items-group="done"] [data-item-row="ST-411"]').waitFor()
       await page.locator('[data-items-group="reports"] [data-item-row="ST-410"] [data-analysis-report-state="available"]').waitFor()
-      const doneGroupText = await page.locator('[data-items-group="done"]').innerText()
-      assert.ok(doneGroupText.includes("5"), `最近完成 group count must equal 5 real done items, got: ${doneGroupText}`)
+      assert.equal(
+        (await page.locator('[data-items-group="done"] [data-items-group-count]').innerText()).trim(),
+        "5",
+        "最近完成 count element must equal 5 real done items",
+      )
       assert.equal(await page.locator('[data-items-group="done"] [data-item-row="ST-410"]').count(), 0, "analysis report must not appear inside 最近完成 group")
-      const reportsGroupText = await page.locator('[data-items-group="reports"]').innerText()
-      assert.ok(reportsGroupText.includes("自动生成的报告") && reportsGroupText.includes("12"), `reports group must show count 12, got: ${reportsGroupText}`)
+      assert.equal(
+        (await page.locator('[data-items-group="reports"] [data-items-group-count]').innerText()).trim(),
+        "12",
+        "自动生成的报告 count element must equal 12",
+      )
       assert.equal(await page.locator('[data-item-row="ST-411"] [data-analysis-report-state]').count(), 0, "ordinary item must not have analysis-report badge")
       await page.locator('[data-item-row="ST-419"]').waitFor()
       assert.equal(await page.locator('[data-item-row="ST-419"] [data-analysis-report-state]').count(), 0, "open item must not show analysis-report badge")
       assert.equal(await page.locator('[data-item-row="ST-419"]').getAttribute("data-item-status"), "run", "open item must keep active dot status")
 
-      // Board view: open ST-419 keeps running status, never "评审报告已生成 · 未发到 GitHub"
+      // Board view: open ST-419 keeps running status; closed reports are excluded from Done column and counted in [data-board-reports]
       await page.locator('[data-testid="items-view-board"]').click().catch(async () => {
         await page.getByRole("tab", { name: "看板" }).click()
       })
       await page.locator('[data-items-board]').waitFor()
       const boardText = await page.locator('[data-items-board]').innerText()
       assert.ok(!boardText.includes("PR 评审 #419 acme/demo-app\n评审报告已生成"), "board open column must not show report publish status for open ST-419")
+      assert.equal(boardText.includes("PR 评审 #410"), false, "closed report ST-410 must not appear in Items board cards")
+      assert.equal((await page.locator('[data-board-reports="12"]').innerText()).trim(), "自动生成 12 份报告")
 
       // Reopened item stage (#/items/ST-419): shows active status, hides report badge & Prepare Comment
       await page.goto(`${base}/#/items/ST-419`)

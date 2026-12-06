@@ -20,7 +20,12 @@ import {
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react"
-import { analysisReportLabelKey } from "@/analysis-report"
+import {
+  analysisReportLabelKey,
+  analysisReportShortKey,
+  analysisReportTone,
+  type AnalysisReportTone,
+} from "@/analysis-report"
 import { hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
@@ -97,6 +102,14 @@ function WorkspaceTodosReader({ onTodos }: { onTodos: (todos: Todo[] | null) => 
   return null
 }
 
+const REPORT_TONE_CLASS: Record<AnalysisReportTone, string> = {
+  done: "text-success",
+  fail: "text-destructive",
+  wait: "text-attention",
+  run: "text-blue",
+  neutral: "text-muted-foreground",
+}
+
 function useRowTimeFormatter(tz: string) {
   const t = useT()
   const dueText = useDueText()
@@ -109,15 +122,15 @@ function useRowTimeFormatter(tz: string) {
       case "hm":
         return hmIn(time.at, tz)
       case "date":
-        return monthDayShort(time.at)
+        return monthDayShort(time.at, tz)
       case "span":
         return span(time.ms)
       case "due": {
         const ref = { due: time.due, due_date: time.dueDate }
-        const w = dueWhen(ref, now)
+        const w = dueWhen(ref, now, tz)
         if (!w) return ""
         if (w.rel === "today" && w.time) return t("pages:chatTodos.dueBy", { time: w.time })
-        return dueText(ref, now) ?? ""
+        return dueText(ref, now, tz) ?? ""
       }
     }
   }
@@ -387,10 +400,12 @@ export function ChatTodosPane({
   const renderRow = (row: ChatTodoRow, variant: "default" | "folded" | "done" = "default") => {
     const selected = activeSelected === row.key
     const report = row.analysisReport
+    const isDoneReport = variant === "done" && Boolean(report)
+    const reportTone = report ? analysisReportTone(report.state) : "neutral"
     const timeText = formatTime(row.time, now)
-    const doneNote =
-      variant === "done" && report ? t(analysisReportLabelKey(report)) : row.note
-    const rowLabel = [row.title, row.projectName ?? row.sourceLabel, timeText].filter(Boolean).join(" · ")
+    const rowLabel = [row.title, isDoneReport ? t(analysisReportShortKey(report!.state)) : (row.projectName ?? row.sourceLabel), timeText]
+      .filter(Boolean)
+      .join(" · ")
     return (
       <div
         key={row.key}
@@ -408,7 +423,7 @@ export function ChatTodosPane({
         {variant === "done" ? (
           <span className="flex h-5 items-center justify-center" aria-hidden>
             {report && report.state !== "done" ? (
-              <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} />
+              <FileTextIcon className={cn("size-3.5", REPORT_TONE_CLASS[reportTone])} strokeWidth={2} />
             ) : (
               <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
             )}
@@ -472,11 +487,23 @@ export function ChatTodosPane({
 
         <span aria-hidden />
         <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
-          <SourceBadge row={row} />
-          {doneNote && (
+          {isDoneReport ? (
+            <span
+              className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
+              title={t(analysisReportLabelKey(report!))}
+              data-chat-todo-report-status
+            >
+              {t(analysisReportShortKey(report!.state))}
+            </span>
+          ) : (
             <>
-              <span className="shrink-0 text-tertiary/70">·</span>
-              <span className="min-w-0 truncate">{doneNote}</span>
+              <SourceBadge row={row} />
+              {row.note && (
+                <>
+                  <span className="shrink-0 text-tertiary/70">·</span>
+                  <span className="min-w-0 truncate">{row.note}</span>
+                </>
+              )}
             </>
           )}
         </span>
@@ -907,12 +934,12 @@ export function ChatTodosPane({
                 onClick={() => setReportsOpen((o) => !o)}
                 aria-expanded={reportsOpen}
                 data-chat-todos-reports-toggle
-                data-chat-todos-report-count={snapshot.doneTodayReportCount}
+                data-chat-todos-report-count={snapshot.reportsTodayCount}
                 className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
               >
                 <FileTextIcon className="size-3.5 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
                 <span className="min-w-0 flex-1 truncate">
-                  {t("pages:chatTodos.autoReports", { count: snapshot.doneTodayReportCount })}
+                  {t("pages:chatTodos.autoReports", { count: snapshot.reportsTodayCount })}
                 </span>
                 <ChevronRightIcon
                   className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", reportsOpen && "rotate-90")}

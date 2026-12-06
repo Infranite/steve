@@ -7,10 +7,10 @@ import { useWorkSummary } from "@/running-pill"
  * compact summary in a right rail (a sheet on narrow screens); failures also leave one short line in the conversation.
  * Also: the open cards a session waits on, shown inside the session page. */
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react"
-import { itemDisplayState, itemDisplayStatus } from "@/store"
+import { isClosedReportItem, itemDisplayStatus } from "@/store"
 import { cn } from "cn"
-import { analysisReportShortKey, closedAnalysisReport } from "@/analysis-report"
-import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, FileTextIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, PanelRightIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
+import { partitionDoneAndReports } from "@/analysis-report"
+import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, PanelRightIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { type TrailItem } from "@/components/work-trail"
 import { SILENCE_HINT_THRESHOLD_S, recoveredCalls } from "@/thread/chat-progress"
@@ -339,8 +339,8 @@ export function showNotices() {
   noticesOpenRequested = true
   if (wide()) {
     historyOpen = false
-    if (!railOpen) toggleRail()
-    else bump()
+    railOpen = true
+    bump()
   } else {
     sheetOpen = true
     bump()
@@ -368,7 +368,9 @@ export type RailToggleSpec = {
   readonly hideKey: "pages:chatRight.hideRail" | "shell:chat.hideRail"
   readonly showKey: "pages:chatRight.showRail" | "shell:chat.showRail"
   readonly icon: ComponentType<{ className?: string }>
+  readonly labelVisible: boolean
   readonly showRunningInAria: boolean
+  readonly showUnreadDot: boolean
 }
 
 /** Single source of truth for Chat view's Today right-rail toggle name, icon, and tooltips. */
@@ -377,7 +379,9 @@ export const CHAT_RIGHT_RAIL_TRIGGER: RailToggleSpec = {
   hideKey: "pages:chatRight.hideRail",
   showKey: "pages:chatRight.showRail",
   icon: PanelRightIcon,
+  labelVisible: true,
   showRunningInAria: false,
+  showUnreadDot: false,
 }
 
 /** IM page rail descriptor aligned with its "事项" items/notices panel. */
@@ -386,16 +390,19 @@ export const IM_RAIL_TRIGGER: RailToggleSpec = {
   hideKey: "shell:chat.hideRail",
   showKey: "shell:chat.showRail",
   icon: ListTodoIcon,
+  labelVisible: true,
   showRunningInAria: true,
+  showUnreadDot: true,
 }
 
 /** Right-rail toggle button shared by Chat (Today panel) and IM (Items panel) from a single descriptor. */
 export function RailToggle({ className, spec = CHAT_RIGHT_RAIL_TRIGGER }: { className?: string; spec?: RailToggleSpec }) {
   const { railOpen: open, sheetOpen } = useRail(), t = useT()
-  useNotices(open || sheetOpen)
-  useShellSelector(() => st.noticeSeen)
+  useNotices(spec.showUnreadDot && (open || sheetOpen))
+  useShellSelector(() => (spec.showUnreadDot ? st.noticeSeen : 0))
   useWorkSummary()
-  const n = unreadNotices().length, run = getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length
+  const n = spec.showUnreadDot ? unreadNotices().length : 0
+  const run = spec.showRunningInAria ? getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length : 0
   const label = [
     spec.showRunningInAria ? t("shell:chat.railLabel.running", { count: run }) : t(spec.labelKey),
     n && t("shell:chat.railLabel.unread", { count: n }),
@@ -404,8 +411,8 @@ export function RailToggle({ className, spec = CHAT_RIGHT_RAIL_TRIGGER }: { clas
   return (
     <Tooltip>
       <TooltipTrigger render={<Button variant="ghost" size="sm" aria-label={label} aria-pressed={open && wide()} onClick={toggleRail} className={cn("gap-1.5 px-2 text-muted-foreground aria-pressed:bg-muted aria-pressed:text-foreground", className)} data-rail-toggle />}>
-        <Icon /><span className="max-sm:sr-only">{t(spec.labelKey)}</span>
-        {n > 0 && <span className="size-1.5 rounded-full bg-blue" aria-hidden data-unread />}
+        <Icon /><span className={spec.labelVisible ? "max-sm:sr-only" : "sr-only"}>{t(spec.labelKey)}</span>
+        {spec.showUnreadDot && n > 0 && <span className="size-1.5 rounded-full bg-blue" aria-hidden data-unread />}
       </TooltipTrigger>
       <TooltipContent>{open && wide() ? t(spec.hideKey) : t(spec.showKey)}</TooltipContent>
     </Tooltip>
@@ -434,7 +441,10 @@ const DAY = 86400_000
 
 function deliveredItems() {
   const cutoff = Date.now() - 7 * DAY
-  return getItems().filter((i) => i.st === "done" && !i.arch && i.updated > cutoff).sort((a, b) => b.updated - a.updated).slice(0, 5)
+  const closed = getItems().filter((i) => i.st === "done" && !i.arch && i.updated > cutoff)
+  return partitionDoneAndReports(closed, isClosedReportItem)
+    .done.sort((a, b) => b.updated - a.updated)
+    .slice(0, 5)
 }
 
 let deliveredCache: { ver: number; seq: number; items: Item[] } | undefined
@@ -446,7 +456,7 @@ function deliveredVersion(): number {
     && items.length === deliveredCache.items.length
     && items.every((x, i) => {
       const p = deliveredCache!.items[i]
-      return x.id === p.id && x.t === p.t && x.up === p.up && x.analysisReport?.state === p.analysisReport?.state
+      return x.id === p.id && x.t === p.t && x.up === p.up
     })
   const seq = same ? deliveredCache!.seq : (deliveredCache?.seq ?? 0) + 1
   deliveredCache = { ver, seq, items }
@@ -460,39 +470,22 @@ function RecentDeliveries() {
   const items = deliveredCache?.items ?? deliveredItems()
   if (!items.length) return null
   return <section data-rail-done><SectionLabel>{t("shell:chat.recentDone")}</SectionLabel>
-    {items.map((i) => {
-      const report = closedAnalysisReport(itemDisplayState(i).kind, i.analysisReport)
-      const isPostedReport = report?.state === "done"
-      return (
-        <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}>
-          {report && !isPostedReport
-            ? <FileTextIcon className="mt-0.5 size-4 shrink-0 self-start text-muted-foreground" strokeWidth={1.75} />
-            : <CircleCheckIcon className={cn("size-4 shrink-0 text-success", report && "mt-0.5 self-start")} strokeWidth={1.75} />}
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-baseline gap-1.5">
-              <ItemNo id={i.id} />
-              <span className="min-w-0 flex-1 truncate type-callout" data-rail-item-title>{i.t}</span>
-              <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
-            </span>
-            {report && (
-              <span className="mt-0.5 block truncate type-footnote text-muted-foreground" data-analysis-report-state={report.state}>
-                {t(analysisReportShortKey(report.state))}
-              </span>
-            )}
+    {items.map((i) => (
+      <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}>
+        <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} />
+        <span className="min-w-0 flex-1">
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <ItemNo id={i.id} />
+            <span className="min-w-0 flex-1 truncate type-callout" data-rail-item-title>{i.t}</span>
+            <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
           </span>
-        </Line>
-      )
-    })}
+        </span>
+      </Line>
+    ))}
   </section>
 }
 
-export function NoticesSection({
-  onlyWhenActive = false,
-  active = true,
-}: {
-  onlyWhenActive?: boolean
-  active?: boolean
-} = {}) {
+export function NoticesSection({ active = true }: { active?: boolean } = {}) {
   useNotices(active)
   useShellStore()
   useWorkSummary()
@@ -505,14 +498,21 @@ export function NoticesSection({
   const rest = rows.filter((n) => !pinned.includes(n)), fresh = rest.filter((n) => n.created > st.noticeSeen), seen = rest.filter((n) => n.created <= st.noticeSeen)
   /* read ones fold away once there is something new; with nothing new the latest few stay visible */
   const base = pinned.length || fresh.length ? 0 : 5
-  const visible = !onlyWhenActive || unread.length > 0 || pinned.length > 0
-  /* what is on screen counts as read, after a moment so the new ones are seen highlighted */
+  const attemptedSeenRef = useRef(0)
+  const latestUnreadAt = unread.reduce((max, n) => Math.max(max, n.created), 0)
+  /* what is on screen counts as read after a short pause; guard against retry loops if readNotices fails and rolls back */
   useEffect(() => {
-    if (!active || !visible || !unread.length) return
-    const h = setTimeout(readNotices, 2500)
+    if (!active) {
+      attemptedSeenRef.current = 0
+      return
+    }
+    if (!latestUnreadAt || latestUnreadAt <= attemptedSeenRef.current) return
+    const h = setTimeout(() => {
+      attemptedSeenRef.current = latestUnreadAt
+      readNotices()
+    }, 2500)
     return () => clearTimeout(h)
-  }, [active, visible, unread.length])
-  if (!visible) return null
+  }, [active, latestUnreadAt])
   const notice = (n: RNotice) => {
     const I = n.level === "fail" ? CircleAlertIcon : n.level === "success" ? CircleCheckIcon : NI[n.kind] ?? InfoIcon, isNew = n.created > st.noticeSeen
     return (

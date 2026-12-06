@@ -1,7 +1,6 @@
 /* Pure data and layout logic for the Chat page right rail (UX v2 Phase 1 C2).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
 import {
-  colorOf,
   dayIn,
   hmIn,
   isBannerEvent,
@@ -482,19 +481,14 @@ export type TodayTimedBlock = {
   location?: string
   meetingUrl?: string
   attendees?: number
-  color: string
   startHm: string
   endHm: string
-  topMin: number
-  bottomMin: number
   topPx: number
   heightPx: number
-  bottomPx: number
   col: number
   cols: number
   span: number
   status: "past" | "current" | "upcoming"
-  awaitsReply: boolean
 }
 
 export type TomorrowAgendaEntry = {
@@ -568,33 +562,27 @@ export function buildTodayTimelineModel(input: {
     (_, i) => minStartHour + i,
   )
 
-  const timedEvents: TodayTimedBlock[] = placed.map((p, idx) => {
+  const timedEvents: TodayTimedBlock[] = placed.map((p) => {
     const status: TodayTimedBlock["status"] =
       p.e.end_ms <= nowMs ? "past" : p.e.start_ms <= nowMs ? "current" : "upcoming"
     const topMin = Math.max(startMin, p.top)
     const bottomMin = Math.min(endMin, Math.max(p.bottom, p.top + 1))
     const topPx = (topMin - startMin) * TIMELINE_PX_PER_MIN
     const heightPx = Math.max(TIMELINE_EVENT_MIN_HEIGHT_PX, (bottomMin - topMin) * TIMELINE_PX_PER_MIN)
-    const bottomPx = topPx + heightPx
     return {
       id: p.e.id,
       title: p.e.title || "",
       location: p.e.location,
       meetingUrl: p.e.meeting_url,
       attendees: p.e.attendees,
-      color: colorOf(p.e.calendar.color, idx),
       startHm: hmIn(p.e.start_ms, tz),
       endHm: hmIn(p.e.end_ms, tz),
-      topMin,
-      bottomMin,
       topPx,
       heightPx,
-      bottomPx,
       col: p.col,
       cols: p.cols,
       span: p.span,
       status,
-      awaitsReply: p.e.my_rsvp === "needs_action",
     }
   })
 
