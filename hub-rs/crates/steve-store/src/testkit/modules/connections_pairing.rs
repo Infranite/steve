@@ -69,6 +69,18 @@ pub fn github_party(store: &Store, key: &str) -> Result<serde_json::Value> {
     )
 }
 
+pub fn github_party_opt(store: &Store, key: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT party_id FROM accounts WHERE system_id = 'github' AND handle = ?",
+            rusqlite::params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+}
+
 pub fn connection_config(store: &Store, key: &str) -> Result<serde_json::Value> {
     value(
         store,

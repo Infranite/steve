@@ -8,13 +8,13 @@
 //!    by the mail signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
 //! 4. otherwise a new unconfirmed contact, working at the domain's organization when there is one.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use steve_store::base::links::{self, NewLink};
 use steve_store::base::{DecisionKind, ObjRef, Viewer, Visibility};
 use steve_store::{
-    Accounts, Connections, DecisionRows, MatchRules, MergeProposals, NewDecision, NewMergeProposal,
-    Systems, W, uid,
+    Accounts, Connections, ContactMerges, DecisionRows, MatchRules, MergeProposals, NewDecision,
+    NewMergeProposal, Systems, W, uid,
 };
 
 use super::repo::{Account, NewAccount, System};
@@ -739,6 +739,27 @@ pub fn propose_if_me(
     }
 }
 
+/// Structured reason attached to a `party_merge` proposal so user-facing copy is localized at
+/// the UI edge instead of hardcoded in Hub business logic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum MergeProposalReason {
+    /// A `claims_self` connection verified an account identifier already held by another contact.
+    VerifiedSelfHandle { handle: String },
+    /// An external account matched an identifier belonging to owner `"me"` during enrichment.
+    ExternalHandleMatch { name: String },
+}
+
+impl MergeProposalReason {
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).expect("MergeProposalReason serialization is infallible")
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+}
+
 /// Opens a `party_merge` approval proposal when an active non-bot/non-me contact (either
 /// `unconfirmed` or manually edited `real`) collides with owner `"me"` via a verified or external
 /// account handle without automatic merging.
@@ -748,7 +769,7 @@ pub fn propose_merge_into_me(
     from_id: &str,
     me_id: &str,
     account: &str,
-    reason: &str,
+    reason: &MergeProposalReason,
 ) -> ApiResult<Option<String>> {
     let (Some(from), Some(me)) = (
         w.contacts().current_party(from_id)?,
@@ -768,7 +789,8 @@ pub fn propose_merge_into_me(
     let Some(a) = Accounts(w).get(account)? else {
         return Ok(None);
     };
-    propose(w, ws, &from, &me, &a, reason)
+    let encoded = reason.encode();
+    propose(w, ws, &from, &me, &a, &encoded)
 }
 
 /// Writes the merge proposal and opens its `party_merge` decision; the `party_merge` handler (P4)
@@ -783,6 +805,9 @@ fn propose(
     a: &Account,
     reason: &str,
 ) -> ApiResult<Option<String>> {
+    if ContactMerges(w).was_split(ws, &from.id, &into.id)? {
+        return Ok(None);
+    }
     let mut proposals = MergeProposals(w);
     if proposals.rejected(ws, &from.id, &into.id)? {
         return Ok(None);

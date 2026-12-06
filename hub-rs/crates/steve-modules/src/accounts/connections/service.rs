@@ -30,8 +30,8 @@ use super::provider::{
 };
 use super::repo::{ConnRow, HealthState};
 use crate::accounts::claim::{
-    ReclaimAttach, ReclaimReport, attach_account_handle, attach_alias_handle, reclaim_self_keys,
-    record_outcome,
+    ReclaimAttach, ReclaimOutcome, ReclaimReport, attach_account_handle, attach_alias_handle,
+    reclaim_self_keys, record_outcome,
 };
 use crate::accounts::repo as arepo;
 use crate::accounts::service::{
@@ -2553,9 +2553,11 @@ impl Connections {
         info: AccountInfo,
     ) -> VaultResult<ReclaimReport> {
         if info.owner != Owner::Me {
+            record_outcome(ReclaimOutcome::SkippedNotOwnerMe);
             return Ok(ReclaimReport::default());
         }
         let (ws, id) = (ws.to_string(), id.to_string());
+        let conn_id_for_log = id.clone();
         let res = self
             .blocking(move |c| -> VaultResult<ReclaimReport> {
                 c.0.m.store.write(|tx| {
@@ -2563,21 +2565,27 @@ impl Connections {
                         .get(&id)?
                         .filter(|r| r.workspace_id == ws)
                     else {
+                        record_outcome(ReclaimOutcome::SkippedConnMissing);
                         return Ok(ReclaimReport::default());
                     };
                     if matches!(r.status.as_str(), "paused" | "revoked") {
+                        record_outcome(ReclaimOutcome::SkippedConnInactive);
                         return Ok(ReclaimReport::default());
                     }
                     let Some(p) = c.provider(&r.adapter) else {
+                        record_outcome(ReclaimOutcome::SkippedNoProvider);
                         return Ok(ReclaimReport::default());
                     };
                     if !p.claims_self() {
+                        record_outcome(ReclaimOutcome::SkippedNoClaimsSelf);
                         return Ok(ReclaimReport::default());
                     }
-                    let Ok(system) = own_system(tx, &ws, p.system()) else {
+                    let Some(system) = steve_store::Systems(tx).get(&ws, p.system())? else {
+                        record_outcome(ReclaimOutcome::SystemMissing);
                         return Ok(ReclaimReport::default());
                     };
                     let Some(primary) = normalize(&system, &info.handle) else {
+                        record_outcome(ReclaimOutcome::SkippedBadPrimary);
                         return Ok(ReclaimReport::default());
                     };
                     if Accounts(tx).by_handle(&ws, &system.family, &primary.handle)?
@@ -2588,12 +2596,15 @@ impl Connections {
                             account = %r.account_id,
                             "connections: skipping reclaim_self because primary handle does not resolve to connection account"
                         );
+                        record_outcome(ReclaimOutcome::SkippedPrimaryMismatch);
                         return Ok(ReclaimReport::default());
                     }
                     let Some(account) = Accounts(tx).get(&r.account_id)? else {
+                        record_outcome(ReclaimOutcome::SkippedAccountMissing);
                         return Ok(ReclaimReport::default());
                     };
                     let Some(me) = tx.contacts().me(&ws, &r.created_by)? else {
+                        record_outcome(ReclaimOutcome::SkippedNoMe);
                         return Ok(ReclaimReport::default());
                     };
                     if !tx
@@ -2601,6 +2612,7 @@ impl Connections {
                         .current_party(&account.party_id)?
                         .is_some_and(|party| party.id == me.id)
                     {
+                        record_outcome(ReclaimOutcome::SkippedAccountNotMe);
                         return Ok(ReclaimReport::default());
                     }
                     let viewer = Viewer::bare(&ws, &r.created_by);
@@ -2631,8 +2643,8 @@ impl Connections {
             })
             .await;
         if let Err(ref error) = res {
-            record_outcome("error");
-            tracing::warn!(%error, "connections: reclaim_self failed");
+            record_outcome(ReclaimOutcome::Error);
+            tracing::warn!(connection = %conn_id_for_log, %error, "connections: reclaim_self failed");
         }
         res
     }

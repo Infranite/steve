@@ -10,6 +10,7 @@ import { api } from "@/api"
 import { Checkbox } from "@/components/ui/checkbox"
 import { go, Group, Row, SectionLabel, Segmented, Empty } from "@/ui"
 import { nameOf, people, type Contact, type MergeProposal, type PendingContact } from "@/api/people"
+import { formatMergeProposalReason } from "./merge-reason"
 import { matchesRawHandle, proposalFromDisplay } from "@/people/identities"
 import { tm, toast } from "@/store"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -141,6 +142,7 @@ function ProposalCard({ m }: { m: MergeProposal }) {
   const merge = () => run(m.decision_id ? api.decide(m.decision_id, "merge") : people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
   const from = proposalFromDisplay(m)
   const fromText = from.text || (m.account?.system_name ? t("people:identity.unnamed", { system: m.account.system_name }) : t("api:person.unknown"))
+  const reasonText = formatMergeProposalReason(m.reason, m.reason_detail)
   return (
     /* who might be whom and why on the left, the answer on the right: one row on a desktop, stacked on a phone */
     <div className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3 shadow-[var(--lift)] sm:flex-row sm:items-center" data-merge={m.id}>
@@ -151,7 +153,7 @@ function ProposalCard({ m }: { m: MergeProposal }) {
         <a href={"#/contacts/" + m.into.id} className="inline-flex min-w-0 items-center gap-2 hover:underline"><ActorAvatar actor={partyActor({ id: m.into.id, name: m.into.name, contactKind: m.into.kind, avatar: m.into.avatar })} size={32} /><span className="type-body">{m.into.name}</span></a>
         {orgLine(m.into) && <span className="type-footnote text-muted-foreground">{orgLine(m.into)}</span>}
       </div>
-      {m.reason && <div className="mt-1.5 type-footnote text-muted-foreground">{t("people:shared.reason", { reason: m.reason })}</div>}
+      {reasonText && <div className="mt-1.5 type-footnote text-muted-foreground" data-merge-reason>{t("people:shared.reason", { reason: reasonText })}</div>}
       </div>
       <div className="flex shrink-0 justify-end gap-2">
         {m.decision_id && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(api.decide(m.decision_id!, "not_same"), t("people:pending.notedNotSame"))} data-merge-no>{t("people:shared.notSame")}</Button>}
@@ -198,10 +200,11 @@ export function PeopleDecisionBody({ w, busy, act: choose }: { w: Wait; busy: bo
   const t = useT()
   const foot = (c: ReactNode) => <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-2.5!">{c}</CardFooter>
   const merge = w.subject === "party_merge", line = subjectLine(w.subject)
+  const draftText = merge ? formatMergeProposalReason(w.draft) : w.draft
   return <>
     <CardContent className="pb-4">
       {line && <div className="type-footnote text-muted-foreground">{line}</div>}
-      {w.draft && <div className="mt-1.5 break-words type-body text-muted-foreground">{merge ? t("people:shared.reason", { reason: w.draft }) : w.draft}</div>}
+      {draftText && <div className="mt-1.5 break-words type-body text-muted-foreground" data-merge-reason={merge ? "" : undefined}>{merge ? t("people:shared.reason", { reason: draftText }) : draftText}</div>}
       {merge && <button type="button" onClick={() => go("#/contacts")} className="mt-1.5 type-footnote text-muted-foreground hover:text-foreground hover:underline">{t("people:decision.seePending")}</button>}
     </CardContent>
     {foot(merge

@@ -39,7 +39,10 @@ export type ItemPerson = { party_id: string; name: string; type: "contact" | "or
 export type PartyOption = { id: string; name: string; type: "contact" | "org" | "team"; sub: string; avatar?: unknown }
 export type MentionOptions = { bots: { id: string; name: string }[]; parties: PartyOption[] }
 export type Mention = { kind: "party" | "bot"; id: string }
-export type MergeProposal = { id: string; from: ContactBrief; from_label?: string; from_nameless?: boolean; into: ContactBrief; account: { id: string; handle: string; opaque?: boolean; system: string; system_name?: string } | null; reason: string; decision_id: string | null }
+export type MergeProposalReason =
+  | { code: "verified_self_handle"; handle: string }
+  | { code: "external_handle_match"; name: string }
+export type MergeProposal = { id: string; from: ContactBrief; from_label?: string; from_nameless?: boolean; into: ContactBrief; account: { id: string; handle: string; opaque?: boolean; system: string; system_name?: string } | null; reason: string; reason_detail?: MergeProposalReason; decision_id: string | null }
 /** where an unconfirmed contact was seen in the channels (the Hub's `SpacePort::seen`) */
 export type SeenSpace = { id: string; name: string; kind: string; attention: "realtime" | "quiet" | "blocked" | string }
 export type Seen = { spaces: SeenSpace[]; last: { text: string; created: number; space_id: string; space_name: string } | null; messages: number; last_at: number | null; quiet: boolean }

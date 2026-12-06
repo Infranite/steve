@@ -1603,8 +1603,7 @@ impl ChangeOp for PartyPatchOp {
         let c = w;
         let a: IdArg = args(op)?;
         let p = own_party_in(c, &viewer(cx), &a.id, "contact", "联系人", true)?;
-        let keep_me =
-            p.rels.iter().any(|x| x == "me") && Contacts::new(c).is_verified_me_party(cx.ws, &p)?;
+        let keep_me = Contacts::new(c).me_rel_locked(cx.ws, &p)?;
         check_party_fields(&p, &fields_of(op, &CONTACT_FIELDS), keep_me)
     }
 

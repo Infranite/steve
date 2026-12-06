@@ -329,6 +329,12 @@ impl<C: Read> Contacts<'_, C> {
         }
         self.has_me_create_audit(ws, &party.id)
     }
+
+    /// Whether the `"me"` relation on `party` is locked and must be preserved across edits: true
+    /// only when `party` already carries `"me"` in `rels` AND satisfies [`Self::is_verified_me_party`].
+    pub fn me_rel_locked(&mut self, ws: &str, party: &crate::Party) -> Result<bool> {
+        Ok(party.rels.iter().any(|r| r == "me") && self.is_verified_me_party(ws, party)?)
+    }
 }
 
 #[cfg(test)]
@@ -493,6 +499,47 @@ mod tests {
                 no_user.user_id = None;
                 no_user.rels = vec!["me".into()];
                 assert!(!r.contacts().is_verified_me_party(WS, &no_user)?);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn me_rel_locked_matches_rels_me_and_verified_proof() {
+        let (_dir, store) = test_store();
+
+        let mut proven_rel = NewParty::new("contact", "Owner Rel", "usr_owner");
+        proven_rel.user_id = Some("usr_owner".into());
+        proven_rel.rels = vec!["me".into()];
+        let p_rel = store
+            .write(|w| w.contacts().insert(WS, &proven_rel))
+            .unwrap();
+
+        let mut proven_audit_only = NewParty::new("contact", "Owner Audit Only", "usr_owner_2");
+        proven_audit_only.user_id = Some("usr_owner_2".into());
+        let p_audit_only = store
+            .write(|w| {
+                let p = w.contacts().insert(WS, &proven_audit_only)?;
+                w.audit(
+                    WS,
+                    "usr_owner_2",
+                    "party.create",
+                    &p.id,
+                    &json!({ "type": "contact", "me": true }),
+                )?;
+                Ok::<_, crate::StoreError>(p)
+            })
+            .unwrap();
+
+        let mut legacy = NewParty::new("contact", "Owner Legacy", "usr_legacy");
+        legacy.user_id = Some("usr_legacy".into());
+        let p_legacy = store.write(|w| w.contacts().insert(WS, &legacy)).unwrap();
+
+        store
+            .read(|r| {
+                assert!(r.contacts().me_rel_locked(WS, &p_rel)?);
+                assert!(!r.contacts().me_rel_locked(WS, &p_audit_only)?);
+                assert!(!r.contacts().me_rel_locked(WS, &p_legacy)?);
                 Ok::<_, crate::StoreError>(())
             })
             .unwrap();

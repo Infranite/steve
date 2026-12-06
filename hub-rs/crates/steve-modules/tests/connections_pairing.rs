@@ -997,13 +997,10 @@ fn assert_github_party_absent(store: &steve_store::Store, handle: &str) {
         None,
         "expected no github_user handle for {handle}"
     );
-    assert!(
-        matches!(
-            fixture::github_party(store, handle),
-            Err(steve_store::StoreError::Sqlite(ref err))
-                if err.to_string() == "Query returned no rows"
-        ),
-        "expected QueryReturnedNoRows when querying github_party({handle})"
+    assert_eq!(
+        fixture::github_party_opt(store, handle).expect("query github_party_opt"),
+        None,
+        "expected no github account row for {handle}"
     );
 }
 
@@ -1136,7 +1133,8 @@ async fn reauth_without_claims_self_skips_unclaimed_attach_on_unproven_me() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_reclaim_self_across_two_connections_is_order_independent() {
-    // Store writes are serialized by the write mutex + `BEGIN IMMEDIATE`; SQL idempotency is
+    // Store writes are serialized by the write mutex + `BEGIN IMMEDIATE`, and every input used to
+    // decide merge/propose/attach is re-read inside the write transaction; SQL idempotency is
     // locked directly in `merge_proposals::tests` and `account_rows::tests`. Here we verify
     // both explicit execution orders succeed without error and converge to identical state.
     async fn run_order(first_is_a: bool) {
@@ -1405,5 +1403,187 @@ async fn reclaim_accepts_me_party_proven_by_create_audit_without_me_rel() {
         fixture::github_party(h.env.store(), "audit_reauth_gh").unwrap(),
         json!(me_id),
         "reauth on audit-proven me row must attach new alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() {
+    use steve_modules::accounts::identify::MergeProposalReason;
+    use steve_modules::contacts::merge::{merge_tx_confirmed, pending, split_tx};
+    use steve_store::base::Viewer;
+    use steve_store::{Accounts, MergeProposals};
+
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    let claimable_contact = seen_by_a_channel(&h, "feishu", "ou_split_claim");
+    let confirmed_contact = seen_by_a_channel(&h, "mail", "split_conf@example.com");
+    fixture::confirm_contact(h.env.store(), &confirmed_contact).expect("confirm contact");
+
+    let claim_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_split_claim"))
+        .unwrap()
+        .expect("claimable account");
+    let conf_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "email", "split_conf@example.com"))
+        .unwrap()
+        .expect("confirmed account");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_split_claim")
+            .alias("mail", "split_conf@example.com"),
+    );
+    let info = me.account.lock().expect("lock").clone();
+    let first = h
+        .conns
+        .reclaim_self(WS, &conn, info.clone())
+        .await
+        .expect("first reclaim_self");
+    assert_eq!(first.merged.len(), 1);
+    assert_eq!(first.proposed.len(), 1);
+    let claim_merge_id = first.merged[0].clone();
+
+    let expected_reason = MergeProposalReason::VerifiedSelfHandle {
+        handle: "split_conf@example.com".into(),
+    };
+    let stored = h
+        .env
+        .store()
+        .read(|r| MergeProposals(r).pending(WS))
+        .unwrap();
+    let stored_prop = stored
+        .iter()
+        .find(|p| p.from == confirmed_contact && p.into == me_id)
+        .expect("stored proposal");
+    assert_eq!(
+        MergeProposalReason::decode(&stored_prop.reason).as_ref(),
+        Some(&expected_reason)
+    );
+    assert!(
+        !stored_prop
+            .reason
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "stored proposal reason must not embed hardcoded Chinese: {}",
+        stored_prop.reason
+    );
+
+    let ports = steve_modules::accounts::ports();
+    let api_pending = pending(&h.env.modules, &ports, &caller(WS, ME)).expect("GET /merges");
+    let api_prop = api_pending
+        .proposals
+        .iter()
+        .find(|p| p.id == stored_prop.id)
+        .expect("api proposal");
+    assert_eq!(api_prop.reason, "");
+    assert_eq!(api_prop.reason_detail.as_ref(), Some(&expected_reason));
+
+    // Merge the confirmed contact too, then split both merges (LIFO) back to their own contacts.
+    let conf_merge_id = h
+        .env
+        .store()
+        .write(|tx| {
+            let viewer = Viewer::bare(WS, ME);
+            merge_tx_confirmed(tx, &ports.hooks, &viewer, ME, &confirmed_contact, &me_id)
+        })
+        .expect("merge confirmed");
+
+    h.env
+        .store()
+        .write(|tx| {
+            let viewer = Viewer::bare(WS, ME);
+            split_tx(tx, &ports.hooks, &viewer, ME, &conf_merge_id)?;
+            split_tx(tx, &ports.hooks, &viewer, ME, &claim_merge_id)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .expect("split both merges");
+
+    for (party, acc) in [
+        (&claimable_contact, &claim_acc),
+        (&confirmed_contact, &conf_acc),
+    ] {
+        assert_eq!(
+            (
+                fixture::party_status(h.env.store(), party).unwrap(),
+                fixture::merged_into(h.env.store(), party).unwrap(),
+                fixture::party_for_account(h.env.store(), acc).unwrap(),
+            ),
+            (json!("active"), Value::Null, json!(party)),
+            "split must restore {party} and move its account back"
+        );
+    }
+
+    // Subsequent reclaim_self (next reconnect handshake) must NOT re-merge or re-propose split contacts.
+    let second = h
+        .conns
+        .reclaim_self(WS, &conn, info)
+        .await
+        .expect("second reclaim_self");
+    assert!(
+        second.merged.is_empty(),
+        "split contact must not re-merge on reconnect: {second:?}"
+    );
+    assert!(
+        second.proposed.is_empty(),
+        "split contact must not re-propose on reconnect: {second:?}"
+    );
+
+    // Subsequent reauth carrying both split keys + one fresh key leaves split contacts untouched while still attaching fresh key.
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_split_claim")
+            .extra_handle("ou_split_fresh")
+            .alias("mail", "split_conf@example.com"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+
+    for (party, acc) in [
+        (&claimable_contact, &claim_acc),
+        (&confirmed_contact, &conf_acc),
+    ] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), party).unwrap(),
+            json!("active"),
+            "split contact {party} must stay active across reconnect and reauth"
+        );
+        assert_eq!(
+            fixture::merged_into(h.env.store(), party).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            fixture::merge_count(h.env.store(), party, &me_id).unwrap(),
+            1,
+            "split contact {party} must not merge a second time"
+        );
+        assert!(
+            fixture::open_merge_proposals(h.env.store(), party, &me_id)
+                .unwrap()
+                .is_empty(),
+            "split contact {party} must not open a new merge proposal"
+        );
+        assert_eq!(
+            fixture::party_for_account(h.env.store(), acc).unwrap(),
+            json!(party),
+            "account {acc} must remain on split contact {party}"
+        );
+    }
+
+    let fresh_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_split_fresh"))
+        .unwrap()
+        .expect("fresh extra handle must attach to me");
+    assert_eq!(
+        fixture::party_for_account(h.env.store(), &fresh_acc).unwrap(),
+        json!(me_id)
     );
 }

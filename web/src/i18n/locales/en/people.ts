@@ -377,6 +377,10 @@ export default {
     desc: "Details, accounts, memories, teams and item links all move to the contact you pick. You can split them back later.",
     into: "Merge into",
   },
+  mergeReason: {
+    verifiedSelfHandle: "Verified account identifier ({{handle}}) matches this contact; confirm whether it is the same person",
+    externalHandleMatch: "External account shares an identifier with {{name}}; confirm whether it is the same person",
+  },
   decision: {
     party_merge: "Two contacts may be the same person. Merging combines their details, accounts and memories, and can be split back.",
     attr_value: "A contact detail Steve inferred from interactions. It's only treated as fact once you confirm.",

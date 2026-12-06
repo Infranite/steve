@@ -263,10 +263,10 @@ impl ExtWsHook {
                 .reclaim_self(&run.state.ws, &run.state.id, info)
                 .await
             {
-                tracing::warn!(
+                tracing::debug!(
                     conn = %run.state.id,
                     %error,
-                    "ext_ws: reclaim_self failed during reconnect"
+                    "ext_ws: reclaim_self failed during reconnect (logged by connections service)"
                 );
             }
         }

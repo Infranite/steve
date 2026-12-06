@@ -739,8 +739,7 @@ pub fn patch_contact(m: &Modules, who: &Caller, id: &str, b: ContactPatch) -> Ap
             ck.list("aliases", a, 10, 80);
         }
         if let Some(r) = &rels {
-            let keep_me = p.rels.iter().any(|x| x == "me")
-                && Contacts::new(tx).is_verified_me_party(&who.ws, &p)?;
+            let keep_me = Contacts::new(tx).me_rel_locked(&who.ws, &p)?;
             check_rels(&mut ck, r, keep_me);
         }
         ck.opt_len("note", b.note.as_deref(), 0, 2000);

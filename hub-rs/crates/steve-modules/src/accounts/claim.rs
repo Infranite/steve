@@ -16,10 +16,10 @@
 use std::sync::Arc;
 
 use steve_store::base::Viewer;
-use steve_store::{Accounts, Systems, W};
+use steve_store::{Accounts, ContactMerges, Systems, W};
 
 use super::connections::AccountInfo;
-use super::identify::{self, Attach};
+use super::identify::{self, Attach, MergeProposalReason};
 use super::repo::System;
 use super::service as asvc;
 use crate::ApiResult;
@@ -28,11 +28,7 @@ use crate::contacts::merge::merge_tx_confirmed;
 use crate::contacts::profile;
 use crate::contacts::repo::Party;
 
-/// May an account on `p` be claimed for “我” without asking: an active contact nobody confirmed by
-/// hand — `unconfirmed` (made by `identify`), or made `real` only by a run on the provider's name
-/// (`source` chat / sync, no kind or name a person set): the names run promotes the contact a bot
-/// made for you some 20 s after your first message, long before you authorize.
-pub fn claimable(tx: &mut W<'_>, ws: &str, p: &Party) -> ApiResult<bool> {
+fn claimable_profile(tx: &mut W<'_>, ws: &str, p: &Party) -> ApiResult<bool> {
     if p.kind != "contact" || p.status != "active" || p.is_me() {
         return Ok(false);
     }
@@ -43,6 +39,17 @@ pub fn claimable(tx: &mut W<'_>, ws: &str, p: &Party) -> ApiResult<bool> {
         }
         _ => false,
     })
+}
+
+/// May an account on `p` be claimed into `into_id` without asking: never when `p` and `into_id`
+/// were previously merged and split back; otherwise an active contact nobody confirmed by hand —
+/// `unconfirmed` (made by `identify`), or made `real` only by a run on the provider's name
+/// (`source` chat / sync, no kind or name a person set).
+pub fn claimable(tx: &mut W<'_>, ws: &str, p: &Party, into_id: &str) -> ApiResult<bool> {
+    if ContactMerges(tx).was_split(ws, &p.id, into_id)? {
+        return Ok(false);
+    }
+    claimable_profile(tx, ws, p)
 }
 
 /// Target account metadata used to attach newly discovered unclaimed structured keys during
@@ -60,6 +67,8 @@ pub struct ReclaimReport {
     pub merged: Vec<String>,
     pub proposed: Vec<String>,
     pub attached: usize,
+    /// Part of the `reclaim_self` return contract: `true` when reclaim was refused because target
+    /// `"me"` lacked structural self proof (`rels: ["me"]` or `party.create` `detail.me == true`).
     pub skipped_unproven_me: bool,
 }
 
@@ -70,8 +79,73 @@ enum KeySlot {
     Alias,
 }
 
-pub(crate) fn record_outcome(outcome: &'static str) {
-    metrics::counter!("steve_accounts_reclaim_self_total", "outcome" => outcome).increment(1);
+/// Typed outcome labels for `steve_accounts_reclaim_self_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimOutcome {
+    Attached,
+    UnclaimedDeferred,
+    AlreadyMe,
+    SkippedOtherMe,
+    SkippedBot,
+    SkippedNonContact,
+    SkippedHidden,
+    SkippedSplit,
+    Merged,
+    MergeFailed,
+    Proposed,
+    AlreadyProposedOrRejected,
+    UnprovenMe,
+    UnprovenMeAttachSkipped,
+    SystemMissing,
+    SkippedNotOwnerMe,
+    SkippedConnMissing,
+    SkippedConnInactive,
+    SkippedNoProvider,
+    SkippedNoClaimsSelf,
+    SkippedBadPrimary,
+    SkippedPrimaryMismatch,
+    SkippedAccountMissing,
+    SkippedNoMe,
+    SkippedAccountNotMe,
+    Error,
+}
+
+impl ReclaimOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::UnclaimedDeferred => "unclaimed_deferred",
+            Self::AlreadyMe => "already_me",
+            Self::SkippedOtherMe => "skipped_other_me",
+            Self::SkippedBot => "skipped_bot",
+            Self::SkippedNonContact => "skipped_non_contact",
+            Self::SkippedHidden => "skipped_hidden",
+            Self::SkippedSplit => "skipped_split",
+            Self::Merged => "merged",
+            Self::MergeFailed => "merge_failed",
+            Self::Proposed => "proposed",
+            Self::AlreadyProposedOrRejected => "already_proposed_or_rejected",
+            Self::UnprovenMe => "unproven_me",
+            Self::UnprovenMeAttachSkipped => "unproven_me_attach_skipped",
+            Self::SystemMissing => "system_missing",
+            Self::SkippedNotOwnerMe => "skipped_not_owner_me",
+            Self::SkippedConnMissing => "skipped_conn_missing",
+            Self::SkippedConnInactive => "skipped_conn_inactive",
+            Self::SkippedNoProvider => "skipped_no_provider",
+            Self::SkippedNoClaimsSelf => "skipped_no_claims_self",
+            Self::SkippedBadPrimary => "skipped_bad_primary",
+            Self::SkippedPrimaryMismatch => "skipped_primary_mismatch",
+            Self::SkippedAccountMissing => "skipped_account_missing",
+            Self::SkippedNoMe => "skipped_no_me",
+            Self::SkippedAccountNotMe => "skipped_account_not_me",
+            Self::Error => "error",
+        }
+    }
+}
+
+pub(crate) fn record_outcome(outcome: ReclaimOutcome) {
+    metrics::counter!("steve_accounts_reclaim_self_total", "outcome" => outcome.as_str())
+        .increment(1);
 }
 
 /// Attaches a raw handle onto an existing account in `system` (writing `account_handles`).
@@ -145,7 +219,7 @@ pub fn reclaim_self_keys(
             source = %me.source,
             "accounts: refusing self reclaim into unproven me party without rels:[\"me\"] or party.create me audit"
         );
-        record_outcome("unproven_me");
+        record_outcome(ReclaimOutcome::UnprovenMe);
         return Ok(ReclaimReport {
             skipped_unproven_me: true,
             ..Default::default()
@@ -197,10 +271,10 @@ pub fn reclaim_self_keys(
                 };
                 if inserted {
                     report.attached += 1;
-                    record_outcome("attached");
+                    record_outcome(ReclaimOutcome::Attached);
                 }
             } else {
-                record_outcome("unclaimed_deferred");
+                record_outcome(ReclaimOutcome::UnclaimedDeferred);
             }
             continue;
         };
@@ -212,7 +286,7 @@ pub fn reclaim_self_keys(
             continue;
         };
         if holder.id == me.id {
-            record_outcome("already_me");
+            record_outcome(ReclaimOutcome::AlreadyMe);
             continue;
         }
         if holder.is_me() {
@@ -223,23 +297,27 @@ pub fn reclaim_self_keys(
                     "accounts: colliding party has user_id without rels:[\"me\"] or party.create me audit"
                 );
             }
-            record_outcome("skipped_other_me");
+            record_outcome(ReclaimOutcome::SkippedOtherMe);
             continue;
         }
         if holder.contact_kind.as_deref() == Some("bot") {
-            record_outcome("skipped_bot");
+            record_outcome(ReclaimOutcome::SkippedBot);
             continue;
         }
         if holder.kind != "contact" || holder.status != "active" {
-            record_outcome("skipped_non_contact");
+            record_outcome(ReclaimOutcome::SkippedNonContact);
             continue;
         }
         if !viewer.sees(&holder.visibility, &holder.created_by) {
-            record_outcome("skipped_hidden");
+            record_outcome(ReclaimOutcome::SkippedHidden);
+            continue;
+        }
+        if ContactMerges(tx).was_split(ws, &holder.id, &me.id)? {
+            record_outcome(ReclaimOutcome::SkippedSplit);
             continue;
         }
 
-        if claimable(tx, ws, &holder)? {
+        if claimable_profile(tx, ws, &holder)? {
             let outcome =
                 tx.scope(|tx| merge_tx_confirmed(tx, hooks, viewer, actor, &holder.id, &me.id));
             match outcome {
@@ -250,7 +328,7 @@ pub fn reclaim_self_keys(
                         "accounts: your unconfirmed contact merged into 我"
                     );
                     report.merged.push(merge_id);
-                    record_outcome("merged");
+                    record_outcome(ReclaimOutcome::Merged);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -258,14 +336,13 @@ pub fn reclaim_self_keys(
                         holder = %holder.id,
                         "accounts: could not merge your contact into 我"
                     );
-                    record_outcome("merge_failed");
+                    record_outcome(ReclaimOutcome::MergeFailed);
                 }
             }
         } else {
-            let reason = format!(
-                "连接验证的本人账号标识（{}）与该联系人相同，需确认是否为同一人",
-                h.display
-            );
+            let reason = MergeProposalReason::VerifiedSelfHandle {
+                handle: h.display.clone(),
+            };
             match identify::propose_merge_into_me(tx, ws, &holder.id, &me.id, &acc.id, &reason)? {
                 Some(prop_id) => {
                     tracing::info!(
@@ -274,10 +351,10 @@ pub fn reclaim_self_keys(
                         "accounts: opened party_merge proposal for confirmed contact"
                     );
                     report.proposed.push(prop_id);
-                    record_outcome("proposed");
+                    record_outcome(ReclaimOutcome::Proposed);
                 }
                 None => {
-                    record_outcome("already_proposed_or_rejected");
+                    record_outcome(ReclaimOutcome::AlreadyProposedOrRejected);
                 }
             }
         }

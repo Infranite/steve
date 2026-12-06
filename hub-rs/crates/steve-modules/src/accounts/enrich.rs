@@ -359,8 +359,9 @@ impl Enriching<'_, '_> {
                         &candidate_handles,
                     )?;
                     if proposed.is_none() {
-                        let reason =
-                            format!("外部账号与「{}」存在相同标识，需确认是否为同一人", op.name);
+                        let reason = super::identify::MergeProposalReason::ExternalHandleMatch {
+                            name: op.name.clone(),
+                        };
                         let _ = super::identify::propose_merge_into_me(
                             tx, ws, &party.id, &op.id, &acc.id, &reason,
                         )?;

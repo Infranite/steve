@@ -257,6 +257,28 @@ impl<C: Read> ContactMerges<'_, C> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
     }
+
+    /// Whether `a` and `b` in `ws` share any previously split merge record (`split IS NOT NULL`),
+    /// checked symmetrically in either merge direction.
+    pub fn was_split(&mut self, ws: &str, a: &str, b: &str) -> Result<bool> {
+        let pair = Expr::col("from_id")
+            .eq(a)
+            .and(Expr::col("into_id").eq(b))
+            .or(Expr::col("from_id").eq(b).and(Expr::col("into_id").eq(a)));
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .from("merges")
+                    .column("id")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("split").is_not_null())
+                    .and_where(pair)
+                    .limit(1),
+                |_| Ok(()),
+            )?
+            .is_some())
+    }
 }
 
 impl ContactMerges<'_, W<'_>> {
@@ -299,7 +321,7 @@ impl ContactMerges<'_, W<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MergeProposals, NewMergeProposal};
+    use super::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
     use crate::{NewParty, NoPublisher, Store, WS};
 
     #[test]
@@ -392,5 +414,70 @@ mod tests {
             .unwrap();
         assert_eq!(open_after.len(), 1);
         assert_eq!(open_after[0].id, "mp_3");
+    }
+
+    #[test]
+    fn was_split_tracks_split_merges_symmetrically_and_scoped_by_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let (from_id, into_id, third_id) = store
+            .write(|w| {
+                crate::Workspaces(w).insert("other_ws", "Other", 1)?;
+                let from = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Split Contact", "actor"))?;
+                let into = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Owner", "actor"))?;
+                let third = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Third", "actor"))?;
+                Ok::<_, crate::StoreError>((from.id, into.id, third.id))
+            })
+            .unwrap();
+
+        assert!(
+            !store
+                .read(|r| ContactMerges(r).was_split(WS, &from_id, &into_id))
+                .unwrap()
+        );
+
+        store
+            .write(|w| {
+                ContactMerges(w).insert(&ContactMerge {
+                    id: "mg_split_1".into(),
+                    workspace_id: WS.into(),
+                    from_id: from_id.clone(),
+                    into_id: into_id.clone(),
+                    moved: serde_json::json!({}),
+                    actor: "actor".into(),
+                    created: 1,
+                    split: None,
+                })
+            })
+            .unwrap();
+
+        assert!(
+            !store
+                .read(|r| ContactMerges(r).was_split(WS, &from_id, &into_id))
+                .unwrap(),
+            "active unsplit merge must not count as split"
+        );
+
+        store
+            .write(|w| ContactMerges(w).split("mg_split_1"))
+            .unwrap();
+
+        store
+            .read(|r| {
+                assert!(ContactMerges(r).was_split(WS, &from_id, &into_id)?);
+                assert!(ContactMerges(r).was_split(WS, &into_id, &from_id)?);
+                assert!(!ContactMerges(r).was_split("other_ws", &from_id, &into_id)?);
+                assert!(!ContactMerges(r).was_split(WS, &from_id, &third_id)?);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
     }
 }

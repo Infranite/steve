@@ -369,6 +369,10 @@ export default {
     desc: "资料、账号、记忆、团队和事项关联都改挂到选中的联系人；合并之后可以拆回。",
     into: "合并到",
   },
+  mergeReason: {
+    verifiedSelfHandle: "连接验证的本人账号标识（{{handle}}）与该联系人相同，需确认是否为同一人",
+    externalHandleMatch: "外部账号与「{{name}}」存在相同标识，需确认是否为同一人",
+  },
   /* the line under a contacts decision's question, by subject_type */
   decision: {
     party_merge: "两个联系人可能是同一个人。合并后资料、账号和记忆都归到一起，可以拆回。",
