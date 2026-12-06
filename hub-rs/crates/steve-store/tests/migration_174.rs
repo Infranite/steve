@@ -363,7 +363,7 @@ fn migration_174_marks_stale_open_cards_due_and_is_idempotent() {
             dead_long,
         );
         // Bypass `decisions.question_template`'s `json_valid` CHECK constraint from 124.sql solely to
-        // seed a corrupt legacy row and verify 174.sql's `json_valid(...)` guard skips it safely.
+        // seed a corrupt row and verify 174.sql's `json_valid(...)` guard skips it safely.
         c.pragma_update(None, "ignore_check_constraints", true)
             .unwrap();
         insert_dec(

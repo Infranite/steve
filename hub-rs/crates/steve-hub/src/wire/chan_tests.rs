@@ -3075,9 +3075,9 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
             .is_err()
     );
 
-    // Also keep regression coverage for a legacy/unlinked open superseded fail card: dismissing it
+    // Also keep regression coverage for an unlinked open superseded fail card: dismissing it
     // closes only that card cleanly without touching `cm_superseded` or `dec_new`.
-    let dec_legacy = h
+    let dec_unlinked = h
         .store
         .write(|w| -> steve_store::Result<steve_store::Decision> {
             DecisionRows(w).open(&steve_store::NewDecision {
@@ -3085,12 +3085,12 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
                 kind: steve_store::base::DecisionKind::Fail.code().into(),
                 subject_type: SUBJECT_MESSAGE.into(),
                 subject_id: "cm_superseded".into(),
-                question: "Status for cm_superseded (legacy)".into(),
+                question: "Status for cm_superseded (unlinked)".into(),
                 draft: Some("Draft for cm_superseded".into()),
                 options: Some(vec!["retry".into(), "discard".into()]),
                 requested_by: "steve".into(),
                 source: Some(steve_store::DecisionSource::Revision {
-                    revision: "fail:cm_superseded:legacy".into(),
+                    revision: "fail:cm_superseded:unlinked".into(),
                 }),
                 ..Default::default()
             })
@@ -3101,11 +3101,11 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
         .core
         .decision_command(
             &owner,
-            &dec_legacy.id,
-            Some(dec_legacy.revision),
+            &dec_unlinked.id,
+            Some(dec_unlinked.revision),
             DecisionCommand::Dismiss,
         )
-        .expect("dismiss legacy superseded fail card");
+        .expect("dismiss unlinked superseded fail card");
     assert_eq!(dismissed_old.status, DecisionStatus::Dismissed);
     assert_eq!(dismissed_old.result["dismissed"], true);
     assert_eq!(dismissed_old.undo, None);
@@ -3141,7 +3141,7 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
 
     let undo_old = h.core.decision_command(
         &owner,
-        &dec_legacy.id,
+        &dec_unlinked.id,
         Some(dismissed_old.revision),
         DecisionCommand::Undo,
     );

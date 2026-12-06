@@ -144,7 +144,7 @@ pub fn reply_as_you(r: &mut impl steve_store::Read, space: &str) -> ChannelResul
         .unwrap_or_default())
 }
 
-pub use steve_types::BotNotices;
+use steve_types::BotNotices;
 
 /// Writes what a bot's message in a space becomes (no revision: the callers write theirs).
 pub fn write_bot_notices(

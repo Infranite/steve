@@ -2640,7 +2640,7 @@ impl Channels {
 fn build_bot_notice_prompt(
     plan: &Plan,
     kind: &crate::decide::BotNoticeKind,
-    setting: crate::spaces::BotNotices,
+    setting: steve_types::BotNotices,
     url: Option<String>,
     summary: String,
     now: i64,
@@ -2872,9 +2872,9 @@ impl Channels {
                                         &plan_for_tx.space_id,
                                     )?
                                     .as_deref()
-                                    .and_then(spaces::BotNotices::parse)
+                                    .and_then(steve_types::BotNotices::parse)
                                     .unwrap_or_default();
-                                if cur_setting == spaces::BotNotices::Record {
+                                if cur_setting == steve_types::BotNotices::Record {
                                     return Ok(false);
                                 }
                                 let Some(decision) =

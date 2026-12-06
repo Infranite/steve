@@ -2134,7 +2134,8 @@ impl GitHub {
         }
         let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
             (Some(p), Some(t)) => t >= p.updated,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
         if !is_open && is_fresh_pr_view {
             crate::ci_triage::expire_stale_ci_decisions(

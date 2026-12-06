@@ -3624,7 +3624,52 @@ async fn stale_closed_pr_webhook_does_not_expire_live_ci_rerun_card() {
         "stale closed PR payload must not expire a newer PR CI rerun card"
     );
 
-    // Now send a fresh "closed" payload (`updated_at >= prev.updated`) and confirm expiry triggers.
+    // A closed PR payload omitting `updated_at` also fails closed for known PRs.
+    let mut missing_updated_json = closed_json;
+    missing_updated_json
+        .as_object_mut()
+        .expect("pull object")
+        .remove("updated_at");
+    let missing_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": missing_updated_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit missing updated_at pull_request");
+    assert_eq!(missing_res.status, 202);
+    settle_all(&h).await;
+
+    let after_missing = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(
+        after_missing.status,
+        DecisionStatus::Open,
+        "closed PR payload omitting updated_at must not expire a known PR CI rerun card"
+    );
+
+    // Advance the fake PR's updated timestamp past Hub `now` (the missing-timestamp webhook wrote
+    // Hub `now` into `gh_prs.updated`), then send a fresh "closed" payload (`updated_at >= prev.updated`).
+    h.fake.with(|w| {
+        let pull = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake");
+        pull.updated = pull.updated.max(steve_store::now() / 1_000 + 5);
+    });
     sync_fake_pr_webhook(
         &h.fake,
         &h.gh,
