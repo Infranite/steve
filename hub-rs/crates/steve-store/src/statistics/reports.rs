@@ -357,8 +357,8 @@ mod tests {
         let q = dummy_done_query();
         let (sqlite_sql, sqlite_vals) = q.build(SqliteQueryBuilder);
         let (pg_sql, _pg_vals) = q.build(PostgresQueryBuilder);
-        assert!(sqlite_sql.contains("NOT (EXISTS"), "{sqlite_sql}");
-        assert!(pg_sql.contains("NOT (EXISTS"), "{pg_sql}");
+        assert!(sqlite_sql.contains("NOT EXISTS("), "{sqlite_sql}");
+        assert!(pg_sql.contains("NOT EXISTS("), "{pg_sql}");
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("plan.sqlite3"), NoPublisher).unwrap();
@@ -384,6 +384,7 @@ mod tests {
             })
             .unwrap();
         let joined = plan.join("\n");
+        eprintln!("EXPLAIN QUERY PLAN:\n{joined}");
         assert!(
             joined.contains("SEARCH al USING COVERING INDEX sqlite_autoindex_links_1"),
             "expected covering index lookup on links, got:\n{joined}"
