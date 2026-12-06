@@ -331,33 +331,34 @@ impl Channels {
         excerpt: &str,
         why: &str,
     ) {
-        let sender_id = plan
-            .sender_party_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                plan.sender_account_id
+        let (class, fallback) = match verdict {
+            steve_store::notify::TriggerGuardVerdict::Probe => {
+                let sender_id = plan
+                    .sender_party_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(plan.sender_name.as_str());
-        let cause = steve_store::notify::NoticeCause::TriggerGuard {
-            verdict,
-            space_id: &plan.space_id,
-            sender_id,
-        };
-        let (class, fallback) = match verdict {
-            steve_store::notify::TriggerGuardVerdict::Probe => (
-                steve_store::notify::NoticeClass::itemless_fail(cause),
-                format!(
-                    "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
-                    plan.sender_name, plan.space_name, excerpt
-                ),
-            ),
+                    .or_else(|| {
+                        plan.sender_account_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(plan.sender_name.as_str());
+                let cause = steve_store::notify::NoticeCause::TriggerGuardProbe {
+                    space_id: &plan.space_id,
+                    sender_id,
+                };
+                (
+                    steve_store::notify::NoticeClass::itemless_fail(cause),
+                    format!(
+                        "{} 在「{}」尝试获取 Steve 的信息，已婉拒：{}（{why}）",
+                        plan.sender_name, plan.space_name, excerpt
+                    ),
+                )
+            }
             steve_store::notify::TriggerGuardVerdict::Unsure => (
-                steve_store::notify::NoticeClass::info(None).with_cause(cause),
+                steve_store::notify::NoticeClass::info(None),
                 format!(
                     "{} 在「{}」的请求拿不准能不能回答，等你处理：{}（{why}）",
                     plan.sender_name, plan.space_name, excerpt
@@ -612,12 +613,20 @@ mod tests {
             "/ai 这个能发吗",
             "不确定边界",
         );
+        let mut p1_second = p1.clone();
+        p1_second.message_id = "m2".into();
+        ch.alert_owner(
+            &p1_second,
+            steve_store::notify::TriggerGuardVerdict::Unsure,
+            "/ai 另一件事能回答吗",
+            "同样拿不准",
+        );
 
         let notices = env
             .store()
             .read(|r| steve_store::thread::list_notices(r, WS, 20))
             .unwrap();
-        assert_eq!(notices.len(), 4);
+        assert_eq!(notices.len(), 5);
 
         let open_probes: Vec<_> = notices
             .iter()
@@ -637,13 +646,22 @@ mod tests {
             .collect();
         assert_eq!(superseded_probes.len(), 1);
 
-        let unsure = notices
+        let unsures: Vec<_> = notices
             .iter()
-            .find(|n| n.code.as_deref() == Some("hub.notice.trigger_guard_unsure"))
-            .expect("unsure notice");
-        assert_eq!(unsure.level, "info");
-        assert_eq!(unsure.closed_at, None);
-        assert_eq!(unsure.params.as_ref().unwrap()["sender"], "李雷");
-        assert_eq!(unsure.params.as_ref().unwrap()["space"], "运维群");
+            .filter(|n| n.code.as_deref() == Some("hub.notice.trigger_guard_unsure"))
+            .collect();
+        assert_eq!(
+            unsures.len(),
+            2,
+            "same sender's second unsure must not supersede the first"
+        );
+        for unsure in unsures {
+            assert_eq!(unsure.level, "info");
+            assert_eq!(unsure.causal_key, None);
+            assert_eq!(unsure.closed_at, None);
+            assert_eq!(unsure.closed_by, None);
+            assert_eq!(unsure.params.as_ref().unwrap()["sender"], "李雷");
+            assert_eq!(unsure.params.as_ref().unwrap()["space"], "运维群");
+        }
     }
 }

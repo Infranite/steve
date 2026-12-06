@@ -306,7 +306,7 @@ pub(super) fn revive(w: &mut W<'_>, consumer: Option<&str>, now: i64) -> Result<
                 crate::notify::NoticeCause::OutboxDead {
                     consumer_id: &consumer_id,
                 },
-                "recovered",
+                crate::notify::NoticeCloseReason::Recovered,
                 now,
             )?;
         }
@@ -342,7 +342,7 @@ pub(super) fn unregister(w: &mut W<'_>, id: &str, now: i64) -> Result<()> {
             w,
             &ws,
             crate::notify::NoticeCause::OutboxDead { consumer_id: id },
-            "recovered",
+            crate::notify::NoticeCloseReason::Recovered,
             now,
         )?;
     }

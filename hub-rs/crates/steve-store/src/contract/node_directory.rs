@@ -82,15 +82,6 @@ pub fn rotate_key(
             .and_where(connectable(node))
             .and_where(Expr::col("pubkey").eq(old.to_vec())),
     )? == 1;
-    if swapped {
-        crate::notify::close_cause_in(
-            w,
-            crate::WS,
-            crate::notify::NoticeCause::NodeTakeoverSuspected { node_id: node },
-            "recovered",
-            crate::now(),
-        )?;
-    }
     Ok(swapped)
 }
 

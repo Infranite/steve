@@ -2612,58 +2612,6 @@ pub fn settle_delivery_ref(
 
 // ── Typed notices ────────────────────────────────────────────────────────────
 
-pub fn post_notice(
-    w: &mut W<'_>,
-    ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    post_notice_with_code(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        None,
-        None,
-        item_id,
-        post_host_line,
-        at,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn post_notice_with_code(
-    w: &mut W<'_>,
-    ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    code: Option<&str>,
-    params: Option<&Value>,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    post_notice_with_causal_key(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        code,
-        params,
-        item_id,
-        None,
-        post_host_line,
-        at,
-    )
-}
-
 /// Returns parsed `params` JSON of the latest open notice with `causal_key` in `ws`.
 pub fn open_notice_params_by_causal_key(
     r: &mut impl Read,
@@ -2930,6 +2878,18 @@ pub fn close_notice(
     Ok(inserted > 0)
 }
 
+/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
+/// [`crate::notify::NoticeCloseReason`], emitting events and metrics in the same transaction.
+pub(crate) fn close_open_notices_by_causal_key_typed(
+    w: &mut W<'_>,
+    ws: &str,
+    causal_key: &str,
+    reason: crate::notify::NoticeCloseReason,
+    at: i64,
+) -> Result<u64> {
+    close_open_notices_by_causal_key_inner(w, ws, causal_key, reason.as_str(), Some(reason), at)
+}
+
 /// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
 /// corresponding notification/main-space events in the same transaction.
 pub fn close_open_notices_by_causal_key(
@@ -2937,6 +2897,24 @@ pub fn close_open_notices_by_causal_key(
     ws: &str,
     causal_key: &str,
     closed_by: &str,
+    at: i64,
+) -> Result<u64> {
+    close_open_notices_by_causal_key_inner(
+        w,
+        ws,
+        causal_key,
+        closed_by,
+        crate::notify::NoticeCloseReason::from_raw(closed_by),
+        at,
+    )
+}
+
+fn close_open_notices_by_causal_key_inner(
+    w: &mut W<'_>,
+    ws: &str,
+    causal_key: &str,
+    closed_by: &str,
+    reason: Option<crate::notify::NoticeCloseReason>,
     at: i64,
 ) -> Result<u64> {
     let open: Vec<(String, Option<String>, Option<String>)> = w.all(
@@ -2962,11 +2940,11 @@ pub fn close_open_notices_by_causal_key(
             continue;
         }
         closed += 1;
-        if closed_by == "recovered" {
+        if let Some(outcome) = reason.and_then(crate::notify::NoticeCloseReason::metric_outcome) {
             metrics::counter!(
                 "steve_thread_notices_total",
                 "code" => crate::notify::metric_code(code.as_deref()),
-                "outcome" => "closed_recovered",
+                "outcome" => outcome,
             )
             .increment(1);
         }

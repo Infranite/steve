@@ -1179,7 +1179,7 @@ fn clear_harness_block_notice(store: &steve_store::Store, ws: &str, now: i64) {
             tx,
             ws,
             steve_store::notify::NoticeCause::GithubAnalysisHarnessBlocked,
-            "recovered",
+            steve_store::notify::NoticeCloseReason::Recovered,
             now,
         )?;
         Ok(())

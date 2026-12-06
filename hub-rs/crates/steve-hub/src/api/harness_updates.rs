@@ -478,8 +478,13 @@ fn record_finished_notice_in(
         harness_id,
     };
     if info.outcome == na::Outcome::Succeeded
-        && let Err(e) =
-            steve_store::notify::close_cause_in(tx, WS, cause, "recovered", steve_store::now())
+        && let Err(e) = steve_store::notify::close_cause_in(
+            tx,
+            WS,
+            cause,
+            steve_store::notify::NoticeCloseReason::Recovered,
+            steve_store::now(),
+        )
     {
         tracing::warn!("harness upgrade failure notice recovery close failed: {e}");
     }

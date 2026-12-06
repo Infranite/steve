@@ -69,7 +69,7 @@ impl Channels {
                         steve_store::notify::NoticeCause::TriggerUnsendable {
                             connection_id: conn,
                         },
-                        "recovered",
+                        steve_store::notify::NoticeCloseReason::Recovered,
                         now,
                     )?;
                     Ok(())

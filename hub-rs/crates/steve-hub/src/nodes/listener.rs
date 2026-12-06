@@ -531,7 +531,7 @@ pub async fn install_link(
         return None;
     }
     // two parties with one key take the link from each other (M4): the Node takes no new work
-    // until its owner looks, rotates the key or revokes it
+    // until its owner resumes or revokes it in Devices (rotating the key alone leaves it paused)
     let paused = if !paused && svc.registry.taken_over_often(node.as_str()) {
         suspect_takeover(svc, node).await || paused
     } else {

@@ -10,6 +10,11 @@ use crate::{Result, StoreError};
 /// The migrations, in order. Index `i` brings the schema from version `i` to `i + 1`. A released one is
 /// frozen (`migrations/LOCK`); a change goes into a new migration, with its columns added to the row
 /// types (`row_types_follow_column_order` fails until they match).
+/// Index in [`MIGRATIONS`] of the one-time legacy item-less failure cleanup migration (#1125).
+pub const LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX: usize = 172;
+const LEGACY_ITEMLESS_FAIL_CLEANUP_MARKER: &str = "closed_by = 'cleanup'";
+const LEGACY_ITEMLESS_FAIL_CLEANUP_RETURNING: &str = "RETURNING";
+
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
@@ -1526,12 +1531,34 @@ fn converge_ext_ws_caps_migration_161(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Run the single-statement legacy item-less failure cleanup (`UPDATE ... RETURNING`) and count
+/// closed rows per structured notice code.
+fn run_legacy_itemless_fail_cleanup_migration(
+    tx: &Connection,
+    sql: &str,
+) -> Result<Vec<(String, u64)>> {
+    if !sql.contains(LEGACY_ITEMLESS_FAIL_CLEANUP_MARKER)
+        || !sql.contains(LEGACY_ITEMLESS_FAIL_CLEANUP_RETURNING)
+    {
+        return Err(StoreError::Migration(format!(
+            "LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX ({LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX}) does not point to the legacy item-less fail cleanup migration"
+        )));
+    }
+    let mut counts = std::collections::BTreeMap::<String, u64>::new();
+    let mut stmt = tx.prepare(sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        *counts.entry(row?).or_default() += 1;
+    }
+    Ok(counts.into_iter().collect())
+}
+
 /// The migrations after `cur` and the version row, in one transaction. IMMEDIATE: another process
 /// (the upgrade supervisor) may open the same file, and the write lock is taken up front, where the
 /// busy timeout applies, instead of at the first write.
 fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
-    let mut migration_173_closed: Vec<(String, u64)> = Vec::new();
+    let mut legacy_fail_cleanup_closed: Vec<(String, u64)> = Vec::new();
     for (i, m) in MIGRATIONS.iter().enumerate().skip(cur.max(0) as usize) {
         if let Some(progress) = progress {
             progress.report((i + 1) as u32, false);
@@ -1560,27 +1587,9 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
             converge_ext_ws_caps_migration_161(&tx)?;
             continue;
         }
-        if i == 172 {
-            let mut stmt = tx.prepare(
-                "SELECT COALESCE(NULLIF(TRIM(code), ''), 'uncoded'), COUNT(*)
-                 FROM thread_notices
-                 WHERE closed_at IS NULL
-                   AND level = 'fail'
-                   AND (item_id IS NULL OR TRIM(item_id) = '')
-                   AND (causal_key IS NULL OR TRIM(causal_key) = '')
-                 GROUP BY 1",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                let code: String = r.get(0)?;
-                let count: i64 = r.get(1)?;
-                Ok((code, count.max(0) as u64))
-            })?;
-            for row in rows {
-                let (code, count) = row?;
-                if count > 0 {
-                    migration_173_closed.push((code, count));
-                }
-            }
+        if i == LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX {
+            legacy_fail_cleanup_closed = run_legacy_itemless_fail_cleanup_migration(&tx, m)?;
+            continue;
         }
         tx.execute_batch(m)?;
     }
@@ -1612,7 +1621,7 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
     tx.execute("DELETE FROM schema_compat", [])?;
     tx.execute("INSERT INTO schema_compat (min_reader) VALUES (?)", [stamp])?;
     tx.commit()?;
-    for (code, count) in migration_173_closed {
+    for (code, count) in legacy_fail_cleanup_closed {
         metrics::counter!(
             "steve_thread_notices_total",
             "code" => code,

@@ -80,10 +80,23 @@ impl metrics::Recorder for LocalRecorder {
 
 #[test]
 fn migration_173_closes_legacy_unkeyed_itemless_failures_idempotently() {
-    let before = db::MIGRATIONS
+    let matches: Vec<usize> = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("closed_by = 'cleanup'") && sql.contains("causal_key"))
-        .expect("173.sql legacy item-less fail notice migration registered");
+        .enumerate()
+        .filter(|(_, sql)| {
+            sql.contains("closed_by = 'cleanup'")
+                && sql.contains("causal_key")
+                && sql.contains("RETURNING")
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(matches.len(), 1, "expected exactly one cleanup migration");
+    let before = matches[0];
+    assert_eq!(
+        before,
+        db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX,
+        "update db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX when renumbering migration 173"
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_173.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
@@ -295,7 +308,14 @@ fn migration_173_closes_legacy_unkeyed_itemless_failures_idempotently() {
 
     // Re-running migration SQL is idempotent (touches 0 rows and preserves timestamps).
     let c = Connection::open(&path).unwrap();
-    c.execute_batch(db::MIGRATIONS[before]).unwrap();
+    let returned: Vec<String> = c
+        .prepare(db::MIGRATIONS[before])
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(returned.is_empty());
     assert_eq!(c.changes(), 0);
     assert_eq!(
         row_state("n_legacy_coded"),

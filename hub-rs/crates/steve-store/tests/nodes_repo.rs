@@ -214,7 +214,7 @@ fn multi_tag_node_matching_and_active_session_count() {
 }
 
 #[test]
-fn takeover_notice_closes_only_on_rotate_resume_or_revoke() {
+fn takeover_notice_closes_on_resume_or_revoke_not_rotate() {
     use serde_json::json;
     use steve_store::notify::{NoticeCause, NoticeClass, post_coded_in};
     use steve_store::thread::list_notices;
@@ -270,7 +270,7 @@ fn takeover_notice_closes_only_on_rotate_resume_or_revoke() {
     assert_eq!(closed_by_for("n2"), (false, None));
     assert_eq!(closed_by_for("n3"), (false, None));
 
-    // 1. Key rotation closes n1's notice (while n2 and n3 remain open).
+    // 1. Key rotation leaves n1 paused, so its takeover notice must stay open until resumed.
     s.write::<_, StoreError>(|tx| {
         assert!(node_directory::rotate_key(
             tx,
@@ -279,6 +279,16 @@ fn takeover_notice_closes_only_on_rotate_resume_or_revoke() {
             &[11u8; 32],
             "fp1_new"
         )?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n1"), (false, None));
+    assert_eq!(closed_by_for("n2"), (false, None));
+    assert_eq!(closed_by_for("n3"), (false, None));
+
+    // 1b. Resuming n1 after key rotation closes n1's notice (while n2 and n3 remain open).
+    s.write::<_, StoreError>(|tx| {
+        assert!(set_state(tx, "n1", "u1", "paused", "active")?);
         Ok(())
     })
     .unwrap();

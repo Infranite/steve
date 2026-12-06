@@ -1587,8 +1587,10 @@ fn a_notice_written_in_a_transaction_stays_or_goes_with_it() {
                 w,
                 WS,
                 "system",
-                steve_store::notify::NoticeClass::itemless_fail_key(
-                    steve_store::notify::NoticeCausalKey::try_new("test.tx_notice")?,
+                steve_store::notify::NoticeClass::itemless_fail(
+                    steve_store::notify::NoticeCause::OutboxDead {
+                        consumer_id: "test_tx_notice",
+                    },
                 ),
                 text,
             )?;

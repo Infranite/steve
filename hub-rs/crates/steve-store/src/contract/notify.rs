@@ -1,7 +1,7 @@
 //! Workspace notifications: things that happened (a release went out, items were archived,
 //! a system/security alert fired) rather than conversation.
 //!
-//! Backed by typed `thread_notices` rows ([`crate::thread::post_notice`] /
+//! Backed by typed `thread_notices` rows ([`crate::thread::post_notice_with_causal_key`] /
 //! [`crate::thread::list_notices`]). A failure without an item ([`NoticeClass::ItemlessFail`])
 //! also leaves one line in the main conversation ([`MAIN_SPACE`]) pointing back at the notice via
 //! `meta.notice.ref`. An item's failure is already represented by its own failure card, so it does
@@ -13,7 +13,9 @@
 
 use serde::Serialize;
 
-use crate::{Result, Store, StoreError, W};
+#[cfg(test)]
+use crate::StoreError;
+use crate::{Result, Store, W};
 
 /// Message space for the workspace's main conversation.
 pub const MAIN_SPACE: &str = "steve";
@@ -34,7 +36,8 @@ pub struct NoticeCausalKey(String);
 
 impl NoticeCausalKey {
     /// Validate and trim a causal key; rejects empty or whitespace-only keys.
-    pub fn try_new(raw: impl Into<String>) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn try_new(raw: impl Into<String>) -> Result<Self> {
         let trimmed = raw.into().trim().to_owned();
         if trimmed.is_empty() {
             return Err(StoreError::InvalidNotice(
@@ -97,9 +100,8 @@ pub enum NoticeCause<'a> {
     NodeTakeoverSuspected { node_id: &'a str },
     /// Trigger-word reply could not be sent via channel connection `connection_id`.
     TriggerUnsendable { connection_id: &'a str },
-    /// Channel trigger guard declined (`Probe`) or flagged (`Unsure`) a sender in a space.
-    TriggerGuard {
-        verdict: TriggerGuardVerdict,
+    /// Channel trigger guard declined (`Probe`) a sender in a space.
+    TriggerGuardProbe {
         space_id: &'a str,
         sender_id: &'a str,
     },
@@ -132,13 +134,12 @@ impl NoticeCause<'_> {
                 "hub.notice.trigger_unsendable:{}",
                 escape_key_part(normalize_key_part(connection_id))
             ),
-            Self::TriggerGuard {
-                verdict,
+            Self::TriggerGuardProbe {
                 space_id,
                 sender_id,
             } => format!(
                 "{}:{}:{}",
-                verdict.code(),
+                TriggerGuardVerdict::Probe.code(),
                 escape_key_part(normalize_key_part(space_id)),
                 escape_key_part(normalize_key_part(sender_id))
             ),
@@ -238,17 +239,13 @@ impl<'a> NoticeClass<'a> {
         }
     }
 
-    pub fn itemless_fail_key(causal_key: NoticeCausalKey) -> Self {
-        Self::ItemlessFail { causal_key }
-    }
-
     /// Attach a typed [`NoticeCause`]'s causal key to any notice class.
     pub fn with_cause(self, cause: NoticeCause<'_>) -> Self {
         self.with_causal_key(cause.causal_key())
     }
 
     /// Attach an explicit validated [`NoticeCausalKey`] to any notice class.
-    pub fn with_causal_key(self, key: NoticeCausalKey) -> Self {
+    pub(crate) fn with_causal_key(self, key: NoticeCausalKey) -> Self {
         match self {
             Self::NonFail { level, item_id, .. } => Self::NonFail {
                 level,
@@ -389,19 +386,52 @@ pub fn post_coded_in(
     Ok(row.id)
 }
 
+/// Typed reason why open notices matching a [`NoticeCause`] were closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeCloseReason {
+    /// The underlying condition recovered (or its subject was revoked/unregistered).
+    Recovered,
+    /// Explicitly dismissed without claiming recovery.
+    Dismissed,
+}
+
+impl NoticeCloseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => "recovered",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub const fn metric_outcome(self) -> Option<&'static str> {
+        match self {
+            Self::Recovered => Some("closed_recovered"),
+            Self::Dismissed => None,
+        }
+    }
+
+    pub(crate) fn from_raw(raw: &str) -> Option<Self> {
+        match raw {
+            "recovered" => Some(Self::Recovered),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
 /// Close open notices matching `cause`'s canonical causal key inside an existing transaction.
 pub fn close_cause_in(
     tx: &mut W<'_>,
     ws: &str,
     cause: NoticeCause<'_>,
-    closed_by: &str,
+    reason: NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
-    crate::thread::close_open_notices_by_causal_key(
+    crate::thread::close_open_notices_by_causal_key_typed(
         tx,
         ws,
         cause.causal_key().as_str(),
-        closed_by,
+        reason,
         at,
     )
 }
@@ -411,9 +441,9 @@ pub fn close_cause(
     store: &Store,
     ws: &str,
     cause: NoticeCause<'_>,
-    closed_by: &str,
+    reason: NoticeCloseReason,
 ) -> Result<u64> {
-    store.write(|tx| close_cause_in(tx, ws, cause, closed_by, crate::now()))
+    store.write(|tx| close_cause_in(tx, ws, cause, reason, crate::now()))
 }
 
 /// Recent workspace notifications, newest first (ties: later insert first), at most `limit`.
@@ -459,7 +489,9 @@ mod tests {
             &store,
             WS,
             "system",
-            NoticeClass::itemless_fail_key(NoticeCausalKey::try_new("test.system_down").unwrap()),
+            NoticeClass::itemless_fail(NoticeCause::OutboxDead {
+                consumer_id: "test_system_down",
+            }),
             "system down",
         )
         .unwrap();
@@ -492,7 +524,9 @@ mod tests {
 
         let err_missing = store
             .write(|w| {
-                crate::thread::post_notice(w, WS, "system", "fail", "no key", None, true, 100)
+                crate::thread::post_notice_with_causal_key(
+                    w, WS, "system", "fail", "no key", None, None, None, None, true, 100,
+                )
             })
             .unwrap_err();
         assert!(matches!(
@@ -502,13 +536,16 @@ mod tests {
 
         let err_blank_item = store
             .write(|w| {
-                crate::thread::post_notice(
+                crate::thread::post_notice_with_causal_key(
                     w,
                     WS,
                     "system",
                     "fail",
                     "blank item",
+                    None,
+                    None,
                     Some("   "),
+                    None,
                     true,
                     100,
                 )
@@ -521,13 +558,16 @@ mod tests {
 
         let err_blank_release = store
             .write(|w| {
-                crate::thread::post_notice(
+                crate::thread::post_notice_with_causal_key(
                     w,
                     WS,
                     "release",
                     "fail",
                     "blank release item",
+                    None,
+                    None,
                     Some("   "),
+                    None,
                     true,
                     100,
                 )
@@ -667,11 +707,28 @@ mod tests {
                 &store,
                 WS,
                 "system",
-                NoticeClass::itemless_fail_key(NoticeCausalKey::try_new("test.uncoded").unwrap()),
+                NoticeClass::itemless_fail(NoticeCause::OutboxDead {
+                    consumer_id: "test_uncoded",
+                }),
                 "uncoded fail",
             )
             .unwrap();
-            close_cause(&store, WS, cause, "recovered").unwrap();
+            close_cause(&store, WS, cause, NoticeCloseReason::Recovered).unwrap();
+            let dismissed_cause = NoticeCause::HarnessUpgrade {
+                node_id: "n_dismissed",
+                harness_id: "codex",
+            };
+            post_coded(
+                &store,
+                WS,
+                "system",
+                NoticeClass::itemless_fail(dismissed_cause),
+                "upgrade failed",
+                "hub.node.harness_upgrade_failed",
+                &json!({"node": "n1", "harness": "Codex", "versions": "1.0", "error": "net"}),
+            )
+            .unwrap();
+            close_cause(&store, WS, dismissed_cause, NoticeCloseReason::Dismissed).unwrap();
             store
                 .write(|w| crate::thread::close_notice(w, WS, &manual_id, None, crate::now()))
                 .unwrap();
@@ -689,10 +746,24 @@ mod tests {
         };
         assert_eq!(count_for("hub.notice.trigger_unsendable", "posted"), 1);
         assert_eq!(count_for("uncoded", "posted"), 1);
+        assert_eq!(count_for("hub.node.harness_upgrade_failed", "posted"), 1);
         assert_eq!(
             count_for("hub.notice.trigger_unsendable", "closed_recovered"),
             1
         );
         assert_eq!(count_for("uncoded", "closed_recovered"), 0);
+        assert_eq!(
+            count_for("hub.node.harness_upgrade_failed", "closed_recovered"),
+            0
+        );
+        drop(counts);
+
+        let closed = store
+            .read(|r| crate::thread::list_notices(r, WS, 10))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_upgrade_failed"))
+            .unwrap();
+        assert_eq!(closed.closed_by.as_deref(), Some("dismissed"));
     }
 }

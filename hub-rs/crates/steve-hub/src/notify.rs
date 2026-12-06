@@ -442,7 +442,7 @@ mod tests {
     /// Notices use the request language for structured codes and preserve uncoded text.
     #[test]
     fn notices_by_language() {
-        use steve_store::notify::{NoticeCausalKey, NoticeClass};
+        use steve_store::notify::{NoticeCause, NoticeClass};
 
         let (_d, r) = store();
         r.notices_post_with_code(
@@ -468,7 +468,9 @@ mod tests {
             &r,
             "default",
             "system",
-            NoticeClass::itemless_fail_key(NoticeCausalKey::try_new("test.legacy_system").unwrap()),
+            NoticeClass::itemless_fail(NoticeCause::OutboxDead {
+                consumer_id: "test_legacy_system",
+            }),
             "自定义系统提醒",
         )
         .expect("notify");
@@ -619,16 +621,16 @@ mod tests {
 
     #[test]
     fn a_dismissed_failure_stays_closed() {
-        use steve_store::notify::{NoticeCausalKey, NoticeClass};
+        use steve_store::notify::{NoticeCause, NoticeClass};
 
         let (_d, r) = store();
         let nid = notify(
             &r,
             "default",
             "system",
-            NoticeClass::itemless_fail_key(
-                NoticeCausalKey::try_new("test.dismiss_failure").unwrap(),
-            ),
+            NoticeClass::itemless_fail(NoticeCause::OutboxDead {
+                consumer_id: "test_dismiss_failure",
+            }),
             "没有发布",
         )
         .expect("notify");

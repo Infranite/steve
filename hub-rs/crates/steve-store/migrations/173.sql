@@ -8,4 +8,5 @@ SET closed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000,
 WHERE closed_at IS NULL
   AND level = 'fail'
   AND (item_id IS NULL OR TRIM(item_id) = '')
-  AND (causal_key IS NULL OR TRIM(causal_key) = '');
+  AND (causal_key IS NULL OR TRIM(causal_key) = '')
+RETURNING COALESCE(NULLIF(TRIM(code), ''), 'uncoded');

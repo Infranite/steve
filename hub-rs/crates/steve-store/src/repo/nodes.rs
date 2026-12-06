@@ -166,7 +166,7 @@ pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &st
             tx,
             crate::WS,
             crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
-            "recovered",
+            crate::notify::NoticeCloseReason::Recovered,
             crate::now(),
         )?;
     }
@@ -185,7 +185,7 @@ pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bo
             tx,
             crate::WS,
             crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
-            "recovered",
+            crate::notify::NoticeCloseReason::Recovered,
             now,
         )?;
     }
