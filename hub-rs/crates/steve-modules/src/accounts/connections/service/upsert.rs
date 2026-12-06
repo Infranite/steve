@@ -37,9 +37,12 @@ impl Connections {
         })?;
         // Your own identity, proven by the provider: claim or propose merging matching contacts
         // on initial connect and re-authorization alike.
-        if u.info.owner == Owner::Me && p.claims_self() {
-            self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?;
-        }
+        let reclaim_skipped_unproven_me = if u.info.owner == Owner::Me && p.claims_self() {
+            self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?
+                .skipped_unproven_me
+        } else {
+            false
+        };
         let mut run = Upserting {
             conns: self,
             tx,
@@ -79,7 +82,7 @@ impl Connections {
             Some(c) => run.reconnect(c, &account, &u, verified)?,
             None => run.create(&account, &u, verified)?,
         };
-        run.finish(&account, &done, &u)?;
+        run.finish(&account, &done, &u, reclaim_skipped_unproven_me)?;
         Ok((done, old))
     }
 }
@@ -389,6 +392,7 @@ impl Upserting<'_, '_> {
         account: &arepo::Account,
         done: &Connected,
         u: &Upsert,
+        reclaim_skipped_unproven_me: bool,
     ) -> VaultResult<()> {
         let conns = self.conns;
         let tx = &mut *self.tx;
@@ -397,21 +401,48 @@ impl Upserting<'_, '_> {
         let ws = self.viewer.ws.as_str();
         steve_store::vault_items::VaultItems(tx).link_account(&u.item, &account.id)?;
         conns.link_stewards(tx, ws, actor, &account, &done.connection_id, &u.info)?;
-        for x in &u.info.extra_handles {
-            attach_account_handle(tx, ws, system, &account.id, Some(&done.connection_id), x)?;
-        }
-        // the same identity in other systems: the owner's accounts too, when nobody holds them
-        for (sys, handle) in &u.info.aliases {
-            attach_alias_handle(
-                tx,
-                ws,
-                actor,
-                &account.party_id,
-                sys,
-                handle,
-                &u.info.kind,
-                &u.info.display_name,
-            )?;
+        let skip_unproven_me_attach = if reclaim_skipped_unproven_me {
+            true
+        } else if u.info.owner == Owner::Me {
+            match tx.contacts().current_party(&account.party_id)? {
+                Some(ref party) if party.is_me() => {
+                    !tx.contacts().is_verified_me_party(ws, party)?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if skip_unproven_me_attach {
+            if !u.info.extra_handles.is_empty() || !u.info.aliases.is_empty() {
+                tracing::warn!(
+                    party = %account.party_id,
+                    account = %account.id,
+                    connection = %done.connection_id,
+                    actor = %actor,
+                    extra_handles = u.info.extra_handles.len(),
+                    aliases = u.info.aliases.len(),
+                    "connections: skipping unclaimed handle/alias attach on unproven me party"
+                );
+                record_outcome("unproven_me_attach_skipped");
+            }
+        } else {
+            for x in &u.info.extra_handles {
+                attach_account_handle(tx, ws, system, &account.id, Some(&done.connection_id), x)?;
+            }
+            // the same identity in other systems: the owner's accounts too, when nobody holds them
+            for (sys, handle) in &u.info.aliases {
+                attach_alias_handle(
+                    tx,
+                    ws,
+                    actor,
+                    &account.party_id,
+                    sys,
+                    handle,
+                    &u.info.kind,
+                    &u.info.display_name,
+                )?;
+            }
         }
         tx.emit(steve_types::DomainEvent::from(
             steve_types::ChannelsEvent::Connection {

@@ -157,6 +157,40 @@ pub fn strip_me_rel(store: &Store, id: &str) -> Result<usize> {
     })
 }
 
+pub fn strip_me_proof(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        let updated = c.execute(
+            "UPDATE parties SET rels = '[]', source = 'identify' WHERE id = ?",
+            [id],
+        )?;
+        c.execute(
+            "DELETE FROM audit WHERE action = 'party.create' AND target = ?",
+            [id],
+        )?;
+        Ok(updated)
+    })
+}
+
+pub fn merge_count(store: &Store, from: &str, into: &str) -> Result<i64> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM merges WHERE from_id = ? AND into_id = ?",
+            rusqlite::params![from, into],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+pub fn handle_row_count(store: &Store, ws: &str, family: &str, handle: &str) -> Result<i64> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM account_handles WHERE workspace_id = ? AND family = ? AND handle = ?",
+            rusqlite::params![ws, family, handle],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 pub fn open_merge_proposals(
     store: &Store,
     from: &str,

@@ -5218,7 +5218,7 @@ async fn ext_ws_reconnect_degraded_skips_reclaim_confirmed_proposes_once_and_unp
     .await;
     drop(srv3);
 
-    acc_fixture::strip_me_rel(h.env.store(), &me_id).expect("strip me rel");
+    acc_fixture::strip_me_proof(h.env.store(), &me_id).expect("strip me proof");
     let seen_unproven = h
         .env
         .store()
@@ -5277,5 +5277,182 @@ async fn ext_ws_reconnect_degraded_skips_reclaim_confirmed_proposes_once_and_unp
     assert_eq!(
         email_acc, None,
         "unproven me party must not attach unclaimed mail alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_reconnect_concurrent_two_connections_dedupes_merge_proposal_and_attach() {
+    use steve_channel_api::{IdentityKey, IdentityKeyKind};
+    use steve_modules::accounts::{Hints, identify};
+    use steve_store::testkit::modules::connections_pairing as acc_fixture;
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock1 = tmp.path().join("conc-self-1.sock");
+    let sock2 = tmp.path().join("conc-self-2.sock");
+    let who = caller(WS, ME);
+
+    // 1. Connect two DelegatedUser `ext_ws` connections with distinct primary IDs on the same realm.
+    let fake1_init = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1_init.set_self_principal(PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One"));
+    let srv1_init = UnixChannelServer::bind(&sock1, fake1_init.clone()).expect("bind srv1 init");
+    let conn1 = h.connect_unix(ext_ws::ADAPTER, &sock1, json!({})).await;
+    eventually("srv1 init ready", || async {
+        h.channels.drivers().get(&conn1).is_some() && fake1_init.subscriber_count() > 0
+    })
+    .await;
+
+    let fake2_init = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2_init.set_self_principal(PrincipalRef::human("u_owner_2", "Owner Two"));
+    let srv2_init = UnixChannelServer::bind(&sock2, fake2_init.clone()).expect("bind srv2 init");
+    let conn2 = h.connect_unix(ext_ws::ADAPTER, &sock2, json!({})).await;
+    eventually("srv2 init ready", || async {
+        h.channels.drivers().get(&conn2).is_some() && fake2_init.subscriber_count() > 0
+    })
+    .await;
+
+    // 2. Pause both cleanly so we can swap servers declaring overlapping post-connect keys.
+    h.conns.patch(&who, &conn1, Some(true), None).unwrap();
+    h.conns.patch(&who, &conn2, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("both feeds paused", || async {
+        h.channels.drivers().get(&conn1).is_none() && h.channels.drivers().get(&conn2).is_none()
+    })
+    .await;
+    drop(srv1_init);
+    drop(srv2_init);
+
+    let me_id = acc_fixture::owner_contact(h.env.store(), ME)
+        .unwrap()
+        .as_str()
+        .expect("me")
+        .to_string();
+
+    let (claimable, confirmed) = h
+        .env
+        .store()
+        .write(|tx| {
+            let c = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_ext_conc_claim",
+                &Hints::default(),
+            )?
+            .party_id;
+            let m = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_ext_conc_conf",
+                &Hints::default(),
+            )?
+            .party_id;
+            Ok::<_, steve_modules::ApiError>((c, m))
+        })
+        .unwrap();
+    acc_fixture::confirm_contact(h.env.store(), &confirmed).expect("confirm manual");
+
+    let fake1_next = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1_next.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_claim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_conf",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_conc@example.com",
+            )),
+    );
+    let _srv1_next = UnixChannelServer::bind(&sock1, fake1_next.clone()).expect("bind srv1 next");
+
+    let fake2_next = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2_next.set_self_principal(
+        PrincipalRef::human("u_owner_2", "Owner Two")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_claim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_conf",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_conc@example.com",
+            )),
+    );
+    let _srv2_next = UnixChannelServer::bind(&sock2, fake2_next.clone()).expect("bind srv2 next");
+
+    // 3. Resume both feeds concurrently so both reclaim_self handshakes race on shared keys.
+    h.conns.patch(&who, &conn1, Some(false), None).unwrap();
+    h.conns.patch(&who, &conn2, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("both ext_ws feeds ready and subscribed", || async {
+        h.channels
+            .drivers()
+            .get(&conn1)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && h.channels
+                .drivers()
+                .get(&conn2)
+                .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake1_next.subscriber_count() > 0
+            && fake2_next.subscriber_count() > 0
+    })
+    .await;
+
+    eventually("concurrent reclaim outcomes converged", || async {
+        acc_fixture::party_status(h.env.store(), &claimable).ok() == Some(json!("merged"))
+            && acc_fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+                .ok()
+                .is_some_and(|v| v.len() == 1)
+            && h.env
+                .store()
+                .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc@example.com"))
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+
+    assert_eq!(
+        acc_fixture::merge_count(h.env.store(), &claimable, &me_id).unwrap(),
+        1
+    );
+    assert_eq!(
+        acc_fixture::merged_into(h.env.store(), &claimable).unwrap(),
+        json!(me_id)
+    );
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &confirmed).unwrap(),
+        json!("active")
+    );
+    assert_eq!(
+        acc_fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        acc_fixture::handle_row_count(h.env.store(), WS, "email", "ext_conc@example.com").unwrap(),
+        1
+    );
+    let email_acc = h
+        .env
+        .store()
+        .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc@example.com"))
+        .unwrap()
+        .expect("email acc");
+    assert_eq!(
+        acc_fixture::party_for_account(h.env.store(), &email_acc).unwrap(),
+        json!(me_id)
     );
 }

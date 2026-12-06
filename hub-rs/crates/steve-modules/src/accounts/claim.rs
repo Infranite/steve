@@ -9,8 +9,9 @@
 //!    `party_merge` proposal via [`identify::propose_merge_into_me`] instead of silently failing or
 //!    silently merging.
 //!
-//! Every target “我” row must satisfy [`is_proven_me_party`] (`rels` contains `"me"`, guarding
-//! against legacy display-name `user_id` backfills from `129.sql:5-59`).
+//! Every target “我” row must satisfy [`steve_store::Contacts::is_verified_me_party`] (`rels`
+//! contains `"me"` or a `party.create` audit entry carries `detail.me == true`, guarding against
+//! legacy display-name `user_id` backfills from `129.sql:5-59`).
 
 use std::sync::Arc;
 
@@ -26,16 +27,6 @@ use crate::contacts::PartyHooks;
 use crate::contacts::merge::merge_tx_confirmed;
 use crate::contacts::profile;
 use crate::contacts::repo::Party;
-
-/// Whether `p` has structural owner identity proof (`rels` contains `"me"`), as written by every
-/// legitimate owner creation path (`ensure_member_party`, `ensure_base`, and `129.sql:61-93`) and
-/// absent on legacy name-matched rows backfilled by `129.sql:5-59`.
-pub fn is_proven_me_party(p: &Party) -> bool {
-    p.kind == "contact"
-        && p.status == "active"
-        && p.user_id.is_some()
-        && p.rels.iter().any(|r| r == "me")
-}
 
 /// May an account on `p` be claimed for “我” without asking: an active contact nobody confirmed by
 /// hand — `unconfirmed` (made by `identify`), or made `real` only by a run on the provider's name
@@ -79,7 +70,7 @@ enum KeySlot {
     Alias,
 }
 
-fn record_outcome(outcome: &'static str) {
+pub(crate) fn record_outcome(outcome: &'static str) {
     metrics::counter!("steve_accounts_reclaim_self_total", "outcome" => outcome).increment(1);
 }
 
@@ -146,12 +137,13 @@ pub fn reclaim_self_keys(
     info: &AccountInfo,
     attach: Option<&ReclaimAttach<'_>>,
 ) -> ApiResult<ReclaimReport> {
-    if !is_proven_me_party(me) {
+    let ws = viewer.ws.as_str();
+    if !tx.contacts().is_verified_me_party(ws, me)? {
         tracing::warn!(
             party = %me.id,
             actor = %actor,
             source = %me.source,
-            "accounts: refusing self reclaim into unproven me party without rels:[\"me\"]"
+            "accounts: refusing self reclaim into unproven me party without rels:[\"me\"] or party.create me audit"
         );
         record_outcome("unproven_me");
         return Ok(ReclaimReport {
@@ -160,7 +152,6 @@ pub fn reclaim_self_keys(
         });
     }
 
-    let ws = viewer.ws.as_str();
     let mut keys: Vec<(KeySlot, &str, &str)> =
         Vec::with_capacity(1 + info.extra_handles.len() + info.aliases.len());
     keys.push((KeySlot::Primary, primary_system_id, info.handle.as_str()));
@@ -225,11 +216,11 @@ pub fn reclaim_self_keys(
             continue;
         }
         if holder.is_me() {
-            if !is_proven_me_party(&holder) {
+            if !tx.contacts().is_verified_me_party(ws, &holder)? {
                 tracing::warn!(
                     holder = %holder.id,
                     source = %holder.source,
-                    "accounts: colliding party has user_id without rels:[\"me\"]"
+                    "accounts: colliding party has user_id without rels:[\"me\"] or party.create me audit"
                 );
             }
             record_outcome("skipped_other_me");

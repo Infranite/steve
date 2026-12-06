@@ -31,6 +31,7 @@ use super::provider::{
 use super::repo::{ConnRow, HealthState};
 use crate::accounts::claim::{
     ReclaimAttach, ReclaimReport, attach_account_handle, attach_alias_handle, reclaim_self_keys,
+    record_outcome,
 };
 use crate::accounts::repo as arepo;
 use crate::accounts::service::{
@@ -2544,7 +2545,7 @@ impl Connections {
     /// Strict structural invariants enforced before reclaiming:
     /// - connection is not `paused` / `revoked`, provider `claims_self()`, `info.owner == Owner::Me`;
     /// - normalized primary `info.handle` resolves to `conn.account_id`;
-    /// - target “我” row satisfies [`crate::accounts::claim::is_proven_me_party`] (`rels` contains `"me"`).
+    /// - target “我” row satisfies [`steve_store::Contacts::is_verified_me_party`] (`rels` contains `"me"` or `party.create` carries `detail.me == true`).
     pub async fn reclaim_self(&self, ws: &str, id: &str, info: AccountInfo) -> ReclaimReport {
         if info.owner != Owner::Me {
             return ReclaimReport::default();
