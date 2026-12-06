@@ -357,6 +357,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "External channel feed messages retained as dead letters instead of closing the session. Labels: reason.",
     ),
     MetricSpec::counter(
+        "steve_channel_fail_dismiss_total",
+        Count,
+        "Channel fail-card dismissals routed by lifecycle state. Labels: path (discard, stale_dismiss).",
+    ),
+    MetricSpec::counter(
         "steve_channel_group_gate_total",
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",

@@ -475,3 +475,182 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
     savedAt: null,
   })
 })
+
+test("buildChatTodoRows shows sendFailed instead of draftReady for fail-kind message decisions", () => {
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: { steve: { id: "steve", main: true, harness: "claude" } },
+    decisions: [
+      decision({
+        id: "d_fail_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_1",
+        space_id: "sp_readonly",
+        draft: "这是一条因为只读群没发出去的消息原文。",
+        question: { kind: "raw", text: "渠道服务不允许在这个会话里发送（-32006）" },
+        created: NOW - 3 * MIN,
+      }),
+      decision({
+        id: "d_fail_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_fail_1",
+        draft: "一封发送失败的邮件正文。",
+        question: { kind: "raw", text: "发送邮件失败" },
+        created: NOW - 4 * MIN,
+      }),
+      decision({
+        id: "d_approve_chat",
+        kind: "approve",
+        subject_type: "chan_message",
+        subject_id: "cm_draft_1",
+        space_id: "sp_ops",
+        draft: "已为你拟好的回复草稿。",
+        question: { kind: "raw", text: "确认发送到运维群" },
+        created: NOW - 5 * MIN,
+      }),
+      decision({
+        id: "d_ask_chat",
+        kind: "ask",
+        subject_type: "chan_message",
+        subject_id: "cm_ask_1",
+        space_id: "sp_ops",
+        draft: "候选回复建议。",
+        question: { kind: "raw", text: "李雷问今天什么时候发布" },
+        created: NOW - 6 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+    labels: {
+      draftReady: "回复已拟好",
+      sendFailed: "没有发出去",
+    },
+  })
+
+  const byId = new Map(built.decide.map((r) => [r.entityId, r]))
+  assert.equal(byId.get("d_fail_chat")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_fail_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_fail_mail")?.note, "没有发出去")
+  assert.equal(byId.get("d_approve_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_ask_chat")?.note, "")
+  assert.notEqual(byId.get("d_ask_chat")?.note, "回复已拟好")
+
+  // Default English fallback when sendFailed label is omitted.
+  const builtDefault = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [
+      decision({
+        id: "d_fail_default",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_2",
+        draft: "Proposed outbound body.",
+        question: { kind: "raw", text: "Channel rejected" },
+        created: NOW - 2 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(builtDefault.decide[0]?.note, "Not sent")
+})
+
+test("buildChatTodoRows shows sendUnknown instead of sendFailed for uncertain fail-kind message decisions", () => {
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: { steve: { id: "steve", main: true, harness: "claude" } },
+    decisions: [
+      decision({
+        id: "d_unknown_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_unk_1",
+        space_id: "sp_ops",
+        draft: "发送结果不明的消息正文。",
+        options: ["sent", "retry", "discard"],
+        question: { kind: "raw", text: "发送超时，结果未知" },
+        created: NOW - 3 * MIN,
+      }),
+      decision({
+        id: "d_unknown_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_unk_1",
+        draft: "发送结果不明的邮件正文。",
+        options: ["confirmed_not_sent", "discard"],
+        question: { kind: "raw", text: "邮件发送结果不明" },
+        created: NOW - 4 * MIN,
+      }),
+      decision({
+        id: "d_confirmed_fail_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_confirmed",
+        space_id: "sp_ops",
+        draft: "明确没发出去的消息正文。",
+        options: ["retry", "discard"],
+        question: { kind: "raw", text: "渠道发送失败" },
+        created: NOW - 5 * MIN,
+      }),
+      decision({
+        id: "d_confirmed_fail_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_fail_confirmed",
+        draft: "明确没发出去的邮件正文。",
+        options: ["retry", "discard"],
+        question: { kind: "raw", text: "邮件发送失败" },
+        created: NOW - 6 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+    labels: {
+      draftReady: "回复已拟好",
+      sendFailed: "没有发出去",
+      sendUnknown: "可能已经发出，正在核对",
+    },
+  })
+
+  const byId = new Map(built.decide.map((r) => [r.entityId, r]))
+  assert.equal(byId.get("d_unknown_chat")?.note, "可能已经发出，正在核对")
+  assert.notEqual(byId.get("d_unknown_chat")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_unknown_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_unknown_mail")?.note, "可能已经发出，正在核对")
+  assert.notEqual(byId.get("d_unknown_mail")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_unknown_mail")?.note, "回复已拟好")
+  assert.equal(byId.get("d_confirmed_fail_chat")?.note, "没有发出去")
+  assert.equal(byId.get("d_confirmed_fail_mail")?.note, "没有发出去")
+
+  const builtDefault = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [
+      decision({
+        id: "d_unknown_default",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_unk_2",
+        draft: "Uncertain outbound body.",
+        options: ["sent", "retry", "discard"],
+        question: { kind: "raw", text: "Uncertain timeout" },
+        created: NOW - 2 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(builtDefault.decide[0]?.note, "May have been sent, checking")
+  assert.notEqual(builtDefault.decide[0]?.note, "Not sent")
+})

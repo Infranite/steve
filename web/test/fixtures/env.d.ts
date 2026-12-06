@@ -4,6 +4,9 @@ import type { ConversationMessage, RWorkspace } from "../../src/api"
 declare global {
   interface Window {
     __calls?: unknown[]
+    __dismissCalls?: unknown[]
+    __undoCalls?: unknown[]
+    __dismissUndoable?: boolean
     __say?: unknown[]
     __body?: string
     __release?: () => void
