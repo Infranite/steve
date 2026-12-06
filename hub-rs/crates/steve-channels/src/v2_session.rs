@@ -115,14 +115,12 @@ pub async fn sync_connection_capabilities(
     Ok(())
 }
 
-async fn apply_connection_capabilities(
+async fn push_connection_capabilities(
     bound: &BoundDriver,
     connection_id: &str,
-    conn_caps: &[String],
+    allow: BTreeSet<CapabilityKey>,
     timeout: Duration,
 ) {
-    let allow = enabled_capabilities_from_connection_caps(conn_caps);
-    bound.set_enabled_capabilities(Some(allow.clone()));
     let req = ConfigureCapabilitiesReq {
         enabled_capabilities: allow.into_iter().collect(),
     };
@@ -144,6 +142,17 @@ async fn apply_connection_capabilities(
             );
         }
     }
+}
+
+async fn apply_connection_capabilities(
+    bound: &BoundDriver,
+    connection_id: &str,
+    conn_caps: &[String],
+    timeout: Duration,
+) {
+    let allow = enabled_capabilities_from_connection_caps(conn_caps);
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    push_connection_capabilities(bound, connection_id, allow, timeout).await;
 }
 
 /// Stable `chan_cursors.container` key storing the `channel.v2` opaque stream `SyncCursor`.
@@ -617,10 +626,10 @@ pub async fn register_v2_driver(
     })?;
 
     let now = ch.now();
-    let (outcome, conn_caps) = ch.store().write(
-        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>)> {
+    let (outcome, conn_caps, is_ext_ws) = ch.store().write(
+        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>, bool)> {
             let Some(existing) = conn_v2::load_state(w, ws, connection_id)? else {
-                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new()));
+                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new(), false));
             };
             if let Some(locked) = existing.account_mode
                 && locked != hello.account_mode
@@ -631,13 +640,19 @@ pub async fn register_v2_driver(
                         attempted: hello.account_mode,
                     },
                     Vec::new(),
+                    false,
                 ));
             }
-            let conn_caps = steve_store::Connections(w)
+            let conn_row = steve_store::Connections(w)
                 .get(connection_id)?
-                .filter(|rc| rc.workspace_id == ws)
-                .map(|rc| rc.caps)
-                .unwrap_or_default();
+                .filter(|rc| rc.workspace_id == ws);
+            let is_ext_ws = conn_row.as_ref().is_some_and(|rc| {
+                matches!(
+                    rc.adapter.as_str(),
+                    crate::adapters::ext_ws::ADAPTER | crate::adapters::ext_ws::BOT_ADAPTER
+                )
+            });
+            let conn_caps = conn_row.map(|rc| rc.caps).unwrap_or_default();
             let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
             let org_party_id = if directory_enabled {
                 sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello)
@@ -656,7 +671,7 @@ pub async fn register_v2_driver(
                 &hello.capabilities,
                 now,
             )?;
-            Ok((saved, conn_caps))
+            Ok((saved, conn_caps, is_ext_ws))
         },
     )?;
 
@@ -680,8 +695,52 @@ pub async fn register_v2_driver(
         }
     }
 
-    let bound = ch.drivers().register(connection_id, driver, hello);
-    apply_connection_capabilities(&bound, connection_id, &conn_caps, timeout).await;
+    let allow = enabled_capabilities_from_connection_caps(&conn_caps);
+    let bound = Arc::new(BoundDriver::new(connection_id, driver, hello));
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    ch.drivers().register_bound(Arc::clone(&bound));
+
+    struct RegisterRollbackGuard<'a> {
+        drivers: &'a crate::drivers::DriverRegistry,
+        connection_id: &'a str,
+        bound: Arc<BoundDriver>,
+        armed: bool,
+    }
+    impl Drop for RegisterRollbackGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.drivers.unregister_if(self.connection_id, &self.bound);
+            }
+        }
+    }
+
+    let mut rollback = RegisterRollbackGuard {
+        drivers: ch.drivers(),
+        connection_id,
+        bound: Arc::clone(&bound),
+        armed: true,
+    };
+    push_connection_capabilities(&bound, connection_id, allow, timeout).await;
+    let effective_hello = bound.effective_hello();
+    if effective_hello.auth_state == steve_channel_api::AuthState::Ready {
+        if is_ext_ws && let Ok(cx) = ch.connections().cx_for(ws, connection_id, None) {
+            crate::adapters::ext_ws::ExtWs::remember_write_policy_if_ready(
+                &cx,
+                effective_hello.auth_state,
+                effective_hello.write_policy,
+            )
+            .await;
+        }
+        crate::adapters::ext_ws::lift_connection_refusals_if_ready(
+            ch,
+            connection_id,
+            effective_hello.auth_state,
+            effective_hello.write_policy,
+        )
+        .await;
+        ch.wake_outbox_deferred();
+    }
+    rollback.armed = false;
     Ok(bound)
 }
 
@@ -1032,16 +1091,23 @@ pub async fn run_v2_session_with_liveness(
     struct SessionExitGuard {
         ch: Channels,
         connection_id: String,
+        bound: Arc<BoundDriver>,
         session_cancel: CancellationToken,
     }
     impl Drop for SessionExitGuard {
         fn drop(&mut self) {
             self.session_cancel.cancel();
-            self.ch.drivers().unregister(&self.connection_id);
+            let removed_self = self
+                .ch
+                .drivers()
+                .unregister_if(&self.connection_id, &self.bound)
+                .is_some();
             self.ch
                 .member_sync_cache()
                 .invalidate_connection(&self.connection_id);
-            self.ch.live_turns().drop_connection(&self.connection_id);
+            if removed_self {
+                self.ch.live_turns().drop_connection(&self.connection_id);
+            }
         }
     }
 
@@ -1049,6 +1115,7 @@ pub async fn run_v2_session_with_liveness(
     let _cleanup_on_exit = SessionExitGuard {
         ch: ch.clone(),
         connection_id: connection_id.clone(),
+        bound: Arc::clone(&bound),
         session_cancel: session_cancel.clone(),
     };
 

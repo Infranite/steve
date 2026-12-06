@@ -165,6 +165,7 @@ api GET /stats/realtime
 api GET /stats/series
 api GET /stats/sessions/x
 api GET /stats/summary
+api GET /stats/timezone
 api GET /stats/tree/x
 api GET /stewards/unowned
 api GET /stewards/x/x
@@ -301,6 +302,7 @@ api POST /personas
 api POST /plugins/installed/x/x
 api POST /plugins/installed/x/x/connect
 api POST /plugins/installed/x/x/rollback
+api POST /plugins/leftovers/remove
 api POST /plugins/stores
 api POST /plugins/stores/reset
 api POST /plugins/stores/x/refresh
@@ -339,6 +341,7 @@ api PUT /permission-policy
 api PUT /permission-policy/delegated
 api PUT /plugins/installed/x/x/companion
 api PUT /stats/prices
+api PUT /stats/timezone
 api PUT /stewards/x/x
 api PUT /teams/x/members
 api PUT /vault/items/x/fields/x

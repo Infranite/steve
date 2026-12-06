@@ -348,7 +348,6 @@ export default {
   },
   /* hub-ui.tsx: the Hub switcher, the list of Hubs with its add field, the answer to a pairing link */
   hub: {
-    tooltip: "Hub · {{name}}",
     dialogSub: "Switch to another Steve Hub, or add one.",
     current: "Current",
     signedOut: "Signed out",
@@ -473,7 +472,7 @@ export default {
     sep: ", ",
     reclaiming: "Reclaiming…",
     reclaim: "Reclaim now",
-    title: "Workspaces and disk",
+    title: "Working directories and disk",
     measuring: "Measuring workspace usage…",
     measureFailed: "Couldn't measure: {{error}}",
     disk: "Disk",
@@ -616,6 +615,10 @@ export default {
     more_one: "(+{{count}} more)", more_other: "(+{{count}} more)",
     drop: "Discard",
     apply: "Apply",
+    mainBotModelOwnerOnly: "Only the instance admin can apply or undo main Bot model changes",
+    modelsOwnerOnly: "Only this workspace's owner can apply or undo model setting changes",
+    settingsOwnerOnly: "Only this workspace's owner can apply or undo this workspace setting change",
+    dropOwnerOnly: "Only the person who drafted this change or this workspace's owner can drop it",
     noChange: "Couldn't tell what to change in “{{title}}”. Try putting it another way?",
     askDraft: "Ask Steve to draft",
     drafting: "Steve is drafting…",
@@ -677,10 +680,10 @@ export default {
     emptyLineage: "No items have a source or derived work yet.",
   },
   space: {
-    tooltip: "Space · {{name}}",
-    label: "Spaces",
-    new: "New space",
-    manage: "Manage this space",
+    tooltip: "Workspace · {{name}}",
+    label: "Workspace",
+    new: "New workspace",
+    manage: "Workspace settings",
   },
   misc: {
     badZip: "Not a valid zip file",

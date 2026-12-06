@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use steve_modules::ApiError;
 use steve_modules::contacts::mcp::McpCx;
 
+pub use crate::query::CalendarReadScope;
 use crate::query::{self, Range};
 use crate::sync::{NormalizeError, People, normalize};
 use crate::{Calendar, sync};
@@ -120,11 +121,23 @@ fn text(e: ApiError) -> String {
 
 /// Runs a calendar tool for the session `cx`.
 pub async fn call(cal: &Calendar, cx: &McpCx, name: &str, a: &Value) -> Result<String, String> {
+    call_scoped(cal, cx, &CalendarReadScope::default(), name, a).await
+}
+
+/// Runs a calendar tool for `cx` within `scope`.
+pub async fn call_scoped(
+    cal: &Calendar,
+    cx: &McpCx,
+    scope: &CalendarReadScope,
+    name: &str,
+    a: &Value,
+) -> Result<String, String> {
     if cx.user.is_empty() {
         return Err("日历只对本人的会话开放".into());
     }
     let (ws, user) = (cx.ws.clone(), cx.user.clone());
     let s = cal.settings().clone();
+    let scope = scope.clone();
     let out: Value = match name {
         AGENDA => {
             let a: RangeArgs = args(a)?;
@@ -134,7 +147,7 @@ pub async fn call(cal: &Calendar, cx: &McpCx, name: &str, a: &Value) -> Result<S
                         let tz = query::user_tz(c, &ws, &user)?;
                         let r = query::range(a.from.as_deref(), a.to.as_deref(), tz, m.clock.now())
                             .map_err(ApiError::Rule)?;
-                        query::agenda(c, &ws, &user, &r, tz)
+                        query::agenda_scoped(c, &ws, &user, &r, tz, &scope)
                     })
                 })
                 .await
@@ -160,7 +173,16 @@ pub async fn call(cal: &Calendar, cx: &McpCx, name: &str, a: &Value) -> Result<S
                         if to <= from {
                             return Err(ApiError::Rule("结束时间要晚于开始时间".into()));
                         }
-                        query::search(c, &ws, &user, &a.query, &Range::new(from, to, tz), tz, 50)
+                        query::search_scoped(
+                            c,
+                            &ws,
+                            &user,
+                            &a.query,
+                            &Range::new(from, to, tz),
+                            tz,
+                            50,
+                            &scope,
+                        )
                     })
                 })
                 .await
@@ -168,13 +190,30 @@ pub async fn call(cal: &Calendar, cx: &McpCx, name: &str, a: &Value) -> Result<S
         }
         GET => {
             let a: GetArgs = args(a)?;
-            cal.live_event(&ws, &user, &a.event).await.map_err(text)?
+            cal.live_event_scoped(&ws, &user, &a.event, &scope)
+                .await
+                .map_err(text)?
         }
         FIND_TIME => {
             let a: FindArgs = args(a)?;
             cal.modules()
                 .blocking(move |m| {
                     m.store.read(|c| {
+                        if !scope.allow_other_people {
+                            let me = Parties::new(c).active_user(&ws, &user)?;
+                            for raw in &a.people {
+                                let trimmed = raw.trim();
+                                if trimmed.is_empty()
+                                    || trimmed.eq_ignore_ascii_case("me")
+                                    || me.as_deref() == Some(trimmed)
+                                {
+                                    continue;
+                                }
+                                return Err(ApiError::rule(
+                                    "当前对话只能查看你本人的日程空闲时间，不能查询其他人的日历",
+                                ));
+                            }
+                        }
                         let now = m.clock.now();
                         let tz = query::user_tz(c, &ws, &user)?;
                         let to_default = query::local(now + 7 * 86_400_000, tz).replace(' ', "T");
@@ -190,7 +229,18 @@ pub async fn call(cal: &Calendar, cx: &McpCx, name: &str, a: &Value) -> Result<S
                             .iter()
                             .map(|p| query::person(c, &ws, p))
                             .collect::<Result<Vec<_>, _>>()?;
-                        query::find_time(c, &ws, &user, &people, a.duration_min, &r, tz, now, &s)
+                        query::find_time_scoped(
+                            c,
+                            &ws,
+                            &user,
+                            &people,
+                            a.duration_min,
+                            &r,
+                            tz,
+                            now,
+                            &s,
+                            &scope,
+                        )
                     })
                 })
                 .await
@@ -205,13 +255,30 @@ impl Calendar {
     /// One event of `user`'s, refreshed from its source first (the body is read, not kept beyond
     /// the cache's excerpt); the cache when the source does not answer in time.
     pub async fn live_event(&self, ws: &str, user: &str, id: &str) -> Result<Value, ApiError> {
-        let (w2, u2, i2) = (ws.to_string(), user.to_string(), id.to_string());
+        self.live_event_scoped(ws, user, id, &CalendarReadScope::default())
+            .await
+    }
+
+    /// One event of `user`'s within `scope`, refreshed from its source first when live.
+    pub async fn live_event_scoped(
+        &self,
+        ws: &str,
+        user: &str,
+        id: &str,
+        scope: &CalendarReadScope,
+    ) -> Result<Value, ApiError> {
+        let (w2, u2, i2, s2) = (
+            ws.to_string(),
+            user.to_string(),
+            id.to_string(),
+            scope.clone(),
+        );
         let (row, tz) = self
             .modules()
             .blocking(move |m| {
                 m.store.read(|c| {
                     let tz = query::user_tz(c, &w2, &u2)?;
-                    Ok((query::event(c, &w2, &u2, &i2, tz)?.0, tz))
+                    Ok((query::event_scoped(c, &w2, &u2, &i2, tz, &s2)?.0, tz))
                 })
             })
             .await?;
@@ -221,11 +288,16 @@ impl Calendar {
             .read(|c| CalendarRepo::new(c).calendar(&row.calendar_id))?
             .ok_or_else(|| ApiError::not_found("日历"))?;
         let cached = |note: Option<String>| -> Result<Value, ApiError> {
-            let (w, u, i) = (ws.to_string(), user.to_string(), row.id.clone());
+            let (w, u, i, s_cached) = (
+                ws.to_string(),
+                user.to_string(),
+                row.id.clone(),
+                scope.clone(),
+            );
             let mut v = self
                 .modules()
                 .store
-                .read(|c| query::event(c, &w, &u, &i, tz).map(|x| x.1))?;
+                .read(|c| query::event_scoped(c, &w, &u, &i, tz, &s_cached).map(|x| x.1))?;
             v["live"] = json!(false);
             if let Some(n) = note {
                 v["note"] = json!(n);

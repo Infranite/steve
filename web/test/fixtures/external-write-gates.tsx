@@ -12,9 +12,11 @@ function Fixture() {
     window.addEventListener("hashchange", change)
     return () => window.removeEventListener("hashchange", change)
   }, [])
-  const [, route, id] = hash.split("/")
+  const parts = hash.replace(/^#\/?/, "").split("/")
+  const isIntegrations = parts[0] === "integrations"
+  const accountId = parts[0] === "settings" && parts[1] === "connections" && parts[2] === "accounts" ? parts[3] : parts[1]
   return <SidebarProvider><main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">
-    {route === "integrations" ? <IntegrationsRoute id={id} /> : <AccountsRoute route="accounts" id={id} />}
+    {isIntegrations ? <IntegrationsRoute id={parts[1]} /> : <AccountsRoute route="accounts" id={accountId} />}
   </main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)

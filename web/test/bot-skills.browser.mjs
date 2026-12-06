@@ -51,7 +51,7 @@ const run = async ({ width, height, scheme }) => {
   const shotDialog = async (name) => { if (shots) await page.screenshot({ path: `${shots}/botskills-${name}-${width}-${scheme}.png` }) }
   const caps = async (id) => {
     await page.goto(base + '/#/bots/' + id)
-    await page.locator('[data-slot=tabs-trigger]:has-text("能力")').click()
+    await page.locator('[data-slot=tabs-trigger]:has-text("可用能力")').click()
     await page.locator('[data-skills]').waitFor()
   }
   const settle = async (n) => { for (let i = 0; i < 50 && calls.length < n; i++) await page.waitForTimeout(100) }

@@ -1,5 +1,5 @@
 //! General delivery and response statistics on completed items, marks, sessions, and channel replies.
-//! All times are minutes after 2026-11-01 00:00 UTC; `stats.tz` is UTC.
+//! All times are minutes after 2026-11-01 00:00 UTC; `stats.timezone` is UTC.
 
 use steve_stats::metrics::{Query, summary};
 use steve_store::testkit::stats::seed_delivery;

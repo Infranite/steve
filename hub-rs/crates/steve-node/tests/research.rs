@@ -1353,20 +1353,32 @@ async fn unacked_event_quota_refuses_research_job_with_retry_later() {
         ))
         .await
         .unwrap_err();
-    // Two backpressure gates guard this job: generic journal admission, which depends on when
-    // the payload counters are sampled, and the research check on unacked events. Either may
-    // refuse first; both refuse with the same retryable contract.
     assert_eq!(
-        (e.code, e.retry),
-        (Code::Exhausted, Retry::Later { after_ms: None })
+        (e.code, e.retry, e.safe_detail.as_str()),
+        (
+            Code::Exhausted,
+            Retry::Later { after_ms: None },
+            "the hub has not taken this node's events: no new work until it does"
+        )
     );
-    assert!(
-        [
-            "journal admission budget reached",
-            "the hub has not taken this node's events: no new work until it does",
-        ]
-        .contains(&e.safe_detail.as_str()),
-        "{e:?}"
+
+    // Refresh cached live SQLite page counters via a durable ack commit: work still
+    // deterministically reports the unacked-events reason rather than generic journal budget.
+    n.acknowledge(EventAck { durable: vec![] }).await.unwrap();
+    let e = n
+        .start_job(now_cmd(
+            "op_r_quota_refreshed",
+            scripted("a_2", "m", "q\n@msg m2\n@say ok"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.retry, e.safe_detail.as_str()),
+        (
+            Code::Exhausted,
+            Retry::Later { after_ms: None },
+            "the hub has not taken this node's events: no new work until it does"
+        )
     );
     n.shutdown().await;
 }

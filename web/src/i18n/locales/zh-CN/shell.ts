@@ -341,7 +341,6 @@ export default {
   },
   /* hub-ui.tsx: the Hub switcher, the list of Hubs with its add field, the answer to a pairing link */
   hub: {
-    tooltip: "Hub · {{name}}",
     dialogSub: "切换到另一个 Steve Hub，或添加一个。",
     current: "当前",
     signedOut: "未登录",
@@ -462,7 +461,7 @@ export default {
     sep: "，",
     reclaiming: "正在回收…",
     reclaim: "立即回收",
-    title: "工作区与磁盘",
+    title: "工作目录与磁盘",
     measuring: "正在测量工作区占用…",
     measureFailed: "测量失败：{{error}}",
     disk: "磁盘",
@@ -596,6 +595,10 @@ export default {
     more_other: "（另 {{count}} 处）",
     drop: "放弃",
     apply: "应用",
+    mainBotModelOwnerOnly: "仅实例管理员可以应用或撤销主 Bot 的模型修改",
+    modelsOwnerOnly: "仅工作空间主人可以应用或撤销模型设置的修改",
+    settingsOwnerOnly: "仅工作空间主人可以应用或撤销这项工作空间设置的修改",
+    dropOwnerOnly: "只有起草人本人或工作空间主人可以放弃这份草稿",
     noChange: "没看出要改「{{title}}」的哪一项，换个说法试试？",
     askDraft: "让 Steve 起草",
     drafting: "Steve 在起草…",
@@ -659,7 +662,7 @@ export default {
     tooltip: "工作空间 · {{name}}",
     label: "工作空间",
     new: "新建工作空间",
-    manage: "管理这个工作空间",
+    manage: "工作空间设置",
   },
   misc: {
     badZip: "不是有效的 zip 文件",

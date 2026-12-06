@@ -87,10 +87,7 @@ impl LocalNode {
         let jobs = self.0.job_capacity();
         let (r, fresh) = self.accept("start_job", &c, |t| {
             if t.unacked_bytes()? > self.0.cfg.storage.quota {
-                return Err(Error::new(
-                    Code::Exhausted,
-                    "the hub has not taken this node's events: no new work until it does",
-                ));
+                return Err(crate::unacked_event_quota_error());
             }
             if running_jobs(t)? >= jobs {
                 return Err(Error::later(Code::Exhausted, "no job capacity"));

@@ -1,5 +1,5 @@
-//! Statistics cut days in the workspace owner's resolved time zone (`users.timezone`, default the
-//! Hub's own zone), and a one-day range into its local hours (ST-43: “今天” is charted per hour).
+//! Statistics cut days in the workspace's resolved time zone (`settings['stats.timezone']`, default
+//! the Hub's own zone), and a one-day range into its local hours (ST-43: “今天” is charted per hour).
 
 use chrono::Timelike;
 use chrono_tz::Tz;

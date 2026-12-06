@@ -172,7 +172,7 @@ async fn stats_node_session_vitals_and_session_views_contract() {
     let now_ms = steve_store::now();
     let today = utc_day(now_ms);
 
-    steve_store::testkit::modules::set_owner_timezone(s, WS, Some("UTC")).unwrap();
+    steve_store::testkit::stats::set_timezone(s, WS, Some("UTC")).unwrap();
     s.bots()
         .seed(
             "dev",

@@ -3,7 +3,13 @@ import { lazy, Suspense } from "react"
 import { cn } from "cn"
 
 /* the markdown stack is ~200 KB gzipped — load it after the first paint and show plain text until then */
-const Impl = lazy(() => import("@/components/markdown-impl"))
+const loadImpl = () => import("@/components/markdown-impl")
+const Impl = lazy(loadImpl)
+
+/** Begin loading the Markdown chunk early so entering the chat view avoids a plain-text flash. */
+export const preloadMarkdown = () => {
+  void loadImpl().catch(() => {})
+}
 
 /** Markdown for messages, drafts and item text: GFM, Shiki code, Mermaid, sandboxed HTML preview */
 /** `resolve`: how a relative image or link of this document is found (a package's own files); null drops it */

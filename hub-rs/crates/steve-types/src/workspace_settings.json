@@ -1,20 +1,6 @@
 {
   "general": [
     {
-      "key": "lang",
-      "label": "语言",
-      "values": ["简体中文", "English"],
-      "def": "简体中文",
-      "live": false
-    },
-    {
-      "key": "home",
-      "label": "打开时进入",
-      "values": ["对话", "待处理", "事项"],
-      "def": "对话",
-      "live": true
-    },
-    {
       "key": "awayH",
       "label": "离开期间汇报",
       "values": ["2", "4", "8", "0"],
@@ -106,15 +92,7 @@
       "live": false
     }
   ],
-  "look": [
-    {
-      "key": "reduceMotion",
-      "label": "减弱动态效果",
-      "values": ["开", "关"],
-      "def": "关",
-      "live": true
-    }
-  ],
+  "look": [],
   "data": [
     {
       "key": "keepSess",
