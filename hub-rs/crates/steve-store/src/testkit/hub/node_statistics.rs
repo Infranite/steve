@@ -147,21 +147,40 @@ pub fn event_trace(path: &Path) -> Result<Vec<String>> {
     .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn acp_turns(
-    path: &Path,
-    session: &str,
-) -> Result<Vec<(Option<String>, Option<i64>, i64, String, i64, String)>> {
+/// Row decoded from `agent_turns` for a session by [`acp_turns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpTurn {
+    pub item_id: Option<String>,
+    pub user_seq: Option<i64>,
+    pub attempt: i64,
+    pub ended: Option<i64>,
+    pub stop_reason: Option<String>,
+    pub tools: i64,
+    pub tool_kinds: String,
+}
+
+impl AcpTurn {
+    /// Returns `true` once `turn_finish` (or boot-time `interrupt_open`) recorded `ended`.
+    pub fn ended(&self) -> bool {
+        self.ended.is_some()
+    }
+}
+
+pub fn acp_turns(path: &Path, session: &str) -> Result<Vec<AcpTurn>> {
     let db = super::inspect_database(path)?;
-    let mut q = db.prepare("SELECT item_id, user_seq, attempt, stop_reason, tools, tool_kinds FROM agent_turns WHERE session_id = ? ORDER BY started, rowid")?;
+    let mut q = db.prepare(
+        "SELECT item_id, user_seq, attempt, ended, stop_reason, tools, tool_kinds FROM agent_turns WHERE session_id = ? ORDER BY started, rowid",
+    )?;
     Ok(q.query_map([session], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
+        Ok(AcpTurn {
+            item_id: r.get(0)?,
+            user_seq: r.get(1)?,
+            attempt: r.get(2)?,
+            ended: r.get(3)?,
+            stop_reason: r.get(4)?,
+            tools: r.get(5)?,
+            tool_kinds: r.get(6)?,
+        })
     })?
     .collect::<rusqlite::Result<_>>()?)
 }
