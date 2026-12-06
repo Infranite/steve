@@ -43,6 +43,7 @@ use steve_modules::Caller;
 use steve_node_wire::tailcat;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+use super::transfer::{Progress, RATE_FRESH, compute_rate};
 use super::{NodeService, now};
 use crate::error::json_response;
 
@@ -54,7 +55,6 @@ const ARCHIVE_MAX: u64 = 256 * 1024 * 1024;
 const REMOTE_DIR: &str = "$HOME/.steve-node-install";
 /// How often at most a step's progress is written into the install.
 const TICK: Duration = Duration::from_millis(500);
-const RATE_FRESH: Duration = Duration::from_secs(3);
 const RECEIVED: &str = "steve-install-received";
 /// Installer archives kept for the next install, the most recently used ones.
 pub const CACHE_KEEP: usize = 2;
@@ -153,19 +153,6 @@ fn route_in(line: &str) -> Option<Route> {
         && endpoint.ip().to_string() != "127.3.3.40"
         && mtu.as_bytes().first().is_some_and(u8::is_ascii_digit))
     .then_some(Route::DirectObserved)
-}
-
-/// How far a step is.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Progress {
-    /// fetch: download, cached (a copy fetched before) or verify; send: send or unpack; setup: one of
-    /// [`SETUP_PHASES`]
-    pub phase: &'static str,
-    /// Bytes so far.
-    pub done: u64,
-    pub total: Option<u64>,
-    /// Bytes per second since the phase began.
-    pub rate: Option<u64>,
 }
 
 impl Op {
@@ -316,12 +303,11 @@ impl Meter {
     /// Now, whatever the time since the last write.
     fn put(&mut self, done: u64) {
         self.last = Some(Instant::now());
-        let secs = self.since.elapsed().as_secs_f64();
         let progress = Progress {
             phase: self.phase,
             done,
             total: self.total,
-            rate: (secs >= 1.0 && done > 0).then(|| (done as f64 / secs) as u64),
+            rate: compute_rate(done, self.since.elapsed()),
         };
         if let Some(s) = self.op.lock().unwrap().steps.last_mut() {
             s.progress = Some(progress);
@@ -1010,13 +996,14 @@ pub(crate) async fn installer(
     version: &str,
     commit: &str,
     target: &str,
+    cache: Option<&Path>,
 ) -> anyhow::Result<Vec<u8>> {
     let expected_commit = (!commit.trim().is_empty()).then_some(commit.trim());
     fetch_installer(
         version,
         expected_commit,
         target,
-        None,
+        cache,
         Limits::default().stall,
         &mut |_, _, _| {},
     )

@@ -1,4 +1,4 @@
-//! 173: drop pre-typed open merge proposals and expire linked open `party_merge`
+//! 174: drop pre-typed open merge proposals and expire linked open `party_merge`
 //! decisions via normal wait-deadline sweep, while retaining rejected proposals and
 //! clearing `undo` on closed `party_merge` decisions.
 
@@ -7,13 +7,13 @@ use steve_store::{DecisionRows, MergeProposals, NoPublisher, Store, db, wait_rep
 use steve_types::DecisionStatus;
 
 #[test]
-fn migration_173_drops_open_proposals_and_schedules_decision_expiry_without_cascading_receipts() {
+fn migration_174_drops_open_proposals_and_schedules_decision_expiry_without_cascading_receipts() {
     let before = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("DELETE FROM merge_proposals"))
-        .expect("173.sql migration registered");
+        .expect("174.sql migration registered");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_173.sqlite3");
+    let path = dir.path().join("steve_174.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
     let created = 1_796_000_000_000_i64;
@@ -174,10 +174,10 @@ fn migration_173_drops_open_proposals_and_schedules_decision_expiry_without_casc
     assert!(closed_dec.undo.is_none(), "undo must be cleared");
     assert!(closed_dec.undo_until().is_none());
 
-    // 4. Re-running 173.sql SQL directly is idempotent.
-    let sql_173 = db::MIGRATIONS[before];
+    // 4. Re-running 174.sql SQL directly is idempotent.
+    let sql_174 = db::MIGRATIONS[before];
     let c = Connection::open(&path).unwrap();
-    c.execute_batch(sql_173).unwrap();
+    c.execute_batch(sql_174).unwrap();
     assert!(
         store
             .read(|r| MergeProposals(r).rejected("default", "p_rej", "p_me"))
