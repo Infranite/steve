@@ -144,7 +144,7 @@ function Identity({ kind, c, p, chan, app, appConn, onLeave }: { kind: "steve" |
       <Group>
         {hasChannel && c.identity === "self" && hasExternalWritePolicy(c.detail) && <IntegrationRow title={t("accounts:writePolicy.hub")}
           hint={t(hubWriteOn ? "accounts:writePolicy.hubOnNote" : "accounts:writePolicy.hubOffNote")} data-hub-write-policy={hubWriteOn ? "on" : "off"}>
-          <a href={"#/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">{t("accounts:writePolicy.manage")}<ChevronRightIcon className="size-4 text-tertiary" /></a>
+          <a href={"#/settings/connections/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">{t("accounts:writePolicy.manage")}<ChevronRightIcon className="size-4 text-tertiary" /></a>
         </IntegrationRow>}
         {hasChannel && <ServiceWritePolicy detail={c.detail} />}
         {hasChannel && feishu && chan && <Defaults kind={kind} c={c} chan={chan} />}

@@ -1,7 +1,7 @@
 /* 保险箱 (accounts-vault.md §4, §8; prototype people.tsx VaultView / VaultItemView): items with masked fields, the use log,
  * grants to Bots; enabling the vault and its one-time recovery code. Secret values appear only through useReveal. */
 import { useCallback, useMemo, useState } from "react"
-import { CopyIcon, CreditCardIcon, EyeIcon, EyeOffIcon, FileTextIcon, IdCardIcon, KeyRoundIcon, LinkIcon, LockIcon, PencilIcon, PlusIcon, PrinterIcon, ShieldIcon, TerminalIcon } from "lucide-react"
+import { CopyIcon, CreditCardIcon, EyeIcon, EyeOffIcon, FileTextIcon, IdCardIcon, KeyRoundIcon, LinkIcon, LockIcon, LogInIcon, PencilIcon, PlusIcon, PrinterIcon, ShieldIcon, TerminalIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -18,30 +18,34 @@ import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { NewVaultDialog } from "@/vault/new-item"
 import { useReveal, Countdown } from "@/vault/reveal"
+import { VaultMasterKeySections } from "@/vault/settings"
+import { SettingsFrame } from "@/settings-shell"
 import { t as tr, useT } from "@/i18n"
 import { date } from "@/i18n/format"
 
-const TPL_I: Record<string, any> = { login: KeyRoundIcon, bank_card: CreditCardIcon, api_credential: TerminalIcon, id_document: IdCardIcon, secure_note: FileTextIcon, ssh_key: LockIcon, recovery_codes: ShieldIcon }
+const TPL_I: Record<string, any> = { login: LogInIcon, bank_card: CreditCardIcon, api_credential: KeyRoundIcon, id_document: IdCardIcon, secure_note: FileTextIcon, ssh_key: TerminalIcon, recovery_codes: ShieldIcon }
 /** a section with nothing in it yet: one quiet line, not a page-sized empty state */
 const Quiet = Blank
-const back = (): [string, string] => ["#/accounts", tr("vault:backAccounts")]
-const backVault = (): [string, string] => ["#/vault", tr("vault:title")]
+const back = (): [string, string] => ["#/settings/connections", tr("vault:backAccounts")]
+const backVault = (): [string, string] => ["#/settings/vault", tr("vault:title")]
 /** the vault's templates have Chinese names in the API; here the ids map to the prototype's names, in the UI language */
 const TPL_IDS = ["login", "bank_card", "api_credential", "id_document", "secure_note", "ssh_key", "recovery_codes"] as const
 const tplName = (id: string) => ((TPL_IDS as readonly string[]).includes(id) ? tr(`vault:tpl.${id as (typeof TPL_IDS)[number]}`) : id)
 
-export function VaultRoute({ id }: { id?: string }) { return id ? <VaultItemView key={id} id={id} /> : <VaultView /> }
+export function VaultRoute({ id, embedded = false }: { id?: string; embedded?: boolean }) {
+  return id ? <VaultItemView key={id} id={id} embedded={embedded} /> : embedded ? <VaultUnifiedPane /> : <VaultView />
+}
 
 function VaultRow({ v }: { v: RItem }) {
   const t = useT()
-  return <Row icon={<Tile I={TPL_I[v.template] ?? KeyRoundIcon} />} onClick={() => go("#/vault/" + v.id)} data-vault-row={v.title}
-    title={<span className="inline-flex items-center gap-1.5">{v.title}{v.sensitivity === "high" && <Pill tone="attention">{SENS_LABEL.high}</Pill>}</span>}
+  return <Row icon={<Tile I={TPL_I[v.template] ?? KeyRoundIcon} />} onClick={() => go("#/settings/vault/" + v.id)} data-vault-row={v.title}
+    title={<span className="inline-flex items-center gap-1.5">{v.title}{v.vault.scope === "personal" && <Pill>{t("vault:scope.personalOnly")}</Pill>}{v.sensitivity === "high" && <Pill tone="attention">{SENS_LABEL.high}</Pill>}</span>}
     sub={<Meta inline><span>{tplName(v.template)}</span><span>{v.vault.name}</span>{v.account && <span>{v.account.display_name}</span>}{v.site && <span>{v.site}</span>}{v.grants.length > 0 && <span>{t("vault:row.grants", { count: v.grants.length })}</span>}<span>{t("vault:row.updated", { time: tm(v.updated) })}</span></Meta>}><Chevron /></Row>
 }
 function UseRow({ u, showItem }: { u: RUse; showItem?: boolean }) {
   const t = useT()
   const actorId = u.actor.type === "bot" ? u.actor.id : u.actor.type === "steve" ? "steve" : (u.actor.id || "me")
-  return <Row icon={<ActorAvatar actorId={actorId} name={u.actor.name || undefined} size={24} />} onClick={showItem ? () => go("#/vault/" + u.item_id) : undefined} data-use-row={u.id}
+  return <Row icon={<ActorAvatar actorId={actorId} name={u.actor.name || undefined} size={24} />} onClick={showItem ? () => go("#/settings/vault/" + u.item_id) : undefined} data-use-row={u.id}
     title={u.actor.type === "me" ? (u.mode === "copy" ? t("vault:use.meCopied") : t("vault:use.meViewed")) : `${u.actor.name} · ${u.purpose}`}
     sub={<Meta inline>{showItem && <span>{u.item_title}</span>}<span>{MODE_LABEL[u.mode] ?? u.mode}</span>{u.status !== "ok" && <span>{USE_STATUS[u.status] ?? u.status}</span>}{u.work_item_id && <span className="font-mono">{u.work_item_id}</span>}</Meta>}>
     <span className="type-footnote text-muted-foreground">{tm(u.created)}</span></Row>
@@ -66,7 +70,7 @@ export function RecoveryCode({ code, onDone, title }: { code: string; onDone: ()
     </div>
   )
 }
-function EnableVault({ onDone }: { onDone: () => void }) {
+export function EnableVault({ onDone }: { onDone: () => void }) {
   const t = useT()
   useShellStore()
   const wsOwner = isWorkspaceOwner()
@@ -126,7 +130,7 @@ function VaultView() {
         <Section label={t("vault:home.rules")}><Panel>
           <Row title={t("vault:home.ruleBotTitle")} sub={t("vault:home.ruleBotSub")} />
           <Row title={t("vault:home.ruleHighTitle")} sub={t("vault:home.ruleHighSub")} />
-          <Row title={t("vault:home.ruleViewTitle")} sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")} onClick={() => go("#/settings/vault")}><Chevron /></Row>
+          <Row title={t("vault:home.ruleViewTitle")} sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
           <Row icon={<Tile I={LinkIcon} />} title={<span className="text-muted-foreground">{t("vault:home.externalTitle")}</span>} sub={t("vault:home.externalSub")}><Pill>{t("vault:home.reserved")}</Pill></Row>
         </Panel></Section>
       </div>
@@ -134,8 +138,75 @@ function VaultView() {
   )
 }
 
+/** Unified 设置 · 工作空间 · 保险箱 (settings-vault-1512-full.png): items, recent uses, master key & recovery,
+ *  and usage rules. Passkeys live solely in 设置 · 我的 · 我的设备 (Appendix D). */
+export function VaultUnifiedPane() {
+  const t = useT()
+  const [, f] = useState(0); const r = () => f((x) => x + 1)
+  const [newItem, setNewItem] = useState(false)
+  const L = useHubQuery(["vault", "home"], async () => {
+    const status = await vaultApi.status()
+    if (!status.initialized) return { status, items: [] as RItem[], uses: null as RUse[] | null }
+    const [items, uses] = await Promise.all([vaultApi.items(), vaultApi.uses({ limit: 6 })])
+    return { status, items, uses }
+  }, { events: ["vault"] })
+  if (L.loading) return <Loading />
+  if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
+  const { status, items, uses } = L.data
+  if (!status.initialized) return <EnableVault onDone={() => void L.reload()} />
+  const scope = vtab === "all" ? null : vtab
+  const tpls = [...new Set(items.map((v) => v.template))]
+  const allTpl = t("vault:scope.all"), tplOpts = [allTpl, ...tpls.map(tplName)]
+  const curTpl = vtpl && tplOpts.includes(vtpl) ? vtpl : allTpl
+  const xs = items.filter((v) => (!scope || v.vault.scope === scope) && (curTpl === allTpl || tplName(v.template) === curTpl))
+  return (
+    <div className="flex flex-col gap-8" data-vault-unified>
+      {newItem && <NewVaultDialog onClose={() => setNewItem(false)} />}
+      <Section
+        label={t("vault:home.entriesLabel", { n: items.length })}
+        note={t("vault:home.entriesNote")}
+        right={
+          <span className="flex flex-wrap items-center gap-2">
+            <Segmented size="sm" value={vtab} onChange={(v) => { vtab = v; r() }} options={[["all", t("vault:scope.all")], ["personal", t("vault:scope.personal")], ["shared", t("vault:scope.shared")]] as const} />
+            <Button size="xs" variant="outline" onClick={() => setNewItem(true)} disabled={status.keychain !== "ok"} data-new-vault><PlusIcon />{t("vault:home.newItem")}</Button>
+          </span>
+        }
+      >
+        {tpls.length > 1 && <Chips className="mb-3" value={curTpl} onChange={(v) => { vtpl = v === allTpl ? "" : v; r() }} options={tplOpts} />}
+        {xs.length ? <Panel>{xs.map((v) => <VaultRow key={v.id} v={v} />)}</Panel>
+          : <Empty title={items.length ? t("vault:home.noMatch") : t("vault:home.noItems")} sub={items.length ? undefined : status.keychain === "ok" ? t("vault:home.noItemsSub") : t("vault:home.noItemsLockedSub")} />}
+      </Section>
+
+      <VaultMasterKeySections status={status} onReload={() => void L.reload()} />
+
+      {uses && uses.length > 0 && (
+        <Section label={t("vault:home.recentUses")}>
+          <Panel>{uses.map((u) => <UseRow key={u.id} u={u} showItem />)}</Panel>
+        </Section>
+      )}
+
+      <Section label={t("vault:home.rules")}>
+        <Panel>
+          <Row title={t("vault:home.ruleBotTitle")} sub={t("vault:home.ruleBotSub")} />
+          <Row title={t("vault:home.ruleHighTitle")} sub={t("vault:home.ruleHighSub")} />
+          <Row
+            title={t("vault:home.ruleViewTitle")}
+            sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")}
+            onClick={() => go("#/settings/mydevices")}
+            data-vault-passkeys-link
+          >
+            <span className="type-footnote text-muted-foreground">{t("manage:settings.goSettings")}</span>
+            <Chevron />
+          </Row>
+          <Row icon={<Tile I={LinkIcon} />} title={<span className="text-muted-foreground">{t("vault:home.externalTitle")}</span>} sub={t("vault:home.externalSub")}><Pill>{t("vault:home.reserved")}</Pill></Row>
+        </Panel>
+      </Section>
+    </div>
+  )
+}
+
 /* ═════════ 条目 ═════════ */
-function VaultItemView({ id }: { id: string }) {
+function VaultItemView({ id, embedded = false }: { id: string; embedded?: boolean }) {
   const t = useT()
   const L = useHubQuery(["vault", "item", id], async () => {
     const [item, uses] = await Promise.all([vaultApi.item(id), vaultApi.uses({ item: id, limit: 50 })])
@@ -145,21 +216,28 @@ function VaultItemView({ id }: { id: string }) {
   const reload = L.reload
   const used = useCallback(() => void reload(), [reload])
   const R = useReveal(id, used)
-  if (L.loading) return <Page title={t("vault:title")} back={backVault()}><Loading /></Page>
-  if (L.error || !L.data) return <Page title={t("vault:title")} back={backVault()}><Empty title={L.status === 404 ? t("vault:item.notFound") : (L.error?.message ?? "")} /></Page>
+  const wrap = (props: { title: string; sub?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode }) =>
+    embedded
+      ? <SettingsFrame title={props.title} sub={props.sub} actions={props.actions} back={backVault()} paneId="vault">{props.children}</SettingsFrame>
+      : <Page title={props.title} sub={props.sub} actions={props.actions} back={backVault()} max={680}>{props.children}</Page>
+  if (L.loading) return wrap({ title: t("vault:title"), children: <Loading /> })
+  if (L.error || !L.data) return wrap({ title: t("vault:title"), children: <Empty title={L.status === 404 ? t("vault:item.notFound") : (L.error?.message ?? "")} /> })
   const { item: v, uses } = L.data
   const fields = v.fields ?? []
   const setSens = async (x: Sensitivity) => {
     const n = v.grants.length
     if (await act(() => vaultApi.patchItem(v.id, { sensitivity: x }), x === "high" && n ? t("vault:item.madeHigh", { count: n }) : t("common:state.saved"))) void reload()
   }
-  return (
-    <Page title={v.title} back={backVault()} max={680} sub={<Meta><span>{tplName(v.template)}</span><span>{t("vault:item.vaultName", { name: v.vault.name })}</span>{v.site && <span>{v.site}</span>}<span>{t("vault:row.updated", { time: tm(v.updated) })}</span></Meta>}
-      actions={<Button size="sm" variant="ghost" className="text-destructive" onClick={() => setDel(true)} data-del-vault>{t("common:action.delete")}</Button>}>
+  return wrap({
+    title: v.title,
+    sub: <Meta><span>{tplName(v.template)}</span><span>{t("vault:item.vaultName", { name: v.vault.name })}</span>{v.site && <span>{v.site}</span>}<span>{t("vault:row.updated", { time: tm(v.updated) })}</span></Meta>,
+    actions: <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setDel(true)} data-del-vault>{t("common:action.delete")}</Button>,
+    children: (
+      <>
       {R.dialog}
       <AlertDialog open={del} onOpenChange={setDel}><AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t("vault:item.deleteTitle", { title: v.title })}</AlertDialogTitle><AlertDialogDescription>{t("vault:item.deleteBody", { count: v.grants.length })}</AlertDialogDescription></AlertDialogHeader>
-        <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => vaultApi.deleteItem(v.id), t("vault:item.deleted"))) go("#/vault") }} data-del-confirm>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
+        <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => vaultApi.deleteItem(v.id), t("vault:item.deleted"))) go("#/settings/vault") }} data-del-confirm>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent></AlertDialog>
       {edit && <EditField item={v.id} f={edit} onClose={() => setEdit(null)} onDone={() => { R.hide(edit.id); void reload() }} />}
       <div className="flex flex-col gap-8">
@@ -184,8 +262,9 @@ function VaultItemView({ id }: { id: string }) {
         {uses && <Section label={t("vault:item.useLog")}>{uses.length ? <Panel>{uses.map((u) => <UseRow key={u.id} u={u} />)}</Panel> : <Quiet>{t("vault:item.neverUsed")}</Quiet>}
           <Note>{t("vault:item.useLogNote")}</Note></Section>}
       </div>
-    </Page>
-  )
+      </>
+    ),
+  })
 }
 
 /** replace a field's whole value; a secret is never read back for editing */
@@ -212,7 +291,7 @@ function LinkedAccount({ v, onChange }: { v: RItem; onChange: () => void }) {
   return (
     <Section label={t("vault:account.section")} right={opts === null ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={load} data-change-account>{v.account ? t("vault:account.change") : t("vault:account.link")}</Button> : undefined}>
       {opts !== null && <div className="mb-2 flex items-center gap-2"><Select testId="vault-account" value={v.account?.id ?? ""} onChange={(x) => void set(x)} options={[{ v: "", l: t("vault:account.none") }, ...opts.map((a) => ({ v: a.id, l: t("vault:account.option", { name: a.display_name || a.handle, system: a.system.name }) }))]} />{busy && <Spinner />}</div>}
-      <Panel>{v.account ? <Row icon={<Tile I={KeyRoundIcon} />} title={v.account.display_name} onClick={() => go("#/accounts/" + v.account!.id)}><Chevron /></Row>
+      <Panel>{v.account ? <Row icon={<Tile I={KeyRoundIcon} />} title={v.account.display_name} onClick={() => go("#/settings/connections/accounts/" + v.account!.id)}><Chevron /></Row>
         : <Row title={t("vault:account.noneTitle")} sub={t("vault:account.noneSub")} />}</Panel>
     </Section>
   )

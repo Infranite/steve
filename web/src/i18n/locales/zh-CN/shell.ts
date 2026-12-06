@@ -347,7 +347,6 @@ export default {
   },
   /* hub-ui.tsx: the Hub switcher, the list of Hubs with its add field, the answer to a pairing link */
   hub: {
-    tooltip: "Hub · {{name}}",
     dialogSub: "切换到另一个 Steve Hub，或添加一个。",
     current: "当前",
     signedOut: "未登录",
@@ -468,7 +467,7 @@ export default {
     sep: "，",
     reclaiming: "正在回收…",
     reclaim: "立即回收",
-    title: "工作区与磁盘",
+    title: "工作目录与磁盘",
     measuring: "正在测量工作区占用…",
     measureFailed: "测量失败：{{error}}",
     disk: "磁盘",
@@ -669,7 +668,7 @@ export default {
     tooltip: "工作空间 · {{name}}",
     label: "工作空间",
     new: "新建工作空间",
-    manage: "管理这个工作空间",
+    manage: "工作空间设置",
   },
   misc: {
     badZip: "不是有效的 zip 文件",

@@ -98,7 +98,7 @@ const messageBodyMod = loadTs("../src/channels/message-body.tsx", {
 })
 
 const { isChannelLiveSpace, routeSpaceLiveEvent, EMPTY_SPACE_LIVE } = liveStateMod
-const { ContentBlocks } = contentBlocksMod
+const { ContentBlocks, emojiLabel } = contentBlocksMod
 const { ChannelMessageBody, isStandaloneCardMessage } = messageBodyMod
 
 test("space live event router isolates channel spaces from main chat and from each other", () => {
@@ -964,4 +964,130 @@ test("routeSpaceLiveEvent tracks steve.thinking mid/phase without bleeding into 
   )
   assert.equal(mainEv.target, "main")
   assert.equal(mainEv.next.get("chan:sp1")?.phase, "research")
+})
+
+test("emojiLabel wraps lowercase ASCII slugs and renders human-readable shortcodes without colons", () => {
+  assert.equal(emojiLabel({ kind: "unicode", glyph: "🎉" }), "🎉")
+
+  for (const [shortcode, expected] of [
+    ["thumbsup", ":thumbsup:"],
+    [":thumbsup:", ":thumbsup:"],
+    ["party_parrot", ":party_parrot:"],
+    ["custom-1", ":custom-1:"],
+    ["jiayi", ":jiayi:"],
+    ["a+b", ":a+b:"],
+    ["18x", ":18x:"],
+    ["+1", "+1"],
+    [":+1:", "+1"],
+    ["-1", "-1"],
+    ["2022", "2022"],
+    ["抠鼻", "抠鼻"],
+    [":抠鼻:", "抠鼻"],
+    ["打call", "打call"],
+    ["稍等", "稍等"],
+    ["LGTM", "LGTM"],
+    ["GET", "GET"],
+    ["OKR", "OKR"],
+    ["good job", "good job"],
+  ]) {
+    assert.equal(emojiLabel({ kind: "custom", key: "KEY", shortcode }), expected, `shortcode=${shortcode}`)
+  }
+
+  assert.equal(emojiLabel({ kind: "custom", key: "JIAYI", shortcode: "" }), ":JIAYI:")
+  assert.equal(emojiLabel({ kind: "custom", key: "NOSEPICK", shortcode: ":::" }), ":NOSEPICK:")
+  assert.equal(emojiLabel({ kind: "custom", key: "SLAP", shortcode: "   " }), ":SLAP:")
+})
+
+test("ContentBlocks and ReactionPills omit colons on readable custom emoji labels while keeping slug colons", () => {
+  const inlineHtml = renderToStaticMarkup(
+    React.createElement(ContentBlocks, {
+      app: "Feishu",
+      content: {
+        blocks: [
+          {
+            type: "paragraph",
+            inlines: [
+              { type: "emoji", emoji: { kind: "custom", key: "JIAYI", shortcode: "+1" } },
+              { type: "text", text: " " },
+              { type: "emoji", emoji: { kind: "custom", key: "NOSEPICK", shortcode: "抠鼻" } },
+              { type: "text", text: " " },
+              { type: "emoji", emoji: { kind: "custom", key: "RoarForYou", shortcode: "打call" } },
+              { type: "text", text: " " },
+              { type: "emoji", emoji: { kind: "custom", key: "THUMBSUP", shortcode: "thumbsup" } },
+            ],
+          },
+        ],
+        plain_fallback: "",
+        provenance: { fidelity: { kind: "full" } },
+      },
+    }),
+  )
+  assert.match(inlineHtml, /<span data-v2-emoji[^>]*>\+1<\/span>/)
+  assert.match(inlineHtml, /<span data-v2-emoji[^>]*>抠鼻<\/span>/)
+  assert.match(inlineHtml, /<span data-v2-emoji[^>]*>打call<\/span>/)
+  assert.match(inlineHtml, /<span data-v2-emoji[^>]*>:thumbsup:<\/span>/)
+  assert.doesNotMatch(inlineHtml, /:\+1:|:抠鼻:|:打call:/)
+
+  const reactionHtml = renderToStaticMarkup(
+    React.createElement(ChannelMessageBody, {
+      message: {
+        id: "cm_rx_readable",
+        text: "Nice",
+        status: "received",
+        purged: null,
+        reactions: [
+          {
+            actor: { name: "Alice", party_id: "p_a" },
+            emoji: "custom:JIAYI",
+            emoji_ref: { kind: "custom", key: "JIAYI", shortcode: "+1" },
+            origin: "manual",
+            at: 100,
+          },
+          {
+            actor: { name: "Bob", party_id: "p_b" },
+            emoji: "custom:JIAYI",
+            emoji_ref: { kind: "custom", key: "JIAYI", shortcode: "+1" },
+            origin: "manual",
+            at: 101,
+          },
+          {
+            actor: { name: "Carol", party_id: "p_c" },
+            emoji: "custom:NOSEPICK",
+            emoji_ref: { kind: "custom", key: "NOSEPICK", shortcode: "抠鼻" },
+            origin: "manual",
+            at: 102,
+          },
+          {
+            actor: { name: "Dave", party_id: "p_d" },
+            emoji: "custom:RoarForYou",
+            emoji_ref: { kind: "custom", key: "RoarForYou", shortcode: "打call" },
+            origin: "manual",
+            at: 103,
+          },
+          {
+            actor: { name: "Eve", party_id: "p_e" },
+            emoji: "custom:LGTM",
+            emoji_ref: { kind: "custom", key: "LGTM", shortcode: "LGTM" },
+            origin: "manual",
+            at: 104,
+          },
+          {
+            actor: { name: "Frank", party_id: "p_f" },
+            emoji: "custom:2022",
+            emoji_ref: { kind: "custom", key: "2022", shortcode: "2022" },
+            origin: "manual",
+            at: 105,
+          },
+        ],
+      },
+    }),
+  )
+  assert.match(reactionHtml, /data-reaction-label="\+1"/)
+  assert.match(reactionHtml, /title="Alice, Bob" data-reaction-label="\+1"/)
+  assert.match(reactionHtml, />2</)
+  assert.match(reactionHtml, /data-reaction-label="抠鼻"/)
+  assert.match(reactionHtml, /data-reaction-label="打call"/)
+  assert.match(reactionHtml, /data-reaction-label="LGTM"/)
+  assert.match(reactionHtml, /data-reaction-label="2022"/)
+  assert.doesNotMatch(reactionHtml, /:\+1:|:抠鼻:|:打call:|:LGTM:|:2022:|custom:JIAYI/)
 })

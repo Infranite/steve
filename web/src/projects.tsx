@@ -229,7 +229,7 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
     </Fact>,
     git && ghError && <Fact key="gh-error" label="GitHub" testId="github-error"><span role="alert" className="text-destructive">{ghError}</span></Fact>,
     git && gh && (repo
-      ? <Fact key="gh" label="GitHub" testId="github" onClick={() => go("#/github/" + repo.id)}>{repo.full_name}<Meta className="mt-0.5"><Health r={repo} /><span>{t("github:shared.openPrs", { count: repo.open_prs })}</span></Meta></Fact>
+      ? <Fact key="gh" label="GitHub" testId="github" onClick={() => go("#/settings/connections/github/" + repo.id)}>{repo.full_name}<Meta className="mt-0.5"><Health r={repo} /><span>{t("github:shared.openPrs", { count: repo.open_prs })}</span></Meta></Fact>
       : <Fact key="gh" label="GitHub" testId="github" onClick={onSettings}><span className="text-muted-foreground">{t("pages:projects.ghNone")}</span></Fact>),
     <Fact key="ship" label={t("pages:projects.release")} testId="ship">
       {cmd ?? <span className="text-muted-foreground">{t("pages:projects.releaseNone")}</span>}

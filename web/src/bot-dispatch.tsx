@@ -1,6 +1,6 @@
 /* Bot Team configuration and per-Bot execution grants, scoped to the workspace they were loaded in. */
 import { useId, useState, type ReactNode } from "react"
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { cn } from "cn"
 import { type ModuleScope, type RItemDetail } from "@/api"
 import { botDispatchApi, type BotTeam, type CandidateNode as Candidate, type DispatchNodeList, type ItemDispatch, type NodeList, type TeamList, type TeamMember } from "@/api/bot-dispatch"
@@ -11,7 +11,7 @@ import { formatDispatchTimelineEvent, type DispatchTimelineNode, type DispatchTi
 import { decisionView } from "@/data/sync"
 import { hubBase } from "@/hub"
 import { useT } from "@/i18n"
-import { botName, refresh, setSetting, st, type Wait } from "@/store"
+import { botName, refresh, st, type Wait } from "@/store"
 import { Badge } from "@/components/affect/badge-clean"
 import { Checkbox } from "@/components/affect/checkbox-clean"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
@@ -308,14 +308,25 @@ export function TeamsSection({ load }: { load: ReturnType<typeof useBotTeams> })
           options={[{ v: NO_TEAM, l: t("manage:dispatch.noTeam") }, ...value.teams.map(v => ({ v: v.id, l: v.name }))]}
           onChange={v => void setDefault(v)} />
       </div>
+      {/* Appendix D: 无人可接时 is edited solely in 设置 · 事项与验收; show read-only value + link here. */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2" data-no-executor-policy>
         <div className="min-w-0 flex-1 basis-48">
           <div className="type-label">{t("manage:items.noExecutor")}</div>
           <p className="type-footnote text-muted-foreground">{t("manage:items.noExecutorSub")}</p>
         </div>
-        <SetSelect testId="no-executor-policy" label={t("manage:items.noExecutor")} value={noExecutor} disabled={busy || !value.editable}
-          options={[{ v: "ask", l: t("manage:items.noExecutorAsk") }, { v: "steve", l: t("manage:items.noExecutorSteve") }]}
-          onChange={v => void setSetting({ noExecutor: v })} />
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="type-callout text-foreground" data-no-executor-value>
+            {noExecutor === "steve" ? t("manage:items.noExecutorSteve") : t("manage:items.noExecutorAsk")}
+          </span>
+          <a
+            href="#/settings/items"
+            className="inline-flex items-center gap-0.5 type-footnote steve-link"
+            data-no-executor-settings-link
+          >
+            <span>{t("manage:settings.goSettings")}</span>
+            <ChevronRightIcon className="size-3.5" aria-hidden />
+          </a>
+        </div>
       </div>
       {value.teams.map(team => <div key={team.id} className="flex flex-wrap items-center gap-2 border-t pt-2">
         <span className="type-callout font-medium">{team.name}</span>

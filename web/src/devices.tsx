@@ -21,6 +21,7 @@ import { ClientsTab } from "@/devices-clients"
 import { MonitorTab } from "@/devices-monitor"
 import { NodePage } from "@/devices-node"
 import { parseNodeTab } from "@/node-detail-model"
+import { PasskeysSection } from "@/vault/settings"
 import "./devices.css"
 
 const TABS = ["overview", "hub", "nodes", "clients", "monitor"] as const
@@ -31,6 +32,49 @@ export const devicesHref = (tab: Tab) => (tab === "overview" ? "#/devices" : "#/
 export function DevicesRoute({ b, c, d }: { b?: string; c?: string; d?: string }) {
   const tab: Tab = b && (TABS as readonly string[]).includes(b) ? (b as Tab) : "overview"
   return <DevicesProvider>{tab === "nodes" && c ? <NodePage key={c} id={decodeURIComponent(c)} tab={parseNodeTab(d)} /> : <DevicesPage tab={tab} focus={tab === "clients" && c ? decodeURIComponent(c) : undefined} />}</DevicesProvider>
+}
+
+/** 设置 · 我的 · 我的设备: Nodes, signed-in clients, local verification (passkeys), and access tokens. */
+export function MyDevicesSettingsPane({ focus }: { focus?: string }) {
+  return (
+    <DevicesProvider>
+      <div className="device-page flex min-w-0 flex-col gap-8" data-my-devices-pane>
+        <NodesTab />
+        <ClientsTab focus={focus} stacked middleSlot={<PasskeysSection />} />
+      </div>
+    </DevicesProvider>
+  )
+}
+
+/** 设置 · 我的 · 我的设备 › Node 详情, embedded in the Settings frame. */
+export function MyDeviceNodeSettingsView({ id, tab }: { id: string; tab?: string }) {
+  return (
+    <DevicesProvider>
+      <NodePage key={id} id={decodeURIComponent(id)} tab={parseNodeTab(tab)} embedded />
+    </DevicesProvider>
+  )
+}
+
+/** 设置 · 这台 Hub · 设备 (Hub admin only): Hub metadata, honest empty B4 slot, defaults, and sign-in methods. */
+export function HubDevicesSettingsPane() {
+  return (
+    <DevicesProvider>
+      <div className="device-page">
+        <HubTab stacked />
+      </div>
+    </DevicesProvider>
+  )
+}
+
+/** 设置 · 这台 Hub · 运行状况 (Hub admin only): unified health overview, alerts, trends, matrices & auto-reclaim. */
+export function HealthSettingsPane() {
+  return (
+    <DevicesProvider>
+      <div className="device-page">
+        <MonitorTab />
+      </div>
+    </DevicesProvider>
+  )
 }
 
 function DevicesPage({ tab, focus }: { tab: Tab; focus?: string }) {

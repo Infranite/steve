@@ -48,7 +48,7 @@ export function HubHealthSection() {
           icon={<Tile I={ActivityIcon} />}
           title={<span className="inline-flex flex-wrap items-center gap-2"><span>{title}</span><Badge tone={badgeTone} size="sm" dot data-health-summary-badge={status}>{badgeLabel}</Badge></span>}
           sub={sub}
-          onClick={() => go("#/devices/monitor")}
+          onClick={() => go("#/settings/health")}
           data-health-summary-row
         >
           <span className="mr-1 type-footnote text-muted-foreground">{t("shell:health.summary.openMonitor")}</span>

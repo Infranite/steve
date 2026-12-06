@@ -69,7 +69,7 @@ export default {
       browserDiff: "Your browser is in {{browser}}, which differs from the active time zone {{current}}.",
       useBrowser: "Use {{browser}}",
       following: "Follows your time zone ({{tz}})",
-      changeInMe: "Change in Me",
+      changeInMe: "Change in Profile",
       saved: "Time zone updated to {{tz}}",
     },
   },

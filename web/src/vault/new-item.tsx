@@ -29,7 +29,7 @@ export function NewVaultDialog({ account, onClose }: { account?: { id: string; d
     const r = await act(() => vaultApi.newItem({ vault_id: vault.id, template: T.id, title: title.trim(), site: site.trim() || undefined, account_id: account?.id, sensitivity: level,
       fields: T.fields.map((f) => ({ label: f.label, type: f.type, secret: f.secret, value: vals[f.label] ?? "" })).filter((f) => f.value !== "") }), t("common:state.saved"))
     setVals({}) // drop the typed values whatever happened
-    if (r) { onClose(); go("#/vault/" + r.id) }
+    if (r) { onClose(); go("#/settings/vault/" + r.id) }
   }
   const ok = !!T && !!vault && !!title.trim() && !busy
   return (

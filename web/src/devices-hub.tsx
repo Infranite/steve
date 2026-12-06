@@ -4,7 +4,7 @@
  * back and compared, never taken for success, and a draft is kept until it is saved or discarded. */
 import "./devices.css"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
-import { KeyRoundIcon, MonitorIcon, NetworkIcon, ServerIcon, SlidersHorizontalIcon, SquareTerminalIcon } from "lucide-react"
+import { ComputerIcon, LaptopIcon, NetworkIcon, PlugIcon, ServerIcon, SlidersHorizontalIcon, SquareTerminalIcon, TicketIcon } from "lucide-react"
 import { useT } from "@/i18n"
 import { date, num } from "@/i18n/format"
 import { Button } from "@/components/ui/button"
@@ -15,7 +15,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { FormField } from "@/components/affect/form-field-clean"
-import { go } from "@/ui"
+import { Blank, Chevron, Panel, Row, Section, Tile, go } from "@/ui"
 import { Select } from "@/view-shared"
 import { deviceWorkEvidence, st, toast, useStore } from "@/store"
 import { api, HubError, type RTailcat, type RUpgradePolicy } from "@/api"
@@ -38,8 +38,37 @@ export function HubOfflinePage() {
   return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:tab.hub")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
 }
 
-export function HubTab() {
+export function HubTab({ stacked = false }: { stacked?: boolean }) {
+  const t = useT()
   const { access: v } = useDevices()
+  if (stacked) {
+    return (
+      <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
+        <div className="flex min-w-0 flex-col gap-4">
+          <HubCard route={v?.route ?? null} />
+          <HubMachine />
+          <RemoteNodes />
+        </div>
+        <Panel>
+          <Row
+            icon={<Tile I={LaptopIcon} />}
+            title={t("manage:hubDevices.ownNodesTitle")}
+            sub={t("manage:hubDevices.ownNodesSub")}
+            onClick={() => go("#/settings/mydevices")}
+            data-hub-own-nodes-link
+          >
+            <Chevron />
+          </Row>
+        </Panel>
+        {/* Phase 1 B4 slot: honest empty placeholder until the Hub admin list-all-nodes API lands. Zero fake rows. */}
+        <Section label={t("manage:hubDevices.allNodesTitle")} data-hub-all-nodes-slot>
+          <Blank>{t("manage:hubDevices.allNodesEmpty")}</Blank>
+        </Section>
+        <NodeDefaults />
+        <SignIn />
+      </div>
+    )
+  }
   return (
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]" data-devices-hub>
       <div className="flex min-w-0 flex-col gap-4"><HubCard route={v?.route ?? null} /><HubMachine /></div>
@@ -217,7 +246,7 @@ function HubMachine() {
   /* the system as its Node or the device row says it, then the cores and memory it reported */
   const facts = local ? hostLine(hostOf(local, l)) : ""
   return (
-    <DCard icon={<MonitorIcon />} title={t("devices:hub.machine")} sub={facts || d?.name} data-hub-machine>
+    <DCard icon={<ComputerIcon />} title={t("devices:hub.machine")} sub={facts || d?.name} data-hub-machine>
       <div className="grid grid-cols-2 gap-x-6 gap-y-4 px-5 pb-4 sm:grid-cols-3">
         {!l ? <p className="col-span-full type-callout text-muted-foreground">{t("devices:vitals.none")}</p> : <>
           <Figure label={t("devices:vitals.cpu")} value={lp != null ? `${lp}%` : "—"} fill={lp != null ? lp / 100 : null} data-vital="cpu"
@@ -230,7 +259,7 @@ function HubMachine() {
           {stale && <p className="col-span-full type-footnote text-attention" data-vitals-stale>{t("devices:vitals.stale", { ago: agoText(l.sampled_at ?? l.at) })}</p>}
         </>}
       </div>
-      {local && <div className="border-t border-border/70"><DRow icon={<SquareTerminalIcon />} onClick={() => go("#/devices/nodes/" + LOCAL_NODE)} data-local-node
+      {local && <div className="border-t border-border/70"><DRow icon={<SquareTerminalIcon />} onClick={() => go("#/settings/mydevices/nodes/" + LOCAL_NODE)} data-local-node
         title={<>{t("devices:map.localNode")}<Chip>{t("devices:map.builtIn")}</Chip></>}
         sub={<>{local.max != null && local.running != null && <span className="tabular-nums">{t("devices:hub.localSessions", { n: local.running, max: local.max })}</span>}
           {(local.waiting ?? 0) > 0 && <span className="text-attention">{t("devices:stat.queued", { n: local.waiting })}</span>}
@@ -313,11 +342,11 @@ function SignIn() {
   const [o, setO] = useState<Oidc | null>(null), [open, setOpen] = useState(false)
   useEffect(() => { let live = true; access.oidc().then(x => { if (live) setO(x) }, () => {}); return () => { live = false } }, [])
   return (
-    <DCard icon={<KeyRoundIcon />} title={t("devices:hub.signIn")} sub={t("devices:hub.signInSub")} data-hub-signin>
+    <DCard icon={<TicketIcon />} title={t("devices:hub.signIn")} sub={t("devices:hub.signInSub")} data-hub-signin>
       <div className="border-t border-border/70">
-        <DRow title={t("devices:hub.tokens")} sub={t("devices:hub.tokensSub")}><Button size="sm" variant="ghost" onClick={() => go("#/devices/clients")} data-hub-tokens>{t("devices:hub.manage")}</Button></DRow>
+        <DRow icon={<TicketIcon />} title={t("devices:hub.tokens")} sub={t("devices:hub.tokensSub")}><Button size="sm" variant="ghost" onClick={() => go("#/settings/mydevices")} data-hub-tokens>{t("devices:hub.manage")}</Button></DRow>
         {/* single sign-on is the owner's: the Hub refuses anyone else, and then the row is not shown */}
-        {o && <DRow title={t("devices:hub.oidc")} data-oidc={o.source}
+        {o && <DRow icon={<PlugIcon />} title={t("devices:hub.oidc")} data-oidc={o.source}
           sub={o.source === "none" ? t("devices:hub.oidcNone") : t(o.source === "env" ? "devices:hub.oidcEnv" : "devices:hub.oidcOn", { issuer: o.issuer ?? "" })}>
           {o.source !== "env" && <Button size="sm" variant="outline" onClick={() => setOpen(true)} data-oidc-open>{t(o.source === "none" ? "devices:hub.oidcConfigure" : "devices:hub.manage")}</Button>}
         </DRow>}

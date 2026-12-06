@@ -354,7 +354,6 @@ export default {
   },
   /* hub-ui.tsx: the Hub switcher, the list of Hubs with its add field, the answer to a pairing link */
   hub: {
-    tooltip: "Hub · {{name}}",
     dialogSub: "Switch to another Steve Hub, or add one.",
     current: "Current",
     signedOut: "Signed out",
@@ -479,7 +478,7 @@ export default {
     sep: ", ",
     reclaiming: "Reclaiming…",
     reclaim: "Reclaim now",
-    title: "Workspaces and disk",
+    title: "Working directories and disk",
     measuring: "Measuring workspace usage…",
     measureFailed: "Couldn't measure: {{error}}",
     disk: "Disk",
@@ -687,10 +686,10 @@ export default {
     emptyLineage: "No items have a source or derived work yet.",
   },
   space: {
-    tooltip: "Space · {{name}}",
-    label: "Spaces",
-    new: "New space",
-    manage: "Manage this space",
+    tooltip: "Workspace · {{name}}",
+    label: "Workspace",
+    new: "New workspace",
+    manage: "Workspace settings",
   },
   misc: {
     badZip: "Not a valid zip file",

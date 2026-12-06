@@ -15,13 +15,13 @@ import {
   timezoneSelectOptions,
 } from "@/timezone-model"
 
-export const ME_TIMEZONE_HREF = "#/contacts/me?focus=timezone"
+export const ME_TIMEZONE_HREF = "#/settings/profile?focus=timezone"
 
 const FOLLOW_HUB = "__hub__"
 const CUSTOM_ZONE = "__custom__"
 
-/** The ONE place where the user configures their time zone (inside #/contacts/me → Preferences). */
-export function UserTimezoneControl() {
+/** The ONE place where the user configures their time zone (inside #/settings/profile and #/contacts/me). */
+export function UserTimezoneControl({ hideScopeNote = false }: { hideScopeNote?: boolean } = {}) {
   const t = useT()
   const tz = useUserTimezone()
   const browserTz = browserTimezone()
@@ -143,9 +143,11 @@ export function UserTimezoneControl() {
         </p>
       )}
 
-      <p className="type-footnote text-muted-foreground" data-me-timezone-scope>
-        {t("people:me.timezone.scope")}
-      </p>
+      {!hideScopeNote && (
+        <p className="type-footnote text-muted-foreground" data-me-timezone-scope>
+          {t("people:me.timezone.scope")}
+        </p>
+      )}
 
       {suggestedBrowser && (
         <div

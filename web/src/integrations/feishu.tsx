@@ -107,7 +107,7 @@ export function FeishuConnectDialog({ bots, onClose, initial = "bot", side }: { 
   }
   if (noVault) return (
     <Modal title={t("integrations:feishu.connectTitle")} desc={t("integrations:feishu.noVaultDesc")} onClose={onClose} w={440}
-      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/vault") }}>{t("integrations:feishu.vaultGo")}</Button></>}><span hidden /></Modal>
+      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/settings/vault") }}>{t("integrations:feishu.vaultGo")}</Button></>}><span hidden /></Modal>
   )
   if (done) return <Connected d={done} onClose={onClose} side={side} />
   return (
