@@ -31,7 +31,7 @@ const modelsApplied = { id: "chg_models_applied", title: "设置 · 模型", tar
 const ownDraft = { id: "chg_own_draft", title: "开发 Bot 的设置", target: { kind: "bot", id: "dev" }, href: "#/bots/dev", created_by: "usr_carol", changes: [{ label: "说话风格", from: "直接", to: "沉稳" }], patch: { persona: "沉稳" } }
 const sentinelDraft = { id: "chg_sentinel_draft", title: "开发 Bot 的设置", target: { kind: "bot", id: "dev" }, href: "#/bots/dev", created_by: "me", changes: [{ label: "备注", from: "研发", to: "前端" }], patch: { role: "前端" } }
 const awayDraftOwn = { id: "chg_away_draft", title: "设置 · 通用", target: { kind: "settings", id: "general" }, href: "#/settings/general", created_by: "usr_carol", changes: [{ label: "离开期间汇报", from: "4 小时", to: "8 小时" }], patch: { awayH: "8" } }
-const motionApplied = { id: "chg_motion_applied", title: "设置 · 外观", target: { kind: "settings", id: "look" }, href: "#/settings/look", created_by: "usr_bob", changes: [{ label: "减弱动态效果", from: "关", to: "开" }], patch: { reduceMotion: "开" } }
+const awayApplied = { id: "chg_away_applied", title: "设置 · 通用", target: { kind: "settings", id: "general" }, href: "#/settings/general", created_by: "usr_bob", changes: [{ label: "离开期间汇报", from: "4 小时", to: "2 小时" }], patch: { awayH: "2" } }
 const quietApplied = { id: "chg_quiet_applied", title: "设置 · 通知", target: { kind: "settings", id: "notify" }, href: "#/settings/notify", created_by: "usr_bob", changes: [{ label: "免打扰", from: "23:00 – 08:00", to: "22:00 – 09:00" }], patch: { quiet: "22:00 – 09:00" } }
 const noExecutorDraftOwn = { id: "chg_no_exec_draft", title: "设置 · 事项", target: { kind: "settings", id: "items" }, href: "#/settings/items", created_by: "usr_carol", changes: [{ label: "无人可接时", from: "问我", to: "Steve 自己做" }], patch: { noExecutor: "steve" } }
 const depsAfterDraft = { id: "chg_deps_after_draft", title: "设置 · 事项", target: { kind: "settings", id: "items" }, href: "#/settings/items", created_by: "usr_carol", changes: [{ label: "前置完成后", from: "自动开始", to: "提醒我开始" }], patch: { depsAfter: "提醒我开始" } }
@@ -45,8 +45,8 @@ seedMessages(
     ? [
         { id: "ask_a5", k: "me", t: "测试共享工作空间开关草稿权限", created: now - 60000 },
         raw("cfg_a5", "这是共享设置权限卡片：", {
-          proposals: [awayDraftOwn, motionApplied, quietApplied, depsAfterDraft, noExecutorDraftOwn],
-          cfg_state: { chg_motion_applied: "applied", chg_quiet_applied: "applied" },
+          proposals: [awayDraftOwn, awayApplied, quietApplied, depsAfterDraft, noExecutorDraftOwn],
+          cfg_state: { chg_away_applied: "applied", chg_quiet_applied: "applied" },
         }),
       ]
     : wsScopeScenario

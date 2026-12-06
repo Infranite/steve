@@ -581,16 +581,16 @@ async fn a_request_that_changes_nothing_says_how_it_is_set() {
         if p.starts_with("You are the router") {
             Ok(r#"{"kind":"config","title":"x"}"#.into())
         } else if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"target":"settings:look"}"#.into())
+            Ok(r#"{"target":"settings:notify"}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
-    k.core.say(WS, "字体弄好看点", &[]).unwrap();
+    k.core.say(WS, "通知弄舒服点", &[]).unwrap();
     let ms = settle(&k, 2).await;
     assert_eq!(
         ms[1].text,
-        "我没看出要改「设置 · 外观」的哪一项，换个说法试试？现在是：\n- 减弱动态效果：关"
+        "我没看出要改「设置 · 通知」的哪一项，换个说法试试？现在是：\n- 免打扰：23:00 – 08:00"
     );
     assert!(ms[1].meta.get("proposal").is_none());
 }

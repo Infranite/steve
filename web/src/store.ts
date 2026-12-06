@@ -20,7 +20,6 @@ import i18n, { t } from "./i18n"
 import { decisionText } from "./i18n/decision"
 import type { StateUpdate, RFile, PlanStep, RHold, RLocalNodeUpdating, RQueued, A2uiRecord, A2uiSubmit, RAnnotation } from "./api"
 import type { Cite } from "./api/knowledge"
-import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
@@ -699,7 +698,7 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
-export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "reduceMotion", "quiet", "noExecutor"])
+export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "quiet", "noExecutor"])
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
@@ -777,7 +776,6 @@ function applyShell(s: Shell) {
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
   st.modules = s.modules
-  applyLook(s.settings)
   st.cfg = { ...s.settings, accDefault: ACC[s.settings.accDefault] ?? ACC.auto }
   st.owner = !!s.owner
   /* the tour shows on an empty instance until this browser finished it, or the owner met Steve or said no (the Hub remembers that) */

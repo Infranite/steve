@@ -445,6 +445,7 @@
   "hub.settings.owner_only": "只有工作空间主人可以修改这项工作空间设置",
   "hub.stats.owner_only": "只有工作空间的所有者能重建统计",
   "hub.stats.prices_owner_only": "只有工作空间主人可以修改自定义价格表",
+  "hub.stats.timezone_owner_only": "只有工作空间的所有者能修改统计切天时区",
   "hub.store.kinds.seed_conflict": "分类初始化冲突：标签 id=%{id}，名字=%{name}，当前类别=%{cat} 占用了保留的分类名称；改名后重试；如果 Hub 起不来，离线改名后重启",
   "hub.store.kinds.several": "事项只能有一个分类标签，现在有 %{tags}；换分类请直接选新的",
   "hub.store.list_sep": "、",

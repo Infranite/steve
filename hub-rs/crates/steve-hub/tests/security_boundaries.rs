@@ -2776,10 +2776,9 @@ async fn shared_workspace_settings_require_workspace_owner() {
     .unwrap();
     let ws_owner_cookie = format!("steve_session={ws_owner_token}");
 
-    // 1. All 4 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
+    // 1. All 3 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
     let mut mixed_payloads = vec![
         json!({ "awayH": "8" }),
-        json!({ "reduceMotion": "开" }),
         json!({ "quiet": "22:00 – 09:00" }),
         json!({ "noExecutor": "steve" }),
         json!({ "awayH": "bogus_invalid" }),
@@ -2859,8 +2858,25 @@ async fn shared_workspace_settings_require_workspace_owner() {
         "member PATCH /api/settings depsAfter must still succeed: {ok_out}"
     );
 
-    // 3. Workspace owner (users.role = member) succeeds on all 4 shared switches.
-    for payload in mixed_payloads.drain(..4) {
+    // Retired device-local `reduceMotion` is rejected as an invalid key (400) for everyone, not 403.
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s, bad_out) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "PATCH",
+                "/api/settings",
+                Some(json!({ "reduceMotion": "开" })),
+            )
+            .await;
+        assert_eq!(
+            s, 400,
+            "retired reduceMotion must fail with 400 (not 403): {bad_out}"
+        );
+    }
+
+    // 3. Workspace owner (users.role = member) succeeds on all 3 shared switches.
+    for payload in mixed_payloads.drain(..3) {
         let (s, ok_out) = hub
             .call_as(
                 &ws_owner_cookie,
@@ -2873,10 +2889,9 @@ async fn shared_workspace_settings_require_workspace_owner() {
         assert_eq!(s, 200, "ws owner PATCH /api/settings {payload}: {ok_out}");
     }
 
-    // 4. Draft apply & undo over HTTP for all 4 shared switches require workspace owner.
+    // 4. Draft apply & undo over HTTP for all 3 shared switches require workspace owner.
     for patch in [
         json!({ "awayH": "2" }),
-        json!({ "reduceMotion": "关" }),
         json!({ "quiet": "关闭" }),
         json!({ "noExecutor": "steve" }),
     ] {

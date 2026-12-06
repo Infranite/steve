@@ -25,6 +25,7 @@
  * 9. Mobile 390px: `#/settings` 3-group list + `< 我的` back breadcrumb; `general` hides keyboard shortcuts;
  *    `我的` `权限` row routes to `#/settings/permissions`; zero horizontal overflow in light & dark. */
 import assert from "node:assert/strict"
+import { mkdir } from "node:fs/promises"
 import { agentEntry, capsHub, mcpServer, skillEntry } from "./caps-mock.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
@@ -32,6 +33,8 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}),
 })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5195"
+const shots = process.env.STEVE_TEST_ARTIFACTS || process.env.STEVE_TEST_SHOTS
+if (shots) await mkdir(shots, { recursive: true })
 
 const NOW = Date.now()
 const ws = { id: "ws_prod", name: "产品研发", description: "核心产品与基础服务", item_prefix: "ST", sort: 0, created: NOW - 86_400_000 * 30, role: "owner" }
@@ -40,8 +43,10 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
-function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = {}) {
+function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultInitialized = true } = {}) {
   const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
+  let statsTzExplicit = null
+  let statsTzSource = "hub"
   const meUser = owner
     ? { id: "usr_owner", party_id: "p_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: "owner" }
     : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: "member" }
@@ -325,7 +330,7 @@ function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = 
         projects: [{ id: "prj_1", name: "支付后台", archived: false, color: "#3b82f6", dir: "/tmp/billing", description: "" }],
         tags: [{ id: "bug", name: "修复", cat: "kind", desc: "缺陷修复", by: "builtin", created: "" }],
         tagUses: { bug: 2 },
-        settings: { home: "对话", awayH: "4", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90", reduceMotion: "关" },
+        settings: { awayH: "4", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90" },
         devices: [{ id: "local", name: "办公室 Mac mini", local: true, online: true, max_sessions: 4, active_sessions: 1 }],
         runtimes: [{ id: "claude-code", name: "Claude Code", ok: true, version: "1.0.0", path: "/usr/local/bin/claude", models: ["claude-opus-5-5"], note: "", modes: ["ask", "auto"] }],
       })
@@ -429,9 +434,11 @@ function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = 
     if (p === "/api/stats/prices") {
       const table = [{ match: "claude-opus-5-5", input: 5, output: 25, cache_read: 0.5, cache_write: 6.25, note: "builtin" }]
       return json({
-        tz: "Asia/Shanghai",
+        tz: statsTzExplicit ?? "Asia/Shanghai",
+        tz_explicit: statsTzExplicit,
+        tz_source: statsTzSource,
         hub_tz: "Asia/Shanghai",
-        tz_follows_me: owner,
+        can_edit_tz: owner,
         custom: false,
         defaults: table,
         catalog: { source: "Models.dev", url: "https://models.dev/api.json", enabled: true, synced: NOW - 3_600_000, models: 320, error: null, tried: NOW - 3_600_000 },
@@ -439,6 +446,24 @@ function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = 
         models: [{ model: "claude-opus-5-5", tokens: 1250000, match: "claude-opus-5-5", via: null, price: { ...table[0], source: "models_dev", via: null, since: 0 } }],
         prices: table,
       })
+    }
+    if (p === "/api/stats/timezone" && m === "PUT") {
+      if (!owner) return json({ error: "forbidden" }, 403)
+      const body = req.postDataJSON() ?? {}
+      statsTzExplicit = body.timezone ?? null
+      statsTzSource = statsTzExplicit ? "workspace" : "hub"
+      return json({
+        explicit: statsTzExplicit,
+        effective: statsTzExplicit ?? "Asia/Shanghai",
+        hub: "Asia/Shanghai",
+        source: statsTzSource,
+        can_edit: owner,
+        rebuilding: false,
+      })
+    }
+    if (p === "/api/settings" && m === "PATCH") {
+      settingsPatches.push(req.postDataJSON() ?? {})
+      return json({ ok: true })
     }
     if (p === "/api/system/health") return owner ? json(healthPayload) : json({ error: "forbidden" }, 403)
     if (p === "/api/system/health-watch") return owner ? json({ swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 300, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 2, outbound_consecutive_fails: 3, outbound_failure_window_hours: 1, disk_low_bytes: 60 * 2 ** 30, disk_floor_bytes: 20 * 2 ** 30, disk_hysteresis_bytes: 5 * 2 ** 30, node_offline_mins: 10, node_version_grace_mins: 30, orphan_min_age_secs: 3600, orphan_scan_every_sweeps: 6 } }) : json({ error: "forbidden" }, 403)
@@ -485,11 +510,12 @@ async function openPage({ owner = true, width = 1512, height = 900, scheme = "li
   page.setDefaultTimeout(10_000)
   const errors = []
   const botPatches = []
+  const settingsPatches = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
-  await page.route("**/*", makeMocks({ owner, botPatches, vaultInitialized }))
+  await page.route("**/*", makeMocks({ owner, botPatches, settingsPatches, vaultInitialized }))
   await page.goto(base + hash)
-  return { ctx, page, errors, botPatches }
+  return { ctx, page, errors, botPatches, settingsPatches }
 }
 
 try {
@@ -589,6 +615,11 @@ try {
       await page.locator('[data-settings-cat="look"]').click()
       await page.locator('[data-settings-pane="look"] [data-language-row]').waitFor()
       assert.match(await page.locator("[data-language-row]").innerText(), /界面语言/)
+      await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').waitFor()
+      assert.equal(await page.locator("[data-reduce-motion-owner-only]").count(), 0)
+      assert.equal(await page.locator('[data-settings-pane="look"] [data-ask-steve]').count(), 0, "look pane must not render AskSteve after B3")
+      assert.match(await page.locator('[data-settings-pane="look"]').innerText(), /只影响这台设备/)
+      if (shots) await page.screenshot({ path: `${shots}/settings-look-owner-desktop.png`, fullPage: true, animations: "disabled" })
 
       await page.locator('[data-settings-cat="myconn"]').click()
       await page.locator('[data-settings-pane="myconn"] [data-connections-scope="mine"]').waitFor()
@@ -618,7 +649,15 @@ try {
 
       await page.locator('[data-settings-cat="models"]').click()
       await page.locator('[data-settings-pane="models"] [data-models-settings]').waitFor()
-      await page.locator('[data-settings-pane="models"] [data-stats-settings]').waitFor()
+      await page.locator('[data-settings-pane="models"] [data-stats-settings] [data-stats-tz]').waitFor()
+      await page.locator('[data-settings-pane="models"] [data-stats-tz-select]').waitFor()
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-tz-source]').getAttribute("data-stats-tz-source"), "hub")
+      await page.locator('[data-settings-pane="models"] [data-catalog-sync]').waitFor()
+      await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').waitFor()
+      if (shots) {
+        await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: `${shots}/settings-models-tz-owner-desktop.png`, fullPage: true, animations: "disabled" })
+      }
 
       await page.locator('[data-settings-cat="connections"]').click()
       await page.locator('[data-settings-pane="connections"] [data-connections-scope="shared"]').waitFor()
@@ -739,7 +778,7 @@ try {
 
   // 2. Non-admin desktop: 16 categories (no `hub` group, no `audit`), visiting admin-only route renders clear forbidden notice
   {
-    const { ctx, page, errors, botPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
+    const { ctx, page, errors, botPatches, settingsPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
     try {
       await page.locator("[data-settings-sidebar]").waitFor()
       const ids = await page.locator("[data-settings-sidebar] [data-settings-cat]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-cat")))
@@ -787,6 +826,33 @@ try {
       await memberPasskey.waitFor()
       assert.equal(await memberPasskey.locator("button").isDisabled(), false, "member can delete own passkey")
       assert.equal(await page.locator("[data-passkeys-section] [data-vault-owner-only]").count(), 0)
+      // B3 + A2: non-admin member can toggle device-local reduceMotion on #/settings/look with 0 PATCH /api/settings,
+      // and sees read-only workspace stats timezone + gated catalog/rebuild controls inside #/settings/models.
+      await page.goto(base + "/#/settings/look")
+      await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').waitFor()
+      assert.equal(await page.locator("[data-reduce-motion-owner-only]").count(), 0)
+      assert.equal(await page.locator('[data-settings-pane="look"] [data-ask-steve]').count(), 0)
+      await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').click()
+      await page.waitForFunction(() => !document.documentElement.classList.contains("reduce-motion"))
+      assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: false })
+      await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').click()
+      await page.waitForFunction(() => document.documentElement.classList.contains("reduce-motion"))
+      assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: true })
+      assert.equal(settingsPatches.length, 0, "device-local reduceMotion never sends PATCH /api/settings")
+      if (shots) await page.screenshot({ path: `${shots}/settings-look-member-desktop.png`, fullPage: true, animations: "disabled" })
+
+      await page.goto(base + "/#/settings/models")
+      await page.locator('[data-settings-pane="models"] [data-stats-tz-readonly="Asia/Shanghai"]').waitFor()
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-tz-select]').count(), 0)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-catalog-sync]').count(), 0)
+      await page.locator('[data-settings-pane="models"] [data-catalog-sync-owner-only]').waitFor()
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').count(), 0)
+      await page.locator('[data-settings-pane="models"] [data-stats-rebuild-owner-only]').waitFor()
+      if (shots) {
+        await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: `${shots}/settings-models-tz-member-desktop.png`, fullPage: true, animations: "disabled" })
+      }
+
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()
@@ -855,6 +921,21 @@ try {
       assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), false, "mobile general pane hides keyboard shortcuts")
       assert.equal(await page.locator('[data-select="home"]').count(), 0)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `general overflow 390 ${scheme}`)
+
+      if (scheme === "light") {
+        await page.goto(base + "/#/settings/look")
+        await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').waitFor()
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "look overflow 390 light")
+        if (shots) await page.screenshot({ path: `${shots}/settings-look-mobile.png`, fullPage: true, animations: "disabled" })
+
+        await page.goto(base + "/#/settings/models")
+        await page.locator('[data-settings-pane="models"] [data-stats-tz]').waitFor()
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "models/stats overflow 390 light")
+        if (shots) {
+          await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
+          await page.screenshot({ path: `${shots}/settings-models-tz-mobile.png`, fullPage: true, animations: "disabled" })
+        }
+      }
 
       assert.deepEqual(errors, [])
     } finally {

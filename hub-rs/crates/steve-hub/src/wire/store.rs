@@ -259,9 +259,8 @@ impl StoreBackend {
         ws: &str,
         user: &str,
         tz: Option<&str>,
-    ) -> BResult<(steve_types::UserTimezone, Vec<String>)> {
-        let owned = self
-            .0
+    ) -> BResult<steve_types::UserTimezone> {
+        self.0
             .write(|w| {
                 steve_store::TimezoneSettings(w).set_user(user, tz)?;
                 w.audit(
@@ -271,14 +270,10 @@ impl StoreBackend {
                     user,
                     &serde_json::json!({ "timezone": tz }),
                 )?;
-                let owned = steve_store::TimezoneSettings(w).owned_workspaces(user)?;
                 let member_ws = steve_store::TimezoneSettings(w).member_workspaces(user)?;
                 let mut touched = std::collections::BTreeSet::new();
                 touched.insert(ws.to_string());
                 for id in &member_ws {
-                    touched.insert(id.clone());
-                }
-                for id in &owned {
                     touched.insert(id.clone());
                 }
                 for wid in &touched {
@@ -295,13 +290,10 @@ impl StoreBackend {
                         },
                     ));
                 }
-                for wid in &owned {
-                    w.emit(steve_store::stats_changed(wid, None));
-                }
-                Ok(owned)
+                Ok(())
             })
             .map_err(err)?;
-        Ok((resolve_user_timezone(tz), owned))
+        Ok(resolve_user_timezone(tz))
     }
     pub fn audit(
         &self,
@@ -1093,12 +1085,10 @@ mod timezone_event_tests {
         while rx.try_recv().is_ok() {}
 
         let backend = StoreBackend(store);
-        let (tz, owned) = backend
+        let tz = backend
             .set_user_timezone(&ws_owned.id, &owner_a, Some("Asia/Tokyo"))
             .unwrap();
         assert_eq!(tz.effective, "Asia/Tokyo");
-        assert!(owned.contains(&ws_owned.id));
-        assert!(!owned.contains(&ws_member.id));
 
         let mut settings_ws = std::collections::BTreeSet::new();
         let mut calendar_ws = std::collections::BTreeSet::new();
@@ -1132,8 +1122,8 @@ mod timezone_event_tests {
             "Calendar event must reach both owned and non-owner member workspaces: {calendar_ws:?}"
         );
         assert!(
-            stats_ws.contains(&ws_owned.id) && !stats_ws.contains(&ws_member.id),
-            "Stats invalidation must fire only for owned workspaces: {stats_ws:?}"
+            stats_ws.is_empty(),
+            "Updating a user's personal timezone must not emit stats invalidation: {stats_ws:?}"
         );
     }
 }
