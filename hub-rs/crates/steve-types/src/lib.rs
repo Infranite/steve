@@ -112,7 +112,7 @@ pub use autonomy::{
     PermissionHarnessSupport, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
 };
 pub use bot_accessory::BotAccessory;
-pub use channels::ChannelsEvent;
+pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{DevicesEvent, SessionOpenReason};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};

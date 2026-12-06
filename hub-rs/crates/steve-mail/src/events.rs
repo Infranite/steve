@@ -199,6 +199,15 @@ pub(crate) fn emit_thread(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
     ));
 }
 
+pub(crate) fn emit_config(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::IntegrationsEvent::MailConfig {
+            ws: ws.into(),
+            id: id.to_owned().into(),
+        },
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

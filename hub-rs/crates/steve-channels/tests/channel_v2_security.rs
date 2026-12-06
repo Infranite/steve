@@ -763,6 +763,7 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
                     bot_member_count: Some(0),
                     verified_conn: Some(h.con.as_str()),
                 },
+                steve_types::SpaceEventKind::Data,
                 10,
             )?;
             Ok(())
@@ -848,6 +849,7 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
                     bot_member_count: Some(0),
                     verified_conn: Some(h.con.as_str()),
                 },
+                steve_types::SpaceEventKind::Data,
                 11,
             )?;
             Ok(())

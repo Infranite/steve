@@ -460,6 +460,63 @@ pub fn supplement_me(
 /// are JSON `call_ext_scope` facts: {"kind":"persona"|"space", "id":"…", "name":"…"}.
 /// A conversation override wins over a persona override. Private/internal nicknames never
 /// become the external fallback; the contact name does.
+/// Loaded addressing profile of one workspace owner/user (`me` contact + sorted confirmed attributes).
+pub struct AddressProfile {
+    name: String,
+    values: Vec<repo::AttrValue>,
+}
+
+impl AddressProfile {
+    pub fn load(c: &mut impl steve_store::Read, ws: &str, user: &str) -> ApiResult<Option<Self>> {
+        let Some(me) = repo::me_of(c, ws, user)? else {
+            return Ok(None);
+        };
+        let mut values = repo::values(c, ws, &me.id)?;
+        values.sort_by_key(|a| a.updated);
+        Ok(Some(Self {
+            name: me.name,
+            values,
+        }))
+    }
+
+    pub fn resolve(&self, external: bool, persona: Option<&str>, space: Option<&str>) -> String {
+        let usable = |a: &&repo::AttrValue| {
+            a.status == "confirmed"
+                && a.level != steve_store::base::Level::Never
+                && (!external || a.level != steve_store::base::Level::Reasoning)
+                && !a.value.trim().is_empty()
+        };
+        if external {
+            for (kind, id) in [("space", space), ("persona", persona)] {
+                if let Some(id) = id {
+                    for a in self
+                        .values
+                        .iter()
+                        .rev()
+                        .filter(usable)
+                        .filter(|a| a.key == "call_ext_scope")
+                    {
+                        if let Ok(v) = serde_json::from_str::<Value>(&a.value)
+                            && v["kind"] == kind
+                            && v["id"] == id
+                            && let Some(name) = v["name"].as_str().filter(|n| !n.trim().is_empty())
+                        {
+                            return name.trim().into();
+                        }
+                    }
+                }
+            }
+        }
+        self.values
+            .iter()
+            .rev()
+            .filter(usable)
+            .find(|a| a.key == if external { "call_external" } else { "call" })
+            .map(|a| a.value.clone())
+            .unwrap_or_else(|| self.name.clone())
+    }
+}
+
 pub fn address(
     c: &mut impl steve_store::Read,
     ws: &str,
@@ -468,47 +525,7 @@ pub fn address(
     persona: Option<&str>,
     space: Option<&str>,
 ) -> ApiResult<Option<String>> {
-    let Some(me) = repo::me_of(c, ws, user)? else {
-        return Ok(None);
-    };
-    let mut values = repo::values(c, ws, &me.id)?;
-    values.sort_by_key(|a| a.updated);
-    let usable = |a: &&repo::AttrValue| {
-        a.status == "confirmed"
-            && a.level != steve_store::base::Level::Never
-            && (!external || a.level != steve_store::base::Level::Reasoning)
-            && !a.value.trim().is_empty()
-    };
-    if external {
-        for (kind, id) in [("space", space), ("persona", persona)] {
-            if let Some(id) = id {
-                for a in values
-                    .iter()
-                    .rev()
-                    .filter(usable)
-                    .filter(|a| a.key == "call_ext_scope")
-                {
-                    if let Ok(v) = serde_json::from_str::<Value>(&a.value) {
-                        if v["kind"] == kind && v["id"] == id {
-                            if let Some(name) = v["name"].as_str().filter(|n| !n.trim().is_empty())
-                            {
-                                return Ok(Some(name.trim().into()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(Some(
-        values
-            .iter()
-            .rev()
-            .filter(usable)
-            .find(|a| a.key == if external { "call_external" } else { "call" })
-            .map(|a| a.value.clone())
-            .unwrap_or(me.name),
-    ))
+    Ok(AddressProfile::load(c, ws, user)?.map(|profile| profile.resolve(external, persona, space)))
 }
 
 /// Scope facts have a small explicit schema; arbitrary prose is never interpreted as a scope.

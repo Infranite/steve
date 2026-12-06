@@ -4,7 +4,8 @@ import type { AccountId } from "./AccountId";
 import type { ChanMessageId } from "./ChanMessageId";
 import type { ConnectionId } from "./ConnectionId";
 import type { PersonaId } from "./PersonaId";
+import type { SpaceEventKind } from "./SpaceEventKind";
 import type { SpaceId } from "./SpaceId";
 import type { WorkspaceId } from "./WorkspaceId";
 
-export type ChannelsEvent = { "type": "connection", id: ConnectionId, ws: WorkspaceId, } | { "type": "space", id: SpaceId, ws: WorkspaceId, } | { "type": "space_cleanup", id: AccountId, ws: WorkspaceId, } | { "type": "chan_message", id: ChanMessageId, space_id: SpaceId, ws: WorkspaceId, } | { "type": "persona", id: PersonaId, ws: WorkspaceId, } | { "type": "digest", id: string, ws: WorkspaceId, } | { "type": "channel", id: ConnectionId, ws: WorkspaceId, };
+export type ChannelsEvent = { "type": "connection", id: ConnectionId, ws: WorkspaceId, } | { "type": "space", id: SpaceId, ws: WorkspaceId, kind: SpaceEventKind, } | { "type": "space_cleanup", id: AccountId, ws: WorkspaceId, } | { "type": "chan_message", id: ChanMessageId, space_id: SpaceId, ws: WorkspaceId, } | { "type": "persona", id: PersonaId, ws: WorkspaceId, } | { "type": "digest", id: string, ws: WorkspaceId, } | { "type": "channel", id: ConnectionId, ws: WorkspaceId, };
