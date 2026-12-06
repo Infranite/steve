@@ -214,6 +214,7 @@ pub fn mute(w: &mut W<'_>, ws: &str, space: &str, now: i64) -> Result<bool> {
         w.emit(steve_types::ChannelsEvent::Space {
             ws: ws.into(),
             id: space.into(),
+            kind: steve_types::SpaceEventKind::Config,
         });
     }
     Ok(changed)

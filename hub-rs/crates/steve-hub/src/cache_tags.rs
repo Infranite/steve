@@ -60,7 +60,7 @@ pub fn tags(event: &BusEvent) -> Tags {
                 | PeopleEvent::Steward { .. } => {}
             },
             DomainEvent::Vault(event) => match event {
-                VaultEvent::Vault { .. } => {}
+                VaultEvent::Vault { .. } | VaultEvent::VaultConfig { .. } => {}
             },
             DomainEvent::Automation(event) => match event {
                 AutomationEvent::Signal { .. }
@@ -76,7 +76,10 @@ pub fn tags(event: &BusEvent) -> Tags {
                 KnowledgeEvent::Kb { .. } => {}
             },
             DomainEvent::Integrations(event) => match event {
-                IntegrationsEvent::Gh { .. } | IntegrationsEvent::Mail { .. } => {}
+                IntegrationsEvent::Gh { .. }
+                | IntegrationsEvent::GhConfig { .. }
+                | IntegrationsEvent::Mail { .. }
+                | IntegrationsEvent::MailConfig { .. } => {}
             },
         },
         BusEvent::Live(LiveEvent::Work(event)) => match event {

@@ -391,6 +391,7 @@ fn seed_space(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str
                 space_id,
                 Some(&asset),
                 None,
+                steve_types::SpaceEventKind::Config,
                 1,
             )
         })
