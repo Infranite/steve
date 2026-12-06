@@ -359,7 +359,7 @@ impl StoreBackend {
                 }
                 if away_hours.is_some() && role.is_none() {
                     return Err(SettingsWriteError::Forbidden(steve_i18n::t!(
-                        "core.settings.member_only_self"
+                        "hub.settings.member_only_self"
                     )));
                 }
                 let now = steve_store::now();
@@ -416,7 +416,7 @@ impl StoreBackend {
             .write(|w| -> Result<(i64, bool), NotifyWriteError> {
                 if steve_store::Members::new(w).role(ws, user)?.is_none() {
                     return Err(NotifyWriteError::Forbidden(steve_i18n::t!(
-                        "core.settings.member_only_self"
+                        "hub.settings.member_only_self"
                     )));
                 }
                 Ok(steve_store::MemberSettings(w).mark_notify_seen(
