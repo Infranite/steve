@@ -1,4 +1,5 @@
 import { VirtualList } from "@/components/virtual-list"
+import { partitionDoneAndReports } from "@/analysis-report"
 import { useArchived, useViewKinds } from "@/data/sync"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
@@ -7,7 +8,7 @@ import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { RunningNowPill } from "@/running-pill"
 import { buildItemHierarchy, type ItemHierarchyRow } from "@/items-hierarchy"
 import { laneOf } from "@/item-lanes"
-import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
+import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isClosedReportItem, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
 import { BotName, Chips, Empty, go, Group, KindTag, openSheet, Page, SectionLabel, Segmented, StatusDot } from "@/ui"
 import { Count, ItemRow, itemShowsPlan, Select, selected } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
@@ -133,14 +134,61 @@ export function ItemsView() {
       {itemsView === "list" && (xs.length ? (arch || sortBy !== "updated"
         ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
         : <div className="flex flex-col gap-8">{groups.map(([s, l]) => {
-            const g = xs.filter((i) => itemDisplayStatus(i) === s), fold = closedSt(s) && !openGroups.has(s) && g.length > CLOSED_SHOWN + 2
-            return g.length ? (
-              <section key={s} data-items-group={s}>
-                <SectionLabel className="mb-1 text-tertiary" right={fold || openGroups.has(s) ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has(s) ? openGroups.delete(s) : openGroups.add(s); r() }} data-group-more={s}>{fold ? t("views:items.showAll", { count: g.length }) : t("views:items.collapse")}</Button> : undefined}>
-                  <span className="inline-flex items-center gap-2"><StatusDot s={s} />{l}</span><Count n={g.length} />
-                </SectionLabel>
-                <Group><VirtualList rows={buildItemHierarchy(fold ? g.slice(0, CLOSED_SHOWN) : g, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
-              </section>) : null })}</div>)
+            const raw = xs.filter((i) => itemDisplayStatus(i) === s)
+            const renderGroup = (
+              groupKey: string,
+              dotStatus: Item["st"] | "idle",
+              label: string,
+              rows: Item[],
+              canFold: boolean,
+            ) => {
+              if (!rows.length) return null
+              const fold = canFold && !openGroups.has(groupKey) && rows.length > CLOSED_SHOWN + 2
+              const visibleRows = fold ? rows.slice(0, CLOSED_SHOWN) : rows
+              return (
+                <section key={groupKey} data-items-group={groupKey}>
+                  <SectionLabel
+                    className="mb-1 text-tertiary"
+                    right={
+                      fold || openGroups.has(groupKey) ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() => {
+                            openGroups.has(groupKey) ? openGroups.delete(groupKey) : openGroups.add(groupKey)
+                            r()
+                          }}
+                          data-group-more={groupKey}
+                        >
+                          {fold ? t("views:items.showAll", { count: rows.length }) : t("views:items.collapse")}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <StatusDot s={dotStatus} />
+                      {label}
+                    </span>
+                    <span data-items-group-count={rows.length}>
+                      <Count n={rows.length} />
+                    </span>
+                  </SectionLabel>
+                  <Group>
+                    <VirtualList rows={buildItemHierarchy(visibleRows, collapsedParents)} scroll={scroll} render={rowOf} />
+                  </Group>
+                </section>
+              )
+            }
+            if (s !== "done") return renderGroup(s, s, l, raw, closedSt(s))
+            const { done, reports } = partitionDoneAndReports(raw, isClosedReportItem)
+            return (
+              <div key={s} className="contents">
+                {renderGroup("done", "done", l, done, true)}
+                {renderGroup("reports", "idle", t("views:items.groupReports"), reports, true)}
+              </div>
+            )
+          })}</div>)
         : <Empty title={arch ? t("views:items.emptyArch") : getItems().length ? t("views:items.emptyFiltered") : t("views:items.emptyNone")} sub={arch ? (st.cfg.archDays === "0" ? t("views:items.archManual") : t("views:items.archAuto", { count: Number(st.cfg.archDays) })) : getItems().length ? undefined : t("views:items.emptyNoneSub")} />)}
       {arch && history.more && <Button size="sm" variant="ghost" onClick={() => void history.load()}>{t("common:action.more")}</Button>}
       {itemsView === "board" && <Suspense><ItemsBoard xs={xs} cap={CLOSED_SHOWN} /></Suspense>}

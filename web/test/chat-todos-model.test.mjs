@@ -476,6 +476,101 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
   })
 })
 
+test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+  const tzLA = "America/Los_Angeles"
+  const tzSH = "Asia/Shanghai"
+  // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
+  const crossDayNow = Date.UTC(2026, 11, 6, 20, 0, 0)
+  // 2026-12-06T15:00:00Z = 2026-12-06 23:00 in Asia/Shanghai, 2026-12-06 07:00 in America/Los_Angeles.
+  const dec6Utc15 = Date.UTC(2026, 11, 6, 15, 0, 0)
+
+  const items = [
+    item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
+    item({ id: "ST-MEETING-NOTE", t: "PR 评审会议纪要", st: "done", updated: NOW - 15 * MIN }),
+    item({
+      id: "ST-RPT-1",
+      t: "PR 评审 #1",
+      st: "done",
+      updated: NOW - 10 * MIN,
+      analysisReport: { kind: "pr_review", state: "available" },
+    }),
+    item({
+      id: "ST-RPT-2",
+      t: "PR 评审 #2",
+      st: "done",
+      updated: NOW - 5 * MIN,
+      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
+    }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions: [],
+    todos: [],
+  })
+  const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  assert.deepEqual(
+    built.doneToday.map((r) => r.entityId),
+    ["ST-MEETING-NOTE", "ST-DONE-1"],
+    "ordinary closed items including title-only meeting note must stay in doneToday",
+  )
+  assert.deepEqual(
+    built.reportsToday?.map((r) => r.entityId),
+    ["ST-RPT-2", "ST-RPT-1"],
+    "analysis reports must be separated into reportsToday reverse-chronologically",
+  )
+  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
+  assert.equal(snap.reportsToday?.length, 2, "snap.reportsToday must contain structured reports")
+  assert.equal(snap.doneTodayCount, 2)
+  assert.equal(snap.reportsTodayCount, 2)
+
+  // Timezone parity check across UTC midnight:
+  const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
+  const builtLA = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzLA,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  const builtSH = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  assert.deepEqual(builtLA.doneToday.map((r) => r.entityId), ["ST-TZ"])
+  assert.deepEqual(builtSH.doneToday.map((r) => r.entityId), [])
+})
+
+test("todos model dueDay, isOverdue, and dueWhen respect explicit IANA tz", async () => {
+  const { dueDay, isOverdue, dueWhen } = await import("../src/todos/model.ts")
+  const moment = Date.UTC(2026, 11, 6, 20, 0) // 20:00 UTC on Dec 6 = 04:00 CST on Dec 7
+  const timedTodo = { due: Date.UTC(2026, 11, 6, 23, 30), due_date: null }
+  assert.equal(dueDay(timedTodo, "UTC"), "2026-12-06")
+  assert.equal(dueDay(timedTodo, "Asia/Shanghai"), "2026-12-07")
+
+  const dateOnlyTodo = { due: null, due_date: "2026-12-06" }
+  assert.equal(isOverdue(dateOnlyTodo, moment, "UTC"), false)
+  assert.equal(isOverdue(dateOnlyTodo, moment, "Asia/Shanghai"), true)
+
+  const whenUtc = dueWhen(timedTodo, moment, "UTC")
+  const whenSh = dueWhen(timedTodo, moment, "Asia/Shanghai")
+  assert.deepEqual(whenUtc, { rel: "today", day: "2026-12-06", time: "23:30", overdue: false })
+  assert.deepEqual(whenSh, { rel: "today", day: "2026-12-07", time: "07:30", overdue: false })
+})
+
 test("buildChatTodoRows shows sendFailed instead of draftReady for fail-kind message decisions", () => {
   const built = buildChatTodoRows({
     now: NOW,
