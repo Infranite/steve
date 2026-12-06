@@ -477,8 +477,10 @@ impl TestHub {
             svc.registry
                 .install(remote_id.as_str(), 1, hub_conn.clone())
         );
-        assert!(svc.fleet.remote(&remote_id).attach(hub_conn.clone(), false));
-        svc.fleet.linked(&remote_id, PROTOCOL);
+        assert!(
+            svc.fleet
+                .attach_link(&remote_id, hub_conn.clone(), false, PROTOCOL)
+        );
 
         Self {
             _home: home,
