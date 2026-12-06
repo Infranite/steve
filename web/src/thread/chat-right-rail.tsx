@@ -3,18 +3,15 @@ import {
   ChevronDownIcon,
   CircleCheckIcon,
   ExternalLinkIcon,
-  EyeIcon,
   FileCodeIcon,
   FileTextIcon,
   GitBranchIcon,
   GitPullRequestIcon,
   MapPinIcon,
-  PencilIcon,
-  SearchIcon,
-  TerminalIcon,
   XIcon,
 } from "lucide-react"
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -25,7 +22,8 @@ import {
 } from "react"
 import { cn } from "cn"
 import { calendarApi } from "@/api/calendar"
-import { browserTz, dateForName, dayIn, hmIn, type Agenda } from "@/calendar/model"
+import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
+import { HarnessMark } from "@/components/harness-mark"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -57,6 +55,7 @@ import {
   useStore,
   useUserTimezone,
   type Item,
+  type Rel,
   type Sess,
 } from "@/store"
 import { useMinute, useTodos } from "@/todos/data"
@@ -76,20 +75,23 @@ import type { ChatTodoRow } from "./chat-todos-model"
 import {
   ACTION_ROW_GAP_PX,
   ACTION_ROW_HEIGHT_PX,
+  INITIAL_EAGER_DIFF_FILES,
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
+  NOW_LABEL_COLLISION_MIN,
   TIMELINE_HOUR_HEIGHT_PX,
   buildTodayTimelineModel,
   computeVisibleActionCount,
   extractItemOrigin,
-  extractItemPr,
   extractRecentActions,
   normalizeItemTimeline,
+  partitionItemOutputs,
   splitUnifiedDiffHunks,
   summarizeFoldedHunks,
   type ChatRightTab,
   type DiffHunk,
   type ItemPrSummary,
+  type ItemReleaseBadge,
   type RecentAction,
   type SelectedChatTarget,
 } from "./chat-right-model"
@@ -135,34 +137,40 @@ function detailHrefOf(target: SelectedChatTarget): string {
   return "#/inbox"
 }
 
-function actionIconFor(kind: string): ReactNode {
-  const cls = "size-3.5 shrink-0 text-muted-foreground"
-  switch (kind) {
-    case "edit":
-      return <PencilIcon className={cls} strokeWidth={1.75} aria-hidden />
-    case "run":
-      return <TerminalIcon className={cls} strokeWidth={1.75} aria-hidden />
-    case "search":
-      return <SearchIcon className={cls} strokeWidth={1.75} aria-hidden />
-    case "read":
-      return <EyeIcon className={cls} strokeWidth={1.75} aria-hidden />
-    default:
-      return <FileCodeIcon className={cls} strokeWidth={1.75} aria-hidden />
+function releaseBadgeTone(tone: Rel["tone"]) {
+  if (tone === "ok") return "success" as const
+  if (tone === "run") return "info" as const
+  return "danger" as const
+}
+
+function DiffCounts({
+  added,
+  removed,
+  showZero = true,
+  className,
+}: {
+  added: number
+  removed: number
+  showZero?: boolean
+  className?: string
+}) {
+  if (added <= 0 && removed <= 0) {
+    return showZero ? (
+      <span className={cn("font-mono tabular-nums text-muted-foreground", className)}>+0</span>
+    ) : null
   }
-}
-
-function ciTone(ci: ItemPrSummary["ciStatus"]) {
-  if (ci === "passed") return "success" as const
-  if (ci === "running") return "info" as const
-  if (ci === "failed") return "danger" as const
-  return "neutral" as const
-}
-
-function ciText(t: ReturnType<typeof useT>, pr: ItemPrSummary): string {
-  if (pr.ciStatus === "passed") return t("pages:chatRight.ciPassed")
-  if (pr.ciStatus === "running") return t("pages:chatRight.ciRunning")
-  if (pr.ciStatus === "failed") return t("pages:chatRight.ciFailed")
-  return pr.statusLabel || ""
+  return (
+    <span className={cn("font-mono tabular-nums", className)}>
+      {added > 0 && <span className="text-success">+{added}</span>}
+      {added > 0 && removed > 0 && " "}
+      {removed > 0 && (
+        <span className="text-destructive">
+          {"\u2212"}
+          {removed}
+        </span>
+      )}
+    </span>
+  )
 }
 
 function sessionStateLabel(t: ReturnType<typeof useT>, state: Sess["st"]): string {
@@ -270,10 +278,12 @@ function MatterRightHeader({
   target,
   onSelectTab,
   onClearTarget,
+  diffSummary,
 }: {
   target: SelectedChatTarget
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
+  diffSummary?: { added: number; removed: number } | null
 }) {
   const t = useT()
   return (
@@ -291,6 +301,14 @@ function MatterRightHeader({
           ["changes", t("pages:chatRight.tabs.changes")],
         ]}
       />
+      {diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
+        <DiffCounts
+          added={diffSummary.added}
+          removed={diffSummary.removed}
+          showZero={false}
+          className="shrink-0 type-footnote"
+        />
+      )}
       <div className="ml-auto flex shrink-0 items-center gap-1">
         <Button
           variant="ghost"
@@ -317,23 +335,26 @@ function MatterRightHeader({
   )
 }
 
-function PrPillCard({ pr }: { pr: ItemPrSummary }) {
+function PrRow({
+  pr,
+  release,
+}: {
+  pr: ItemPrSummary
+  release?: ItemReleaseBadge | null
+}) {
   const t = useT()
-  const label = ciText(t, pr)
   return (
     <div
-      className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 shadow-[var(--lift)]"
-      data-chat-right-pr={pr.number}
+      className="flex min-w-0 items-center gap-2 rounded-md py-1"
+      data-chat-right-pr={pr.id}
     >
       <GitPullRequestIcon className="size-3.5 shrink-0 text-blue" strokeWidth={1.75} aria-hidden />
-      <div className="min-w-0 flex-1">
-        <div className="truncate type-callout font-medium text-foreground">
-          {t("pages:chatRight.prTitle", { number: pr.number, title: pr.title })}
-        </div>
-      </div>
-      {label && (
-        <Badge tone={ciTone(pr.ciStatus)} size="sm">
-          {label}
+      <span className="min-w-0 flex-1 truncate type-callout font-medium text-foreground">
+        {pr.title}
+      </span>
+      {release && (
+        <Badge tone={releaseBadgeTone(release.tone)} size="sm">
+          {release.label}
         </Badge>
       )}
       {pr.url && (
@@ -341,8 +362,10 @@ function PrPillCard({ pr }: { pr: ItemPrSummary }) {
           variant="ghost"
           size="icon-sm"
           className="size-6 shrink-0 text-muted-foreground"
-          aria-label={pr.url}
-          onClick={() => window.open(pr.url, "_blank", "noopener,noreferrer")}
+          aria-label={t("pages:chatRight.openPrLink", { title: pr.title })}
+          onClick={() => {
+            if (pr.url) window.open(pr.url, "_blank", "noopener,noreferrer")
+          }}
         >
           <ExternalLinkIcon className="size-3.5" />
         </Button>
@@ -351,16 +374,43 @@ function PrPillCard({ pr }: { pr: ItemPrSummary }) {
   )
 }
 
+const KNOWN_TOOL_KINDS = new Set(["run", "edit", "read", "search", "fetch", "steve", "other"])
+
+function actionVerbText(
+  t: ReturnType<typeof useT>,
+  a: RecentAction,
+): string {
+  if (a.source === "timeline") {
+    switch (a.kind) {
+      case "progress":
+        return t("pages:chatRight.timelineVerb.progress")
+      case "me":
+        return t("pages:chatRight.timelineVerb.me")
+      case "session":
+        return t("pages:chatRight.timelineVerb.session")
+      default:
+        return t("pages:chatRight.timelineVerb.sys")
+    }
+  }
+  if (a.kind !== "other" && KNOWN_TOOL_KINDS.has(a.kind)) {
+    return t(`pages:chatRight.actionVerb.${a.kind}` as "pages:chatRight.actionVerb.run")
+  }
+  return a.verb || t("pages:chatRight.actionVerb.other")
+}
+
 function RecentActionsSection({
   actions,
   scrollEl,
+  resetKey,
   layoutKey,
 }: {
   actions: RecentAction[]
   scrollEl: HTMLDivElement | null
+  resetKey?: string
   layoutKey?: string
 }) {
   const t = useT()
+  const currentLang = lang()
   const listAnchorRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const [visibleLimit, setVisibleLimit] = useState(() =>
@@ -369,7 +419,7 @@ function RecentActionsSection({
 
   useEffect(() => {
     setExpanded(false)
-  }, [actions.length, layoutKey])
+  }, [resetKey])
 
   useLayoutEffect(() => {
     const anchorEl = listAnchorRef.current
@@ -402,9 +452,10 @@ function RecentActionsSection({
 
   const shown = expanded ? actions : actions.slice(0, visibleLimit)
   const canExpand = actions.length > visibleLimit
+  const verbColClass = currentLang === "zh-CN" ? "w-11" : "w-16"
 
   return (
-    <section className="min-w-0" data-chat-right-section="actions">
+    <section className="min-w-0 py-3 last:pb-0" data-chat-right-section="actions">
       <SectionLabel
         right={
           canExpand ? (
@@ -428,41 +479,41 @@ function RecentActionsSection({
         data-chat-right-actions-total={actions.length}
       >
         {actions.length === 0 ? (
-          <Blank className="px-3 py-2.5 type-footnote">
+          <Blank className="px-2 py-2 type-footnote">
             {t("pages:chatRight.noActions")}
           </Blank>
         ) : (
           shown.map((a) => (
             <div
               key={a.id}
-              className="flex h-6 min-w-0 items-center gap-2 rounded-md px-1.5 type-footnote"
+              className="flex h-6 min-w-0 items-center gap-2 rounded-md px-1 type-footnote"
               data-chat-right-action-item={a.id}
             >
-              {a.live ? (
-                <Spinner className="size-3.5 shrink-0 text-blue" />
-              ) : (
-                actionIconFor(a.kind)
-              )}
               <span
                 className={cn(
-                  "shrink-0 font-medium",
-                  a.failed ? "text-destructive" : "text-foreground/90",
+                  "flex shrink-0 items-center gap-1 truncate font-medium",
+                  verbColClass,
+                  a.failed ? "text-destructive" : "text-muted-foreground",
                 )}
               >
-                {a.verb}
+                {a.live && <Spinner className="size-3 shrink-0 text-blue" />}
+                <span className="truncate">{actionVerbText(t, a)}</span>
               </span>
               {a.target && (
                 <span
-                  className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
+                  className="min-w-0 flex-1 truncate font-mono text-foreground/85"
                   title={a.target}
                 >
                   {a.target}
                 </span>
               )}
-              {a.delta && (
-                <span className="shrink-0 font-mono tabular-nums text-tertiary">
-                  {a.delta}
-                </span>
+              {(a.added > 0 || a.removed > 0) && (
+                <DiffCounts
+                  added={a.added}
+                  removed={a.removed}
+                  showZero={false}
+                  className="shrink-0"
+                />
               )}
             </div>
           ))
@@ -475,10 +526,12 @@ function RecentActionsSection({
 function ItemOverviewView({
   target,
   item,
+  git,
   onSelectTab,
 }: {
   target: SelectedChatTarget
   item: Item
+  git: ItemGitResponse | null
   onSelectTab: (tab: ChatRightTab) => void
 }) {
   const t = useT()
@@ -487,18 +540,20 @@ function ItemOverviewView({
 
   const sessionKey = item.ss.join(",")
   const sessionIds = useMemo(() => (sessionKey ? sessionKey.split(",") : []), [sessionKey])
-  const latestSession = sessionIds.at(-1)
-  const loadIds = useMemo(() => (latestSession ? [latestSession] : []), [latestSession])
+  const latestSessionId = sessionIds.at(-1)
+  const latestSession = latestSessionId ? getSession(latestSessionId) : undefined
+  const loadIds = useMemo(() => (latestSessionId ? [latestSessionId] : []), [latestSessionId])
   const transcripts = useTranscripts(sessionIds, loadIds)
-  const gitQuery = useItemGit(item.id, `${item.updated}:${sessionKey}`, true)
-  const git = gitQuery.data ?? null
   const userTz = useUserTimezone()?.effective || browserTz()
   const branch = git?.branch ?? item.branch ?? null
 
   const projectName = useShellSelector(
     () => (item.project ? st.projects.find((p) => p.id === item.project)?.name ?? null : null),
   )
-  const bot = item.b ? botName(item.b) : null
+  const botRecord = item.b ? st.bots[item.b] : undefined
+  const botLabel = botRecord?.n || (item.b ? botName(item.b) : null)
+  const harness = botRecord?.h || botRecord?.harness || latestSession?.harness || latestSession?.h || null
+  const modelName = latestSession?.m || botRecord?.model || botRecord?.m || null
   const planSteps = useMemo<[string, boolean][]>(() => {
     if (!item.plan?.length) return []
     return item.plan.map(([text, state]) => [text, state === 1])
@@ -511,14 +566,12 @@ function ItemOverviewView({
       extractItemOrigin({
         originMsgId: item.thread?.origin_msg,
         messages,
-        goals: item.goals,
-        timeline: timelineEntries,
       }),
-    [item.thread?.origin_msg, item.goals, timelineEntries, messages],
+    [item.thread?.origin_msg, messages],
   )
 
-  const pr = useMemo(
-    () => extractItemPr({ outs: item.outs, rel: item.rel }),
+  const { prs, others: nonPrOutputs, release } = useMemo(
+    () => partitionItemOutputs({ outs: item.outs, rel: item.rel }),
     [item.outs, item.rel],
   )
 
@@ -532,15 +585,6 @@ function ItemOverviewView({
     git?.status === "ready"
       ? git.total_removed
       : sessionFiles.reduce((acc, f) => acc + f.removed, 0)
-
-  const nonPrOutputs = useMemo(
-    () =>
-      item.outs.filter(
-        ([kind, , loc]) =>
-          kind !== "pr" && !(loc && /github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/i.test(loc)),
-      ),
-    [item.outs],
-  )
 
   const evGroups = useMemo(
     () =>
@@ -565,7 +609,7 @@ function ItemOverviewView({
       : decisionText(decision.question)
     : ""
 
-  const metaParts = [item.id, projectName, bot].filter(Boolean)
+  const metaParts = [item.id, projectName, botLabel, modelName].filter(Boolean)
   const originAuthor = origin?.author
     ? origin.author === "me"
       ? t("pages:chatRight.originYou")
@@ -583,13 +627,16 @@ function ItemOverviewView({
 
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
-      <div className="flex min-w-0 flex-col gap-5 px-4 pb-6 pt-4">
+      <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">
         {/* Title & Status */}
-        <div className="flex min-w-0 flex-col gap-1.5" data-chat-right-summary>
+        <div className="flex min-w-0 flex-col gap-1 pb-3" data-chat-right-summary>
           <div className="flex items-start justify-between gap-2">
-            <h2 className="min-w-0 flex-1 type-headline break-words text-foreground">
-              {item.t}
-            </h2>
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              {harness && <HarnessMark harness={harness} className="mt-1 size-4 shrink-0" />}
+              <h2 className="min-w-0 flex-1 type-headline break-words text-foreground">
+                {item.t}
+              </h2>
+            </div>
             <Status s={itemDisplayStatus(item)} />
           </div>
           {metaParts.length > 0 && (
@@ -606,7 +653,7 @@ function ItemOverviewView({
             </div>
           )}
           {decisionQuestion && (
-            <div className="mt-1 rounded-xl bg-attention/10 px-3 py-2 type-footnote text-foreground">
+            <div className="mt-1 border-l-2 border-attention bg-attention/8 px-2.5 py-1.5 type-footnote text-foreground">
               <div className="font-medium text-attention">{t("pages:chatRight.decideMeta")}</div>
               <div className="mt-0.5 break-words">{decisionQuestion}</div>
             </div>
@@ -614,55 +661,55 @@ function ItemOverviewView({
         </div>
 
         {/* 1. 进度 */}
-        <section className="min-w-0" data-chat-right-section="progress">
+        <section className="min-w-0 py-3" data-chat-right-section="progress">
           <SectionLabel>{t("pages:chatRight.section.progress")}</SectionLabel>
           {planSteps.length > 0 ? (
-            <SubSteps steps={planSteps} live={item.st === "run"} />
+            <SubSteps steps={planSteps} live={item.st === "run"} flat />
           ) : item.progress.trim() ? (
-            <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout text-foreground">
+            <div className="py-0.5 type-callout text-foreground">
               {item.progress}
             </div>
           ) : (
-            <Blank className="px-3 py-2.5 type-footnote">
+            <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noProgress")}
             </Blank>
           )}
         </section>
 
         {/* 2. 起因 */}
-        <section className="min-w-0" data-chat-right-section="origin">
+        <section className="min-w-0 py-3" data-chat-right-section="origin">
           <SectionLabel>{t("pages:chatRight.section.origin")}</SectionLabel>
           {origin ? (
-            <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout break-words text-foreground/90">
+            <div className="type-callout break-words text-foreground/90">
               {originMeta && (
-                <div
-                  className="mb-1 type-footnote tabular-nums text-muted-foreground"
+                <span
+                  className="mr-1.5 type-footnote tabular-nums text-muted-foreground"
                   data-chat-right-origin-meta
                 >
                   {originMeta}
-                </div>
+                </span>
               )}
-              <div>{origin.text}</div>
+              <span>{origin.text}</span>
             </div>
           ) : (
-            <Blank className="px-3 py-2.5 type-footnote">
+            <div className="type-footnote text-muted-foreground">
               {t("pages:chatRight.noOrigin")}
-            </Blank>
+            </div>
           )}
         </section>
 
         {/* 3. 产出 */}
-        <section className="min-w-0" data-chat-right-section="outputs">
+        <section className="min-w-0 py-3" data-chat-right-section="outputs">
           <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-          {!branch && !pr && totalFiles === 0 && nonPrOutputs.length === 0 ? (
-            <Blank className="px-3 py-2.5 type-footnote">
+          {!branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 ? (
+            <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noOutputs")}
             </Blank>
           ) : (
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-0.5">
               {branch && (
                 <div
-                  className="flex min-w-0 items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 shadow-[var(--lift)]"
+                  className="flex min-w-0 items-center gap-2 py-1"
                   data-chat-right-branch
                 >
                   <GitBranchIcon
@@ -675,13 +722,26 @@ function ItemOverviewView({
                   </span>
                 </div>
               )}
-              {pr && <PrPillCard pr={pr} />}
+              {prs.map((prItem, idx) => (
+                <PrRow
+                  key={prItem.id}
+                  pr={prItem}
+                  release={prs.length === 1 && idx === 0 ? release : null}
+                />
+              ))}
+              {release && prs.length !== 1 && (
+                <div className="flex items-center py-1">
+                  <Badge tone={releaseBadgeTone(release.tone)} size="sm">
+                    {release.label}
+                  </Badge>
+                </div>
+              )}
               {totalFiles > 0 && (
                 <button
                   type="button"
                   onClick={() => onSelectTab("changes")}
                   data-chat-right-open-changes
-                  className="flex w-full items-center gap-2 rounded-xl border border-border/70 bg-card px-3 py-2 text-left shadow-[var(--lift)] transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <FileCodeIcon
                     className="size-3.5 shrink-0 text-muted-foreground"
@@ -691,41 +751,38 @@ function ItemOverviewView({
                   <span className="min-w-0 flex-1 type-callout font-medium text-foreground">
                     {t("pages:chatRight.filesChanged", { count: totalFiles })}
                   </span>
-                  <span className="font-mono type-footnote tabular-nums">
-                    <span className="text-success">+{totalAdded}</span>{" "}
-                    <span className="text-destructive">
-                      {"\u2212"}
-                      {totalRemoved}
-                    </span>
-                  </span>
+                  <DiffCounts added={totalAdded} removed={totalRemoved} showZero={false} className="type-footnote" />
                 </button>
               )}
-              {nonPrOutputs.map(([kind, title, location, artId]) => (
-                <button
-                  key={artId || `${kind}-${title}`}
-                  type="button"
-                  onClick={() => {
-                    if (location && /^https?:\/\//i.test(location)) {
-                      window.open(location, "_blank", "noopener,noreferrer")
-                    } else {
-                      go(`#/items/${item.id}`)
-                    }
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg bg-muted/50 px-3 py-1.5 text-left type-footnote transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <FileTextIcon
-                    className="size-3.5 shrink-0 text-muted-foreground"
-                    strokeWidth={1.75}
-                    aria-hidden
-                  />
-                  <span className="min-w-0 flex-1 truncate text-foreground">{title}</span>
-                  {location && (
-                    <span className="max-w-28 shrink-0 truncate font-mono text-tertiary">
-                      {location}
-                    </span>
-                  )}
-                </button>
-              ))}
+              {nonPrOutputs.map(([kind, title, location, artId]) => {
+                const href = safeUrl(location)
+                return (
+                  <button
+                    key={artId || `${kind}-${title}`}
+                    type="button"
+                    onClick={() => {
+                      if (href) {
+                        window.open(href, "_blank", "noopener,noreferrer")
+                      } else {
+                        go(`#/items/${item.id}`)
+                      }
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left type-footnote transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <FileTextIcon
+                      className="size-3.5 shrink-0 text-muted-foreground"
+                      strokeWidth={1.75}
+                      aria-hidden
+                    />
+                    <span className="min-w-0 flex-1 truncate text-foreground">{title}</span>
+                    {location && (
+                      <span className="max-w-28 shrink-0 truncate font-mono text-tertiary">
+                        {location}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
             </div>
           )}
         </section>
@@ -734,7 +791,8 @@ function ItemOverviewView({
         <RecentActionsSection
           actions={recentActions}
           scrollEl={scrollEl}
-          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${Boolean(pr)}:${totalFiles}:${nonPrOutputs.length}:${Boolean(decisionQuestion)}`}
+          resetKey={item.id}
+          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${prs.length}:${totalFiles}:${nonPrOutputs.length}:${Boolean(decisionQuestion)}`}
         />
       </div>
     </ScrollPane>
@@ -847,7 +905,7 @@ function SessionOrTodoFallbackOverview({
               {t("pages:chatRight.sessionNote")}
             </div>
           </div>
-          <RecentActionsSection actions={actions} scrollEl={scrollEl} />
+          <RecentActionsSection actions={actions} scrollEl={scrollEl} resetKey={session.id} />
         </div>
       </ScrollPane>
     )
@@ -928,6 +986,9 @@ function DiffFileCard({
   head,
   gitStatus,
   sessionIds,
+  transcripts,
+  activated,
+  onActivate,
   cardRef,
 }: {
   itemId: string | null
@@ -935,6 +996,9 @@ function DiffFileCard({
   head?: string | null
   gitStatus?: ItemGitResponse["status"] | null
   sessionIds: string[]
+  transcripts: readonly (Transcript | undefined)[]
+  activated: boolean
+  onActivate: () => void
   cardRef: (el: HTMLElement | null) => void
 }) {
   const t = useT()
@@ -946,22 +1010,22 @@ function DiffFileCard({
   const diffQuery = useItemGitDiff(itemId, path, {
     oldPath: oldPath ?? null,
     head: head ?? null,
-    enabled: canTryLive && !isBinary,
+    enabled: activated && canTryLive && !isBinary,
   })
   const diff = diffQuery.data ?? null
   const transcriptPatch = useMemo(
     () => getSessionFilePatch(sessionIds, path),
-    [path, sessionIds],
+    [path, sessionIds, transcripts],
   )
 
   return (
     <article
       ref={cardRef}
-      className="overflow-clip rounded-xl border border-border/70 bg-card shadow-[var(--lift)]"
+      className="overflow-clip rounded-lg border border-border/65 bg-card"
       data-chat-right-diff-card={path}
     >
       <header
-        className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/60 bg-card/95 px-3 py-2 backdrop-blur-sm"
+        className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/55 bg-card/95 px-2.5 py-1.5 backdrop-blur-sm"
         data-chat-right-diff-filehead={path}
       >
         <FileCodeIcon
@@ -975,28 +1039,33 @@ function DiffFileCard({
         >
           {path}
         </span>
-        <span className="shrink-0 font-mono type-footnote tabular-nums">
-          <span className="text-success">+{file.added}</span>{" "}
-          <span className="text-destructive">
-            {"\u2212"}
-            {file.removed}
-          </span>
-        </span>
+        <DiffCounts added={file.added} removed={file.removed} className="shrink-0 type-footnote" />
       </header>
 
       {isBinary || diff?.binary ? (
-        <div className="px-3 py-2 type-footnote text-muted-foreground">
+        <div className="px-2.5 py-2 type-footnote text-muted-foreground">
           {t("pages:chatRight.diffBinary")}
         </div>
+      ) : !activated && canTryLive ? (
+        <div className="px-2.5 py-2">
+          <button
+            type="button"
+            onClick={onActivate}
+            data-chat-right-load-diff={path}
+            className="rounded type-footnote text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {t("pages:chatRight.loadDiff")}
+          </button>
+        </div>
       ) : canTryLive && diffQuery.loading && !diff ? (
-        <div className="flex items-center gap-2 px-3 py-3 type-footnote text-muted-foreground">
+        <div className="flex items-center gap-2 px-2.5 py-2.5 type-footnote text-muted-foreground">
           <Spinner className="size-3.5" />
           <span>{t("pages:chatRight.diffLoading")}</span>
         </div>
       ) : diff?.status === "ready" ? (
         <div>
           {diff.truncated && (
-            <div className="bg-attention/10 px-3 py-1.5 type-footnote text-attention">
+            <div className="bg-attention/10 px-2.5 py-1.5 type-footnote text-attention">
               {t("pages:chatRight.diffTruncated")}
             </div>
           )}
@@ -1004,13 +1073,13 @@ function DiffFileCard({
         </div>
       ) : transcriptPatch ? (
         <div>
-          <div className="bg-muted/55 px-3 py-1.5 type-footnote text-muted-foreground">
+          <div className="bg-muted/55 px-2.5 py-1.5 type-footnote text-muted-foreground">
             {t("pages:chatRight.diffTranscriptFallback")}
           </div>
           <HunkedDiffContent path={path} patch={transcriptPatch} />
         </div>
       ) : (
-        <div className="px-3 py-2 type-footnote text-muted-foreground">
+        <div className="px-2.5 py-2 type-footnote text-muted-foreground">
           {t("pages:chatRight.diffEmpty")}
         </div>
       )}
@@ -1020,19 +1089,15 @@ function DiffFileCard({
 
 function ItemChangesView({
   item,
+  git,
   sessionIds,
 }: {
   item: Item | null
+  git: ItemGitResponse | null
   sessionIds: string[]
 }) {
   const t = useT()
-  const sessionKey = sessionIds.join(",")
-  const gitQuery = useItemGit(
-    item?.id ?? null,
-    item ? `${item.updated}:${sessionKey}` : undefined,
-    !!item,
-  )
-  const git = gitQuery.data ?? null
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
   const latestSession = sessionIds.at(-1)
   const needsTranscriptFallback = !item || (git !== null && git.status !== "ready")
   const loadIds = useMemo(
@@ -1045,11 +1110,37 @@ function ItemChangesView({
   const files: Array<ItemGitDiffFile | SessionFileSummary> =
     git?.status === "ready" ? git.files : sessionFiles
 
+  const fileListKey = `${item?.id ?? "s"}:${files.map((f) => f.path).join(",")}`
+  const [activatedPaths, setActivatedPaths] = useState<Set<string>>(() => {
+    const init = new Set<string>()
+    for (const f of files.slice(0, INITIAL_EAGER_DIFF_FILES)) init.add(f.path)
+    return init
+  })
+  const prevKeyRef = useRef(fileListKey)
+  useEffect(() => {
+    if (prevKeyRef.current !== fileListKey) {
+      prevKeyRef.current = fileListKey
+      const next = new Set<string>()
+      for (const f of files.slice(0, INITIAL_EAGER_DIFF_FILES)) next.add(f.path)
+      setActivatedPaths(next)
+    }
+  }, [fileListKey, files])
+
+  const activatePath = useCallback((path: string) => {
+    setActivatedPaths((prev) => {
+      if (prev.has(path)) return prev
+      const next = new Set(prev)
+      next.add(path)
+      return next
+    })
+  }, [])
+
   const branch = git?.branch ?? item?.branch ?? null
-  const pr = useMemo(
-    () => (item ? extractItemPr({ outs: item.outs, rel: item.rel }) : null),
+  const { prs, release } = useMemo(
+    () => (item ? partitionItemOutputs({ outs: item.outs, rel: item.rel }) : { prs: [], release: null }),
     [item],
   )
+  const totalFiles = git?.status === "ready" ? git.total_files : files.length
   const totalAdded =
     git?.status === "ready" ? git.total_added : files.reduce((s, f) => s + f.added, 0)
   const totalRemoved =
@@ -1057,7 +1148,38 @@ function ItemChangesView({
 
   const cardRefs = useRef(new Map<string, HTMLElement>())
 
+  useEffect(() => {
+    if (!scrollEl || typeof IntersectionObserver === "undefined") return
+    let observer: IntersectionObserver | null = null
+    const startObserve = () => {
+      if (observer) return
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue
+            const p = entry.target.getAttribute("data-chat-right-diff-card")
+            if (p) activatePath(p)
+          }
+        },
+        { root: scrollEl, rootMargin: "160px 0px", threshold: 0.01 },
+      )
+      for (const [p, el] of cardRefs.current) {
+        if (!activatedPaths.has(p)) observer.observe(el)
+      }
+    }
+    if (scrollEl.scrollTop > 16) startObserve()
+    const onScroll = () => {
+      if (scrollEl.scrollTop > 16) startObserve()
+    }
+    scrollEl.addEventListener("scroll", onScroll, { passive: true })
+    return () => {
+      scrollEl.removeEventListener("scroll", onScroll)
+      observer?.disconnect()
+    }
+  }, [scrollEl, fileListKey, activatedPaths, activatePath])
+
   const scrollToFile = (path: string) => {
+    activatePath(path)
     const el = cardRefs.current.get(path)
     if (!el) return
     el.scrollIntoView({
@@ -1067,16 +1189,16 @@ function ItemChangesView({
   }
 
   return (
-    <ScrollPane testAttr={{ "data-chat-right-panel": "changes" }}>
-      <div className="flex min-w-0 flex-col gap-3.5 px-4 pb-6 pt-3">
-        {(branch || pr || files.length > 0) && (
+    <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "changes" }}>
+      <div className="flex min-w-0 flex-col gap-3 px-3 pb-6 pt-3">
+        {(branch || prs.length > 0 || files.length > 0) && (
           <div
-            className="flex flex-col gap-2 rounded-xl bg-muted/50 px-3 py-2.5"
+            className="flex min-w-0 flex-col gap-1 border-b border-border/55 pb-2.5"
             data-chat-right-diff-summary
           >
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               {branch && (
-                <span className="inline-flex min-w-0 items-center gap-1 font-mono type-footnote text-foreground">
+                <span className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono type-footnote text-foreground">
                   <GitBranchIcon
                     className="size-3.5 shrink-0 text-muted-foreground"
                     strokeWidth={1.75}
@@ -1085,16 +1207,25 @@ function ItemChangesView({
                   <span className="truncate">{branch}</span>
                 </span>
               )}
-              <span className="ml-auto font-mono type-footnote tabular-nums">
-                {t("pages:chatRight.filesChanged", { count: files.length })} ·{" "}
-                <span className="text-success">+{totalAdded}</span>{" "}
-                <span className="text-destructive">
-                  {"\u2212"}
-                  {totalRemoved}
-                </span>
+              <span className="ml-auto shrink-0 whitespace-nowrap font-mono type-footnote tabular-nums text-muted-foreground">
+                {t("pages:chatRight.filesChanged", { count: totalFiles })} ·{" "}
+                <DiffCounts added={totalAdded} removed={totalRemoved} />
               </span>
             </div>
-            {pr && <PrPillCard pr={pr} />}
+            {prs.map((prItem, idx) => (
+              <PrRow
+                key={prItem.id}
+                pr={prItem}
+                release={prs.length === 1 && idx === 0 ? release : null}
+              />
+            ))}
+            {release && prs.length !== 1 && (
+              <div className="flex items-center py-1">
+                <Badge tone={releaseBadgeTone(release.tone)} size="sm">
+                  {release.label}
+                </Badge>
+              </div>
+            )}
           </div>
         )}
 
@@ -1105,7 +1236,7 @@ function ItemChangesView({
         ) : (
           <>
             <div
-              className="flex flex-col gap-0.5 rounded-xl bg-muted/40 p-1"
+              className="flex flex-col gap-0.5 border-b border-border/55 pb-2"
               data-chat-right-diff-files
             >
               {files.map((f) => (
@@ -1114,23 +1245,17 @@ function ItemChangesView({
                   type="button"
                   onClick={() => scrollToFile(f.path)}
                   data-chat-right-file-jump={f.path}
-                  className="flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono type-footnote text-foreground">
                     {f.path}
                   </span>
-                  <span className="shrink-0 font-mono type-footnote tabular-nums">
-                    <span className="text-success">+{f.added}</span>{" "}
-                    <span className="text-destructive">
-                      {"\u2212"}
-                      {f.removed}
-                    </span>
-                  </span>
+                  <DiffCounts added={f.added} removed={f.removed} className="shrink-0 type-footnote" />
                 </button>
               ))}
             </div>
 
-            <div className="flex flex-col gap-3" data-chat-right-diff-cards>
+            <div className="flex flex-col gap-2.5" data-chat-right-diff-cards>
               {files.map((f) => (
                 <DiffFileCard
                   key={`${item?.id ?? "s"}:${f.path}`}
@@ -1139,6 +1264,9 @@ function ItemChangesView({
                   head={git?.head ?? null}
                   gitStatus={git?.status ?? null}
                   sessionIds={sessionIds}
+                  transcripts={transcripts}
+                  activated={activatedPaths.has(f.path)}
+                  onActivate={() => activatePath(f.path)}
                   cardRef={(el) => {
                     if (el) cardRefs.current.set(f.path, el)
                     else cardRefs.current.delete(f.path)
@@ -1197,6 +1325,20 @@ function TodayRightView({
     }
   }, [preModel.tomorrowDay, currentLang])
 
+  const todayDateLabel = useMemo(() => {
+    try {
+      const locale = currentLang === "zh-CN" ? "zh-CN" : "en-US"
+      return new Intl.DateTimeFormat(locale, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+        timeZone: "UTC",
+      }).format(dateForName(preModel.todayDay))
+    } catch {
+      return ""
+    }
+  }, [preModel.todayDay, currentLang])
+
   const startMin = preModel.startHour * 60
   const totalHeightPx = preModel.hours.length * TIMELINE_HOUR_HEIGHT_PX
   const pxPerMin = TIMELINE_HOUR_HEIGHT_PX / 60
@@ -1206,6 +1348,7 @@ function TodayRightView({
       {wsId && open && (
         <>
           <CalendarRangeReader
+            key={wsId}
             from={preModel.todayDay}
             to={preModel.tomorrowDay}
             userTz={userTz}
@@ -1222,7 +1365,12 @@ function TodayRightView({
         closeTest="data-rail-close"
         data-rail-head
       >
-        <span className="ml-1 truncate type-footnote text-muted-foreground tabular-nums">
+        {todayDateLabel && (
+          <span className="truncate type-footnote text-muted-foreground">
+            {todayDateLabel}
+          </span>
+        )}
+        <span className="ml-auto truncate type-footnote text-tertiary tabular-nums">
           {t("pages:chatRight.today.meetingCount", {
             count: preModel.timedEvents.length + preModel.allDayEvents.length,
           })}
@@ -1232,28 +1380,21 @@ function TodayRightView({
       </PanelHead>
 
       <ScrollPane testAttr={{ "data-chat-right-panel": "today" }}>
-        <div className="flex min-w-0 flex-col gap-5 px-4 pb-6 pt-3">
+        <div className="flex min-w-0 flex-col gap-4 px-4 pb-6 pt-3">
           {calError && (
-            <div className="rounded-lg bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground">
+            <div className="rounded-md bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground">
               {t("pages:chatRight.today.calendarUnavailable")}
             </div>
           )}
 
           {preModel.allDayEvents.length > 0 && (
-            <div className="flex flex-col gap-1" data-chat-right-today-allday>
-              {preModel.allDayEvents.map((e, idx) => (
+            <div className="flex flex-col divide-y divide-border/50 border-b border-border/50 pb-1" data-chat-right-today-allday>
+              {preModel.allDayEvents.map((e) => (
                 <div
                   key={e.id}
-                  className="flex items-center gap-2 rounded-lg bg-card px-2.5 py-1.5 type-footnote shadow-[var(--lift)]"
+                  className="flex items-center gap-2 py-1 type-footnote"
                 >
-                  <span
-                    className="h-3 w-1 shrink-0 rounded-full"
-                    style={{
-                      backgroundColor:
-                        preModel.timedEvents[0]?.color ?? `var(--series-${(idx % 5) + 1})`,
-                    }}
-                    aria-hidden
-                  />
+                  <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50" aria-hidden />
                   <span className="shrink-0 font-medium text-muted-foreground">
                     {t("pages:chatRight.today.allDay")}
                   </span>
@@ -1274,6 +1415,9 @@ function TodayRightView({
               {/* Hourly hairlines + time gutter */}
               {preModel.hours.map((hour, idx) => {
                 const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
+                const hideLabel =
+                  preModel.showNowLine &&
+                  Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
                 return (
                   <div
                     key={hour}
@@ -1283,10 +1427,15 @@ function TodayRightView({
                       height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
                     }}
                   >
-                    <span className="w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary">
+                    <span
+                      className={cn(
+                        "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                        hideLabel && "opacity-0",
+                      )}
+                    >
                       {`${String(hour).padStart(2, "0")}:00`}
                     </span>
-                    <div className="flex-1 border-t border-border/55" />
+                    <div className="flex-1 border-t border-border/50" />
                   </div>
                 )
               })}
@@ -1295,13 +1444,33 @@ function TodayRightView({
                 className="pointer-events-none absolute inset-x-0 flex items-start"
                 style={{ top: `${totalHeightPx}px` }}
               >
-                <span className="w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary">
+                <span
+                  className={cn(
+                    "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                    preModel.showNowLine &&
+                      Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
+                        NOW_LABEL_COLLISION_MIN &&
+                      "opacity-0",
+                  )}
+                >
                   {`${String(preModel.endHour).padStart(2, "0")}:00`}
                 </span>
-                <div className="flex-1 border-t border-border/55" />
+                <div className="flex-1 border-t border-border/50" />
               </div>
 
-              {/* Event + marker column */}
+              {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
+              {preModel.showNowLine && (
+                <div
+                  className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
+                  style={{
+                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                  }}
+                  aria-hidden
+                  data-chat-right-now-bar
+                />
+              )}
+
+              {/* Event + marker column (z-10 cards occlude horizontal now bar cleanly) */}
               <div className="absolute inset-y-0 left-11 right-0">
                 {/* Meetings */}
                 {preModel.timedEvents.map((ev) => {
@@ -1315,39 +1484,63 @@ function TodayRightView({
                       m.slotMinutes <= ev.bottomMin + 6,
                   )
                   const effectiveWidthPct = hasDoneNear ? Math.min(widthPct, 62) : widthPct
+                  const compactInline = heightPx < 36
                   return (
                     <div
                       key={ev.id}
                       data-chat-right-today-event={ev.id}
                       data-status={ev.status}
                       className={cn(
-                        "absolute flex flex-col justify-center overflow-hidden rounded-lg border border-border/60 bg-card px-2 py-1 shadow-[var(--lift)]",
-                        ev.status === "past" && "opacity-55",
+                        "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border px-2 py-0.5",
+                        ev.status === "past" && "border-border/55 bg-sidebar",
+                        ev.status === "upcoming" && "border-border/70 bg-card",
                         ev.status === "current" &&
-                          "border-blue/50 bg-blue/[0.06] ring-1 ring-blue/25",
+                          "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
                       )}
                       style={{
                         top: `${topPx}px`,
                         height: `${heightPx}px`,
                         left: `${leftPct}%`,
-                        width: `calc(${effectiveWidthPct}% - 4px)`,
-                        borderLeftWidth: "3px",
-                        borderLeftColor: ev.color,
+                        width:
+                          !hasDoneNear && ev.col + ev.span === ev.cols
+                            ? `${effectiveWidthPct}%`
+                            : `calc(${effectiveWidthPct}% - 2px)`,
                       }}
                     >
-                      <div className="truncate type-footnote font-medium text-foreground">
-                        {ev.title}
-                      </div>
-                      {heightPx >= 34 && (
-                        <div className="flex items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
-                          <span>{`${ev.startHm}–${ev.endHm}`}</span>
-                          {ev.location && (
-                            <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
-                              <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
-                              <span className="truncate">{ev.location}</span>
-                            </span>
-                          )}
+                      {compactInline ? (
+                        <div className="flex min-w-0 items-center gap-1.5 truncate type-footnote">
+                          <span
+                            className={cn(
+                              "min-w-0 truncate font-medium",
+                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
+                            )}
+                          >
+                            {ev.title}
+                          </span>
+                          <span className="shrink-0 font-mono type-label tabular-nums text-tertiary">
+                            {`${ev.startHm}–${ev.endHm}`}
+                          </span>
                         </div>
+                      ) : (
+                        <>
+                          <div
+                            className={cn(
+                              "truncate type-footnote font-medium",
+                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
+                            )}
+                          >
+                            {ev.title}
+                          </div>
+                          <div className="flex items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
+                            <span>{`${ev.startHm}–${ev.endHm}`}</span>
+                            {ev.location && (
+                              <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
+                                <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
+                                <span className="truncate">{ev.location}</span>
+                              </span>
+                            )}
+                          </div>
+                        </>
                       )}
                     </div>
                   )
@@ -1368,35 +1561,55 @@ function TodayRightView({
                       onClick={() => onSelectRow(m.row)}
                       data-chat-right-done-marker={m.key}
                       className={cn(
-                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-full border border-success/35 bg-background/95 px-2.5 py-0.5 type-label text-foreground shadow-xs transition-colors hover:border-success hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-md border border-border/55 bg-sidebar/95 px-2 py-0.5 type-label text-foreground transition-colors hover:border-success/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         hasEventNear
                           ? cn("right-0 max-w-[180px]", m.lane === 1 && "right-16")
-                          : "left-0 max-w-full",
+                          : "inset-x-0 justify-between",
                       )}
                       style={{ top: `${topPx}px` }}
                       title={`${m.hm} ${m.title}`}
                     >
-                      <CircleCheckIcon
-                        className="size-3 shrink-0 text-success"
-                        strokeWidth={2}
-                        aria-hidden
-                      />
-                      <span className="shrink-0 font-mono tabular-nums text-success">
-                        {t("pages:chatRight.today.doneAt", { time: m.hm })}
-                      </span>
-                      <span className="min-w-0 truncate text-muted-foreground">
-                        {m.title}
-                      </span>
+                      {hasEventNear ? (
+                        <>
+                          <CircleCheckIcon
+                            className="size-3 shrink-0 text-success"
+                            strokeWidth={2}
+                            aria-hidden
+                          />
+                          <span className="shrink-0 font-mono tabular-nums text-success">
+                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
+                          </span>
+                          <span className="min-w-0 truncate text-muted-foreground">
+                            {m.title}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <CircleCheckIcon
+                              className="size-3 shrink-0 text-success"
+                              strokeWidth={2}
+                              aria-hidden
+                            />
+                            <span className="min-w-0 truncate text-foreground">
+                              {m.title}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono tabular-nums text-success">
+                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
+                          </span>
+                        </>
+                      )}
                     </button>
                   )
                 })}
 
               </div>
 
-              {/* Red Now indicator line across gutter & timeline */}
+              {/* Red Now gutter clock & dot above cards */}
               {preModel.showNowLine && (
                 <div
-                  className="pointer-events-none absolute inset-x-0 z-20 flex -translate-y-1/2 items-center"
+                  className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
                   style={{
                     top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
                   }}
@@ -1410,7 +1623,6 @@ function TodayRightView({
                     className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
                     aria-hidden
                   />
-                  <div className="h-[1.5px] flex-1 bg-destructive" />
                 </div>
               )}
             </div>
@@ -1433,40 +1645,61 @@ function TodayRightView({
               })}
             </SectionLabel>
             {preModel.tomorrowEntries.length === 0 ? (
-              <Blank className="px-3 py-2.5 type-footnote">
+              <Blank className="px-2 py-2 type-footnote">
                 {t("pages:chatRight.today.tomorrowEmpty")}
               </Blank>
             ) : (
-              <div className="flex flex-col gap-1.5">
-                {preModel.tomorrowEntries.map((entry) => (
-                  <div
-                    key={entry.key}
-                    data-chat-right-tomorrow-entry={entry.key}
-                    className="flex min-w-0 items-center gap-2 rounded-lg border border-border/60 bg-card px-2.5 py-1.5 shadow-[var(--lift)]"
-                  >
-                    {entry.kind === "meeting" ? (
-                      <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-hidden />
-                    ) : (
-                      <span
-                        className="size-3 shrink-0 rounded-full border border-tertiary/80"
-                        aria-hidden
-                      />
-                    )}
-                    {entry.timeLabel && (
-                      <span className="shrink-0 font-mono type-footnote tabular-nums text-muted-foreground">
-                        {entry.timeLabel}
+              <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
+                {preModel.tomorrowEntries.map((entry) => {
+                  const rowBody = (
+                    <>
+                      {entry.kind === "meeting" ? (
+                        <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/60" aria-hidden />
+                      ) : (
+                        <span
+                          className="size-3 shrink-0 rounded-full border border-tertiary/80"
+                          aria-hidden
+                        />
+                      )}
+                      {entry.timeLabel && (
+                        <span className="shrink-0 font-mono type-footnote tabular-nums text-muted-foreground">
+                          {entry.timeLabel}
+                        </span>
+                      )}
+                      <span className="min-w-0 flex-1 truncate type-footnote font-medium text-foreground">
+                        {entry.title}
                       </span>
-                    )}
-                    <span className="min-w-0 flex-1 truncate type-footnote font-medium text-foreground">
-                      {entry.title}
-                    </span>
-                    {entry.kind === "todo" && (
-                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 type-label text-muted-foreground">
-                        {t("pages:chatRight.today.dueTag")}
-                      </span>
-                    )}
-                  </div>
-                ))}
+                      {entry.note && (
+                        <span className="max-w-28 shrink-0 truncate type-label text-muted-foreground">
+                          {entry.note}
+                        </span>
+                      )}
+                      {entry.kind === "todo" && (
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 type-label text-muted-foreground">
+                          {t("pages:chatRight.today.dueTag")}
+                        </span>
+                      )}
+                    </>
+                  )
+                  return entry.href ? (
+                    <a
+                      key={entry.key}
+                      href={entry.href}
+                      data-chat-right-tomorrow-entry={entry.key}
+                      className="flex min-w-0 items-center gap-2 rounded-sm px-1 py-1.5 transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {rowBody}
+                    </a>
+                  ) : (
+                    <div
+                      key={entry.key}
+                      data-chat-right-tomorrow-entry={entry.key}
+                      className="flex min-w-0 items-center gap-2 px-1 py-1.5"
+                    >
+                      {rowBody}
+                    </div>
+                  )
+                })}
               </div>
             )}
           </section>
@@ -1493,6 +1726,19 @@ function SelectedMatterBody({
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
   const sessionKey = detailItem ? detailItem.ss.join(",") : target.sessionId ?? ""
   const sessionIds = useMemo(() => (sessionKey ? sessionKey.split(",") : []), [sessionKey])
+  const gitQuery = useItemGit(
+    detailItem?.id ?? null,
+    detailItem ? `${detailItem.updated}:${sessionKey}` : undefined,
+    !!detailItem,
+  )
+  const git = gitQuery.data ?? null
+
+  const diffSummary = useMemo(() => {
+    if (git?.status === "ready") {
+      return { added: git.total_added, removed: git.total_removed }
+    }
+    return null
+  }, [git])
 
   return (
     <>
@@ -1501,6 +1747,7 @@ function SelectedMatterBody({
         target={target}
         onSelectTab={onSelectTab}
         onClearTarget={onClearTarget}
+        diffSummary={diffSummary}
       />
       {itemId && !detailItem && itemKnown ? (
         <div className="flex flex-1 items-center justify-center p-6 type-callout text-muted-foreground">
@@ -1508,9 +1755,20 @@ function SelectedMatterBody({
           <span>{t("pages:chatRight.loadingItem")}</span>
         </div>
       ) : target.tab === "changes" ? (
-        <ItemChangesView key={detailItem?.id ?? target.key} item={detailItem ?? null} sessionIds={sessionIds} />
+        <ItemChangesView
+          key={detailItem?.id ?? target.key}
+          item={detailItem ?? null}
+          git={git}
+          sessionIds={sessionIds}
+        />
       ) : detailItem ? (
-        <ItemOverviewView key={detailItem.id} target={target} item={detailItem} onSelectTab={onSelectTab} />
+        <ItemOverviewView
+          key={detailItem.id}
+          target={target}
+          item={detailItem}
+          git={git}
+          onSelectTab={onSelectTab}
+        />
       ) : (
         <SessionOrTodoFallbackOverview target={target} todos={wsTodos} />
       )}
@@ -1535,9 +1793,65 @@ export function ChatRightRail({
   const { railOpen } = useRail()
   const isWide = useMedia("(min-width: 1024px)")
   const isXl = useMedia("(min-width: 1280px)")
+  const isOverlayOpen = !isXl && isWide && railOpen
+
+  const restoreTodayFocusRef = useRef(false)
+  const prevTargetKeyRef = useRef<string | null>(selectedTarget?.key ?? null)
+
+  const overlayOpenerRef = useRef<HTMLElement | null>(null)
+  const overlayFocusedRef = useRef(false)
+  const wasOverlayOpenRef = useRef(false)
+
+  const handleClearTarget = useCallback(() => {
+    const active = document.activeElement
+    const asideEl = document.querySelector('[data-rail="aside"]')
+    if (active instanceof HTMLElement && asideEl?.contains(active)) {
+      restoreTodayFocusRef.current = true
+    }
+    onClearTarget()
+  }, [onClearTarget])
 
   useEffect(() => {
-    if (isXl || !isWide || !railOpen) return
+    const nextKey = selectedTarget?.key ?? null
+    const prevKey = prevTargetKeyRef.current
+    prevTargetKeyRef.current = nextKey
+    if (prevKey && !nextKey && restoreTodayFocusRef.current) {
+      restoreTodayFocusRef.current = false
+      if (railOpen && isWide) {
+        const closeBtn = document.querySelector<HTMLElement>('[data-rail="aside"] [data-rail-close]')
+        const fallback = document.querySelector<HTMLElement>("[data-rail-toggle]")
+        ;(closeBtn ?? fallback)?.focus({ preventScroll: true })
+      }
+    }
+  }, [selectedTarget?.key, railOpen, isWide])
+
+  useLayoutEffect(() => {
+    if (isOverlayOpen && !wasOverlayOpenRef.current) {
+      const active = document.activeElement
+      overlayOpenerRef.current =
+        active instanceof HTMLElement && active !== document.body ? active : null
+      overlayFocusedRef.current = false
+    }
+  }, [isOverlayOpen])
+
+  useEffect(() => {
+    const wasOpen = wasOverlayOpenRef.current
+    wasOverlayOpenRef.current = isOverlayOpen
+    if (wasOpen && !isOverlayOpen) {
+      if (overlayFocusedRef.current || document.activeElement === document.body) {
+        const opener = overlayOpenerRef.current
+        const targetEl =
+          opener && opener !== document.body && opener.isConnected
+            ? opener
+            : document.querySelector<HTMLElement>("[data-rail-toggle]")
+        targetEl?.focus({ preventScroll: true })
+      }
+      overlayFocusedRef.current = false
+    }
+  }, [isOverlayOpen])
+
+  useEffect(() => {
+    if (!isOverlayOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return
       if (isEditableKeyboardTarget(event.target)) return
@@ -1546,13 +1860,13 @@ export function ChatRightRail({
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [isXl, isWide, railOpen])
+  }, [isOverlayOpen])
 
   const content = selectedTarget ? (
     <SelectedMatterBody
       target={selectedTarget}
       onSelectTab={onSelectTab}
-      onClearTarget={onClearTarget}
+      onClearTarget={handleClearTarget}
     />
   ) : (
     <TodayRightView
@@ -1570,16 +1884,20 @@ export function ChatRightRail({
         <SidePanel
           open={railOpen}
           widthClass={RIGHT_RAIL_WIDTH_CLASS}
+          fallbackFocusSelector="[data-rail-toggle]"
           test={{ "data-rail": "aside", "aria-label": panelLabel }}
         >
           {content}
         </SidePanel>
       )}
-      {!isXl && isWide && railOpen && (
+      {isOverlayOpen && (
         <aside
           aria-label={panelLabel}
           data-rail="aside"
           data-rail-overlay="true"
+          onFocusCapture={() => {
+            overlayFocusedRef.current = true
+          }}
           className="side-panel-body absolute inset-y-0 right-0 z-20 flex w-[min(420px,calc(100%-24px))] flex-col overflow-hidden border-l border-sidebar-border bg-sidebar shadow-[var(--sh-lg)]"
         >
           {content}

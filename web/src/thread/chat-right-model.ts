@@ -11,6 +11,7 @@ import {
   layoutDay,
   onDay,
   plusDays,
+  safeUrl,
   type CalEvent,
 } from "../calendar/model.ts"
 import { isSnoozed, type Todo } from "../todos/model.ts"
@@ -29,9 +30,19 @@ export const ACTION_DEFAULT_VISIBLE_COUNT = 4
 export const MIN_VISIBLE_ACTIONS = 2
 export const MAX_VISIBLE_ACTIONS = 28
 export const DONE_MARKER_GAP_MIN = 18
+/** Eagerly fetch diffs for only the first N changed files; the rest load lazily on scroll or click. */
+export const INITIAL_EAGER_DIFF_FILES = 3
+/** Hide static hour labels within this many minutes of the red now indicator to avoid label collision. */
+export const NOW_LABEL_COLLISION_MIN = 22
 
-const PR_URL_RE = /github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d+)/i
-const PR_TITLE_PREFIX_RE = /^(?:PR\s*#\d+\s*[·:\uff1a-]\s*)/i
+/** Tuple layout of `Item["tl"]` produced in `store.ts` (`mapItem`). */
+const TL_TAG = 0
+const TL_TEXT = 1
+const TL_ID = 7
+const TL_TS = 8
+const TL_KIND = 10
+
+const DISPLAYABLE_TIMELINE_KINDS: ReadonlySet<string> = new Set(["progress", "me", "sys", "session"])
 
 export type ChatRightTab = "overview" | "changes"
 
@@ -206,28 +217,15 @@ export function normalizeItemTimeline(tl: readonly unknown[]): NormalizedTimelin
   const entries: NormalizedTimelineEntry[] = []
   for (let i = 0; i < tl.length; i++) {
     const raw = tl[i]
-    if (Array.isArray(raw)) {
-      const tag = raw[0]
-      if (tag === "sess" || tag === "reply") continue
-      const text = typeof raw[1] === "string" ? raw[1].trim() : ""
-      if (!text) continue
-      const ts = typeof raw[8] === "number" ? raw[8] : 0
-      const kind = typeof raw[10] === "string" ? raw[10] : String(tag ?? "sys")
-      const id = typeof raw[7] === "number" || typeof raw[7] === "string" ? raw[7] : `tl-${i}`
-      entries.push({ id, kind, text, ts })
-      continue
-    }
-    if (raw && typeof raw === "object") {
-      const rec = raw as { id?: unknown; kind?: unknown; text?: unknown; ts?: unknown }
-      const text = typeof rec.text === "string" ? rec.text.trim() : ""
-      if (!text) continue
-      entries.push({
-        id: typeof rec.id === "number" || typeof rec.id === "string" ? rec.id : `tl-${i}`,
-        kind: typeof rec.kind === "string" ? rec.kind : "sys",
-        text,
-        ts: typeof rec.ts === "number" ? rec.ts : 0,
-      })
-    }
+    if (!Array.isArray(raw)) continue
+    const tag = raw[TL_TAG]
+    if (tag === "sess" || tag === "reply") continue
+    const text = typeof raw[TL_TEXT] === "string" ? raw[TL_TEXT].trim() : ""
+    if (!text) continue
+    const ts = typeof raw[TL_TS] === "number" ? raw[TL_TS] : 0
+    const kind = typeof raw[TL_KIND] === "string" ? raw[TL_KIND] : String(tag ?? "sys")
+    const id = typeof raw[TL_ID] === "number" || typeof raw[TL_ID] === "string" ? raw[TL_ID] : `tl-${i}`
+    entries.push({ id, kind, text, ts })
   }
   return entries
 }
@@ -240,9 +238,7 @@ export type ItemOriginInfo = {
 
 export type OriginMessageLike = {
   id?: string
-  author?: string
   k?: string
-  text?: string
   t?: string
   created?: number
 }
@@ -250,72 +246,67 @@ export type OriginMessageLike = {
 export function extractItemOrigin(params: {
   originMsgId?: string | null
   messages: readonly OriginMessageLike[]
-  goals?: readonly string[]
-  timeline?: readonly NormalizedTimelineEntry[]
 }): ItemOriginInfo | null {
   const originId = params.originMsgId?.trim()
-  if (originId) {
-    const match = params.messages.find((m) => m.id === originId)
-    const msgText = (match?.t ?? match?.text ?? "").trim()
-    if (match && msgText) {
-      return { text: msgText, author: match.author ?? match.k, created: match.created }
-    }
-  }
-  const fromTimeline = params.timeline?.find(
-    (entry) => (entry.kind === "origin" || entry.kind === "goal") && entry.text.trim(),
-  )
-  if (fromTimeline) {
-    return { text: fromTimeline.text.trim(), created: fromTimeline.ts }
-  }
-  const goal = params.goals?.find((g) => g.trim())?.trim()
-  if (goal) return { text: goal }
-  return null
+  if (!originId) return null
+  const match = params.messages.find((m) => m.id === originId)
+  if (!match) return null
+  const msgText = (match.t ?? "").trim()
+  if (!msgText) return null
+  return { text: msgText, author: match.k, created: match.created }
 }
 
 export type ItemPrSummary = {
-  number: number
+  id: string
   title: string
-  url: string
-  ciStatus: "passed" | "running" | "failed" | null
-  statusLabel?: string
+  url: string | null
 }
 
-export function extractItemPr(params: {
+export type ItemReleaseBadge = {
+  tone: Rel["tone"]
+  label: string
+}
+
+export type PartitionedItemOutputs = {
+  prs: ItemPrSummary[]
+  others: Out[]
+  release: ItemReleaseBadge | null
+}
+
+export function partitionItemOutputs(params: {
   outs: readonly Out[]
   rel?: Rel | null
-}): ItemPrSummary | null {
-  for (const out of params.outs) {
-    const [kind, rawTitle, location] = out
-    const loc = location?.trim() ?? ""
-    const urlMatch = loc.match(PR_URL_RE)
-    if (kind !== "pr" && !urlMatch) continue
-    const num = urlMatch ? Number(urlMatch[1]) : Number(rawTitle.match(/#(\d+)/)?.[1] ?? 0)
-    const cleanTitle = rawTitle.replace(PR_TITLE_PREFIX_RE, "").trim() || rawTitle.trim()
-    const outcome = params.rel?.outcome
-    const ciStatus: ItemPrSummary["ciStatus"] =
-      outcome === "released"
-        ? "passed"
-        : outcome === "releasing"
-          ? "running"
-          : outcome === "failed" || outcome === "not_released"
-            ? "failed"
-            : null
-    return {
-      number: Number.isFinite(num) ? num : 0,
-      title: cleanTitle,
-      url: loc,
-      ciStatus,
-      statusLabel: params.rel?.text,
+}): PartitionedItemOutputs {
+  const prs: ItemPrSummary[] = []
+  const others: Out[] = []
+  for (let i = 0; i < params.outs.length; i++) {
+    const out = params.outs[i]
+    const [kind, rawTitle, location, artId] = out
+    if (kind.toLowerCase() === "pr") {
+      const title = rawTitle.trim()
+      if (!title) continue
+      prs.push({
+        id: artId?.trim() || `pr-${i}`,
+        title,
+        url: safeUrl(location),
+      })
+    } else {
+      others.push(out)
     }
   }
-  return null
+  const relLabel = params.rel?.text?.trim() ?? ""
+  const release = relLabel && params.rel ? { tone: params.rel.tone, label: relLabel } : null
+  return { prs, others, release }
 }
 
 export type RecentAction = {
   id: string
+  source: "tool" | "timeline"
   kind: string
   verb: string
   target: string
+  added: number
+  removed: number
   delta: string | null
   failed: boolean
   live: boolean
@@ -337,12 +328,22 @@ export function extractRecentActions(
       if (!verb && !target) continue
       const added = typeof e[6] === "number" ? e[6] : 0
       const removed = typeof e[7] === "number" ? e[7] : 0
-      const delta = added > 0 || removed > 0 ? `+${added} \u2212${removed}` : null
+      const delta =
+        added > 0 && removed > 0
+          ? `+${added} \u2212${removed}`
+          : added > 0
+            ? `+${added}`
+            : removed > 0
+              ? `\u2212${removed}`
+              : null
       out.push({
         id: e[15] || `tool-${gIdx}-${eIdx}`,
+        source: "tool",
         kind: e[1] || "other",
         verb: verb || e[1],
         target,
+        added,
+        removed,
         delta,
         failed: e[8] === 1,
         live: e[5] === 1,
@@ -355,15 +356,19 @@ export function extractRecentActions(
   const fallback: RecentAction[] = []
   for (let i = timeline.length - 1; i >= 0; i--) {
     const entry = timeline[i]
+    if (!DISPLAYABLE_TIMELINE_KINDS.has(entry.kind)) continue
     const text = entry.text.trim()
     if (!text) continue
     fallback.push({
       id: String(entry.id ?? `tl-${i}`),
+      source: "timeline",
       kind: entry.kind,
       verb: entry.kind,
       target: text,
+      added: 0,
+      removed: 0,
       delta: null,
-      failed: entry.kind === "fail" || entry.kind === "error",
+      failed: false,
       live: false,
       at: entry.ts || null,
     })

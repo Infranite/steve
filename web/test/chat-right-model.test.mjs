@@ -1,14 +1,15 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import * as chatRightModel from "../src/thread/chat-right-model.ts"
 import {
   buildTodayTimelineModel,
   CHAT_RIGHT_SELECTION_TTL_MS,
   computeVisibleActionCount,
   extractItemOrigin,
-  extractItemPr,
   extractRecentActions,
   isChatTargetExpired,
   normalizeItemTimeline,
+  partitionItemOutputs,
   readStoredChatTarget,
   readStoredChatTargetEntry,
   reconcileSelectedChatTarget,
@@ -160,46 +161,43 @@ test("reconcileSelectedChatTarget waits for ready/todosReady and drops stale tar
   )
 })
 
-test("normalizeItemTimeline, extractItemOrigin, extractItemPr, and extractRecentActions", () => {
+test("normalizeItemTimeline, extractItemOrigin, partitionItemOutputs, and extractRecentActions", () => {
   const tl = normalizeItemTimeline([
     ["sess", "sess_1"],
-    ["me", "Investigate nightly job stall", "09:10", undefined, undefined, undefined, undefined, 11, 1000, "me", "origin"],
+    ["me", "Investigate nightly job stall", "09:10", undefined, undefined, undefined, undefined, 11, 1000, "me", "me"],
     ["sys", "Plan updated", "09:12", undefined, undefined, undefined, undefined, 12, 2000, "steve", "progress"],
-    { id: 13, kind: "sys", text: "Queued run", ts: 3000 },
   ])
-  assert.equal(tl.length, 3)
-  assert.equal(tl[0].kind, "origin")
+  assert.equal(tl.length, 2)
+  assert.equal(tl[0].kind, "me")
 
   const fromMsg = extractItemOrigin({
     originMsgId: "m_1",
-    messages: [{ id: "m_1", author: "me", text: "Fix timeout in worker pool", created: 900 }],
-    goals: ["Fallback goal"],
-    timeline: tl,
+    messages: [{ id: "m_1", k: "me", t: "Fix timeout in worker pool", created: 900 }],
   })
-  assert.equal(fromMsg?.text, "Fix timeout in worker pool")
+  assert.deepEqual(fromMsg, { text: "Fix timeout in worker pool", author: "me", created: 900 })
 
-  const fromTl = extractItemOrigin({
+  const missingMsg = extractItemOrigin({
     originMsgId: "missing",
     messages: [],
-    goals: ["Fallback goal"],
-    timeline: tl,
   })
-  assert.equal(fromTl?.text, "Investigate nightly job stall")
+  assert.equal(missingMsg, null)
 
-  const pr = extractItemPr({
+  const partitioned = partitionItemOutputs({
     outs: [
       ["doc", "Report", "docs/report.md", "art_1"],
       ["pr", "PR #218 · Concurrent page fetch", "https://github.com/acme/billing/pull/218", "art_2"],
     ],
     rel: { tone: "ok", outcome: "released", text: "Passed" },
   })
-  assert.deepEqual(pr, {
-    number: 218,
-    title: "Concurrent page fetch",
-    url: "https://github.com/acme/billing/pull/218",
-    ciStatus: "passed",
-    statusLabel: "Passed",
-  })
+  assert.deepEqual(partitioned.prs, [
+    {
+      id: "art_2",
+      title: "PR #218 · Concurrent page fetch",
+      url: "https://github.com/acme/billing/pull/218",
+    },
+  ])
+  assert.deepEqual(partitioned.release, { tone: "ok", label: "Passed" })
+  assert.equal(partitioned.others.length, 1)
 
   const evTool = (id, verb, target, add, del, live = 0) => [
     "tool",
@@ -445,4 +443,130 @@ test("stored chat target entry & expiry tolerate missing or quota-failing sessio
     target: null,
     savedAt: null,
   })
+})
+
+test("M1: PR output preserves real release label/tone without fabricating CI status", () => {
+  const fn = chatRightModel.partitionItemOutputs
+  assert.equal(typeof fn, "function", "partitionItemOutputs must exist to separate PR outputs and release state")
+  const res = fn({
+    outs: [["pr", "Concurrent page fetch", "https://github.com/acme/billing/pull/218", "art_pr_218"]],
+    rel: { tone: "ok", outcome: "released", text: "已发布" },
+  })
+  assert.equal(res.prs.length, 1)
+  assert.equal("ciStatus" in res.prs[0], false)
+  assert.deepEqual(res.release, { tone: "ok", label: "已发布" })
+
+  const failed = fn({
+    outs: [["pr", "Retry PR", "https://github.com/acme/billing/pull/219", "art_pr_219"]],
+    rel: { tone: "fail", outcome: "not_released", text: "未发布：测试未完成" },
+  })
+  assert.deepEqual(failed.release, { tone: "fail", label: "未发布：测试未完成" })
+})
+
+test("M2: PR outputs block unsafe URLs, never fabricate PR #0, and keep every PR artifact", () => {
+  const fn = chatRightModel.partitionItemOutputs
+  assert.equal(typeof fn, "function", "partitionItemOutputs must exist for multi-PR & safe URL handling")
+  const res = fn({
+    outs: [
+      ["pr", "Update docs", "javascript:alert(1)", "art_bad"],
+      ["pr", "PR #10 old", "https://github.com/a/b/pull/10", "art_10"],
+      ["pr", "PR #11 new", "https://github.com/a/b/pull/11", "art_11"],
+      ["report", "Bench report", "docs/bench.md", "art_doc"],
+    ],
+    rel: null,
+  })
+  assert.deepEqual(
+    res.prs.map((p) => ({ id: p.id, title: p.title, url: p.url })),
+    [
+      { id: "art_bad", title: "Update docs", url: null },
+      { id: "art_10", title: "PR #10 old", url: "https://github.com/a/b/pull/10" },
+      { id: "art_11", title: "PR #11 new", url: "https://github.com/a/b/pull/11" },
+    ],
+  )
+  assert.equal("number" in res.prs[0], false)
+  assert.equal(res.others.length, 1)
+  assert.equal(res.others[0][3], "art_doc")
+})
+
+test("M3: PR classification ignores URL/title regexes", () => {
+  const fn = chatRightModel.partitionItemOutputs
+  assert.equal(typeof fn, "function", "partitionItemOutputs must rely solely on kind === 'pr'")
+  const res = fn({
+    outs: [
+      ["pr", "Fix timeout (fixes #123)", "https://gitlab.internal/team/repo/-/merge_requests/42", "art_gl"],
+      ["doc", "Reference PR thread", "https://github.com/acme/repo/pull/99", "art_ref"],
+    ],
+    rel: null,
+  })
+  assert.deepEqual(res.prs, [
+    {
+      id: "art_gl",
+      title: "Fix timeout (fixes #123)",
+      url: "https://gitlab.internal/team/repo/-/merge_requests/42",
+    },
+  ])
+  assert.equal(res.others.length, 1)
+  assert.equal(res.others[0][3], "art_ref")
+})
+
+test("M3: extractItemOrigin uses strictly structured origin_msg and never falls back to goals or timeline", () => {
+  const tl = [
+    { id: 1, kind: "origin", text: "Fake timeline origin", ts: 1000 },
+    { id: 2, kind: "goal", text: "Fake timeline goal", ts: 2000 },
+    { id: 3, kind: "me", text: "User follow-up", ts: 3000 },
+  ]
+  const missing = extractItemOrigin({
+    originMsgId: "missing",
+    messages: [],
+    goals: ["Should not fall back to goal"],
+    timeline: tl,
+  })
+  assert.equal(missing, null, "missing origin_msg must return null instead of goals/timeline fallback")
+
+  const noOriginId = extractItemOrigin({
+    originMsgId: null,
+    messages: [{ id: "m_1", k: "me", t: "Unrelated message", created: 900 }],
+    goals: ["Should not fall back to goal"],
+    timeline: tl,
+  })
+  assert.equal(noOriginId, null, "null originMsgId must return null")
+
+  const matched = extractItemOrigin({
+    originMsgId: "m_1",
+    messages: [{ id: "m_1", k: "me", t: "昨晚对账任务又超时了", created: 900 }],
+  })
+  assert.deepEqual(matched, { text: "昨晚对账任务又超时了", author: "me", created: 900 })
+})
+
+test("M3: normalizeItemTimeline accepts only Item.tl tuples and extractRecentActions filters dispatch JSON", () => {
+  const tl = normalizeItemTimeline([
+    ["sess", "sess_1"],
+    ["reply", { text: "ok" }],
+    ["me", "补充限流配置", "09:10", undefined, undefined, undefined, undefined, 11, 1000, "me", "me"],
+    ["dispatch", '{"kind":"queued"}', "09:11", undefined, undefined, undefined, undefined, 12, 1500, "steve", "dispatch"],
+    ["sys", "目标更新为 v2", "09:12", undefined, undefined, undefined, undefined, 13, 2000, "steve", "progress"],
+    { id: 14, kind: "sys", text: "Legacy object shape", ts: 3000 },
+  ])
+  assert.deepEqual(
+    tl.map((e) => ({ id: e.id, kind: e.kind, text: e.text })),
+    [
+      { id: 11, kind: "me", text: "补充限流配置" },
+      { id: 12, kind: "dispatch", text: '{"kind":"queued"}' },
+      { id: 13, kind: "progress", text: "目标更新为 v2" },
+    ],
+  )
+
+  const actions = extractRecentActions([], [
+    ...tl,
+    { id: 15, kind: "fail", text: "Should not rely on nonexistent fail kind", ts: 2500 },
+  ])
+  assert.equal(actions.some((a) => a.kind === "dispatch"), false, "dispatch JSON payload must be excluded")
+  assert.equal(actions.some((a) => a.kind === "fail"), false, "non-Hub timeline kinds must be excluded")
+  assert.deepEqual(
+    actions.map((a) => ({ id: a.id, kind: a.kind, source: a.source, failed: a.failed })),
+    [
+      { id: "13", kind: "progress", source: "timeline", failed: false },
+      { id: "11", kind: "me", source: "timeline", failed: false },
+    ],
+  )
 })
