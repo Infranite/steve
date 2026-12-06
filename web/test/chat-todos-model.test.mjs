@@ -1,0 +1,477 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import {
+  applyProjectFilterAndCap,
+  buildChatTodoRows,
+  countActiveItemWork,
+  decisionTime,
+  FILTER_TTL_MS,
+  GROUP_VISIBLE_LIMIT,
+  isProjectFilterExpired,
+  projectTag,
+  readStoredProjectFilter,
+  readStoredProjectFilterEntry,
+  reconcileProjectFilter,
+  runningTime,
+  sourceKindForTodo,
+  writeStoredProjectFilter,
+} from "../src/thread/chat-todos-model.ts"
+
+const NOW = new Date(2026, 11, 6, 9, 41, 0).getTime()
+const MIN = 60_000
+
+const decision = (extra = {}) => ({
+  id: "dec_1",
+  ws: "ws_1",
+  kind: "approve",
+  subject_type: "item",
+  subject_id: "ST-1",
+  item_id: null,
+  session_id: null,
+  question: { kind: "raw", text: "Approve rollout?" },
+  draft: "",
+  options: [],
+  status: "open",
+  result: null,
+  requested_by: "steve",
+  created: NOW - 5 * MIN,
+  resolved: null,
+  undo_until: null,
+  space_id: null,
+  tier: "decide",
+  folded: null,
+  revision: 1,
+  ...extra,
+})
+
+const item = (extra = {}) => ({
+  id: "ST-1",
+  t: "Sample task",
+  b: "steve",
+  st: "run",
+  phase: "active",
+  src: ["chat", "chat"],
+  project: null,
+  progress: "",
+  created: NOW - 30 * MIN,
+  updated: NOW - 5 * MIN,
+  ...extra,
+})
+
+const session = (extra = {}) => ({
+  id: "sess_1",
+  ws: "ws_1",
+  no: 1,
+  cwd: "",
+  title: "Standalone session",
+  status: "idle",
+  created: NOW - 20 * MIN,
+  updated: NOW - 2 * MIN,
+  readonly: false,
+  busy: false,
+  queued: 0,
+  ...extra,
+})
+
+const todo = (extra = {}) => ({
+  id: "td_1",
+  text: "Follow up",
+  state: "open",
+  item_id: null,
+  matter: null,
+  due: null,
+  due_quote: null,
+  due_kind: null,
+  due_date: null,
+  source: "you",
+  writer: "u1",
+  created: NOW - 60 * MIN,
+  updated: NOW - 60 * MIN,
+  closed: null,
+  kind: "todo",
+  parent: null,
+  target_date: null,
+  remind_at: null,
+  snooze_until: null,
+  block_event: null,
+  pri: 0,
+  star: false,
+  recur: null,
+  progress: null,
+  sources: [],
+  people: [],
+  ...extra,
+})
+
+test("projectTag derives stable two-letter uppercase tags across naming styles", () => {
+  assert.equal(projectTag("billing-api"), "BA")
+  assert.equal(projectTag("ops_handbook"), "OH")
+  assert.equal(projectTag("Data Platform"), "DP")
+  assert.equal(projectTag("webSite"), "WS")
+  assert.equal(projectTag("website"), "WE")
+  assert.equal(projectTag("a"), "A")
+  assert.equal(projectTag("结算中心"), "结")
+  assert.equal(projectTag("  "), "PR")
+})
+
+test("time formatters never emit just-now and follow per-group rules", () => {
+  assert.deepEqual(decisionTime(NOW - 5_000, NOW), { kind: "minutes", count: 1 })
+  assert.deepEqual(decisionTime(NOW - 11 * MIN, NOW), { kind: "minutes", count: 11 })
+  const earlierToday = new Date(2026, 11, 6, 8, 15, 0).getTime()
+  assert.deepEqual(decisionTime(earlierToday, NOW), { kind: "hm", at: earlierToday })
+  const yesterday = new Date(2026, 11, 5, 18, 0, 0).getTime()
+  assert.deepEqual(decisionTime(yesterday, NOW), { kind: "date", at: yesterday })
+
+  assert.deepEqual(runningTime(NOW - 5_000, NOW), { kind: "span", ms: MIN })
+  assert.deepEqual(runningTime(NOW - 21 * MIN, NOW), { kind: "span", ms: 21 * MIN })
+})
+
+test("sourceKindForTodo maps calendar, mail, chat, note, and personal sources cleanly", () => {
+  assert.equal(sourceKindForTodo(todo({ block_event: "evt_1" })).kind, "calendar")
+  assert.equal(sourceKindForTodo(todo({ sources: [{ conv: "calendar:c1", message: "1", name: "日历", href: null, excerpt: null }] })).kind, "calendar")
+  assert.equal(sourceKindForTodo(todo({ sources: [{ conv: "mail_thread:m1", message: "1", name: "邮件", href: "#/mail/t/m1", excerpt: null }] })).kind, "mail")
+  assert.equal(sourceKindForTodo(todo({ sources: [{ conv: "space:sp1", message: "1", name: "SRE 群", href: "#/channels/space/sp1", excerpt: null }] })).kind, "chat")
+  assert.equal(sourceKindForTodo(todo({ matter: { id: "mt_1", title: "周会纪要" } })).kind, "doc")
+  assert.equal(sourceKindForTodo(todo()).kind, "personal")
+})
+
+test("buildChatTodoRows classifies all 4 groups, inherits todo project from linked item, and avoids duplicates", () => {
+  const projects = [
+    { id: "p_web", name: "website", path: "/srv/website", archived: false },
+    { id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false },
+    { id: "p_arch", name: "legacy-sync", path: "/srv/legacy", archived: true },
+  ]
+  const bots = {
+    steve: { id: "steve", main: true, harness: "codex" },
+    codex_bot: { id: "codex_bot", main: false, harness: "codex" },
+    claude_bot: { id: "claude_bot", main: false, harness: "claude" },
+  }
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots,
+    decisions: [
+      decision({ id: "d_bill", item_id: "ST-1", subject_id: "ST-1", created: NOW - 1 * MIN }),
+      decision({
+        id: "d_chat",
+        subject_type: "chan_message",
+        subject_id: "cm_1",
+        space_id: "sp_sre",
+        draft: "已拟好回复",
+        question: { kind: "raw", text: "下周三变更窗口" },
+        created: NOW - 11 * MIN,
+      }),
+      decision({ id: "d_folded", tier: "folded", folded: "low_priority" }),
+      decision({ id: "d_mem", kind: "confirm", subject_type: "mem", tier: "decide" }),
+      decision({ id: "d_snoozed_dec", item_id: "ST-2", tier: "decide" }),
+    ],
+    items: [
+      item({ id: "ST-1", t: "退款接口限流方案", b: "codex_bot", st: "wait", waits: [{ q: "选方案" }], project: "p_bill" }),
+      item({ id: "ST-2", t: "已推迟事项", st: "wait", snoozeUntil: NOW + 60 * MIN, waits: [{ q: "等会儿" }] }),
+      item({ id: "ST-3", t: "修复对账任务超时", b: "claude_bot", st: "run", project: "p_bill", progress: "测试", planDone: 3, planTotal: 5, updated: NOW - 5 * MIN }),
+      item({ id: "ST-4", t: "待合并交付", b: "codex_bot", st: "run", phase: "closing", project: "p_web", created: NOW - 2 * MIN, updated: NOW - 2 * MIN }),
+      item({ id: "ST-5", t: "昨日已完成", st: "done", updated: new Date(2026, 11, 5, 17, 0).getTime() }),
+      item({ id: "ST-6", t: "今日已完成事项", st: "done", project: "p_bill", updated: new Date(2026, 11, 6, 9, 10).getTime() }),
+    ],
+    sessions: [
+      session({ id: "s_bound", item_id: "ST-3", status: "running", harness: "claude", created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
+      session({ id: "s_standalone", status: "running", cwd: "/srv/website/", title: "检查官网缓存", harness: "codex", created: NOW - 18 * MIN, updated: NOW - 18 * MIN }),
+      session({ id: "s_idle", status: "idle", busy: false, cwd: "/srv/website" }),
+    ],
+    todos: [
+      todo({ id: "td_due", text: "看交接文档", due: new Date(2026, 11, 6, 15, 0).getTime(), sources: [{ conv: "calendar:c1", message: "1", name: "日程", href: null, excerpt: null }] }),
+      todo({ id: "td_proj", text: "补齐限流文档", item_id: "ST-3", due_date: "2026-12-08" }),
+      todo({ id: "td_snoozed", text: "已推迟待办", snooze_until: NOW + 60 * MIN }),
+      todo({ id: "td_handed", text: "已转交事项", state: "handed", item_id: "ST-3" }),
+      todo({ id: "td_goal", text: "季度目标", kind: "goal" }),
+      todo({ id: "td_done_today", text: "发周报", state: "done", closed: new Date(2026, 11, 6, 9, 5).getTime() }),
+    ],
+  })
+
+  // Decisions exclude folded, mem, and snoozed item
+  assert.deepEqual(built.decide.map((r) => r.entityId), ["d_bill", "d_chat"])
+  assert.equal(built.decide[0].projectId, "p_bill")
+  assert.equal(built.decide[0].projectTag, "BA")
+  assert.equal(built.decide[1].projectId, null)
+  assert.equal(built.decide[1].note, "Draft ready")
+
+  // Todos include open non-snoozed non-handed non-goal items; inherit project from linked item
+  assert.deepEqual(built.todo.map((r) => r.entityId), ["td_due", "td_proj"])
+  assert.equal(built.todo[0].dueUrgent, true)
+  assert.equal(built.todo[1].projectId, "p_bill")
+  assert.equal(built.todo[1].dueUrgent, false)
+
+  // Running includes ST-3 (not duplicated with d_bill/s_bound), ST-4 (closing), and standalone running session matched by normalized cwd
+  assert.deepEqual(built.running.map((r) => r.entityId), ["ST-4", "ST-3", "s_standalone"])
+  assert.equal(built.running[2].projectId, "p_web")
+  assert.equal(built.idle.length, 0)
+
+  // Done today excludes closing items and yesterday's closures
+  assert.deepEqual(built.doneToday.map((r) => r.entityId), ["ST-6", "td_done_today"])
+
+  // Projects list preserves fixed alphabetical order and omits archived project with 0 open rows
+  assert.deepEqual(built.projects.map((p) => [p.name, p.openCount]), [
+    ["billing-api", 3],
+    ["website", 2],
+  ])
+  assert.equal(built.unattachedOpenCount, 2)
+  assert.equal(built.totalOpenCount, 7)
+})
+
+test("applyProjectFilterAndCap folds urgent rows from other sources, counts accurately, and caps groups at N", () => {
+  const projects = [
+    { id: "p_a", name: "alpha-svc", path: "/a", archived: false },
+    { id: "p_b", name: "beta-app", path: "/b", archived: false },
+  ]
+  const todos = Array.from({ length: 7 }, (_, i) =>
+    todo({
+      id: `td_a_${i}`,
+      text: `Alpha todo ${i}`,
+      item_id: "ST-A",
+      due_date: i === 0 ? "2026-12-06" : "2026-12-10",
+    }),
+  )
+  todos.push(
+    todo({ id: "td_un_due", text: "今天到期私聊", due_date: "2026-12-06" }),
+    todo({ id: "td_un_later", text: "下周待办", due_date: "2026-12-10" }),
+  )
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions: [
+      decision({ id: "d_a", item_id: "ST-A" }),
+      decision({ id: "d_b", item_id: "ST-B" }),
+    ],
+    items: [
+      item({ id: "ST-A", t: "Alpha review", st: "wait", project: "p_a" }),
+      item({ id: "ST-A2", t: "Alpha task", st: "run", project: "p_a" }),
+      item({ id: "ST-B", t: "Beta review", st: "wait", project: "p_b" }),
+      item({ id: "ST-B2", t: "Beta task", st: "run", project: "p_b", dispatching: true }),
+      item({ id: "ST-UN", t: "Unattached task", st: "run", project: null, waitingSubtasks: true }),
+    ],
+    sessions: [
+      session({ id: "s_a2", item_id: "ST-A2", status: "running", created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
+    ],
+    todos,
+  })
+
+  // Unfiltered caps 7 alpha todos + 2 unattached (9 total) to GROUP_VISIBLE_LIMIT = 5
+  const unfiltered = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  const todoGroupAll = unfiltered.groups.find((g) => g.id === "todo")
+  assert.equal(todoGroupAll.visibleRows.length, GROUP_VISIBLE_LIMIT)
+  assert.equal(todoGroupAll.overflowCount, 4)
+
+  // Expanded group shows all 9
+  const expanded = applyProjectFilterAndCap(built, { kind: "all" }, new Set(["todo"]))
+  assert.equal(expanded.groups.find((g) => g.id === "todo").visibleRows.length, 9)
+  assert.equal(expanded.groups.find((g) => g.id === "todo").overflowCount, 0)
+
+  // Filter to alpha-svc: Beta decision folds into decide urgent; td_un_due folds into todo urgent;
+  // ST-B2 + td_un_later + ST-UN go into hiddenOtherProjects (1) / hiddenUnattached (2);
+  // totalDecideCount stays 2
+  const filteredA = applyProjectFilterAndCap(built, { kind: "project", projectId: "p_a" }, new Set())
+  const gDecide = filteredA.groups.find((g) => g.id === "decide")
+  const gTodo = filteredA.groups.find((g) => g.id === "todo")
+  const gRun = filteredA.groups.find((g) => g.id === "running")
+  assert.deepEqual(gDecide.visibleRows.map((r) => r.entityId), ["d_a"])
+  assert.deepEqual(gDecide.foldedUrgent.map((r) => r.entityId), ["d_b"])
+  assert.equal(gDecide.totalMatching + gDecide.foldedUrgent.length, filteredA.totalDecideCount)
+
+  assert.equal(gTodo.totalMatching, 7)
+  assert.equal(gTodo.visibleRows.length, GROUP_VISIBLE_LIMIT)
+  assert.equal(gTodo.overflowCount, 2)
+  assert.deepEqual(gTodo.foldedUrgent.map((r) => r.entityId), ["td_un_due"])
+
+  assert.deepEqual(gRun.visibleRows.map((r) => r.entityId), ["ST-A2"])
+  assert.equal(filteredA.hiddenOtherProjects, 1)
+  assert.equal(filteredA.hiddenUnattached, 2)
+
+  // Filter to "none" (不属于项目): matching urgent is td_un_due, project decisions d_a/d_b fold
+  const filteredNone = applyProjectFilterAndCap(built, { kind: "none" }, new Set())
+  assert.equal(filteredNone.groups.find((g) => g.id === "decide").totalMatching, 0)
+  assert.equal(filteredNone.groups.find((g) => g.id === "decide").foldedUrgent.length, 2)
+  assert.deepEqual(filteredNone.groups.find((g) => g.id === "todo").visibleRows.map((r) => r.entityId), ["td_un_due", "td_un_later"])
+  assert.deepEqual(filteredNone.groups.find((g) => g.id === "running").visibleRows.map((r) => r.entityId), ["ST-UN"])
+})
+
+test("sessionStorage project filter persistence respects workspace isolation, TTL expiry, and reconciliation", () => {
+  const map = new Map()
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  }
+
+  writeStoredProjectFilter(storage, "ws_1", { kind: "project", projectId: "p_bill" }, NOW)
+  writeStoredProjectFilter(storage, "ws_2", { kind: "none" }, NOW)
+  assert.deepEqual(readStoredProjectFilter(storage, "ws_1", NOW + 1000), { kind: "project", projectId: "p_bill" })
+  assert.deepEqual(readStoredProjectFilter(storage, "ws_2", NOW + 1000), { kind: "none" })
+
+  // Expires cleanly after TTL
+  assert.deepEqual(readStoredProjectFilter(storage, "ws_1", NOW + FILTER_TTL_MS + 1), { kind: "all" })
+
+  // Corrupt entry falls back safely
+  storage.setItem("steve-chat-todo-filter:ws_3", "{not-json")
+  assert.deepEqual(readStoredProjectFilter(storage, "ws_3", NOW), { kind: "all" })
+
+  // Reconciles missing project back to "all"
+  assert.deepEqual(reconcileProjectFilter({ kind: "project", projectId: "gone" }, new Set(["p_bill"])), { kind: "all" })
+  assert.deepEqual(reconcileProjectFilter({ kind: "none" }, new Set(["p_bill"])), { kind: "none" })
+})
+
+test("buildChatTodoRows separates idle items into idle group and matches countActiveItemWork", () => {
+  const projects = [
+    { id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false },
+    { id: "p_web", name: "website", path: "/srv/website", archived: false },
+  ]
+  const items = [
+    item({ id: "ST-IDLE", t: "无人推进事项", st: "run", project: "p_bill", created: NOW - 90 * MIN, updated: NOW - 45 * MIN }),
+    item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
+    item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
+    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
+    item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, created: NOW - 7 * MIN, updated: NOW - 7 * MIN }),
+    item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", created: NOW - 8 * MIN, updated: NOW - 8 * MIN }),
+    item({ id: "ST-SNOOZE", t: "暂缓事项", st: "run", project: "p_web", snoozeUntil: NOW + 60 * MIN, created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const sessions = [
+    session({ id: "s_work", item_id: "ST-WORK", status: "running", created: NOW - 28 * MIN, updated: NOW - 5_000 }),
+    session({ id: "s_ended", item_id: "ST-IDLE", status: "idle", busy: false, created: NOW - 10 * MIN, updated: NOW - 10 * MIN }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions: [],
+    items,
+    sessions,
+    todos: [],
+    labels: {
+      itemStateText: (kind) => `state:${kind}`,
+      idleNote: "没人在做",
+    },
+  })
+
+  assert.deepEqual(
+    built.running.map((r) => r.entityId),
+    ["ST-DISP", "ST-QUEUE", "ST-SUB", "ST-CLOSE", "ST-WORK"],
+  )
+  // MF-1: running item uses session created timestamp (28m), not recent heartbeat updated (5s -> 1m)
+  assert.deepEqual(built.running[4].time, { kind: "span", ms: 28 * MIN })
+  assert.deepEqual(built.idle.map((r) => r.entityId), ["ST-IDLE"])
+  assert.equal(built.idle[0].note, "没人在做")
+  assert.deepEqual(built.idle[0].time, { kind: "minutes", count: 45 })
+  assert.equal(built.totalOpenCount, 6)
+  assert.equal(built.projects.find((p) => p.id === "p_bill").openCount, 6)
+
+  // Filter to website excludes billing-api's idle item into hiddenOtherProjects
+  const filteredWeb = applyProjectFilterAndCap(built, { kind: "project", projectId: "p_web" }, new Set())
+  assert.equal(filteredWeb.groups.find((g) => g.id === "idle").totalMatching, 0)
+  assert.equal(filteredWeb.hiddenOtherProjects, 6)
+
+  // MF-2 + S7: sidebar items count === running + idle, snoozed excluded
+  const counts = countActiveItemWork({ items, sessions, decisions: [], now: NOW })
+  assert.equal(counts.running, built.running.length + built.idle.length)
+})
+
+test("MF-3 & S1 & S6: standalone decide session dedup, cwd project attribution, 59m floor, and running item with empty waits", () => {
+  const projects = [
+    { id: "p_bill", name: "billing-api", path: "/srv/billing-api", archived: false },
+    { id: "p_web", name: "website", path: "/srv/website", archived: false },
+  ]
+  // S1: 59m45s stays 59m (never 60m); 60m00s becomes clock time
+  assert.deepEqual(decisionTime(NOW - (59 * MIN + 45_000), NOW), { kind: "minutes", count: 59 })
+  assert.deepEqual(decisionTime(NOW - 60 * MIN, NOW), { kind: "hm", at: NOW - 60 * MIN })
+
+  const items = [
+    // S6: running item with empty waits[] + active session, plus an open decide decision pointing to it
+    item({ id: "ST-DEC", t: "运行中待决定", st: "run", waits: [], project: "p_bill" }),
+  ]
+  const sessions = [
+    session({ id: "s_dec_item", item_id: "ST-DEC", status: "running", created: NOW - 10 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_stand_wait", item_id: null, status: "running", cwd: "/srv/website/", title: "独立审批会话", created: NOW - 12 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const decisions = [
+    decision({ id: "d_item_empty_waits", item_id: "ST-DEC", subject_type: "release", subject_id: "rel_1", tier: "decide", created: NOW - 2 * MIN }),
+    decision({ id: "d_stand_tool", item_id: null, session_id: "s_stand_wait", subject_type: "tool_call", subject_id: "tc_1", tier: "decide", created: NOW - 3 * MIN }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions,
+    items,
+    sessions,
+    todos: [],
+  })
+
+  // Both appear exclusively in decide, zero duplicates in running; standalone decision gets project from session cwd
+  assert.deepEqual(built.decide.map((r) => r.entityId), ["d_item_empty_waits", "d_stand_tool"])
+  assert.equal(built.decide[1].projectId, "p_web")
+  assert.equal(built.running.length, 0)
+  assert.equal(built.idle.length, 0)
+
+  const counts = countActiveItemWork({ items, sessions, decisions, now: NOW })
+  assert.deepEqual(counts, { running: 0, waiting: 1 })
+})
+
+test("buildChatTodoRows prefers live running/starting session over newer idle session (W-S5)", () => {
+  const projects = [{ id: "p_bill", name: "billing-api", path: "/srv/billing-api" }]
+  const items = [
+    item({ id: "ST-LIVE", t: "运行中任务", st: "run", project: "p_bill", created: NOW - 40 * MIN, updated: NOW - 2 * MIN }),
+    item({ id: "ST-START", t: "启动中任务", st: "run", project: "p_bill", created: NOW - 35 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const sessions = [
+    session({ id: "s_live_old", item_id: "ST-LIVE", no: 1, status: "running", created: NOW - 28 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_idle_new", item_id: "ST-LIVE", no: 2, status: "idle", created: NOW - 2 * MIN, updated: NOW - 2 * MIN }),
+    session({ id: "s_start_old", item_id: "ST-START", no: 1, status: "starting", created: NOW - 15 * MIN, updated: NOW - 1 * MIN }),
+    session({ id: "s_idle_newer", item_id: "ST-START", no: 3, status: "idle", created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects,
+    bots: {},
+    decisions: [],
+    items,
+    sessions,
+    todos: [],
+  })
+
+  const liveRow = built.running.find((r) => r.entityId === "ST-LIVE")
+  const startRow = built.running.find((r) => r.entityId === "ST-START")
+  assert.deepEqual(liveRow?.time, { kind: "span", ms: 28 * MIN })
+  assert.deepEqual(startRow?.time, { kind: "span", ms: 15 * MIN })
+})
+
+test("stored project filter entry & expiry tolerate missing or quota-failing sessionStorage (W-MF-2)", () => {
+  assert.deepEqual(readStoredProjectFilterEntry(null, "ws_1", NOW), { filter: { kind: "all" }, savedAt: null })
+  assert.equal(isProjectFilterExpired(null, NOW), false)
+  assert.equal(isProjectFilterExpired(null, NOW + FILTER_TTL_MS * 10), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + 60_000), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + FILTER_TTL_MS), false)
+  assert.equal(isProjectFilterExpired(NOW, NOW + FILTER_TTL_MS + 1), true)
+
+  const throwingStorage = {
+    getItem() { throw new Error("SecurityError") },
+    setItem() { throw new Error("QuotaExceededError") },
+    removeItem() { throw new Error("SecurityError") },
+  }
+  assert.doesNotThrow(() => writeStoredProjectFilter(throwingStorage, "ws_1", { kind: "project", projectId: "p_bill" }, NOW))
+  assert.deepEqual(readStoredProjectFilterEntry(throwingStorage, "ws_1", NOW), { filter: { kind: "all" }, savedAt: null })
+
+  const mem = new Map()
+  const okStorage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+    removeItem: (k) => mem.delete(k),
+  }
+  writeStoredProjectFilter(okStorage, "ws_1", { kind: "project", projectId: "p_bill" }, NOW)
+  assert.deepEqual(readStoredProjectFilterEntry(okStorage, "ws_1", NOW + 60_000), {
+    filter: { kind: "project", projectId: "p_bill" },
+    savedAt: NOW,
+  })
+  assert.deepEqual(readStoredProjectFilterEntry(okStorage, "ws_1", NOW + FILTER_TTL_MS + 1), {
+    filter: { kind: "all" },
+    savedAt: null,
+  })
+})

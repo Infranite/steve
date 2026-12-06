@@ -26,18 +26,19 @@ import { PanelLeftIcon } from "lucide-react"
 import { isEditableKeyboardTarget } from "@/lib/keyboard"
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
+const CHAT_SIDEBAR_COOKIE_NAME = "sidebar_state_chat"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
 
-function readSidebarCookie(): boolean | undefined {
+function readSidebarCookie(cookieName = SIDEBAR_COOKIE_NAME): boolean | undefined {
   if (typeof document === "undefined" || !document.cookie) return undefined
   for (const part of document.cookie.split(";")) {
     const eq = part.indexOf("=")
     if (eq === -1) continue
-    if (part.slice(0, eq).trim() !== SIDEBAR_COOKIE_NAME) continue
+    if (part.slice(0, eq).trim() !== cookieName) continue
     const val = part.slice(eq + 1).trim()
     if (val === "true") return true
     if (val === "false") return false
@@ -68,6 +69,7 @@ function useSidebar() {
 
 function SidebarProvider({
   defaultOpen = true,
+  cookieName = SIDEBAR_COOKIE_NAME,
   open: openProp,
   onOpenChange: setOpenProp,
   className,
@@ -76,17 +78,23 @@ function SidebarProvider({
   ...props
 }: React.ComponentProps<"div"> & {
   defaultOpen?: boolean
+  cookieName?: string
   open?: boolean
   onOpenChange?: (open: boolean) => void
 }) {
   const isMobile = useIsMobile()
   const [openMobile, setOpenMobile] = React.useState(false)
 
-  // This is the internal state of the sidebar.
-  // We use openProp and setOpenProp for control from outside the component.
-  const [_open, _setOpen] = React.useState(() => readSidebarCookie() ?? defaultOpen)
+  // Store internal open state per cookie scope so Chat defaults collapsed (sidebar_state_chat) while other
+  // pages stay expanded by default (sidebar_state) and switching routes never leaks state across scopes.
+  const [openByCookie, setOpenByCookie] = React.useState<Record<string, boolean>>(() => ({
+    [cookieName]: readSidebarCookie(cookieName) ?? defaultOpen,
+  }))
+  const storedOpen = Object.prototype.hasOwnProperty.call(openByCookie, cookieName)
+    ? openByCookie[cookieName]
+    : (readSidebarCookie(cookieName) ?? defaultOpen)
   const lockedOpen = openProp !== undefined && !setOpenProp
-  const open = openProp ?? _open
+  const open = openProp ?? storedOpen
   const setOpen = React.useCallback(
     (value: boolean | ((value: boolean) => boolean)) => {
       if (lockedOpen) return
@@ -94,13 +102,12 @@ function SidebarProvider({
       if (setOpenProp) {
         setOpenProp(openState)
       } else {
-        _setOpen(openState)
+        setOpenByCookie((prev) => ({ ...prev, [cookieName]: openState }))
       }
 
-      // This sets the cookie to keep the sidebar state.
-      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
+      document.cookie = `${cookieName}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
     },
-    [lockedOpen, setOpenProp, open]
+    [lockedOpen, setOpenProp, open, cookieName]
   )
 
   // Helper to toggle the sidebar.
@@ -725,6 +732,8 @@ function SidebarMenuSubButton({
 }
 
 export {
+  CHAT_SIDEBAR_COOKIE_NAME,
+  SIDEBAR_COOKIE_NAME,
   Sidebar,
   SidebarContent,
   SidebarFooter,

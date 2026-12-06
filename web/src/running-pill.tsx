@@ -1,7 +1,8 @@
 import { itemViews, onViewKinds, openDecisions, sessionViews, table } from "@/data/sync"
 import { deepEqual } from "@/data/table"
 import type { DecisionView, ItemView, SessionView } from "@/gen"
-import { actOnItem, getItems, itemDisplayState, st, useShellSelector, type Item } from "@/store"
+import { actOnItem, getItems, itemDisplayState, itemRunning, st, useShellSelector, type Item } from "@/store"
+import { countActiveItemWork } from "@/thread/chat-todos-model"
 /* The running-status pill, on affectUI's Running Now, with Steve's own data: every open item's one state (item-state.ts
  * via itemDisplayState) sorted as the items page sorts it (item-lanes.ts). The trigger shows only running / paused /
  * idle counts so the sidebar Inbox badge stays the sole waiting-on-you counter; clicking opens the full popover. */
@@ -32,17 +33,21 @@ export function runningTasks(t: ReturnType<typeof useT>): RunningTask[] {
   return rows.sort((a, b) => a.order - b.order)
 }
 
-function itemSummaryEqual(a: ItemView, b: ItemView): boolean {
+export function itemSummaryEqual(a: ItemView, b: ItemView): boolean {
   if (a === b) return true
   return a.id === b.id && a.title === b.title && a.archived === b.archived
+    && a.project_id === b.project_id && a.bot_id === b.bot_id && a.source === b.source
+    && a.created === b.created && a.updated === b.updated
     && a.plan_done === b.plan_done && a.plan_total === b.plan_total
     && deepEqual(a.state, b.state) && deepEqual(a.waits, b.waits) && deepEqual(a.op_blockers, b.op_blockers)
     && deepEqual(a.snooze, b.snooze)
 }
 
-function sessionSummaryEqual(a: SessionView, b: SessionView): boolean {
+export function sessionSummaryEqual(a: SessionView, b: SessionView): boolean {
   if (a === b) return true
   return a.id === b.id && a.item_id === b.item_id && a.status === b.status
+    && a.title === b.title && a.cwd === b.cwd && a.harness === b.harness
+    && a.bot_id === b.bot_id && a.model === b.model && a.no === b.no && a.created === b.created
     && a.busy === b.busy && a.queued === b.queued && deepEqual(a.waiting, b.waiting)
 }
 
@@ -54,7 +59,7 @@ let summaryState: {
   decisions: DecisionView[]
 } | undefined
 
-function workSummaryVersion(): number {
+export function workSummaryVersion(): number {
   const t = table()
   const sourceVer = Math.max(t.kindVersion("item"), t.kindVersion("session"), t.kindVersion("decision"))
   if (summaryState?.sourceVer === sourceVer) return summaryState.summaryVer
@@ -74,20 +79,19 @@ function workSummaryVersion(): number {
 const onWorkViews = (cb: () => void) => onViewKinds(["item", "session", "decision"], cb)
 export const useWorkSummary = () => useSyncExternalStore(onWorkViews, workSummaryVersion)
 
-/** Whole-workspace counts for the sidebar's 事项 gray count and tooltip (same classifier as ItemsView and RunningNowPill). */
+/** Whole-workspace counts for the sidebar's 事项 gray count and tooltip (matches C1 running + idle). */
 export function useItemRunCounts(): { running: number; waiting: number } {
   const work = useWorkSummary()
-  return useMemo(() => {
-    let running = 0
-    let waiting = 0
-    for (const i of getItems()) {
-      if (i.arch) continue
-      const state = runStateOf(itemDisplayState(i))
-      if (state === "running") running++
-      else if (state === "needs-you") waiting++
-    }
-    return { running, waiting }
-  }, [work])
+  return useMemo(
+    () =>
+      countActiveItemWork({
+        items: getItems(),
+        sessions: sessionViews(),
+        decisions: openDecisions(),
+        isItemRunning: itemRunning,
+      }),
+    [work],
+  )
 }
 
 /** `quiet`: nothing at all when no item is open (a phone's page header has no room to say so) */

@@ -349,21 +349,21 @@ try {
     } finally { await f.close() }
   }
 
-  // 3. ⌘B must NOT toggle sidebar inside <input>, <textarea>, or contentEditable
+  // 3. Chat starts collapsed to icon rail; ⌘B must NOT toggle inside <input>, <textarea>, or contentEditable
   {
     const f = await open({ lang: "zh-CN", hash: "/#/" })
     try {
       const { page } = f
       await page.locator('[data-composer="chat"]').waitFor()
       const state = () => page.locator("[data-slot=sidebar]").getAttribute("data-state")
-      assert.equal(await state(), "expanded")
+      assert.equal(await state(), "collapsed", "Chat route defaults to collapsed icon rail")
 
       // Composer textarea
       const ta = page.locator("textarea").first()
       await ta.focus()
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForTimeout(100)
-      assert.equal(await state(), "expanded", "⌘B ignored inside textarea")
+      assert.equal(await state(), "collapsed", "⌘B ignored inside textarea")
 
       // Synthetic <input>, <select>, and contentEditable element
       await page.evaluate(() => {
@@ -409,17 +409,22 @@ try {
       await page.locator("#test-cmdb-input").focus()
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForTimeout(100)
-      assert.equal(await state(), "expanded", "⌘B ignored inside input")
+      assert.equal(await state(), "collapsed", "⌘B ignored inside input")
 
       await page.locator("#test-cmdb-ce").focus()
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForTimeout(100)
-      assert.equal(await state(), "expanded", "⌘B ignored inside contentEditable")
+      assert.equal(await state(), "collapsed", "⌘B ignored inside contentEditable")
 
-      // Outside editable controls, ⌘B toggles cleanly and ⌘, / G S open Settings
+      // Outside editable controls, ⌘B expands Chat cleanly, persists across reload via sidebar_state_chat, and opens Settings
       await page.evaluate(() => { (document.activeElement)?.blur?.() })
       await page.keyboard.press("ControlOrMeta+b")
-      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
+      await page.reload()
+      await page.locator('[data-composer="chat"]').waitFor()
+      assert.equal(await state(), "expanded", "expanded Chat sidebar survives reload")
       await page.keyboard.press("ControlOrMeta+,")
       await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
       await page.evaluate(() => { location.hash = "#/" })
@@ -593,13 +598,14 @@ try {
     } finally { await f.close() }
   }
 
-  // 9. Main chat first screen: waiting count unified on sidebar inbox badge (no running pill in sidebar)
+  // 9. Main chat first screen: collapsed icon rail by default, waiting count unified on sidebar inbox badge
   {
     const f = await open({ lang: "zh-CN", width: 1440, height: 900, hash: "/#/" })
     try {
       const { page } = f
       await page.locator("[data-sidebar-nav]").waitFor()
       await page.locator('[data-composer="chat"]').waitFor()
+      assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "collapsed")
       const decideExpected = decisions.filter((d) => d.tier === "decide").length
       assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), String(decideExpected))
       assert.equal(await page.locator("[data-sidebar-running]").count(), 0)
