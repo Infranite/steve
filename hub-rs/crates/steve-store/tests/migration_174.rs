@@ -1,4 +1,4 @@
-//! 173: backfill `github_analysis_target` and `github_analysis_repo` index links from existing
+//! 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing
 //! `github_analysis` report rows so event invalidation uses a single indexed path without legacy
 //! carrier fallbacks or prefix range scans.
 
@@ -20,14 +20,14 @@ fn has_item_event_for(events: &[BusEvent], ws_id: &str, item_id: &str) -> bool {
 }
 
 #[test]
-fn migration_173_backfills_analysis_index_links_idempotently_and_enables_target_events() {
+fn migration_174_backfills_analysis_index_links_idempotently_and_enables_target_events() {
     let idx = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("'github_analysis_target'"))
-        .expect("173.sql migration backfilling github_analysis_target and github_analysis_repo");
+        .expect("174.sql migration backfilling github_analysis_target and github_analysis_repo");
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_173.sqlite3");
+    let path = dir.path().join("steve_174.sqlite3");
     db::testkit::migrate_to(&path, idx).unwrap();
 
     // Seed workspace, connection/repo/PR/Issue rows, completed items, and pre-migration
@@ -319,7 +319,7 @@ fn migration_173_backfills_analysis_index_links_idempotently_and_enables_target_
         let after_second = snapshot(&c);
         assert_eq!(
             after_first, after_second,
-            "migration 173 must be idempotent"
+            "migration 174 must be idempotent"
         );
         assert_eq!(db::compat(&c).unwrap().schema, db::SCHEMA_VERSION);
         let fk_errors: i64 = c
@@ -443,7 +443,7 @@ fn migration_173_backfills_analysis_index_links_idempotently_and_enables_target_
     let evs = events.take();
     assert!(
         has_item_event_for(&evs, "ws_1", "it_pr_pre_carrier"),
-        "pre-carrier PR report must emit WorkEvent::Item after migration 173"
+        "pre-carrier PR report must emit WorkEvent::Item after migration 174"
     );
 
     // Carrier PR report receives WorkEvent::Item when PR closes.
@@ -484,7 +484,7 @@ fn migration_173_backfills_analysis_index_links_idempotently_and_enables_target_
     let evs = events.take();
     assert!(
         has_item_event_for(&evs, "ws_1", "it_pr_carrier"),
-        "carrier PR report must emit WorkEvent::Item after migration 173"
+        "carrier PR report must emit WorkEvent::Item after migration 174"
     );
 
     // Legacy Issue triage report receives WorkEvent::Item when issue closes.
@@ -513,7 +513,7 @@ fn migration_173_backfills_analysis_index_links_idempotently_and_enables_target_
     let evs = events.take();
     assert!(
         has_item_event_for(&evs, "ws_1", "it_issue_legacy"),
-        "legacy Issue report must emit WorkEvent::Item after migration 173"
+        "legacy Issue report must emit WorkEvent::Item after migration 174"
     );
 
     // Repo disable / delete emits WorkEvent::Item for all migrated reports in ghr_1.

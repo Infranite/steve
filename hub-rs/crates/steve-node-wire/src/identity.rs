@@ -44,6 +44,29 @@ pub fn rotate_message(hub_id: &str, node_id: &str, old: &[u8; 32], new: &[u8; 32
     m
 }
 
+pub const UPGRADE_FETCH_NODE_HEADER: &str = "x-steve-node-id";
+pub const UPGRADE_FETCH_AT_HEADER: &str = "x-steve-node-at";
+pub const UPGRADE_FETCH_SIG_HEADER: &str = "x-steve-node-sig";
+/// Maximum allowed clock skew between a Node's upgrade fetch signature and the Hub's clock.
+pub const UPGRADE_FETCH_MAX_SKEW_MS: i64 = 5 * 60 * 1_000;
+
+/// The bytes signed by a Node for `GET /node/upgrades/{operation}`: bound to this Hub, this Node,
+/// this upgrade operation, and the request timestamp (`at_ms`, Unix epoch milliseconds).
+pub fn upgrade_fetch_message(hub_id: &str, node_id: &str, operation: &str, at_ms: i64) -> Vec<u8> {
+    let at = at_ms.to_string();
+    let mut m = b"steve-node-upgrade-fetch-v1".to_vec();
+    for part in [
+        hub_id.as_bytes(),
+        node_id.as_bytes(),
+        operation.as_bytes(),
+        at.as_bytes(),
+    ] {
+        m.push(0);
+        m.extend_from_slice(part);
+    }
+    m
+}
+
 pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(k) = VerifyingKey::from_bytes(pubkey) else {
         return false;
@@ -165,5 +188,45 @@ mod tests {
         );
         assert_eq!(grouped("abcdef"), "abcd ef");
         assert_eq!(grouped(""), "");
+    }
+
+    #[test]
+    fn upgrade_fetch_message_roundtrip_and_domain_separation() {
+        assert_eq!(UPGRADE_FETCH_MAX_SKEW_MS, 5 * 60 * 1_000);
+        assert_eq!(UPGRADE_FETCH_NODE_HEADER, "x-steve-node-id");
+        assert_eq!(UPGRADE_FETCH_AT_HEADER, "x-steve-node-at");
+        assert_eq!(UPGRADE_FETCH_SIG_HEADER, "x-steve-node-sig");
+
+        let id = Identity::from_seed([7u8; 32]);
+        let msg = upgrade_fetch_message("hub_abc", "node_1", "nup_42", 1_700_000_000_000);
+        let sig = id.sign(&msg);
+        assert!(verify(&id.public(), &msg, &sig));
+
+        assert_ne!(
+            msg,
+            upgrade_fetch_message("hub_other", "node_1", "nup_42", 1_700_000_000_000)
+        );
+        assert_ne!(
+            msg,
+            upgrade_fetch_message("hub_abc", "node_2", "nup_42", 1_700_000_000_000)
+        );
+        assert_ne!(
+            msg,
+            upgrade_fetch_message("hub_abc", "node_1", "nup_43", 1_700_000_000_000)
+        );
+        assert_ne!(
+            msg,
+            upgrade_fetch_message("hub_abc", "node_1", "nup_42", 1_700_000_000_001)
+        );
+        assert!(!verify(
+            &id.public(),
+            &upgrade_fetch_message("hub_abc", "node_1", "nup_43", 1_700_000_000_000),
+            &sig
+        ));
+        assert_ne!(
+            msg,
+            rotate_message("hub_abc", "node_1", &id.public(), &id.public())
+        );
+        assert_ne!(msg, pair_message("hub_abc", &id.public()));
     }
 }

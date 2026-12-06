@@ -913,7 +913,7 @@ fn carrier_link_without_index_links_does_not_emit_after_cutover() {
         base: Some(BASE_SHA.into()),
     };
     // Insert only the main `github_analysis` link + `github_pr_review_carrier`, omitting
-    // `github_analysis_target` and `github_analysis_repo` (legacy rows are backfilled by migration 173).
+    // `github_analysis_target` and `github_analysis_repo` (legacy rows are backfilled by migration 174).
     t.store
         .write(|tx| {
             let mut main = NewLink::new(
@@ -944,7 +944,7 @@ fn carrier_link_without_index_links_does_not_emit_after_cutover() {
     upsert_pr_row(&t.store, "ghr_leg", 77, "open", false, HEAD_2);
     assert!(
         !has_item_event(&t.events.take(), &legacy_item.id),
-        "single-path invalidation must not query carrier links after migration 173 cutover"
+        "single-path invalidation must not query carrier links after migration 174 cutover"
     );
 
     t.store

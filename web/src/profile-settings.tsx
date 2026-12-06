@@ -144,16 +144,21 @@ export function ProfileSettingsPane() {
   const t = useT()
   const me = useMe()
   const avatarWrapRef = useRef<HTMLDivElement>(null)
-  const contactIdRef = useRef<string | null>(null)
+  const knownTargetId = me?.party_id ?? st.me?.party_id ?? null
+  const contactIdRef = useRef<string | null>(knownTargetId)
   const { data: contact, error, loading, reload } = useHubQuery(
     ["people", "contact", "me"],
     () => people.contact("me"),
     {
       events: ["party"],
-      filter: (e) => e.type === "party" && (!contactIdRef.current || e.id === contactIdRef.current),
+      filter: (e) => {
+        if (e.type !== "party") return false
+        const targetId = contactIdRef.current ?? st.me?.party_id ?? null
+        return targetId !== null && e.id === targetId
+      },
     },
   )
-  contactIdRef.current = contact?.id ?? null
+  contactIdRef.current = contact?.id ?? knownTargetId
   const [langBusy, setLangBusy] = useState(false)
 
   useEffect(() => {

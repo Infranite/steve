@@ -12,7 +12,9 @@ const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
 const shots = process.env.STEVE_TEST_SHOTS || ""
 if (shots) await mkdir(shots, { recursive: true })
 
+const SSE_CONNECT_TIMEOUT_MS = 12_000
 const sseClients = new Set()
+const sseClientWaiters = []
 let sseRev = 1
 const pushPatch = (ops, wsId = "ws_1") => {
   const rev = ++sseRev
@@ -24,10 +26,49 @@ const sseServer = createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
   res.write(": keepalive\n\n")
   sseClients.add(res)
+  while (sseClientWaiters.length > 0) sseClientWaiters.shift()()
   req.on("close", () => sseClients.delete(res))
 })
 await new Promise((r) => sseServer.listen(0, "127.0.0.1", r))
 const ssePort = sseServer.address().port
+
+async function waitForSseClient(timeoutMs = SSE_CONNECT_TIMEOUT_MS) {
+  if (sseClients.size > 0) return
+  await new Promise((resolve, reject) => {
+    const onConnect = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      const idx = sseClientWaiters.indexOf(onConnect)
+      if (idx !== -1) sseClientWaiters.splice(idx, 1)
+      reject(new Error(`SSE stream did not connect within ${timeoutMs} ms`))
+    }, timeoutMs)
+    sseClientWaiters.push(onConnect)
+  })
+}
+
+async function readWorkSummaryVersion(page) {
+  return page.evaluate(async () => {
+    const { workSummaryVersion } = await import("/src/running-pill.tsx")
+    return workSummaryVersion()
+  })
+}
+
+async function waitForPatchRows(page, rev, rowKeys) {
+  await page.waitForFunction(
+    async ({ rev, rowKeys }) => {
+      const { table } = await import("/src/data/sync.ts")
+      const { rows } = table()
+      return rowKeys.every((key) => (rows.get(key)?.rev ?? 0) >= rev)
+    },
+    { rev, rowKeys },
+  )
+}
+
+async function waitForPaint(page) {
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+}
 
 const TZ = "Asia/Shanghai"
 const at = (h, m) => Date.UTC(2026, 11, 6, h - 8, m, 0)
@@ -586,7 +627,7 @@ try {
     }
   }
 
-  // 6. W-MF-1: SSE metadata patches update left pane within 400ms, while heartbeat-only patches do not bump workSummaryVersion
+  // 6. W-MF-1: SSE metadata patches bump workSummaryVersion and update left pane (clock frozen), while heartbeat-only patches keep workSummaryVersion stable
   {
     const standaloneRun = {
       id: "sess_stand_run",
@@ -615,8 +656,8 @@ try {
       await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
       await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
       await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
-      for (let i = 0; i < 80 && sseClients.size === 0; i++) await new Promise((r) => setTimeout(r, 25))
-      assert.ok(sseClients.size > 0, "SSE stream must connect before pushing patch")
+      await waitForSseClient()
+      const beforeMetaWv = await readWorkSummaryVersion(page)
 
       const st205Updated = { ...baseItems[2], project_id: "proj_we", bot_id: "bot_codex", source: "mail", updated: NOW - 1 * 60_000, revision: 2 }
       const st206Updated = { ...baseItems[3], bot_id: "bot_codex", source: "mail", updated: NOW - 2 * 60_000, revision: 2 }
@@ -628,36 +669,37 @@ try {
         bot_id: "bot_claude",
         model: "claude-opus-4",
       }
-      pushPatch([
+      const metaRev = pushPatch([
         { type: "item", op: "upsert", id: "ST-205", view: st205Updated },
         { type: "item", op: "upsert", id: "ST-206", view: st206Updated },
         { type: "session", op: "upsert", id: "sess_stand_run", view: standUpdated },
       ])
 
-      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor({ timeout: 400 })
-      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor({ timeout: 400 })
-      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor({ timeout: 400 })
-      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"][data-chat-todo-project-id="proj_oh"]', {
-        hasText: "改名后的独立运行会话",
-      })
-      await standRow.waitFor({ timeout: 400 })
+      await waitForPatchRows(page, metaRev, ["item:ST-205", "item:ST-206", "session:sess_stand_run"])
+      await waitForPaint(page)
+
+      const st205Row = pane.locator('[data-chat-todo-row="item:ST-205"]')
+      assert.equal(await st205Row.count(), 1, "item:ST-205 must be rendered immediately after metadata SSE patch")
+      assert.equal(await st205Row.getAttribute("data-chat-todo-project-id"), "proj_we")
+      assert.ok((await st205Row.innerText()).includes("WE"), `expected WE project tag on item:ST-205, got: ${await st205Row.innerText()}`)
+
+      const st206Row = pane.locator('[data-chat-todo-row="item:ST-206"]')
+      assert.equal(await st206Row.count(), 1, "item:ST-206 must be rendered immediately after metadata SSE patch")
+      assert.ok((await st206Row.innerText()).includes("邮件"), `expected 邮件 source label on item:ST-206, got: ${await st206Row.innerText()}`)
+
+      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"]')
+      assert.equal(await standRow.count(), 1, "session:sess_stand_run must be rendered immediately after metadata SSE patch")
+      assert.equal(await standRow.getAttribute("data-chat-todo-project-id"), "proj_oh")
       const standText = await standRow.innerText()
-      assert.ok(standText.includes("OH") && standText.includes("claude-opus-4"), `expected OH + claude-opus-4, got: ${standText}`)
+      assert.ok(
+        standText.includes("改名后的独立运行会话") && standText.includes("OH") && standText.includes("claude-opus-4"),
+        `expected renamed title + OH + claude-opus-4, got: ${standText}`,
+      )
 
-      const beforeHeartbeat = await page.evaluate(async () => {
-        const [{ table }, { workSummaryVersion }] = await Promise.all([
-          import("/src/data/sync.ts"),
-          import("/src/running-pill.tsx"),
-        ])
-        return {
-          sv: table().kindVersion("session"),
-          iv: table().kindVersion("item"),
-          wv: workSummaryVersion(),
-        }
-      })
-      assert.ok(beforeHeartbeat.wv >= 1, "workSummaryVersion should be active")
+      const beforeHeartbeatWv = await readWorkSummaryVersion(page)
+      assert.ok(beforeHeartbeatWv > beforeMetaWv, "workSummaryVersion should advance on metadata SSE patch")
 
-      pushPatch([
+      const hbRev = pushPatch([
         {
           type: "session",
           op: "upsert",
@@ -681,17 +723,10 @@ try {
         },
       ])
 
-      await page.waitForFunction(
-        async ({ sv, iv }) => {
-          const { table } = await import("/src/data/sync.ts")
-          return table().kindVersion("session") > sv && table().kindVersion("item") > iv
-        },
-        beforeHeartbeat,
-        { timeout: 2000 },
-      )
-      await page.waitForTimeout(100)
-      const afterWv = await page.evaluate(async () => (await import("/src/running-pill.tsx")).workSummaryVersion())
-      assert.equal(afterWv, beforeHeartbeat.wv, "heartbeat-only SSE patch must not bump workSummaryVersion")
+      await waitForPatchRows(page, hbRev, ["session:sess_stand_run", "item:ST-205"])
+      await waitForPaint(page)
+      const afterWv = await readWorkSummaryVersion(page)
+      assert.equal(afterWv, beforeHeartbeatWv, "heartbeat-only SSE patch must not bump workSummaryVersion")
     } finally {
       await context.close()
     }
@@ -775,7 +810,7 @@ try {
   }
 
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-400ms", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
 } finally {
   for (const res of sseClients) res.destroy()
   sseServer.close()

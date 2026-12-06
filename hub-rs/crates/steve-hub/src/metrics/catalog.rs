@@ -967,6 +967,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_http_phase_check_errors_total",
+        Count,
+        "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_requests_total",
+        Count,
+        "Requests handled by GET /node/upgrades/{operation}. Labels: status (200, 206, 403, 409, 416, 429), reason.",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_http_stream_duration_seconds",
+        Seconds,
+        Buckets::Long,
+        "Wall-clock duration of Node upgrade HTTP archive response streams. Label: outcome (ok, cancelled, io_error, truncated).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_stage_failures_total",
+        Count,
+        "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_transfer_bytes_total",
+        Bytes,
+        "Node upgrade archive bytes served by the Hub during staging. Label: path (http, link, unknown).",
+    ),
+    MetricSpec::counter(
         "steve_item_automatic_delivery_total",
         Count,
         "Automatic delivery checks. Label: result (verified or unverified).",

@@ -1625,6 +1625,139 @@ pub enum LocalPolicyRpcResponse {
     },
 }
 
+/// Requester sentinel stored in `node_upgrades.requested_by` when auto-upgrade initiates a run.
+pub const NODE_UPGRADE_REQUESTER_HUB: &str = "hub";
+
+/// Delivery channel carrying an upgrade archive to a Node during `staging`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeTransferPath {
+    Link,
+    Http,
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeUpgradeTransferPath {
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Http => "http",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Http => "HTTP",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Upgrade step where the operation stopped, matching the 5-step progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeStep {
+    Preparing,
+    Staging,
+    Draining,
+    Switching,
+    Linking,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Typed failure reason emitted by either the Hub or the paired Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeFailureCode {
+    PrepareFailed,
+    StageRefused,
+    StageStall,
+    UnpackTimeout,
+    DownloadStall,
+    DownloadFailed,
+    ChecksumMismatch,
+    SizeMismatch,
+    UnpackFailed,
+    DrainTimeout,
+    SwitchRefused,
+    SwitchUnknown,
+    RolledBack,
+    RollbackFailedHealth,
+    HubRestarted,
+    HubRestartedUnknown,
+    NodeFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Machine-readable upgrade failure details stored cleanly in `node_upgrades.failure` and
+/// optionally reported by ordinary-mode Nodes, rendered into localized UI copy without string parsing.
+///
+/// Persisted JSON contract: any additive field MUST carry `#[serde(default)]`, and renaming,
+/// removing, or narrowing existing fields requires a database migration so existing rows continue
+/// decoding strictly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeUpgradeFailure {
+    pub step: NodeUpgradeStep,
+    pub code: NodeUpgradeFailureCode,
+    /// True only when the Node had already switched to the candidate release and rolled back.
+    pub switched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub path: Option<NodeUpgradeTransferPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub running_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actual_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+}
+
+impl NodeUpgradeFailure {
+    pub fn new(step: NodeUpgradeStep, code: NodeUpgradeFailureCode, switched: bool) -> Self {
+        Self {
+            step,
+            code,
+            switched,
+            path: None,
+            done: None,
+            total: None,
+            offset: None,
+            duration_ms: None,
+            running_turns: None,
+            expected_sha256: None,
+            actual_sha256: None,
+            detail: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod login_shell_path_tests {
     use super::*;
@@ -1850,5 +1983,44 @@ mod login_shell_path_tests {
         assert_eq!(wire.max_permissions, NodePolicyPermission::Auto);
         assert!(wire.full_network);
         assert!(!wire.jobs);
+    }
+
+    #[test]
+    fn node_upgrade_failure_round_trips_and_decodes_unknown_enums() {
+        let mut f = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            false,
+        );
+        f.path = Some(NodeUpgradeTransferPath::Http);
+        f.done = Some(43_201_331);
+        f.total = Some(97_517_568);
+        f.duration_ms = Some(600_000);
+        let pinned = r#"{"step":"staging","code":"stage_stall","switched":false,"path":"http","done":43201331,"total":97517568,"duration_ms":600000}"#;
+        let raw = serde_json::to_string(&f).unwrap();
+        assert_eq!(raw, pinned);
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(pinned).unwrap(),
+            f
+        );
+
+        let minimal_pinned = r#"{"step":"draining","code":"drain_timeout","switched":false}"#;
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(minimal_pinned).unwrap(),
+            NodeUpgradeFailure::new(
+                NodeUpgradeStep::Draining,
+                NodeUpgradeFailureCode::DrainTimeout,
+                false
+            )
+        );
+
+        let forward_compat: NodeUpgradeFailure = serde_json::from_str(
+            r#"{"step":"future_step","code":"future_code","switched":false,"path":"future_path","extra_hint":"ignored"}"#,
+        )
+        .expect("future enum variants and extra fields must decode as Unknown");
+        assert_eq!(forward_compat.step, NodeUpgradeStep::Unknown);
+        assert_eq!(forward_compat.code, NodeUpgradeFailureCode::Unknown);
+        assert_eq!(forward_compat.path, Some(NodeUpgradeTransferPath::Unknown));
+        assert!(!forward_compat.switched);
     }
 }

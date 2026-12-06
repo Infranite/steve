@@ -103,6 +103,40 @@ test("nodeActionItems surfaces offline, file access, harness auth, upgrades and 
       ["sessionsWaiting", "warn", "work", "openTab"],
     ],
   )
+  assert.equal(items[0].rolledBack, true)
+
+  const preSwitch = view({
+    version: "0.2.109",
+    node: {
+      node_id: "n-1",
+      name: "Design Mac",
+      fingerprint: "9e3f5a07c21b84d60f9a77e3b10c4d52",
+      state: "active",
+      linked: true,
+      local: false,
+      upgrade: {
+        build: { version: "0.2.109", commit: "abc", target: "aarch64-apple-darwin" },
+        policy: "notify",
+        can: true,
+        reason: "outdated",
+        latest: {
+          operation_id: "op_stage",
+          version: "0.2.112",
+          from_version: "0.2.109",
+          phase: "failed",
+          failure: { step: "staging", code: "stage_stall", switched: false },
+          requested_by: "usr_owner",
+          force: false,
+          created: NOW - 60_000,
+          updated: NOW - 30_000,
+        },
+      },
+    },
+  })
+  const preItems = nodeActionItems(preSwitch, { hubVersion: "0.2.112", canUpgrade: true })
+  assert.equal(preItems[0].kind, "upgradeFailed")
+  assert.equal(preItems[0].rolledBack, false)
+  assert.equal(preItems[0].failureStep, "staging")
   const badges = nodeTabBadges(v, items, { activeSessions: 3, harnessReadyCount: 1 })
   assert.deepEqual(badges.version, { count: 1, tone: "bad" })
   assert.deepEqual(badges.access, { count: 1, tone: "warn" })

@@ -16,6 +16,7 @@ pub struct NodeFiles {
     node: NodeId,
     data_dir: PathBuf,
     reply_source: Option<(crate::deliveries::Service, std::sync::Weak<dyn Node>)>,
+    upgrade_transfers: Option<std::sync::Arc<crate::nodes::transfer::TransferBoard>>,
     uploads: std::sync::Arc<std::sync::Mutex<uploads::Uploads>>,
 }
 impl NodeFiles {
@@ -25,6 +26,7 @@ impl NodeFiles {
             node,
             data_dir,
             reply_source: None,
+            upgrade_transfers: None,
             uploads: Default::default(),
         }
     }
@@ -34,6 +36,13 @@ impl NodeFiles {
         node: std::sync::Arc<dyn Node>,
     ) -> Self {
         self.reply_source = Some((svc, std::sync::Arc::downgrade(&node)));
+        self
+    }
+    pub(crate) fn with_upgrade_transfers(
+        mut self,
+        board: std::sync::Arc<crate::nodes::transfer::TransferBoard>,
+    ) -> Self {
+        self.upgrade_transfers = Some(board);
         self
     }
     fn execution(&self, access: FileAccess) -> ApiResult<ExecutionRef> {
@@ -182,15 +191,25 @@ impl HubFiles for NodeFiles {
                 .as_str()
                 .starts_with(crate::nodes::upgrade::ARTIFACT_PREFIX)
         {
-            let (store, dir, node, op, id) = (
+            let (store, dir, node, op, id, transfers) = (
                 self.store.clone(),
                 self.data_dir.clone(),
                 self.node.clone(),
                 operation.clone(),
                 id.clone(),
+                self.upgrade_transfers.clone(),
             );
             return tokio::task::spawn_blocking(move || {
-                crate::nodes::upgrade::read_chunk(&store, &dir, &node, &op, &id, offset, max)
+                crate::nodes::upgrade::read_chunk(
+                    &store,
+                    &dir,
+                    &node,
+                    &op,
+                    &id,
+                    offset,
+                    max,
+                    transfers.as_deref(),
+                )
             })
             .await
             .map_err(internal)?;
@@ -287,6 +306,7 @@ impl HubFiles for NodeFiles {
             node: self.node.clone(),
             data_dir: self.data_dir.clone(),
             reply_source: None,
+            upgrade_transfers: self.upgrade_transfers.clone(),
             uploads: self.uploads.clone(),
         };
         tokio::task::spawn_blocking(move || this.finish_image(id))
