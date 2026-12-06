@@ -33,11 +33,13 @@ pub fn connection_account(
     let source = connections::Connections::new(r)
         .source(ws, conn)?
         .ok_or_else(|| ApiError::not_found("连接"))?;
-    let mode = match account_settings::channel_mode(r, ws, conn)?.as_deref() {
-        Some("self") => Mode::Own,
-        Some(_) => Mode::Bot,
-        None if lifecycle::personal_user(r, ws, conn)?.is_some() => Mode::Own,
-        None => Mode::Bot,
+    let stored = account_settings::channel_mode(r, ws, conn)?;
+    let mode = match stored.as_deref() {
+        Some(_) => account_settings::resolve_mode(stored.as_deref(), false),
+        None => {
+            let is_personal = lifecycle::personal_user(r, ws, conn)?.is_some();
+            account_settings::resolve_mode(None, is_personal)
+        }
     };
     Ok((source.account_id, mode))
 }
@@ -320,34 +322,44 @@ pub fn used_by_all(
 pub fn used_by(r: &mut impl Read, viewer: &Viewer, p: &PersonaRow) -> ChannelResult<UsedBy> {
     let ws = &p.workspace_id;
     let mut out = UsedBy::default();
-    if !account_settings::has_any_bot_connection(r, ws)? {
+    let has_acct_bots = account_settings::has_any_bot_connection(r, ws)?;
+    let has_space_bots = if viewer.ws == *ws {
+        has_acct_bots
+    } else {
+        account_settings::has_any_bot_connection(r, &viewer.ws)?
+    };
+    if !has_acct_bots && !has_space_bots {
         return Ok(out);
     }
-    let bot_accounts = account_settings::visible_bot_accounts(r, ws, viewer)?;
-    for account in bot_accounts {
-        if account_effective(r, ws, &account.account_id)?.is_some_and(|e| e.persona.id == p.id) {
-            out.accounts.push(UsedAccount {
-                account_id: account.account_id,
-                name: if account.display_name.is_empty() {
-                    account.handle_display
-                } else {
-                    account.display_name
-                },
-            });
+    if has_acct_bots {
+        for account in account_settings::visible_bot_accounts(r, ws, viewer)? {
+            if account_effective(r, ws, &account.account_id)?.is_some_and(|e| e.persona.id == p.id)
+            {
+                out.accounts.push(UsedAccount {
+                    account_id: account.account_id,
+                    name: if account.display_name.is_empty() {
+                        account.handle_display
+                    } else {
+                        account.display_name
+                    },
+                });
+            }
         }
     }
-    for s in rows::list(r, &viewer.ws, None, None)? {
-        if s.status != "active" {
-            continue;
-        }
-        if let Some(e) = effective(r, &s)?
-            && e.persona.id == p.id
-        {
-            out.spaces.push(UsedSpace {
-                own: !e.inherited(),
-                id: s.id,
-                name: s.name,
-            });
+    if has_space_bots {
+        for s in rows::list(r, &viewer.ws, None, None)? {
+            if s.status != "active" {
+                continue;
+            }
+            if let Some(e) = effective(r, &s)?
+                && e.persona.id == p.id
+            {
+                out.spaces.push(UsedSpace {
+                    own: !e.inherited(),
+                    id: s.id,
+                    name: s.name,
+                });
+            }
         }
     }
     Ok(out)

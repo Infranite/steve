@@ -7130,9 +7130,8 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_only_privacy_boundary_rework_regressions() {
     use steve_channels::channel::{HandleRef, MemberInfo, SpaceEvent};
-    use steve_channels::disclosure::{
-        self, AudienceReason, AudienceScope, MEMBERSHIP_VERIFY_TTL_MS,
-    };
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+    use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
     use steve_store::channel_spaces::{members as member_repo, registration, rows as space_rows};
 
     let h = setup(true).await;

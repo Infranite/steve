@@ -295,6 +295,98 @@ pub fn checkpoint_wal(store: &Store) -> Result<()> {
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum BotEdgeCase {
+    RevokedBotWithActiveSpace,
+    UnsetNonPersonalBotWithActiveSpace,
+    PersonalOnlyWithUnrelatedNonChannelApp { active_spaces: usize },
+}
+
+pub fn seed_bot_edge_workspace(store: &Store, case: BotEdgeCase) -> Result<()> {
+    fixture_write(store, |c| {
+        c.execute_batch(
+            "INSERT OR IGNORE INTO workspaces (id, name, created) VALUES ('default', 'Default', 1);
+             INSERT OR IGNORE INTO users (id, workspace_id, subject, name, role, created, timezone)
+             VALUES ('usr_owner_default', 'default', 'sub_owner_default', 'Owner', 'owner', 1, 'Asia/Shanghai');
+             INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created)
+             VALUES ('default', 'usr_owner_default', 'owner', 1);",
+        )?;
+        Ok(())
+    })?;
+    bots(store, &[Bot::default()])?;
+    fixture_write(store, |c| {
+        c.execute_batch(
+            "INSERT INTO personas (id, workspace_id, name, avatar, bot_id, intro, soul, reveal, signature, is_default, deleted, revision, created, updated) VALUES
+               ('p_def', 'default', 'Steve', '{}', 'steve', '我是 Steve。', '', '{}', '', 1, 0, 1, 1, 1);
+             INSERT INTO parties (id, workspace_id, type, name, user_id, visibility, status, created_by, created, updated) VALUES
+               ('pty_bot', 'default', 'bot', 'Edge Bot', NULL, 'workspace', 'active', 'usr_owner_default', 1, 1),
+               ('pty_me', 'default', 'contact', 'Owner', 'usr_owner_default', 'workspace', 'active', 'usr_owner_default', 2, 2);
+             INSERT INTO accounts (id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated) VALUES
+               ('acc_bot', 'default', 'feishu', 'feishu', 'pty_bot', 'app_bot', 'bot1', 'bot1', 'Edge Bot', 'connect', 1, 1),
+               ('acc_me', 'default', 'feishu', 'feishu', 'pty_me', 'personal', 'me1', 'me1', 'Owner', 'connect', 2, 2);",
+        )?;
+        match case {
+            BotEdgeCase::RevokedBotWithActiveSpace => {
+                c.execute_batch(
+                    "INSERT INTO connections (id, workspace_id, account_id, adapter, auth, status, created_by, created, updated) VALUES
+                       ('conn_edge', 'default', 'acc_bot', 'feishu_app', 'credential', 'revoked', 'usr_owner_default', 1, 1);
+                     INSERT INTO channel_settings (connection_id, workspace_id, mode, duty, rules, updated) VALUES
+                       ('conn_edge', 'default', 'bot', '', '[]', 1);
+                     INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, status, created, updated) VALUES
+                       ('sp_edge', 'default', 'feishu', 'conn_edge', 'group', 'oc_edge', 'Edge Space', 'active', 10, 10);
+                     INSERT INTO space_identities (space_id, connection_id, workspace_id, joined, left_at) VALUES
+                       ('sp_edge', 'conn_edge', 'default', 1, NULL);",
+                )?;
+            }
+            BotEdgeCase::UnsetNonPersonalBotWithActiveSpace => {
+                c.execute_batch(
+                    "INSERT INTO connections (id, workspace_id, account_id, adapter, auth, status, created_by, created, updated) VALUES
+                       ('conn_edge', 'default', 'acc_bot', 'feishu_app', 'credential', 'ok', 'usr_owner_default', 1, 1);
+                     INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, status, created, updated) VALUES
+                       ('sp_edge', 'default', 'feishu', 'conn_edge', 'group', 'oc_edge', 'Edge Space', 'active', 10, 10);
+                     INSERT INTO space_identities (space_id, connection_id, workspace_id, joined, left_at) VALUES
+                       ('sp_edge', 'conn_edge', 'default', 1, NULL);",
+                )?;
+            }
+            BotEdgeCase::PersonalOnlyWithUnrelatedNonChannelApp { active_spaces } => {
+                c.execute_batch(
+                    "INSERT INTO connections (id, workspace_id, account_id, adapter, auth, status, created_by, created, updated) VALUES
+                       ('conn_me', 'default', 'acc_me', 'feishu_user', 'oauth', 'ok', 'usr_owner_default', 1, 1),
+                       ('conn_gh', 'default', 'acc_bot', 'github_app', 'oauth', 'ok', 'usr_owner_default', 2, 2);
+                     INSERT INTO channel_settings (connection_id, workspace_id, mode, duty, rules, updated) VALUES
+                       ('conn_me', 'default', 'self', '', '[]', 1);",
+                )?;
+                if active_spaces > 0 {
+                    let mut sql = String::with_capacity(16 * 1024);
+                    sql.push_str("INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, status, created, updated) VALUES ");
+                    for i in 0..active_spaces {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let _ = write!(
+                            sql,
+                            "('sp_{i}','default','feishu','conn_me','group','oc_{i}','Self {i}','active',{},{})",
+                            10 + i as i64,
+                            10 + i as i64
+                        );
+                    }
+                    sql.push(';');
+                    sql.push_str("INSERT INTO space_identities (space_id, connection_id, workspace_id, joined, left_at) VALUES ");
+                    for i in 0..active_spaces {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let _ = write!(sql, "('sp_{i}','conn_me','default',1,NULL)");
+                    }
+                    sql.push(';');
+                    c.execute_batch(&sql)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Bumps `parties.updated` on `rows` rows inside a single write tx so WAL frames hold hot pages
 /// (caller can hold a concurrent `store.read` snapshot to keep WAL frames uncheckpointed).
 pub fn dirty_parties_wal(store: &Store, rows: usize) -> Result<()> {

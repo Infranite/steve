@@ -125,7 +125,7 @@ export function IntegrationsRoute({
   const pageTitle = titleProp ?? t("integrations:page.title")
   const isConnectionDetail = id === "connections" && Boolean(sub)
   const needsPlugins = !isConnectionDetail
-  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS, refetchOnVisible: true })
   const P = useHubQuery(PLUGINS_QUERY_KEY, () => pluginsApi.list(), {
     events: PLUGIN_EVENTS,
     enabled: needsPlugins,
@@ -923,7 +923,7 @@ function ProviderView({
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
     () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "channel", "persona"] },
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const botIds = botAdapterIds(p.adapters)

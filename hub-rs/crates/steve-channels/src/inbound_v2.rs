@@ -3050,10 +3050,12 @@ async fn handle_space_updated(
                         SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
                             // Presentation-only updates MUST NEVER refresh `membership_verified_conn` or
                             // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
-                            if !meta.name.trim().is_empty() {
-                                registration::rename_only(w, &space.id, meta.name.trim(), now)?;
-                            }
+                            let renamed = !meta.name.trim().is_empty()
+                                && registration::rename_only(w, &space.id, meta.name.trim(), now)?;
                             let pres = update_presentation_only(w, ws, &space.id, meta, now)?;
+                            if renamed && !pres.updated {
+                                registration::emit(w, ws, &space.id);
+                            }
                             if ev.change == SpaceChangeKind::Renamed && pres.avatar_changed {
                                 renamed_avatar_changed = true;
                             }

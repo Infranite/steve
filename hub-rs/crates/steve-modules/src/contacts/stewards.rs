@@ -179,6 +179,27 @@ pub fn delete(tx: &mut W<'_>, ws: &str, k: &Key) -> ApiResult<bool> {
     Ok(removed)
 }
 
+/// Removes every steward row naming `party` (either as steward or as `party` object) and emits
+/// deduplicated `steward` (and remaining `party`) invalidations for cleared objects.
+pub(super) fn forget_party(tx: &mut W<'_>, ws: &str, party: &str) -> ApiResult<Vec<Key>> {
+    let keys = Stewards(tx).forget_party(ws, party)?;
+    let mut objects = std::collections::BTreeSet::new();
+    let mut people = std::collections::BTreeSet::new();
+    for k in &keys {
+        objects.insert((k.object_type.as_str(), k.object_id.as_str()));
+        if k.person_id != party {
+            people.insert(k.person_id.as_str());
+        }
+    }
+    for (object_type, object_id) in objects {
+        tx.emit(steward_changed(ws, object_type, object_id));
+    }
+    for person_id in people {
+        tx.emit(crate::accounts::service::party_changed(ws, person_id));
+    }
+    Ok(keys)
+}
+
 /// Does the object have any steward row at all (confirmed or proposed)? Defaults only go to objects
 /// without one, so a 负责人 removed by hand is not put back.
 pub fn has_any(c: &mut impl Read, ws: &str, kind: &str, id: &str) -> ApiResult<bool> {

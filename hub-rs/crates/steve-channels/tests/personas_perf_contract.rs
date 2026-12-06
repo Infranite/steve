@@ -24,12 +24,19 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::base::Viewer;
 use steve_store::testkit::channels::seed::personas_perf::{
-    ScaledWorkspaceOpts, seed_parity_workspace, seed_scaled_workspace,
+    BotEdgeCase, ScaledWorkspaceOpts, seed_bot_edge_workspace, seed_parity_workspace,
+    seed_scaled_workspace,
 };
 use steve_store::testkit::count_read_queries;
 use steve_store::{BusEvent, NoPublisher, Store};
 use steve_types::{ChannelsEvent, DomainEvent};
 use tempfile::TempDir;
+
+/// Fixed-space-count row drift ceiling when scaling total workspace accounts from 50 to 1,200.
+const MAX_ACCOUNT_SCALE_ROW_DRIFT: usize = 200;
+/// Defensive ceiling on serialized payload bytes for one default persona when zero bots exist;
+/// exact space-count invariance is asserted directly against the 4-space fixture.
+const MAX_ZERO_BOT_DEFAULT_PERSONA_BYTES: usize = 1024;
 
 struct ScaledWorkspace {
     _dir: TempDir,
@@ -81,11 +88,11 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
     assert_eq!(large_out.len(), 3);
     assert_eq!(
         small_counts.statements, large_counts.statements,
-        "list_out statement count must stay O(1) w.r.t. account and space counts (small={small_counts:?}, large={large_counts:?})"
+        "list_out statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_counts:?}, large={large_counts:?})"
     );
     assert!(
-        large_counts.rows <= small_counts.rows + 200,
-        "rows visited must scale only with active spaces/bot accounts, not total accounts (small={small_counts:?}, large={large_counts:?})"
+        large_counts.rows <= small_counts.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
+        "rows visited must not scan all 1,200 accounts at fixed active space count (small={small_counts:?}, large={large_counts:?})"
     );
 
     let p_row = large
@@ -107,10 +114,10 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
     });
     assert_eq!(
         small_single.statements, large_single.statements,
-        "used_by statement count must stay O(1) (small={small_single:?}, large={large_single:?})"
+        "used_by statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_single:?}, large={large_single:?})"
     );
     assert!(
-        large_single.rows <= small_single.rows + 200,
+        large_single.rows <= small_single.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
         "used_by rows visited must not scan 1,200 accounts (small={small_single:?}, large={large_single:?})"
     );
 }
@@ -142,11 +149,17 @@ fn personas_zero_bot_skips_spaces() {
     assert_eq!(wide_out.len(), 1);
     assert!(four_out[0].used_by.accounts.is_empty());
     assert!(four_out[0].used_by.spaces.is_empty());
-    let json_bytes = serde_json::to_vec(&wide_out).expect("serialize personas");
+    let four_bytes = serde_json::to_vec(&four_out).expect("serialize four personas");
+    let wide_bytes = serde_json::to_vec(&wide_out).expect("serialize wide personas");
+    assert_eq!(
+        wide_bytes.len(),
+        four_bytes.len(),
+        "0-bot persona payload size must stay invariant across space counts"
+    );
     assert!(
-        (400..=600).contains(&json_bytes.len()),
-        "expected compact ~473B payload for 1 default persona with 0 bots, got {} bytes",
-        json_bytes.len()
+        wide_bytes.len() <= MAX_ZERO_BOT_DEFAULT_PERSONA_BYTES,
+        "expected compact payload (<= {MAX_ZERO_BOT_DEFAULT_PERSONA_BYTES}B) for 1 default persona with 0 bots, got {} bytes",
+        wide_bytes.len()
     );
     assert_eq!(
         four_counts.statements, wide_counts.statements,
@@ -339,4 +352,223 @@ async fn repeated_unchanged_v2_member_sync_emits_no_space_events() {
             "second unchanged member sync (complete={complete}) must emit 0 Space events, got {second_spaces}"
         );
     }
+}
+
+#[tokio::test]
+async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .adapter(fake)
+        .build();
+    let (con, _) = FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("conn");
+
+    let count_space_events = |evs: Vec<BusEvent>| -> usize {
+        evs.into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
+                )
+            })
+            .count()
+    };
+
+    let meta_named = |name: &str| SpaceMetadata {
+        space_id: RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        kind: V2SpaceKind::Group,
+        name: name.to_string(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        member_count: Some(2),
+        human_member_count: Some(2),
+        bot_member_count: Some(0),
+        external_boundary: ExternalBoundary::InternalOnly,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    };
+    let initial_members = vec![
+        SpaceMember {
+            principal: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            role: MemberRole::Owner,
+            joined_at: None,
+        },
+        SpaceMember {
+            principal: PrincipalRef::human(DEFAULT_PEER_ID, "Peer One"),
+            role: MemberRole::Member,
+            joined_at: None,
+        },
+    ];
+    let swapped_members = vec![
+        SpaceMember {
+            principal: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+            role: MemberRole::Owner,
+            joined_at: None,
+        },
+        SpaceMember {
+            principal: PrincipalRef::human("ou_peer_swapped", "Peer Two"),
+            role: MemberRole::Member,
+            joined_at: None,
+        },
+    ];
+
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    driver.upsert_space(meta_named("Before"), initial_members.clone(), true);
+    let hello = driver.hello().await.unwrap();
+    ch.drivers().register(con.clone(), driver.clone(), hello);
+
+    env.store()
+        .write(|w| {
+            steve_store::channel_spaces::registration::create(
+                w,
+                &steve_store::channel_spaces::registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: &con,
+                    kind: "group",
+                    external: DEFAULT_GROUP_SPACE,
+                    name: "Before",
+                    member_count: 2,
+                    bot_count: Some(0),
+                    membership_verified_conn: None,
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("example"),
+                    now: ch.now(),
+                },
+            )
+        })
+        .unwrap();
+
+    let _ = ch
+        .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
+        .await
+        .unwrap();
+    assert!(count_space_events(env.take_events()) >= 1);
+
+    // 1. Rename only (same roster, same counts/boundary, different space name): MUST emit 1 Space event.
+    driver.upsert_space(meta_named("After"), initial_members.clone(), true);
+    let _ = ch
+        .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
+        .await
+        .unwrap();
+    let rename_spaces = count_space_events(env.take_events());
+    let persisted_name = env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::list(r, WS, None, None))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.external_id == DEFAULT_GROUP_SPACE)
+        .map(|s| s.name);
+    assert_eq!(persisted_name.as_deref(), Some("After"));
+    assert_eq!(
+        rename_spaces, 1,
+        "rename-only member sync must emit 1 Space event, got {rename_spaces}"
+    );
+
+    // Unchanged repeat emits 0 Space events.
+    let _ = ch
+        .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
+        .await
+        .unwrap();
+    assert_eq!(count_space_events(env.take_events()), 0);
+
+    // 2. Member swap (same count/boundary/name "After", different member): MUST emit 1 Space event.
+    driver.upsert_space(meta_named("After"), swapped_members, true);
+    let _ = ch
+        .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
+        .await
+        .unwrap();
+    let swap_spaces = count_space_events(env.take_events());
+    assert_eq!(
+        swap_spaces, 1,
+        "member-swap sync with identical counts and name must emit 1 Space event, got {swap_spaces}"
+    );
+}
+
+#[test]
+fn used_by_matches_connection_account_for_revoked_and_unset_bot_connections() {
+    for case in [
+        BotEdgeCase::RevokedBotWithActiveSpace,
+        BotEdgeCase::UnsetNonPersonalBotWithActiveSpace,
+    ] {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = Store::open(dir.path().join("edge.db"), NoPublisher).expect("open");
+        seed_bot_edge_workspace(&store, case).expect("seed edge");
+        let viewer = Viewer::bare(WS, "usr_owner_default");
+        let rows = store.read(|r| personas::list(r, WS)).expect("list");
+        let single = store
+            .read(|r| bindings::used_by(r, &viewer, &rows[0]))
+            .expect("used_by");
+        let all = store
+            .read(|r| bindings::used_by_all(r, &viewer, &rows))
+            .expect("used_by_all");
+        assert_eq!(
+            all.get(&rows[0].id).unwrap(),
+            &single,
+            "case={case:?}: used_by_all must equal used_by"
+        );
+        assert_eq!(
+            single.spaces.len(),
+            1,
+            "case={case:?}: active space backed by bot connection must appear in used_by.spaces, got {single:?}"
+        );
+    }
+
+    let four_dir = tempfile::tempdir().expect("tmp4");
+    let four = Store::open(four_dir.path().join("four.db"), NoPublisher).expect("open");
+    seed_bot_edge_workspace(
+        &four,
+        BotEdgeCase::PersonalOnlyWithUnrelatedNonChannelApp { active_spaces: 4 },
+    )
+    .expect("seed 4");
+
+    let wide_dir = tempfile::tempdir().expect("tmp64");
+    let wide = Store::open(wide_dir.path().join("wide.db"), NoPublisher).expect("open");
+    seed_bot_edge_workspace(
+        &wide,
+        BotEdgeCase::PersonalOnlyWithUnrelatedNonChannelApp { active_spaces: 64 },
+    )
+    .expect("seed 64");
+
+    let viewer = Viewer::bare(WS, "usr_owner_default");
+    let (four_out, four_counts) = count_read_queries(|| {
+        personas::list_for_api(&four, &viewer, 1_765_000_000_000).expect("four")
+    });
+    let (wide_out, wide_counts) = count_read_queries(|| {
+        personas::list_for_api(&wide, &viewer, 1_765_000_000_000).expect("wide")
+    });
+    assert!(four_out[0].used_by.spaces.is_empty());
+    assert!(wide_out[0].used_by.spaces.is_empty());
+    assert_eq!(
+        four_counts.statements, wide_counts.statements,
+        "unrelated non-channel app connection must not disable 0-bot space short-circuit"
+    );
+    assert_eq!(
+        four_counts.rows, wide_counts.rows,
+        "unrelated non-channel app connection must keep 0-bot row count constant across space counts"
+    );
 }

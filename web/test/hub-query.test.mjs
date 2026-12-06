@@ -24,11 +24,13 @@ function harness(queryResult, initialScope = 1, extra = {}) {
   const st = { login: null }
   const qc = {
     setQueryData: (key, v) => { lastSet = { key, v } },
+    ...(extra.invalidateQueries ? { invalidateQueries: extra.invalidateQueries } : {}),
     ...(extra.getQueryState ? { getQueryState: extra.getQueryState } : {}),
   }
   const exports = {}
   runInNewContext(source, {
     exports,
+    ...(extra.globals ?? {}),
     require: (id) => {
       if (id === "react") return {
         useCallback: (fn) => fn,
@@ -314,4 +316,139 @@ test("useHubQuery deduplicates identical SSE event across sibling hooks sharing 
   if (!multiSubs[0].filter || multiSubs[0].filter(nextEvent)) multiSubs[0].fn()
   await flush()
   assert.equal(refetches, 2)
+})
+
+test("useHubQuery cleans coalescer map on unmount, avoids unmounted drain refetch, and invalidates instead", async () => {
+  const invalidated = []
+  const deferreds = []
+  let refetches = 0
+  const h = harness({
+    data: [],
+    error: null,
+    isPending: false,
+    dataUpdatedAt: 1,
+    refetch: async () => {
+      refetches++
+      return new Promise((resolve) => deferreds.push(resolve))
+    },
+  }, 21, {
+    invalidateQueries: (arg) => { invalidated.push(arg) },
+  })
+  assert.equal(typeof h.exports.coalescerCountForTest, "function", "coalescerCountForTest must be exported")
+  assert.equal(h.exports.coalescerCountForTest(), 0)
+
+  // Unsubscribed queries must not leave coalescer entries behind.
+  h.exports.useHubQuery(["idle", "no-events"], async () => [])
+  await h.lastQueryOpts.queryFn({ signal: new AbortController().signal })
+  assert.equal(h.exports.coalescerCountForTest(), 0)
+
+  // Subscribed query registers a coalescer and cleans up on unmount when idle.
+  h.exports.useHubQuery(["channels", "personas"], async () => [], { events: ["space"] })
+  assert.equal(h.exports.coalescerCountForTest(), 1)
+
+  // Start an in-flight refetch, deliver a newer event, then unmount BEFORE the first refetch resolves.
+  h.triggerEvent({ type: "space", id: "sp_1" })
+  await flush()
+  assert.equal(refetches, 1)
+  h.triggerEvent({ type: "space", id: "sp_2" })
+  h.cleanup()
+
+  // Settling the first refetch after unmount must NOT call the unmounted runner again;
+  // instead it must mark the query invalidated without refetching and delete the coalescer.
+  deferreds.shift()()
+  await flush()
+  assert.equal(refetches, 1, "unmounted drain must not fire a trailing refetch through an unmounted runner")
+  assert.equal(invalidated.length, 1, "unmounted dirty drain must call qc.invalidateQueries")
+  assert.equal(invalidated[0]?.refetchType, "none")
+  assert.equal(h.exports.coalescerCountForTest(), 0, "coalescer entry must be deleted after unmount settles")
+})
+
+test("useHubQuery refetchOnVisible refreshes once after cooldown on visibility/focus transitions only", async () => {
+  const docListeners = new Map()
+  const winListeners = new Map()
+  let visibilityState = "visible"
+  let now = 100_000
+  let refetches = 0
+  const addTo = (map) => (ev, fn) => {
+    let set = map.get(ev)
+    if (!set) { set = new Set(); map.set(ev, set) }
+    set.add(fn)
+  }
+  const removeFrom = (map) => (ev, fn) => { map.get(ev)?.delete(fn) }
+  const fireDoc = (ev) => { for (const fn of [...(docListeners.get(ev) ?? [])]) fn() }
+  const fireWin = (ev) => { for (const fn of [...(winListeners.get(ev) ?? [])]) fn() }
+
+  const h = harness({
+    data: { ok: true },
+    error: null,
+    isPending: false,
+    dataUpdatedAt: now,
+    refetch: async () => { refetches++ },
+  }, 22, {
+    globals: {
+      Date: Object.assign(function (...a) { return new Date(...a) }, { now: () => now }),
+      document: {
+        get visibilityState() { return visibilityState },
+        addEventListener: addTo(docListeners),
+        removeEventListener: removeFrom(docListeners),
+      },
+      window: {
+        addEventListener: addTo(winListeners),
+        removeEventListener: removeFrom(winListeners),
+      },
+    },
+  })
+
+  try {
+    h.exports.useHubQuery(["integrations", "all"], async () => ({ ok: true }), {
+      events: ["connection"],
+      refetchOnVisible: true,
+    })
+    await h.lastQueryOpts.queryFn({ signal: new AbortController().signal })
+
+    // Idle tab: 0 refetches.
+    await flush()
+    assert.equal(refetches, 0)
+
+    // Quick switch within 30s cooldown: 0 refetches.
+    visibilityState = "hidden"
+    fireDoc("visibilitychange")
+    now += 5_000
+    visibilityState = "visible"
+    fireDoc("visibilitychange")
+    await flush()
+    assert.equal(refetches, 0, "switch within cooldown must not refetch")
+
+    // Transition hidden -> visible after 30s cooldown: 1 refetch.
+    visibilityState = "hidden"
+    fireDoc("visibilitychange")
+    now += 31_000
+    visibilityState = "visible"
+    fireDoc("visibilitychange")
+    await flush()
+    assert.equal(refetches, 1, "returning visible after cooldown must refetch once")
+
+    // Window focus without prior blur, or focus within cooldown: 0 refetches.
+    fireWin("focus")
+    await flush()
+    assert.equal(refetches, 1)
+
+    fireWin("blur")
+    now += 10_000
+    fireWin("focus")
+    await flush()
+    assert.equal(refetches, 1, "focus within cooldown must not refetch")
+
+    // Blur -> focus after cooldown while visible: 1 refetch.
+    fireWin("blur")
+    now += 31_000
+    fireWin("focus")
+    await flush()
+    assert.equal(refetches, 2, "window refocus after blur and cooldown must refetch once")
+  } finally {
+    h.cleanup()
+  }
+  assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0, "cleanup removes visibilitychange listener")
+  assert.equal(winListeners.get("focus")?.size ?? 0, 0, "cleanup removes focus listener")
+  assert.equal(winListeners.get("blur")?.size ?? 0, 0, "cleanup removes blur listener")
 })

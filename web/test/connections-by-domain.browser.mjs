@@ -1010,10 +1010,12 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.ok(counts["/personas"] >= 1 && counts["/personas"] <= 2, `6-event persona burst must coalesce cleanly, got ${counts["/personas"]}`)
 
     // 3. Connection detail views (#/integrations/connections/con_29eaf and con_43a8)
+    resetCounts()
     await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/connections/con_29eaf`)
     await page.locator('[data-connection-detail="con_29eaf"]').waitFor()
+    await page.locator('[data-channel-settings][data-spaces-loaded="true"]').waitFor()
     await waitIdle()
-    await page.waitForTimeout(100)
+    assert.equal(counts["/spaces"], 2, "IM detail initial mount must fetch /spaces twice (accounts() + ChannelSettingsBlock)")
     resetCounts()
 
     for (let wave = 0; wave < 2; wave++) {
@@ -1031,6 +1033,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(counts["/connections/integrations"], 2, "channel must refresh detail integrations (L + channelsApi.accounts providers()) once")
     assert.equal(counts["/personas"], 1, "channel must refresh detail /personas once")
     assert.equal(counts["/channels"], 1, "channel must refresh detail /channels once")
+    assert.equal(counts["/spaces"], 1, "channel must refresh detail /spaces once without remounting ChannelSettingsBlock")
 
     await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/connections/con_43a8`)
     await page.locator('[data-connection-detail="con_43a8"]').waitFor()
