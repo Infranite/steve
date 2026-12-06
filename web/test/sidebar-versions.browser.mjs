@@ -80,7 +80,6 @@ try {
   }
   {
     const { page, v } = await open({ locale: "en", colorScheme: "light" })
-    await page.waitForFunction(() => document.documentElement.lang === "en")
     assert.equal((await v.innerText()).trim(), "Web 4d419d6a · Hub 0.2.53")
     await page.close()
   }
@@ -99,7 +98,6 @@ try {
     await zhRel.close()
 
     const { page: enRel, v: vEnRel } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&commit=${commit}`)
-    await enRel.waitForFunction(() => document.documentElement.lang === "en")
     assert.equal((await vEnRel.innerText()).trim(), "Web 4d419d6a · Hub 0.24.2")
     assert.equal(await vEnRel.getAttribute("data-build-channel"), null)
     await enRel.close()
@@ -114,7 +112,6 @@ try {
     await zhPre.close()
 
     const { page: enPre, v: vEnPre } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&channel=pre-online&commit=${commit}`)
-    await enPre.waitForFunction(() => document.documentElement.lang === "en")
     assert.equal(await vEnPre.getAttribute("data-build-channel"), "pre-online")
     assert.deepEqual((await vEnPre.innerText()).trim().split("\n").map((s) => s.trim()), ["Web 4d419d6a", "Hub 0.24.2 (pre-online @ afdc7619)"])
     assert.equal(await vEnPre.getAttribute("title"), `Web 20261105-120301-4d419d6a · Hub 0.24.2 (pre-online @ ${commit})`)

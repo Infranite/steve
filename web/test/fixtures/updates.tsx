@@ -1,5 +1,5 @@
 import { StrictMode, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { AboutVersions } from "../../src/version"
 import { st } from "../../src/store"
@@ -22,4 +22,4 @@ function Fixture() {
     <AboutVersions />
   </main>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

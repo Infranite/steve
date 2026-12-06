@@ -2,7 +2,7 @@
  * (web/src/themes), and reduced motion lives per device in localStorage["steve-look"] (web/src/lib/motion).
  * ?theme=dark switches to dark. */
 import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { applyStoredLook } from "../../src/lib/motion"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
@@ -25,4 +25,4 @@ function Fixture() {
     <SettingsView />
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)
+void mountFixture(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)

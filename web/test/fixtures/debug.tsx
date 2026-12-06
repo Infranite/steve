@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { Toaster } from "@/components/ui/toaster"
 import "../../src/index.css"
 import { api, type RItemDetail, type Shell } from "../../src/api"
@@ -9,9 +9,6 @@ import { refresh, useSession, useStore, type Sess } from "../../src/store"
 import { ItemView } from "../../src/views"
 import SessionView from "../../src/session/view"
 import { fixtureItemDetail, fixtureRawBot, fixtureShell, seedItems, seedSessions } from "./view-data"
-import { setLang } from "../../src/i18n"
-
-setLang(new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh-CN")
 document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-scheme: dark)").matches)
 const now = Date.now()
 const detail: RItemDetail = fixtureItemDetail({
@@ -41,4 +38,4 @@ function Fixture() {
     {session ? <SessionView k="session-two" s={view} /> : <ItemView id="ST-123" />}
   </main><Toaster /></SidebarProvider></TooltipProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />, { lang: new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh-CN" })
