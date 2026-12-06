@@ -147,3 +147,35 @@ pub fn raw_caps_and_disabled(store: &Store, id: &str) -> Result<(Vec<String>, Ve
         Ok((row.caps, row.disabled_caps))
     })
 }
+
+pub fn strip_me_rel(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        Ok(c.execute(
+            "UPDATE parties SET rels = '[]', source = 'identify' WHERE id = ?",
+            [id],
+        )?)
+    })
+}
+
+pub fn open_merge_proposals(
+    store: &Store,
+    from: &str,
+    into: &str,
+) -> Result<Vec<(String, Option<String>)>> {
+    store.sqlite_read(|c| {
+        let mut stmt = c.prepare_cached(
+            "SELECT id, decision_id FROM merge_proposals WHERE from_id = ? AND into_id = ? AND status = 'open' ORDER BY created, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![from, into], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+pub fn reject_merge_proposal(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        Ok(c.execute(
+            "UPDATE merge_proposals SET status = 'rejected', resolved = 1 WHERE id = ?",
+            [id],
+        )?)
+    })
+}

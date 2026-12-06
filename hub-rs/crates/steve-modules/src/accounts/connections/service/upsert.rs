@@ -35,9 +35,10 @@ impl Connections {
         let h = normalize(&system, &u.info.handle).ok_or_else(|| {
             ApiError::rule(steve_i18n::t!("modules.connections.verify_no_account"))
         })?;
-        // your own identity, proven by the provider: a contact a channel made for it joins “我” first
-        if u.reauth_of.is_none() && u.info.owner == Owner::Me && p.claims_self() {
-            self.claim_into_me(tx, viewer, actor, &system.id, &u.info)?;
+        // Your own identity, proven by the provider: claim or propose merging matching contacts
+        // on initial connect and re-authorization alike.
+        if u.info.owner == Owner::Me && p.claims_self() {
+            self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?;
         }
         let mut run = Upserting {
             conns: self,
@@ -397,32 +398,19 @@ impl Upserting<'_, '_> {
         steve_store::vault_items::VaultItems(tx).link_account(&u.item, &account.id)?;
         conns.link_stewards(tx, ws, actor, &account, &done.connection_id, &u.info)?;
         for x in &u.info.extra_handles {
-            if let Some(eh) = normalize(&system, x) {
-                Accounts(tx).add_handle(
-                    ws,
-                    &system.family,
-                    &eh.handle,
-                    &account.id,
-                    Some(&done.connection_id),
-                )?;
-            }
+            attach_account_handle(tx, ws, system, &account.id, Some(&done.connection_id), x)?;
         }
         // the same identity in other systems: the owner's accounts too, when nobody holds them
         for (sys, handle) in &u.info.aliases {
-            attach_handle(
+            attach_alias_handle(
                 tx,
                 ws,
                 actor,
                 &account.party_id,
                 sys,
                 handle,
-                &[],
-                &Attach {
-                    kind: &u.info.kind,
-                    display_name: &u.info.display_name,
-                    source: "connect",
-                    source_label: default_label("connect"),
-                },
+                &u.info.kind,
+                &u.info.display_name,
             )?;
         }
         tx.emit(steve_types::DomainEvent::from(

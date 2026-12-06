@@ -240,7 +240,7 @@ pub fn merge_tx(
 /// MUST ONLY be called from an explicit human-confirmed or OAuth-self-proven flow:
 /// - manual `POST /contacts/:id/merge` (`merge`)
 /// - human-approved `party_merge` decision resolution (`PartyMerge::resolve`)
-/// - OAuth-verified self identity claim (`accounts::claim::claim_self`)
+/// - OAuth-verified self identity reclaim (`accounts::claim::reclaim_self_keys`)
 pub fn merge_tx_confirmed(
     tx: &mut W<'_>,
     hooks: &[Arc<dyn PartyHooks>],

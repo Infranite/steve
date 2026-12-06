@@ -16,7 +16,9 @@ use serde_json::Value;
 use steve_channel_api::{AuthState, ChannelHello, WritePolicy};
 use steve_flow::AdapterError;
 use steve_modules::ApiError;
-use steve_modules::accounts::connections::{Health, LiveHealthOutcome, ProviderError};
+use steve_modules::accounts::connections::{
+    ConnectionProvider, Health, LiveHealthOutcome, ProviderError,
+};
 use steve_runtime::policy::{Backoff, Jitter};
 use tokio::time::Instant;
 
@@ -251,6 +253,14 @@ impl ExtWsHook {
         if let Err(e) = same_identity(run.cx.config(), &hello) {
             driver.close();
             return End::Auth(e);
+        }
+
+        if self.ext.claims_self() && hello.auth_state == AuthState::Ready {
+            let info = self.ext.self_identity(&hello);
+            run.cx
+                .connections()
+                .reclaim_self(&run.state.ws, &run.state.id, info)
+                .await;
         }
 
         let manifest = match fetch_connector_manifest(&driver, &hello).await {

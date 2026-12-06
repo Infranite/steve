@@ -651,7 +651,7 @@ fn new_contact(
 /// A contact seen for the first time that looks like you, `me` (a user's “我”): opens a merge
 /// proposal of `party` into `me` (the `party_merge` decision, which folds out of `DecisionTier::Decide`
 /// as low priority), never merges by itself. Merging an unconfirmed inbound contact into “我” without
-/// a proven OAuth self-claim (`claim_self`) would escalate an external handle into owner identity.
+/// a proven OAuth self-claim (`reclaim_self_keys`) would escalate an external handle into owner identity.
 /// It looks like you when one of `handles` is an email that is an alias of `me` or the user's own
 /// email, or when its `name` is your name or one of your aliases and one of its emails is in a
 /// domain one of your email accounts uses. Only an unconfirmed, active contact is proposed; a pair
@@ -739,8 +739,9 @@ pub fn propose_if_me(
     }
 }
 
-/// Opens a `party_merge` approval proposal when an unconfirmed external identity collides with
-/// owner `"me"` via a non-email handle (where automatic merge is strictly forbidden).
+/// Opens a `party_merge` approval proposal when an active non-bot/non-me contact (either
+/// `unconfirmed` or manually edited `real`) collides with owner `"me"` via a verified or external
+/// account handle without automatic merging.
 pub fn propose_merge_into_me(
     w: &mut W<'_>,
     ws: &str,
@@ -757,8 +758,10 @@ pub fn propose_merge_into_me(
     };
     if !me.is_me()
         || from.id == me.id
+        || from.is_me()
+        || from.kind != "contact"
         || from.status != "active"
-        || from.contact_kind.as_deref() != Some("unconfirmed")
+        || !matches!(from.contact_kind.as_deref(), Some("unconfirmed" | "real"))
     {
         return Ok(None);
     }
