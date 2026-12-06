@@ -1349,4 +1349,238 @@ mod tests {
         assert_eq!(get(REFRESH_EXPIRES_AT).as_deref(), Some("604801000"));
         assert_eq!(get(EXPIRES_AT).as_deref(), Some("7201000"));
     }
+
+    #[test]
+    fn mint_tenant_token_records_api_metrics() {
+        use std::collections::{BTreeMap, VecDeque};
+
+        #[derive(Default)]
+        struct CaptureRecorder {
+            counters: Mutex<BTreeMap<String, u64>>,
+            histograms: Mutex<BTreeMap<String, usize>>,
+        }
+        struct CounterHandle(Arc<CaptureRecorder>, String);
+        struct HistHandle(Arc<CaptureRecorder>, String);
+        impl metrics::CounterFn for CounterHandle {
+            fn increment(&self, value: u64) {
+                *self
+                    .0
+                    .counters
+                    .lock()
+                    .unwrap()
+                    .entry(self.1.clone())
+                    .or_default() += value;
+            }
+            fn absolute(&self, value: u64) {
+                self.0
+                    .counters
+                    .lock()
+                    .unwrap()
+                    .insert(self.1.clone(), value);
+            }
+        }
+        impl metrics::HistogramFn for HistHandle {
+            fn record(&self, _value: f64) {
+                *self
+                    .0
+                    .histograms
+                    .lock()
+                    .unwrap()
+                    .entry(self.1.clone())
+                    .or_default() += 1;
+            }
+        }
+        struct ArcRecorder(Arc<CaptureRecorder>);
+        impl metrics::Recorder for ArcRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                let id = format!("{}[{}]", key.name(), labels.join(","));
+                metrics::Counter::from_arc(Arc::new(CounterHandle(self.0.clone(), id)))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                let id = format!("{}[{}]", key.name(), labels.join(","));
+                metrics::Histogram::from_arc(Arc::new(HistHandle(self.0.clone(), id)))
+            }
+        }
+
+        std::thread::spawn(move || {
+            steve_modules::net::forbid_in_this_process();
+            let rec = ArcRecorder(Arc::new(CaptureRecorder::default()));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            metrics::with_local_recorder(&rec, || {
+                rt.block_on(async {
+                    let answers = Arc::new(Mutex::new(VecDeque::from([
+                        (
+                            200_u16,
+                            r#"{"code":0,"tenant_access_token":"t-ok","expire":7200}"#.to_string(),
+                        ),
+                        (400, r#"{"code":10014,"msg":"bad secret"}"#.to_string()),
+                        (429, r#"{"code":99991400,"msg":"rate limited"}"#.to_string()),
+                        (502, r#"{"msg":"bad gateway"}"#.to_string()),
+                        (400, r#"{"code":21001,"msg":"policy denied"}"#.to_string()),
+                        (200, "not-json".to_string()),
+                    ])));
+                    let q = answers.clone();
+                    let app = Router::new().route(
+                        TENANT_TOKEN_PATH,
+                        post(move || {
+                            let q = q.clone();
+                            async move {
+                                let (st, body) =
+                                    q.lock().unwrap().pop_front().expect("scripted answer");
+                                (
+                                    axum::http::StatusCode::from_u16(st).unwrap(),
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "application/json; charset=utf-8",
+                                    )],
+                                    body,
+                                )
+                            }
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind");
+                    let addr = listener.local_addr().expect("addr");
+                    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, app)
+                            .with_graceful_shutdown(async {
+                                let _ = rx.await;
+                            })
+                            .await;
+                    });
+
+                    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind dead");
+                    let dead_addr = dead_listener.local_addr().expect("dead addr");
+                    drop(dead_listener);
+
+                    let http = reqwest::Client::new();
+                    let base = format!("http://{addr}");
+                    assert!(
+                        mint_tenant_token(&http, &base, "cli_a", "sec_a", 0)
+                            .await
+                            .is_ok()
+                    );
+                    for expected in ["auth", "rate_limited", "server", "api", "decode"] {
+                        let err = mint_tenant_token(&http, &base, "cli_a", "sec_a", 0)
+                            .await
+                            .err()
+                            .expect("scripted error");
+                        assert_eq!(
+                            match expected {
+                                "auth" => matches!(err, ProviderError::Auth(_)),
+                                "api" => matches!(err, ProviderError::Rejected(_)),
+                                _ => matches!(err, ProviderError::Transient(_)),
+                            },
+                            true,
+                            "unexpected variant for {expected}: {err:?}"
+                        );
+                    }
+                    let net_err = mint_tenant_token(
+                        &http,
+                        &format!("http://{dead_addr}"),
+                        "cli_a",
+                        "sec_a",
+                        0,
+                    )
+                    .await
+                    .err()
+                    .expect("network");
+                    assert!(matches!(net_err, ProviderError::Transient(_)));
+                    let forb_err = mint_tenant_token(
+                        &http,
+                        "https://feishu-proxy.example.com",
+                        "cli_a",
+                        "sec_a",
+                        0,
+                    )
+                    .await
+                    .err()
+                    .expect("forbidden");
+                    assert!(matches!(forb_err, ProviderError::Config(_)));
+                    let _ = tx.send(());
+                });
+            });
+            let counts = rec.0.counters.lock().unwrap().clone();
+            for result in [
+                "ok",
+                "auth",
+                "rate_limited",
+                "server",
+                "api",
+                "decode",
+                "network",
+                "forbidden",
+            ] {
+                let key = format!("steve_feishu_api_requests_total[endpoint=auth,result={result}]");
+                assert_eq!(
+                    counts.get(&key).copied(),
+                    Some(1),
+                    "missing {key}: {counts:?}"
+                );
+            }
+            let hists = rec.0.histograms.lock().unwrap().clone();
+            assert_eq!(
+                hists
+                    .get("steve_feishu_api_duration_seconds[endpoint=auth]")
+                    .copied(),
+                Some(8),
+                "{hists:?}"
+            );
+        })
+        .join()
+        .expect("metrics thread");
+    }
 }
