@@ -122,7 +122,7 @@ try {
   assert.equal(MACBOOK_HARNESS_REPORT.harnesses.length, 18, "MacBook fixture has 18 harnesses")
   assert.ok(CLAUDE_CODE_MODELS.length >= 60, "Claude Code fixture has 60+ models")
 
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${MACBOOK_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${MACBOOK_NODE_ID}/harness`)
   const root = page.locator(`[data-node-harnesses="${MACBOOK_NODE_ID}"]`)
   await root.locator('[data-harness-section="available"]').waitFor()
 
@@ -236,7 +236,7 @@ try {
 
   // 4. Verify all 4 typed missing/broken diagnosis cards + exec_denied policy guidance + Access entry + remote install
   await page.setViewportSize({ width: 1280, height: 960 })
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
   const diagRoot = page.locator(`[data-node-harnesses="${DIAG_DENIED_NODE_ID}"]`)
   await diagRoot.locator('[data-harness-section="attention"]').waitFor()
   assert.equal(await diagRoot.locator('[data-harness-section-count="attention"]').innerText(), "3")
@@ -270,14 +270,14 @@ try {
 
   // Clicking the Access policy entry navigates directly to the Access tab's execution policy section
   await piDiagCard.locator("[data-open-access-policy]").click()
-  await page.waitForFunction((id) => location.hash === `#/devices/nodes/${id}/access`, DIAG_DENIED_NODE_ID)
+  await page.waitForFunction((id) => location.hash === `#/settings/mydevices/nodes/${id}/access`, DIAG_DENIED_NODE_ID)
   const policySection = page.locator('[data-node-execution-policy="denied"]')
   await policySection.waitFor()
   assert.match(await policySection.innerText(), /steve node policy set exec=on/)
   assert.doesNotMatch(await policySection.innerText(), /steve node restart/)
 
   // Remote Node with exec allowed: Pi shows one-click Install ACP adapter button and posts to /api/node-harnesses/{id}/pi/install
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_ALLOWED_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_ALLOWED_NODE_ID}/harness`)
   const allowedRoot = page.locator(`[data-node-harnesses="${DIAG_ALLOWED_NODE_ID}"]`)
   const piInstallBtn = allowedRoot.locator('[data-node-harness-id="pi"] [data-harness-attention-action="install"][data-harness-install="pi"]')
   await piInstallBtn.waitFor()
@@ -291,7 +291,7 @@ try {
   enPage.setDefaultTimeout(12_000)
   enPage.on("pageerror", (e) => errors.push(e.stack || e.message))
   await enPage.route("**/*", routeApi)
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${MACBOOK_NODE_ID}/harness`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${MACBOOK_NODE_ID}/harness`)
   const enRoot = enPage.locator(`[data-node-harnesses="${MACBOOK_NODE_ID}"]`)
   await enRoot.locator('[data-harness-section-toggle="available"]').getByText("Available").waitFor()
   await enRoot.locator('[data-harness-section-toggle="attention"]').getByText("Needs attention").waitFor()
@@ -301,7 +301,7 @@ try {
   await enRoot.locator('[data-node-harness-id="antigravity"] [data-missing-command-refresh]').getByText("steve node refresh-env").waitFor()
   await enRoot.locator('[data-node-harness-id="pi"]').getByText("Version outdated").waitFor()
   await enRoot.locator('[data-node-harness-id="claude-code"] [data-harness-models-toggle]').getByText("All 66 models").waitFor()
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
   const enDiag = enPage.locator(`[data-node-harnesses="${DIAG_DENIED_NODE_ID}"]`)
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("ACP adapter not installed").waitFor()
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("Pi's ACP adapter (@openma/pi-acp) is not installed", { exact: false }).waitFor()

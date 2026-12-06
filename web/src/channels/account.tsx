@@ -59,7 +59,7 @@ export function AccountView({ id }: { id: string }) {
         <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go(me ? `#/settings/myconn/connections/${encodeURIComponent(c.id)}` : `#/settings/connections/connections/${encodeURIComponent(c.id)}`)} data-open-account>{t("channels:account.accountAuth")}</Button></div>}>
       <div className="flex flex-col gap-8" data-channel-account={c.id}>
         {bad && <Notice tone={c.status === "reauth" ? "attention" : "destructive"} data-conn-state
-          action={(c.status === "reauth" || c.status === "error") && <Button size="sm" variant="outline" onClick={() => go(`#/accounts/${a.account.id}/reauth`)}>{t("channels:account.reauth")}</Button>}>
+          action={(c.status === "reauth" || c.status === "error") && <Button size="sm" variant="outline" onClick={() => go(`#/settings/connections/accounts/${a.account.id}/reauth`)}>{t("channels:account.reauth")}</Button>}>
           <div className="font-medium">{t("channels:account.badTitle", { status: st })}</div>
           <div className="type-footnote text-muted-foreground">{[c.health.last_error ? <Clamp key="e" text={c.health.last_error} lines={2} /> : null, c.health.last_ok ? t("channels:account.lastOk", { time: tm(c.health.last_ok) }) : ""].filter(Boolean).map((x, n) => <div key={n}>{x}</div>)}</div>
         </Notice>}

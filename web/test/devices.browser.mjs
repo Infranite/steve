@@ -105,7 +105,7 @@ try {
   assert.equal(await row().locator("[data-node-alert]").count(), 0, "a Node with nothing to do shows no alert line")
 
   await row().click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/fixture-remote")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/fixture-remote")
   const detail = page.locator("[data-node-detail]")
   await page.locator("[data-node-sub]").getByText("经 tailcat 连到 Hub", { exact: true }).waitFor()
   assert.equal(await detail.locator("[data-running]").getAttribute("data-running"), "32")
@@ -186,12 +186,12 @@ try {
   await page.locator("[data-node-pause=paused]").waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/fixture-remote/pause"], "stopping new work is the owner's explicit action")
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices")
   await row().locator("[data-node-status=paused]").getByText("已暂停接收", { exact: true }).waitFor()
 
   // Local macOS Node shows the same real FileAccessReport and recheck path instead of skipping with localNote
   await page.locator('[data-node-row="local"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/local")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/local")
   const localDetail = page.locator("[data-node-detail]")
   await localDetail.locator('[data-node-action="fileAccess"]').waitFor()
   await localDetail.locator('[data-node-tab="access"]').click()
@@ -203,7 +203,7 @@ try {
   await localDetail.locator('[data-node-file-access="granted"] [data-file-access-location="documents"]').getByText("已确认可访问", { exact: true }).waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/local/file-access"])
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices")
 
   for (const [change, kind, words] of [[{ state: "active", linked: false }, "offline", "离线 · 1 分钟前"], [{ state: "pending" }, "pending", "待确认指纹"], [{ state: "active", waiting: 0, linked: true }, "online", "在线"]]) {
     nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, ...change } : n)

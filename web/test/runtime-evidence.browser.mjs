@@ -91,7 +91,7 @@ const open = async (rows, lang = "zh-CN", width = 375) => {
   await page.setViewportSize({ width, height: 900 })
   page.setDefaultTimeout(12000)
   f.errors = []; page.on("pageerror", e => f.errors.push(e.message))
-  await page.goto(base + "/#/devices/nodes/local/harness")
+  await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
   await page.locator('[data-node-harnesses="local"]').waitFor()
   await page.locator("[data-node-harness-id], [data-harness-section-toggle]").first().waitFor()
   f.page = page

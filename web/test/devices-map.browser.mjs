@@ -103,7 +103,7 @@ try {
   await page.locator("[data-map-hover]").getByText("Studio MacBook Pro").waitFor()
   assert.match(await page.locator("[data-map-hover]").innerText(), /tailcat · 40 ms/)
   await page.keyboard.press("Enter")
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/n-mbp")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-mbp")
   await page.goBack()
   await map.locator('[data-map-card="c:c2"]').waitFor()
   await map.locator('[data-map-card="c:c2"]').click()

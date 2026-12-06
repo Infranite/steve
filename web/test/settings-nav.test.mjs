@@ -1,5 +1,5 @@
-/* Unit tests for Phase 1 A2 Settings IA catalog, route resolution, legacy redirect
- * alignment, and personal vs shared connection partitioning.
+/* Unit tests for Phase 1 A2 Settings IA catalog, route resolution, and personal vs shared
+ * connection partitioning.
  * Executed directly under `node --test` (zero DOM, zero bundler). */
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -18,7 +18,6 @@ import {
   visibleSettingsCategories,
   visibleSettingsGroups,
 } from "../src/settings-nav.ts"
-import { resolveLegacyHash } from "../src/nav-redirects.ts"
 import {
   buildConnectionsModel,
   connectionHrefWithBase,
@@ -135,49 +134,14 @@ test("resolveSettingsCategory never produces blank states for empty, unknown, or
     kind: "unknown",
     raw: "no-such-tab",
   })
-  assert.deepEqual(resolveSettingsCategory("legacy-junk/", { hubAdmin: false, isDesktop: false }), {
+  assert.deepEqual(resolveSettingsCategory("data/", { hubAdmin: false, isDesktop: false }), {
     kind: "unknown",
-    raw: "legacy-junk",
+    raw: "data",
   })
 
   assert.equal(settingsHref("permissions"), "#/settings/permissions")
   assert.equal(settingsHref("caps", "skills"), "#/settings/caps/skills")
   assert.equal(settingsHref("mydevices", "/nodes/local"), "#/settings/mydevices/nodes/local")
-})
-
-test("every legacy redirect targeting #/settings/* lands on a valid visible A2 category", () => {
-  const legacySamples = [
-    "#/integrations",
-    "#/integrations/feishu",
-    "#/integrations/connections/con_1?focus=im",
-    "#/accounts",
-    "#/accounts/acc_1?error=denied",
-    "#/github",
-    "#/github/ghr_1",
-    "#/capabilities",
-    "#/capabilities/skills",
-    "#/vault",
-    "#/vault/v_1",
-    "#/devices",
-    "#/devices/overview",
-    "#/devices/nodes/local/harness",
-    "#/devices/clients/cli_1",
-    "#/devices/hub",
-    "#/devices/monitor",
-    "#/settings/data",
-    "#/settings/stats",
-    "#/settings/runtime",
-    "#/settings/accounts",
-  ]
-  for (const hubAdmin of [true, false]) {
-    for (const raw of legacySamples) {
-      const target = resolveLegacyHash(raw, { hubAdmin })
-      assert.ok(target && target.startsWith("#/settings/"), `expected settings target for ${raw} (admin=${hubAdmin}), got ${target}`)
-      const catSeg = target.slice("#/settings/".length).split(/[/?]/)[0]
-      const res = resolveSettingsCategory(catSeg, { hubAdmin, isDesktop: true })
-      assert.equal(res.kind, "ok", `${raw} -> ${target} should resolve ok for admin=${hubAdmin}, got ${res.kind}`)
-    }
-  }
 })
 
 test("isPersonalConnection and buildConnectionsModel cleanly partition mine vs shared connections", () => {

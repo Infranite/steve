@@ -61,7 +61,7 @@ export type UninstallImpact = {
 export type PluginDestination =
   | { kind: "integrations"; href: string }
   | { kind: "appearance"; href: "#/settings/look" }
-  | { kind: "data"; href: "#/settings/data" }
+  | { kind: "data"; href: "#/settings/retention" }
   | null
 
 export type AttentionItems = {
@@ -274,7 +274,7 @@ export function isHttpUrl(raw: string | null | undefined): raw is string {
 
 /** Route an active plugin connection directly to its single-connection detail page in Integrations. */
 export function connectionDetailHref(connectionId: string | null | undefined): string {
-  return connectionId ? `#/integrations/connections/${encodeURIComponent(connectionId)}` : "#/integrations"
+  return connectionId ? `#/settings/connections/connections/${encodeURIComponent(connectionId)}` : "#/settings/connections"
 }
 
 /** Look up a plugin entry by its composite store + plugin identifier. */
@@ -296,7 +296,7 @@ export function installedProviderPlugins(view: PluginsView | null | undefined): 
   return flattenStorePlugins(view).filter(({ plugin }) => Boolean(plugin.installed) && plugin.kind === "provider")
 }
 
-/** Installed provider plugins targeting a specific platform id (e.g. from `#/integrations/:provider`). */
+/** Installed provider plugins targeting a specific platform id (e.g. from `#/settings/connections/:provider`). */
 export function providerPluginsForPlatform(
   view: PluginsView | null | undefined,
   platformId: string,
@@ -742,11 +742,11 @@ export function pluginDestination(plugin: Plugin): PluginDestination {
     const platform = plugin.platform?.trim()
     return {
       kind: "integrations",
-      href: platform ? `#/integrations/${encodeURIComponent(platform)}` : "#/integrations",
+      href: platform ? `#/settings/connections/${encodeURIComponent(platform)}` : "#/settings/connections",
     }
   }
   if (plugin.kind === "theme") return { kind: "appearance", href: "#/settings/look" }
-  if (plugin.kind === "driver") return { kind: "data", href: "#/settings/data" }
+  if (plugin.kind === "driver") return { kind: "data", href: "#/settings/retention" }
   return null
 }
 

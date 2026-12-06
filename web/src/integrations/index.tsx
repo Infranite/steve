@@ -1,7 +1,7 @@
 /* 连接 (connections): organized by capability domain (消息 IM, 日历, 文档与知识, 通讯录与组织架构, 邮件, 代码托管,
  * 任务/会议与审批) rather than vendor. Each account connection projects into the domains it actually serves and opens
- * the same single-connection detail page (#/integrations/connections/:id?focus=<domain>).
- * Routes: #/integrations, #/integrations/connections/:id, #/integrations/:provider. */
+ * the same single-connection detail page (#/settings/connections/connections/:id?focus=<domain>).
+ * Routes: #/settings/connections and #/settings/myconn, each with connections/:id and :provider. */
 import { useMemo, useState, type ReactNode } from "react"
 import {
   ArrowUpRightIcon,
@@ -29,7 +29,6 @@ import { ConnectDialog } from "@/accounts/dialogs"
 import { pluginsApi, type PluginsView } from "@/api/plugins"
 import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
 import {
-  connectionDetailHref,
   filterInstalledProviderPlugins,
   findPluginEntry,
   installedProviderPlugins,
@@ -46,7 +45,6 @@ import {
   integrationsApi,
   areaLabel,
   asAdapter,
-  connectionHref,
   domainLabel,
   installationsOf,
   type DomainId,
@@ -95,12 +93,12 @@ type PluginModal =
   | { kind: "connect"; storeId: string; pluginId: string }
   | { kind: "companion"; storeId: string; pluginId: string; thenConnect: boolean }
 
-/** #/integrations, #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
+/** #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
 export function IntegrationsRoute({
   id,
   sub,
   scope = "all",
-  baseHref = "#/integrations",
+  baseHref = "#/settings/connections",
   embedded = false,
   title: titleProp,
   subtitle: subtitleProp,
@@ -178,7 +176,7 @@ export function IntegrationsRoute({
         onConnected={async (connectionId) => {
           setPluginModal(null)
           await Promise.all([L.reload(), P.reload()])
-          go(embedded ? connectionHrefWithBase(baseHref, connectionId) : connectionDetailHref(connectionId))
+          go(connectionHrefWithBase(baseHref, connectionId))
         }}
       />
     ) : pluginModal?.kind === "companion" && modalEntry?.plugin.installed?.companion ? (
@@ -359,8 +357,7 @@ function ConnectionsOverview({
   const t = useT()
   const model = useMemo(() => buildConnectionsModel(x, scope), [x, scope])
   const installedProviders = useMemo(() => (scope === "mine" ? [] : installedProviderPlugins(plugins)), [plugins, scope])
-  const detailHref = (cid: string, focus?: DomainId) =>
-    baseHref === "#/integrations" ? connectionHref(cid, focus) : connectionHrefWithBase(baseHref, cid, focus)
+  const detailHref = (cid: string, focus?: DomainId) => connectionHrefWithBase(baseHref, cid, focus)
   const [view, setView] = useState<"domain" | "account">("domain")
   const [query, setQuery] = useState("")
   const [domainFilter, setDomainFilter] = useState<DomainId | "all">("all")
@@ -729,7 +726,7 @@ function ConnectionsOverview({
   )
 }
 
-function ConnectPickerDialog({ section, baseHref = "#/integrations", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
+function ConnectPickerDialog({ section, baseHref = "#/settings/connections", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
   const t = useT()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -891,13 +888,13 @@ function InstalledPluginsSection({
   )
 }
 
-/* ═════════ provider setup & management page (#/integrations/:provider) ═════════ */
+/* ═════════ provider setup & management page (#/settings/connections/:provider) ═════════ */
 function ProviderView({
   p,
   x,
   plugins,
   pluginOwner,
-  baseHref = "#/integrations",
+  baseHref = "#/settings/connections",
   backLabel,
   embedded = false,
   paneId = "connections",
@@ -1104,7 +1101,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
             data-way={a.id}
           >
             {a.auth === "managed" ? (
-              <Button size="sm" variant="outline" onClick={() => go("#/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
+              <Button size="sm" variant="outline" onClick={() => go("#/settings/connections/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
             ) : (
               <Button size="sm" variant="outline" onClick={() => onConnect(a)} data-way-go={a.id}><PlusIcon />{t("integrations:page.connect")}</Button>
             )}
