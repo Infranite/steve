@@ -303,7 +303,7 @@ const RATIONALE: &[Entry] = &[
     e(Fs, "steve-channel-wire/src/server.rs", Library, "channel.v2 UnixChannelServer binds, 0600-hardens, and identity-verified unlinks its own Unix domain socket path; never touches workspaces or task projects"),
     e(Fs, "steve-hub/src/nodes/install.rs", Hub, "the install's own SSH key (removed on cancellation too), a local release directory, the bounded cache of checked installer archives under <home>/tailcat/installs/cache, and its tests' fixtures"),
     e(Dir, "steve-hub/src/nodes/install.rs", Hub, "the installer archive cache, to keep only the most recently used"),
-    e(Fs, "steve-hub/src/nodes/upgrade.rs", Hub, "a Node upgrade's archive under <data>/node-upgrades, built from the Hub's own release's Node and maintenance CLI; the manifest is read once"),
+    e(Fs, "steve-hub/src/nodes/upgrade.rs", Hub, "content-addressed Node upgrade archives and atomic temp files under <data>/node-upgrades (built once from the Hub's release, reused when intact, and streamed over HTTP or chunked v1 fetch)"),
     e(Spawn, "steve-hub/src/upgrades/runner.rs", Hub, "the upgrader (launchctl); published bundles prepare and deploy in native Rust"),
     e(Spawn, "steve-hub/src/upgrades/cli.rs", Hub, "OS-owner upgrade CLI queries the signed Hub's service and code identity, never a task harness"),
     e(Dir, "steve-hub/src/upgrades/cli.rs", Hub, "OS-owner upgrade CLI lists this installation's operation journals only"),

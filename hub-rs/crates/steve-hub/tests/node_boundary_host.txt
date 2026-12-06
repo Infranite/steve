@@ -69,7 +69,7 @@ Fs	steve-hub/src/metrics/backup.rs	2
 Fs	steve-hub/src/nodes/fleet.rs	1
 Fs	steve-hub/src/nodes/install.rs	16
 Fs	steve-hub/src/nodes/tailcat.rs	3
-Fs	steve-hub/src/nodes/upgrade.rs	7
+Fs	steve-hub/src/nodes/upgrade.rs	12
 Fs	steve-hub/src/plugins/install.rs	18
 Fs	steve-hub/src/plugins/mod.rs	28
 Fs	steve-hub/src/plugins/run.rs	3

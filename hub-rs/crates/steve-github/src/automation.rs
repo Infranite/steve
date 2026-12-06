@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_flow::nodes::{NodeOutcome, RunCx, bot::pick_bot};
 use steve_flow::{Action, DropReason, FlowCx, IngestCommit, Ingested, RawEvent, ingest_in};
@@ -15,8 +14,14 @@ use steve_modules::outbound::quote_untrusted;
 use steve_modules::{ApiError, ApiResult};
 use steve_store::base::{ObjRef, links};
 use steve_store::decision_repo::DecisionChange;
-use steve_store::github::{IssueRow, RepoRow};
+use steve_store::github::{
+    ANALYSIS_APPROVAL_ACTOR, ANALYSIS_RESULT_PREDICATE, AnalysisSubject, COMMENT_SUBJECT_TYPE,
+    IssueRow, PR_CARRIER_PREDICATE, PR_TARGET_OBJECT_KIND, RepoRow, add_analysis_link,
+    analysis_decision_matches_subject, analysis_decision_subject_prefix, analysis_local_target,
+    analysis_report_view, decode_analysis_result_props, target_object_id,
+};
 use steve_store::{DecisionRows, NewItem, uid};
+use steve_types::AnalysisReportKind;
 
 use crate::GitHub;
 pub use crate::automation_rules::ISSUE_TRIAGE_SETTLE_DELAY;
@@ -33,22 +38,16 @@ pub const ISSUE_TYPE: &str = "github.issue_triage";
 pub const PR_FLOW: &str = "template:github-pr-review";
 pub const ISSUE_FLOW: &str = "template:github-issue-triage";
 const ACTION: &str = "github.analyze";
-const RESULT: &str = "github_analysis";
-const PR_CARRIER: &str = "github_pr_review_carrier";
-const PR_CARRIER_OBJ_KIND: &str = "gh_pr_review";
-pub(crate) const APPROVAL_ACTOR: &str = "github_analysis";
 const INPUT_LIMIT: usize = 24_000;
 const OUTPUT_LIMIT: usize = 8_000;
 const SHORT_SHA_LEN: usize = 7;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    PrReview,
-    IssueTriage,
+trait KindExt {
+    fn enabled(self, repo: &RepoRow) -> bool;
+    fn event(self) -> &'static str;
 }
 
-impl Kind {
+impl KindExt for AnalysisReportKind {
     fn enabled(self, repo: &RepoRow) -> bool {
         let s = Settings::of(&repo.settings);
         match self {
@@ -65,18 +64,16 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Subject {
-    kind: Kind,
-    repo_id: String,
-    number: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    base: Option<String>,
+trait SubjectExt {
+    fn key(&self, github_repo_id: i64) -> String;
+    fn path(&self, repo: &RepoRow) -> String;
+    fn url(&self, repo: &RepoRow) -> String;
+    fn check_live(&self, v: &Value) -> Result<(), TargetMismatch>;
+    fn provenance(&self) -> String;
+    fn label(&self) -> &'static str;
 }
 
-impl Subject {
+impl SubjectExt for AnalysisSubject {
     fn key(&self, github_repo_id: i64) -> String {
         // GitHub IDs and number stay stable on rename. Never use a delivery ID as the event key.
         match (&self.base, &self.head) {
@@ -85,12 +82,8 @@ impl Subject {
         }
     }
 
-    fn pr_carrier_key(&self) -> String {
-        format!("{}:{}", self.repo_id, self.number)
-    }
-
     fn path(&self, repo: &RepoRow) -> String {
-        let kind = if self.kind == Kind::PrReview {
+        let kind = if self.kind == AnalysisReportKind::PrReview {
             "pulls"
         } else {
             "issues"
@@ -99,7 +92,7 @@ impl Subject {
     }
 
     fn url(&self, repo: &RepoRow) -> String {
-        let kind = if self.kind == Kind::PrReview {
+        let kind = if self.kind == AnalysisReportKind::PrReview {
             "pull"
         } else {
             "issues"
@@ -115,7 +108,7 @@ impl Subject {
             return Err(TargetMismatch::WrongTarget);
         }
         match self.kind {
-            Kind::PrReview => {
+            AnalysisReportKind::PrReview => {
                 if v["merged"].as_bool() == Some(true) || v["merged_at"].is_string() {
                     return Err(TargetMismatch::PrMerged);
                 }
@@ -133,7 +126,7 @@ impl Subject {
                 }
                 Ok(())
             }
-            Kind::IssueTriage => {
+            AnalysisReportKind::IssueTriage => {
                 if !v["pull_request"].is_null() {
                     return Err(TargetMismatch::WrongTarget);
                 }
@@ -154,8 +147,8 @@ impl Subject {
 
     fn label(&self) -> &'static str {
         match self.kind {
-            Kind::PrReview => "PR 评审",
-            Kind::IssueTriage => "Issue 初筛",
+            AnalysisReportKind::PrReview => "PR 评审",
+            AnalysisReportKind::IssueTriage => "Issue 初筛",
         }
     }
 }
@@ -177,8 +170,8 @@ pub(crate) fn stage(
     now: i64,
 ) -> ApiResult<Option<IngestCommit>> {
     let (kind, v) = match event {
-        "pull_request" => (Kind::PrReview, &payload["pull_request"]),
-        "issues" => (Kind::IssueTriage, &payload["issue"]),
+        "pull_request" => (AnalysisReportKind::PrReview, &payload["pull_request"]),
+        "issues" => (AnalysisReportKind::IssueTriage, &payload["issue"]),
         _ => return Ok(None),
     };
     if steve_store::github::automation(tx, delivery, None)?.is_some() {
@@ -188,7 +181,7 @@ pub(crate) fn stage(
     let head = valid_sha(&v["head"]["sha"]);
     let base = valid_sha(&v["base"]["sha"]);
     let number = v["number"].as_i64().filter(|n| *n > 0);
-    let subject = Subject {
+    let subject = AnalysisSubject {
         kind,
         repo_id: repo.id.clone(),
         number: number.unwrap_or_default(),
@@ -269,7 +262,7 @@ pub(crate) fn stage(
 fn skip_reason(
     c: &mut impl steve_store::Read,
     repo: &RepoRow,
-    subject: &Subject,
+    subject: &AnalysisSubject,
     v: &Value,
     action: &str,
 ) -> ApiResult<Option<&'static str>> {
@@ -280,7 +273,7 @@ fn skip_reason(
     let new_since_link =
         ts(&v["created_at"]).is_some_and(|t| t >= repo.created.div_euclid(1000) * 1000);
     Ok(match subject.kind {
-        Kind::PrReview => {
+        AnalysisReportKind::PrReview => {
             if !matches!(
                 action,
                 "opened" | "reopened" | "synchronize" | "ready_for_review" | "poll"
@@ -308,7 +301,7 @@ fn skip_reason(
                 _ => None,
             }
         }
-        Kind::IssueTriage => {
+        AnalysisReportKind::IssueTriage => {
             if !matches!(action, "opened" | "poll") || !v["pull_request"].is_null() {
                 Some("action")
             } else if !new_since_link {
@@ -348,7 +341,12 @@ fn existing_item(
     event: &str,
 ) -> ApiResult<Option<String>> {
     Ok(steve_store::link_repo::subject_for_object(
-        c, ws, "item", RESULT, "event", event,
+        c,
+        ws,
+        "item",
+        ANALYSIS_RESULT_PREDICATE,
+        "event",
+        event,
     )?)
 }
 
@@ -429,7 +427,8 @@ impl Action for Analyze {
             );
         };
         let ws = cx.ws().to_owned();
-        let Ok(subject) = serde_json::from_value::<Subject>(cx.event()["payload"].clone()) else {
+        let Ok(subject) = serde_json::from_value::<AnalysisSubject>(cx.event()["payload"].clone())
+        else {
             return skipped(
                 cx,
                 steve_types::SignalSkipReason::RuleSkipped,
@@ -487,7 +486,7 @@ impl Action for Analyze {
 
         // Deterministic pre-model gating per analysis kind.
         match subject.kind {
-            Kind::IssueTriage => {
+            AnalysisReportKind::IssueTriage => {
                 // Fast pre-sleep check: if a paired PR already exists, link/skip immediately.
                 match find_issue_preemption(store, &ws, &repo, &conn, subject.number).await {
                     Ok(Some(hit)) => {
@@ -542,7 +541,7 @@ impl Action for Analyze {
                     }
                 }
             }
-            Kind::PrReview => {
+            AnalysisReportKind::PrReview => {
                 let scope = Settings::of(&repo.settings).pr_review_scope;
                 let local_pr = match store.read(|c| {
                     steve_store::github::pr_by_number(c, &repo.id, subject.number)
@@ -595,7 +594,7 @@ impl Action for Analyze {
         let post_live = match conn.get(&path).await {
             Ok(v) => v,
             Err(e) => {
-                let stage = if subject.kind == Kind::PrReview {
+                let stage = if subject.kind == AnalysisReportKind::PrReview {
                     steve_i18n::t!("github.automation.stage_recheck_pr")
                 } else {
                     steve_i18n::t!("github.automation.stage_recheck_issue")
@@ -612,7 +611,7 @@ impl Action for Analyze {
                 None,
             );
         }
-        if subject.kind == Kind::IssueTriage {
+        if subject.kind == AnalysisReportKind::IssueTriage {
             // Check #2 (before saving report): catch PRs opened while the model was running.
             match find_issue_preemption(store, &ws, &repo, &conn, subject.number).await {
                 Ok(Some(hit)) => {
@@ -773,7 +772,7 @@ fn apply_issue_preemption(
     ws: &str,
     event: &str,
     repo: &RepoRow,
-    subject: &Subject,
+    subject: &AnalysisSubject,
     live: &Value,
     hit: IssuePreemption,
 ) -> NodeOutcome {
@@ -959,7 +958,7 @@ fn read_analysis_admission(
     store: &steve_store::Store,
     ws: &str,
     event: &str,
-    subject: &Subject,
+    subject: &AnalysisSubject,
     event_data: &Value,
 ) -> ApiResult<(Option<RepoRow>, Option<String>, bool)> {
     store.read(|c| {
@@ -1004,7 +1003,7 @@ enum EvidenceOutcome {
 
 /// Load only the evidence belonging to this admitted PR revision or Issue.
 async fn analysis_evidence(
-    subject: &Subject,
+    subject: &AnalysisSubject,
     repo: &RepoRow,
     conn: &crate::GhConn,
     store: &steve_store::Store,
@@ -1013,7 +1012,7 @@ async fn analysis_evidence(
 ) -> Result<EvidenceOutcome, NodeOutcome> {
     let fail = |stage, message| Err(analysis_failed(stage, message));
     Ok(match subject.kind {
-        Kind::PrReview => {
+        AnalysisReportKind::PrReview => {
             let (Some(base), Some(head)) = (&subject.base, &subject.head) else {
                 return fail("读取 PR 差异", "缺少提交 SHA".into());
             };
@@ -1035,7 +1034,7 @@ async fn analysis_evidence(
                 Err(e) => return fail("读取 PR 差异", e.to_string()),
             }
         }
-        Kind::IssueTriage => {
+        AnalysisReportKind::IssueTriage => {
             // Recent local records only; explicitly not a claim of exhaustive duplicate search.
             match store.read(|c| {
                 steve_store::github::issues(c, ws, Some(&repo.id), None).map_err(ApiError::from)
@@ -1056,17 +1055,17 @@ async fn analysis_evidence(
 
 /// Build the tool-free prompt and its tier, keeping untrusted content quoted.
 fn analysis_request(
-    kind: Kind,
+    kind: AnalysisReportKind,
     bot: &steve_flow::nodes::bot::BotInfo,
     title: &str,
     body: &str,
     evidence: &str,
 ) -> (String, Tier) {
     let limits = match kind {
-        Kind::PrReview => {
+        AnalysisReportKind::PrReview => {
             "做防御性代码评审。只报告有 diff 证据的具体缺陷或回归风险，附文件、位置、影响、修复建议；说明检查覆盖和缺失，不输出利用方法，不假称运行了测试，不作 GitHub 审批结论。"
         }
-        Kind::IssueTriage => {
+        AnalysisReportKind::IssueTriage => {
             "分类为缺陷、功能、问题或待判断；列出复现资料够不够、缺什么和下一步。仅在给定候选有证据时列可能重复的编号；不是全库查重，不承诺已经复现。"
         }
     };
@@ -1079,7 +1078,7 @@ fn analysis_request(
             "标题：{title}\n正文（最多 6000 字）：{body}\n证据：\n{evidence}"
         )),
     );
-    let tier = if kind == Kind::PrReview {
+    let tier = if kind == AnalysisReportKind::PrReview {
         Tier::Smart
     } else {
         Tier::Fast
@@ -1233,7 +1232,7 @@ async fn run_analysis_model(
 struct ReportInput<'a> {
     ws: &'a str,
     event: &'a str,
-    subject: &'a Subject,
+    subject: &'a AnalysisSubject,
     repo: &'a RepoRow,
     bot: &'a steve_flow::nodes::bot::BotInfo,
     title: &'a str,
@@ -1270,14 +1269,14 @@ fn format_report_title(input: &ReportInput<'_>) -> String {
 fn find_pr_carrier(
     c: &mut impl steve_store::Read,
     ws: &str,
-    subject: &Subject,
+    subject: &AnalysisSubject,
 ) -> ApiResult<Option<String>> {
-    let carrier_key = subject.pr_carrier_key();
+    let carrier_key = target_object_id(&subject.repo_id, subject.number);
     for item_id in steve_store::link_repo::item_subjects(
         c,
         ws,
-        PR_CARRIER,
-        PR_CARRIER_OBJ_KIND,
+        PR_CARRIER_PREDICATE,
+        PR_TARGET_OBJECT_KIND,
         &carrier_key,
         true,
     )? {
@@ -1321,7 +1320,7 @@ fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<SaveR
             });
         };
         match subject.kind {
-            Kind::PrReview => {
+            AnalysisReportKind::PrReview => {
                 let pr = steve_store::github::pr_by_number(tx, &current.id, subject.number)?;
                 let scope = Settings::of(&current.settings).pr_review_scope;
                 if let Some(skip) = pr_review_scope_skip(&scope, pr.as_ref()) {
@@ -1372,15 +1371,18 @@ fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<SaveR
                     ws,
                     &links::NewLink::new(
                         ObjRef::new("item", &item.id),
-                        PR_CARRIER,
-                        ObjRef::new(PR_CARRIER_OBJ_KIND, &subject.pr_carrier_key()),
+                        PR_CARRIER_PREDICATE,
+                        ObjRef::new(
+                            PR_TARGET_OBJECT_KIND,
+                            &target_object_id(&subject.repo_id, subject.number),
+                        ),
                         "github",
                     ),
                 )?;
                 link_report_provenance(tx, input, &item.id, false)?;
                 Ok(SaveReportOutcome::Saved(item.id))
             }
-            Kind::IssueTriage => {
+            AnalysisReportKind::IssueTriage => {
                 if let Some(issue) =
                     steve_store::github::issue_by_number(tx, &current.id, subject.number)?
                 {
@@ -1414,14 +1416,14 @@ fn supersede_stale_comment_decisions(
     tx: &mut steve_store::W<'_>,
     ws: &str,
     item_id: &str,
-    subject: &Subject,
+    subject: &AnalysisSubject,
 ) -> ApiResult<()> {
     let decisions = steve_store::decision_repo::all_for_item_actor(
         tx,
         ws,
         item_id,
-        crate::comment::COMMENT,
-        APPROVAL_ACTOR,
+        COMMENT_SUBJECT_TYPE,
+        ANALYSIS_APPROVAL_ACTOR,
     )?;
     let reason = json!({
         "reason": "pr_updated",
@@ -1430,7 +1432,7 @@ fn supersede_stale_comment_decisions(
     });
     for d in decisions {
         if d.status == steve_types::DecisionStatus::Open
-            && !decision_matches_subject(&d, item_id, subject)
+            && !analysis_decision_matches_subject(&d, item_id, subject)
         {
             DecisionRows(tx).apply(&d, DecisionChange::Supersede, &reason, None)?;
         }
@@ -1502,16 +1504,8 @@ fn link_report_provenance(
     updated_carrier: bool,
 ) -> ApiResult<()> {
     let (ws, event, subject, report) = (input.ws, input.event, input.subject, input.report);
+    add_analysis_link(tx, ws, item_id, event, subject, report)?;
     let result = ObjRef::new("item", item_id);
-    let mut data = links::NewLink::new(
-        result.clone(),
-        RESULT,
-        ObjRef::new("event", event),
-        "github",
-    );
-    // Target and draft are tied to the result, not to the expiring delivery/run.
-    data.props = json!({"subject": subject, "report": report});
-    links::Links(tx).add(ws, &data)?;
     for (ty, id) in [("event", event), ("flow_run", input.run_id)] {
         links::Links(tx).add(
             ws,
@@ -1615,85 +1609,33 @@ fn publication(
     item: &str,
     event_id: Option<&str>,
 ) -> ApiResult<Option<Value>> {
-    let latest = item_result(c, ws, item)?;
-    let result = match event_id {
-        Some(ev) => item_result_for_event(c, ws, item, ev)?,
-        None => latest.clone(),
-    };
-    let Some((subject, _)) = result else {
+    let Some(report) = analysis_report_view(c, ws, item, event_id)? else {
         return Ok(None);
     };
-    let is_latest = latest.as_ref().is_some_and(|(l, _)| *l == subject);
-    if let Some(d) = result_decision_for_subject(c, ws, item, &subject)? {
-        let effect = steve_store::github::effect_of(c, &d.id)?;
-        let state = if d.result["choice"] == "no" {
-            "declined"
-        } else if let Some(e) = &effect {
-            e.state.as_str()
-        } else if matches!(
-            d.status,
-            steve_types::DecisionStatus::Superseded | steve_types::DecisionStatus::Expired
-        ) {
-            "stale"
-        } else if d.status == steve_types::DecisionStatus::Open {
-            if is_latest && local_target(c, ws, &subject)?.is_some() {
-                "approval"
-            } else {
-                "stale"
-            }
-        } else {
-            "closed"
-        };
-        return Ok(Some(json!({
-            "state": state,
-            "error": effect.as_ref().and_then(|e| e.last_error.as_deref()),
-            "url": effect.as_ref().and_then(|e| e.result["url"].as_str()),
-        })));
+    if report.error.is_none() && report.url.is_none() {
+        return Ok(Some(json!({ "state": report.state })));
     }
     Ok(Some(json!({
-        "state": if is_latest && local_target(c, ws, &subject)?.is_some() { "available" } else { "stale" }
+        "state": report.state,
+        "error": report.error,
+        "url": report.url,
     })))
-}
-
-fn decode_result_props(props: Value) -> ApiResult<(Subject, String)> {
-    let subject = serde_json::from_value(props["subject"].clone())?;
-    Ok((subject, props["report"].as_str().unwrap_or("").to_owned()))
 }
 
 fn item_result(
     c: &mut impl steve_store::Read,
     ws: &str,
     item: &str,
-) -> ApiResult<Option<(Subject, String)>> {
-    steve_store::link_repo::item_props_latest(c, ws, item, RESULT)?
-        .map(decode_result_props)
-        .transpose()
-}
-
-fn item_result_for_event(
-    c: &mut impl steve_store::Read,
-    ws: &str,
-    item: &str,
-    event_id: &str,
-) -> ApiResult<Option<(Subject, String)>> {
-    steve_store::link_repo::item_props_for_object(c, ws, item, RESULT, "event", event_id)?
-        .map(decode_result_props)
-        .transpose()
+) -> ApiResult<Option<(AnalysisSubject, String)>> {
+    Ok(
+        steve_store::link_repo::item_props_latest(c, ws, item, ANALYSIS_RESULT_PREDICATE)?
+            .map(decode_analysis_result_props)
+            .transpose()?,
+    )
 }
 
 fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn decision_subject_prefix(item: &str, subject: &Subject) -> String {
-    match subject.kind {
-        Kind::PrReview => format!(
-            "automation:{item}:{}:{}:",
-            subject.head.as_deref().unwrap_or(""),
-            subject.base.as_deref().unwrap_or("")
-        ),
-        Kind::IssueTriage => format!("automation:{item}:issue:"),
-    }
 }
 
 fn decision_pinned_pr_revs<'a>(
@@ -1712,60 +1654,19 @@ fn decision_pinned_pr_revs<'a>(
     (is_sha40(head) && is_sha40(base)).then_some((head, base))
 }
 
-fn decision_matches_subject(d: &steve_store::Decision, item: &str, subject: &Subject) -> bool {
-    let prefix = decision_subject_prefix(item, subject);
-    matches!(
-        &d.source_revision,
-        Some(steve_store::DecisionSource::Revision { revision }) if revision.starts_with(&prefix)
-    )
-}
-
-fn result_decision_for_subject(
-    c: &mut impl steve_store::Read,
-    ws: &str,
-    item: &str,
-    subject: &Subject,
-) -> ApiResult<Option<steve_store::Decision>> {
-    let decisions = steve_store::decision_repo::all_for_item_actor(
-        c,
-        ws,
-        item,
-        crate::comment::COMMENT,
-        APPROVAL_ACTOR,
-    )?;
-    Ok(decisions
-        .into_iter()
-        .find(|d| decision_matches_subject(d, item, subject)))
-}
-
 fn local_target(
     c: &mut impl steve_store::Read,
     ws: &str,
-    subject: &Subject,
+    subject: &AnalysisSubject,
 ) -> ApiResult<Option<crate::comment::Target>> {
-    let Some(repo) = steve_store::github::repo_get(c, &subject.repo_id)?
-        .filter(|r| r.workspace_id == ws && r.enabled)
-    else {
-        return Ok(None);
-    };
-    let id = match subject.kind {
-        Kind::PrReview => steve_store::github::pr_by_number(c, &repo.id, subject.number)?
-            .filter(|pr| {
-                pr.state == "open"
-                    && !pr.draft
-                    && Some(pr.head_sha.as_str()) == subject.head.as_deref()
-            })
-            .map(|p| p.id),
-        Kind::IssueTriage => steve_store::github::issue_by_number(c, &repo.id, subject.number)?
-            .filter(|i| i.state == "open")
-            .map(|i| i.id),
-    };
-    Ok(id.map(|id| crate::comment::Target {
-        repo,
-        subject: id,
-        number: subject.number,
-        is_pr: subject.kind == Kind::PrReview,
-    }))
+    Ok(
+        analysis_local_target(c, ws, subject)?.map(|(repo, id)| crate::comment::Target {
+            repo,
+            subject: id,
+            number: subject.number,
+            is_pr: subject.kind == AnalysisReportKind::PrReview,
+        }),
+    )
 }
 
 /// Manual request only. Opens an ordinary one-shot comment decision, never an external effect.
@@ -1781,7 +1682,16 @@ pub(crate) async fn comment_draft(
         }
         let (subject, report) =
             item_result(tx, ws, &item)?.ok_or_else(|| ApiError::not_found("GitHub 分析结果"))?;
-        if let Some(d) = result_decision_for_subject(tx, ws, &item, &subject)? {
+        if let Some(d) = steve_store::decision_repo::all_for_item_actor(
+            tx,
+            ws,
+            &item,
+            COMMENT_SUBJECT_TYPE,
+            ANALYSIS_APPROVAL_ACTOR,
+        )?
+        .into_iter()
+        .find(|d| analysis_decision_matches_subject(d, &item, &subject))
+        {
             return Ok(d);
         }
         let target = local_target(tx, ws, &subject)?.ok_or_else(|| {
@@ -1810,18 +1720,21 @@ pub(crate) async fn comment_draft(
         // bot commands just because the user approved sharing a report.
         let body = format!("{prefix}{}", literal_report(&report));
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
-        let revision = format!("{}{digest}", decision_subject_prefix(&item, &subject));
+        let revision = format!(
+            "{}{digest}",
+            analysis_decision_subject_prefix(&item, &subject)
+        );
         let decision = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
             workspace_id: ws.clone(),
             kind: "approve".into(),
-            subject_type: crate::comment::COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: target.subject,
             item_id: Some(item.clone()),
             session_id: None,
             question: q,
             draft: Some(body),
             options: Some(vec!["yes".into(), "no".into()]),
-            requested_by: APPROVAL_ACTOR.into(),
+            requested_by: ANALYSIS_APPROVAL_ACTOR.into(),
             question_template: None,
             source: Some(steve_store::DecisionSource::Revision { revision }),
             wait: None,
@@ -1841,7 +1754,7 @@ pub(crate) fn check_approval(
     let (subject, _) =
         item_result(c, ws, item)?.ok_or_else(|| ApiError::not_found("GitHub 分析结果"))?;
     let pinned_ok = match subject.kind {
-        Kind::PrReview => matches!(
+        AnalysisReportKind::PrReview => matches!(
             (
                 decision_pinned_pr_revs(d, item),
                 subject.head.as_deref(),
@@ -1849,7 +1762,7 @@ pub(crate) fn check_approval(
             ),
             (Some((ph, pb)), Some(sh), Some(sb)) if ph == sh && pb == sb
         ),
-        Kind::IssueTriage => decision_matches_subject(d, item, &subject),
+        AnalysisReportKind::IssueTriage => analysis_decision_matches_subject(d, item, &subject),
     };
     if !pinned_ok {
         return Err(ApiError::conflict(steve_i18n::t!(
@@ -1879,7 +1792,7 @@ pub(crate) async fn check_before_send(
             let Some((mut subject, _)) = item_result(c, &d.workspace_id, item)? else {
                 return Ok(None);
             };
-            if subject.kind == Kind::PrReview {
+            if subject.kind == AnalysisReportKind::PrReview {
                 let Some((head, base)) = decision_pinned_pr_revs(d, item) else {
                     return Err(ApiError::conflict(steve_i18n::t!(
                         "github.automation.approval_target_changed"
@@ -1909,9 +1822,9 @@ pub(crate) async fn check_before_send(
 mod tests {
     use super::*;
 
-    fn pr_subject(base: &str, head: &str) -> Subject {
-        Subject {
-            kind: Kind::PrReview,
+    fn pr_subject(base: &str, head: &str) -> AnalysisSubject {
+        AnalysisSubject {
+            kind: AnalysisReportKind::PrReview,
             repo_id: "ghr_1".into(),
             number: 7,
             head: Some(head.into()),
@@ -1970,8 +1883,8 @@ mod tests {
             Err(TargetMismatch::PrBaseChanged)
         );
 
-        let issue = Subject {
-            kind: Kind::IssueTriage,
+        let issue = AnalysisSubject {
+            kind: AnalysisReportKind::IssueTriage,
             repo_id: "ghr_1".into(),
             number: 9,
             head: None,
@@ -1988,7 +1901,7 @@ mod tests {
             id: "dec_1".into(),
             workspace_id: "ws_1".into(),
             kind: "approve".into(),
-            subject_type: crate::comment::COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: "ghp_1".into(),
             item_id: Some("ST-7".into()),
             session_id: None,
@@ -1996,7 +1909,7 @@ mod tests {
             draft: String::new(),
             options: vec!["yes".into(), "no".into()],
             status: steve_types::DecisionStatus::Open,
-            requested_by: APPROVAL_ACTOR.into(),
+            requested_by: ANALYSIS_APPROVAL_ACTOR.into(),
             source_revision: revision
                 .map(|r| steve_store::DecisionSource::Revision { revision: r.into() }),
             result: Value::Null,
@@ -2025,26 +1938,26 @@ mod tests {
         let s1 = pr_subject(&base1, &head);
         let s2 = pr_subject(&base2, &head);
 
-        let rev = format!("{}{digest}", decision_subject_prefix("ST-7", &s1));
+        let rev = format!("{}{digest}", analysis_decision_subject_prefix("ST-7", &s1));
         let d = fake_decision(Some(&rev));
 
         assert_eq!(
             decision_pinned_pr_revs(&d, "ST-7"),
             Some((head.as_str(), base1.as_str()))
         );
-        assert!(decision_matches_subject(&d, "ST-7", &s1));
+        assert!(analysis_decision_matches_subject(&d, "ST-7", &s1));
         assert!(
-            !decision_matches_subject(&d, "ST-7", &s2),
+            !analysis_decision_matches_subject(&d, "ST-7", &s2),
             "same head with changed base SHA must not match"
         );
 
         let legacy = fake_decision(Some(&format!("automation:ST-7:{digest}")));
         assert_eq!(decision_pinned_pr_revs(&legacy, "ST-7"), None);
-        assert!(!decision_matches_subject(&legacy, "ST-7", &s1));
+        assert!(!analysis_decision_matches_subject(&legacy, "ST-7", &s1));
 
         let head_only = fake_decision(Some(&format!("automation:ST-7:{head}:{digest}")));
         assert_eq!(decision_pinned_pr_revs(&head_only, "ST-7"), None);
-        assert!(!decision_matches_subject(&head_only, "ST-7", &s1));
+        assert!(!analysis_decision_matches_subject(&head_only, "ST-7", &s1));
     }
 }
 

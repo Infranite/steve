@@ -2398,6 +2398,7 @@ impl Discovery for FakeNode {
             version: u.build.version.clone(),
             previous: st.build.as_ref().map(|b| b.version.clone()),
             error: None,
+            failure: None,
             updated: Timestamp(st.now),
         };
         st.upgrades.insert(u.operation.clone(), state.clone());

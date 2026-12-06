@@ -32,7 +32,7 @@ impl TimelineSource for MailTimeline {
                     } else {
                         steve_i18n::t!("mail.timeline.received", subject = subject)
                     },
-                    href: format!("#/mail/t/{thread}"),
+                    href: steve_types::routes::mail_thread_href(&thread),
                 }
             })
             .collect())
