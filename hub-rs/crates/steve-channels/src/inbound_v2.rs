@@ -3078,14 +3078,15 @@ async fn handle_space_updated(
                             // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
                             let renamed = !meta.name.trim().is_empty()
                                 && registration::rename_only(w, &space.id, meta.name.trim(), now)?;
-                            let pres = update_presentation_only(
-                                w,
-                                ws,
-                                &space.id,
-                                meta,
-                                steve_types::SpaceEventKind::Config,
-                                now,
-                            )?;
+                            // Name changes alter config-plane identity; avatar-only presentation updates
+                            // stay Data across all ingress/backfill/event paths.
+                            let event_kind = if renamed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
+                            let pres =
+                                update_presentation_only(w, ws, &space.id, meta, event_kind, now)?;
                             if renamed && !pres.updated {
                                 registration::emit(
                                     w,

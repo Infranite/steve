@@ -1207,4 +1207,69 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
     assert!(!pres_none_repeat);
     assert!(take_space_events(&events).is_empty());
     assert_eq!(read_timestamps(&store).0, 170_100);
+
+    // Empty-name backfill CAS: writing a non-empty name emits Config; updating kind with an
+    // empty name emits Data.
+    store
+        .fixture_write(|c| {
+            c.execute_batch(
+                "INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, status, member_count, has_external, created, updated)
+                 VALUES
+                   ('spc_nameless', 'default', 'chat', 'conn_1', 'group', 'chat_empty_1', '', 'active', 0, 0, 100, 100),
+                   ('spc_kind_only', 'default', 'chat', 'conn_1', 'group', 'chat_empty_2', '', 'active', 0, 0, 100, 100);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .write(|w| {
+            let name_fill = steve_store::channel_spaces::registration::fill_empty_metadata_cas(
+                w,
+                &steve_store::channel_spaces::registration::EmptySpaceMetadataCas {
+                    ws: "default",
+                    space_id: "spc_nameless",
+                    external_id: "chat_empty_1",
+                    expected_name: "",
+                    expected_kind: "group",
+                    expected_status: "active",
+                    expected_updated: 100,
+                    name: "Ops Alerts",
+                    kind: "group",
+                    now: 200_000,
+                },
+            )?;
+            assert_eq!(
+                name_fill,
+                steve_store::channel_spaces::registration::EmptySpaceFill::Updated
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Config]);
+
+    store
+        .write(|w| {
+            let kind_fill = steve_store::channel_spaces::registration::fill_empty_metadata_cas(
+                w,
+                &steve_store::channel_spaces::registration::EmptySpaceMetadataCas {
+                    ws: "default",
+                    space_id: "spc_kind_only",
+                    external_id: "chat_empty_2",
+                    expected_name: "",
+                    expected_kind: "group",
+                    expected_status: "active",
+                    expected_updated: 100,
+                    name: "",
+                    kind: "p2p",
+                    now: 200_100,
+                },
+            )?;
+            assert_eq!(
+                kind_fill,
+                steve_store::channel_spaces::registration::EmptySpaceFill::Updated
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Data]);
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useState } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { HandIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldOffIcon, SparklesIcon } from "lucide-react"
 import { approvalApi } from "@/api/approval"
@@ -11,7 +11,7 @@ import { Select } from "@/components/affect/select-clean"
 import { Switch } from "@/components/affect/switch-clean"
 import { HarnessMark } from "@/components/harness-mark"
 import { qc, scopeKey } from "@/data/sync"
-import { VISIBLE_REFETCH_COOLDOWN_MS } from "@/data/use-hub-query"
+import { useHubQuery } from "@/data/use-hub-query"
 import type {
   ApprovalMode,
   DelegatedApprovalCategories,
@@ -82,20 +82,21 @@ function HarnessMatrix({ harnesses }: { harnesses: PermissionHarnessSupport[] })
 export function PermissionPolicyPanel() {
   const t = useT()
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const key = ["detail", scopeKey(), "permission-policy"]
-  const policy = useQuery({
-    queryKey: key,
-    queryFn: ({ signal }) => approvalApi.getPolicy(signal),
-  }, qc)
-  useHubEvents(["approval_policy"], () => void policy.refetch())
+  const policy = useHubQuery(
+    ["permission-policy"],
+    () => approvalApi.getPolicy(),
+    { events: ["approval_policy"] },
+  )
   const update = useMutation({
     mutationFn: ({ mode, revision, confirmed }: { mode: ApprovalMode; revision: number; confirmed?: boolean }) =>
       approvalApi.setPolicy(mode, revision, confirmed),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      policy.set(value)
     },
-    onError: (error) => { toast(error.message); void policy.refetch() },
+    onError: (error) => {
+      toast(error.message)
+      void policy.reload()
+    },
   }, qc)
   if (!policy.data) return null
   const data = policy.data
@@ -193,67 +194,21 @@ const OUTCOME_TONE: Record<DelegatedApprovalOutcome, BadgeTone> = {
 }
 
 // Coalesces rapid `delegated_approval_policy` updates so toggling settings does not hammer GET /delegated.
+// Uses 400ms (vs useHubQuery's 150ms default) so multi-click bursts across category checkboxes and
+// confidence sliders settle into one trailing GET without noticeable UI lag.
 const DELEGATED_POLICY_DEBOUNCE_MS = 400
 
 function DelegatedApprovalPanel() {
   const t = useT()
-  const key = ["detail", scopeKey(), "delegated-approval"]
-  const lastFetchedAtRef = useRef(0)
-  const delegated = useQuery({
-    queryKey: key,
-    // Omit `ctx.signal` (matching `useHubQuery`'s default `abortable = false`) so React <StrictMode> remounts
-    // coalesce onto the single in-flight fetch instead of aborting request #1 and firing two HTTP requests.
-    queryFn: () => {
-      lastFetchedAtRef.current = Date.now()
-      return approvalApi.getDelegated()
+  const delegated = useHubQuery(
+    ["permission-policy", "delegated"],
+    () => approvalApi.getDelegated(),
+    {
+      events: ["delegated_approval_policy"],
+      debounceMs: DELEGATED_POLICY_DEBOUNCE_MS,
+      refetchOnVisible: true,
     },
-    refetchOnMount: "always",
-  }, qc)
-  if (delegated.dataUpdatedAt > lastFetchedAtRef.current) {
-    lastFetchedAtRef.current = delegated.dataUpdatedAt
-  }
-  const refetchRef = useRef(delegated.refetch)
-  refetchRef.current = delegated.refetch
-  useHubEvents(["delegated_approval_policy"], () => void refetchRef.current(), DELEGATED_POLICY_DEBOUNCE_MS)
-
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof window === "undefined") return
-    let wasHidden = document.visibilityState !== "visible"
-    let wasBlurred = false
-    const maybeRefetch = () => {
-      const now = Date.now()
-      if (now - lastFetchedAtRef.current < VISIBLE_REFETCH_COOLDOWN_MS) return
-      lastFetchedAtRef.current = now
-      void refetchRef.current()
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        if (wasHidden) {
-          wasHidden = false
-          wasBlurred = false
-          maybeRefetch()
-        }
-      } else {
-        wasHidden = true
-      }
-    }
-    const onBlur = () => { wasBlurred = true }
-    const onFocus = () => {
-      if (wasBlurred && document.visibilityState === "visible") {
-        wasBlurred = false
-        wasHidden = false
-        maybeRefetch()
-      }
-    }
-    document.addEventListener("visibilitychange", onVisibility)
-    window.addEventListener("blur", onBlur)
-    window.addEventListener("focus", onFocus)
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility)
-      window.removeEventListener("blur", onBlur)
-      window.removeEventListener("focus", onFocus)
-    }
-  }, [])
+  )
 
   const save = useMutation({
     mutationFn: (body: {
@@ -263,24 +218,22 @@ function DelegatedApprovalPanel() {
       categories: DelegatedApprovalCategories
     }) => approvalApi.setDelegated(body),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      delegated.set(value)
     },
     onError: (err) => {
       toast(err.message)
-      void delegated.refetch()
+      void delegated.reload()
     },
   }, qc)
 
   const resetBreaker = useMutation({
     mutationFn: () => approvalApi.resetDelegatedBreaker(),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      delegated.set(value)
     },
     onError: (err) => {
       toast(err.message)
-      void delegated.refetch()
+      void delegated.reload()
     },
   }, qc)
 

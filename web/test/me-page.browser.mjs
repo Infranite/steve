@@ -6,15 +6,15 @@ const base = process.env.STEVE_TEST_WEB || 'http://127.0.0.1:5195'
 const page = await browser.newPage({ locale: 'zh-CN' })
 const errors = []; page.on('pageerror', e => errors.push(e.message))
 const puts = []
-let personasGets = 0, spacesGets = 0, holdingsGets = 0
+let personasGets = 0, spacesGets = 0, holdingsGets = 0, contactGets = 0, accountsGets = 0, itemsGets = 0, timelineGets = 0, memoriesGets = 0, orgGets = 0
 let png
 const attr = (id, key, value, source = 'me', status = 'confirmed') => ({id, key, label:key, value, source, source_label: source === 'me' ? '你确认' : 'Hub 用户资料', status, level:'public'})
-let contact = {id:'me1', name:'Morgan', is_me:true, kind:'real', aliases:[], rels:['me'], tags:[], org:null, avatar:null, note:'Long original note remains verbatim. '.repeat(30), status:'active', visibility:'private', profile:{checked:1,next_check:null,source:null,fields:{}},jobs:[],attrs:[attr('a1','call','Morgan'),attr('a2','call_external','Morgan Smith'),attr('a3','email','morgan@example.test','profile'),attr('a4','role','Engineer','agent','candidate'),attr('a5','project','Portable tools','agent','candidate')],teams:[],merges:[],reports_to:[]}
+let contact = {id:'me1', name:'Morgan', is_me:true, kind:'real', aliases:[], rels:['me'], tags:[], org:{id:'org_1',name:'Acme',title:null,dept:null}, avatar:null, note:'Long original note remains verbatim. '.repeat(30), status:'active', visibility:'private', profile:{checked:1,next_check:null,source:null,fields:{}},jobs:[],attrs:[attr('a1','call','Morgan'),attr('a2','call_external','Morgan Smith'),attr('a3','email','morgan@example.test','profile'),attr('a4','role','Engineer','agent','candidate'),attr('a5','project','Portable tools','agent','candidate')],teams:[],merges:[],reports_to:[]}
 await page.route('**/api/**', async route => {
  const u = new URL(route.request().url()), method = route.request().method()
  if (!u.pathname.startsWith('/api/')) return route.continue()
  let data = []
- if (u.pathname === '/api/me/contact' || u.pathname === '/api/contacts/me') data=contact
+ if (u.pathname === '/api/me/contact' || u.pathname === '/api/contacts/me') { if (method === 'GET') contactGets++; data=contact }
  else if (u.pathname === '/api/contacts/me1/avatar' && method === 'PUT') {
   puts.push(route.request().postDataBuffer());contact={...contact,avatar:{file:'avatar1'}};data=contact
  } else if (u.pathname === '/api/contacts/me1/avatar' && method === 'DELETE') {
@@ -28,13 +28,17 @@ await page.route('**/api/**', async route => {
  } else if(u.pathname==='/api/personas') { personasGets++; data=[{id:'persona1',name:'Project helper'}] }
  else if(u.pathname==='/api/spaces') { spacesGets++; data=[{id:'space1',name:'Project room',status:'active'}] }
  else if(u.pathname==='/api/people/me1/holdings') { holdingsGets++; data={accounts:[],responsible:[{role:'owner',role_label:'负责人',source:'manual',status:'confirmed',decision_id:null,others:[],object:{object_type:'connection',object_id:'con_1',type_label:'Connection',name:'飞书 Bot',kind:null,detail:'',party_id:null}}]} }
- else if(u.pathname==='/api/accounts') data=[
+ else if(u.pathname==='/api/parties/me1/items') { itemsGets++; data=[] }
+ else if(u.pathname==='/api/parties/me1/timeline') { timelineGets++; data=[] }
+ else if(u.pathname==='/api/parties/me1/memories') { memoriesGets++; data=[] }
+ else if(u.pathname==='/api/orgs/org_1') { orgGets++; data={id:'org_1',name:'Acme',aliases:[],kind:null,domains:[],note:'',tags:[],attrs:[],people:[],revision:1} }
+ else if(u.pathname==='/api/accounts') { accountsGets++; data=[
   {id:'mail1', system:{id:'mail',name:'Email'},handle:'morgan@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
   {id:'mail2',system:{id:'mail',name:'Email'},handle:'work@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
   {id:'fs_native',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'on_57d81faa093cd4bd01372f0f4cb0c665',handle_opaque:true,handles:[{handle:'on_57d81faa093cd4bd01372f0f4cb0c665',opaque:true,connection_id:null},{handle:'ou_082e2586aa11',opaque:true,connection_id:'con_bot'}],display_name:'',label:'Morgan',verified:true,source:'sync',source_label:'飞书通讯录',connection:null},
   {id:'fs_openlark',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'lark-1:id:7308551234',handle_opaque:true,handles:[{handle:'lark-1:id:7308551234',opaque:true,connection_id:null}],display_name:'Morgan',label:'Morgan',verified:true,source:'connect',source_label:'你接入',connection:{id:'con_1',status:'ok',caps:['msg.receive','msg.send_as_user'],last_sync:100,adapter:'ext_ws',identity:'self',plugin_id:'openlark',tenant_name:'Acme'}},
   {id:'fs_conn',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'lark-conn-1:id:7308551234',handle_opaque:true,handles:[{handle:'lark-conn-1:id:7308551234',opaque:true,connection_id:null}],display_name:'Morgan',label:'Morgan',verified:true,source:'connect',source_label:'你接入',connection:{id:'con_2',status:'ok',caps:['cal.read'],last_sync:100,adapter:'ext_ws',identity:'self',plugin_id:'openlark-connector',tenant_name:null}},
- ]
+ ] }
  else if(u.pathname.includes('/holdings')) data={accounts:[],responsible:[]}
  return route.fulfill({contentType:'application/json',body:JSON.stringify(data)})
 })
@@ -43,7 +47,14 @@ try {
  await page.goto(base+'/test/fixtures/people-management.html?me')
  await page.locator('[data-me-facts]').waitFor()
  await page.waitForTimeout(100)
- personasGets = 0; spacesGets = 0; holdingsGets = 0
+ assert.equal(itemsGets, 0, 'items must not load while profile tab is active')
+ assert.equal(timelineGets, 0, 'timeline must not load while profile tab is active')
+ assert.equal(memoriesGets, 0, 'memories must not load while profile tab is active')
+ const resetAllCounts = () => {
+  personasGets = 0; spacesGets = 0; holdingsGets = 0
+  contactGets = 0; accountsGets = 0; itemsGets = 0; timelineGets = 0; memoriesGets = 0; orgGets = 0
+ }
+ resetAllCounts()
  await page.evaluate(() => {
   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'patch', ops: [] } }))
   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'pty_other' } }))
@@ -52,6 +63,78 @@ try {
  assert.equal(personasGets, 0, 'MeFacts targets must not refetch /personas on patch events')
  assert.equal(spacesGets, 0, 'MeFacts targets must not refetch /spaces on patch events')
  assert.equal(holdingsGets, 0, 'ResponsibleSection must ignore patch and unrelated party events')
+ assert.equal(contactGets, 0, 'ContactView must ignore patch and unrelated party events')
+ assert.equal(accountsGets, 0, 'ContactBody accounts must ignore patch and unrelated party events')
+ assert.equal(itemsGets, 0, 'ContactBody items must ignore patch and unrelated party events')
+ assert.equal(timelineGets, 0, 'ContactBody timeline must ignore patch and unrelated party events')
+ assert.equal(memoriesGets, 0, 'ContactBody memories must ignore patch and unrelated party events')
+ assert.equal(orgGets, 0, 'ContactBody org must ignore patch and unrelated party events')
+ await Promise.all([
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/contacts/me'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/accounts'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/orgs/org_1'),
+  page.evaluate(() => {
+   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'me1' } }))
+  }),
+ ])
+ await page.waitForTimeout(250)
+ assert.equal(contactGets, 1, 'ContactView must refresh once on own party event')
+ assert.equal(accountsGets, 1, 'ContactBody accounts must refresh once on own party event')
+ assert.equal(orgGets, 1, 'ContactBody org must refresh once on own party event')
+ assert.equal(itemsGets, 0, 'inactive activity items must stay unmounted on own party event')
+ assert.equal(timelineGets, 0, 'inactive activity timeline must stay unmounted on own party event')
+ assert.equal(memoriesGets, 0, 'inactive activity memories must stay unmounted on own party event')
+ resetAllCounts()
+ await Promise.all([
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/accounts'),
+  page.evaluate(() => {
+   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'account_config', id: 'acc_1' } }))
+  }),
+ ])
+ await page.waitForTimeout(200)
+ assert.equal(accountsGets, 1, 'ContactBody accounts must refresh once on account_config event')
+ assert.equal(contactGets, 0, 'ContactView must ignore account_config events')
+ await Promise.all([
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/items'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/timeline'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/memories'),
+  page.locator('[data-contact-tabs]').getByText('互动记录与待办').click(),
+ ])
+ await page.locator('[data-contact-tab="activity"]').waitFor()
+ await page.waitForTimeout(100)
+ resetAllCounts()
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'patch', ops: [] } }))
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'pty_other' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(contactGets, 0, 'activity tab: ContactView ignores patch and foreign party')
+ assert.equal(accountsGets, 0, 'activity tab: accounts ignores patch and foreign party')
+ assert.equal(itemsGets, 0, 'activity tab: items ignores patch and foreign party')
+ assert.equal(timelineGets, 0, 'activity tab: timeline ignores patch and foreign party')
+ assert.equal(memoriesGets, 0, 'activity tab: memories ignores patch and foreign party')
+ assert.equal(orgGets, 0, 'activity tab: org ignores patch and foreign party')
+ await Promise.all([
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/contacts/me'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/accounts'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/items'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/timeline'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/parties/me1/memories'),
+  page.waitForResponse(r => new URL(r.url()).pathname === '/api/orgs/org_1'),
+  page.evaluate(() => {
+   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'party', id: 'me1' } }))
+  }),
+ ])
+ await page.waitForTimeout(250)
+ assert.equal(contactGets, 1)
+ assert.equal(accountsGets, 1)
+ assert.equal(itemsGets, 1)
+ assert.equal(timelineGets, 1)
+ assert.equal(memoriesGets, 1)
+ assert.equal(orgGets, 1)
+ await page.locator('[data-contact-tabs]').getByText('概览与资料').click()
+ await page.locator('[data-me-facts]').waitFor()
+ resetAllCounts()
  await page.evaluate(() => {
   window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'persona', id: 'persona1' } }))
  })

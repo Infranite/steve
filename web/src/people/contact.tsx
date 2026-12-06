@@ -22,7 +22,7 @@ import { channelsApi } from "@/api/channels"
 import { fetchSharedPersonas } from "@/data/personas"
 import { matchesConfigSpaceEvent } from "@/channels/space-events"
 import { useHubQuery } from "@/data/use-hub-query"
-import { LevelSel, Loading, PEOPLE_EVENTS, Section, act, codes, day, joinList, label, orgLine, relLabel, visLabel } from "@/people/common"
+import { LevelSel, Loading, Section, act, codes, day, joinList, label, orgLine, relLabel, visLabel } from "@/people/common"
 import { disambiguateActors, formatActorName, partyActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { MergeDialog } from "@/people/pending"
@@ -48,7 +48,16 @@ const MEM_FOLD = 5
 
 export function ContactView({ id }: { id: string }) {
   const t = useT()
-  const { data: c, error: err, status, reload } = useHubQuery(["people", "contact", id], () => people.contact(id), { events: PEOPLE_EVENTS })
+  const contactIdRef = useRef<string | null>(id === "me" ? null : id)
+  const { data: c, error: err, status, reload } = useHubQuery(["people", "contact", id], () => people.contact(id), {
+    events: ["party"],
+    filter: (e) => {
+      if (e.type !== "party") return false
+      const targetId = contactIdRef.current ?? (id === "me" ? null : id)
+      return !targetId || e.id === targetId
+    },
+  })
+  contactIdRef.current = c?.id ?? (id === "me" ? null : id)
   const back: [string, string] = ["#/contacts", t("people:shared.contacts")]
   if (err) return <Page title={t("people:shared.contacts")} back={back}><Empty title={status === 404 ? t("people:contact.notFound") : t("people:contact.loadFailed")} sub={status === 404 ? t("people:contact.goneSub") : err.message} /></Page>
   if (!c) return <Page title={t("people:shared.contacts")} back={back}><Loading /></Page>
@@ -66,14 +75,33 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
   const [tab, setTab] = useState<"profile" | "assets" | "activity">("profile")
   const [inspectKey, setInspectKey] = useState<string | null>(null)
   useEffect(() => { setTab("profile"); setInspectKey(null) }, [c.id])
-  const items = useHubQuery(["people", "items", c.id], () => people.items(c.id), { events: ["party", "item"] })
-  const tl = useHubQuery(["people", "timeline", c.id], () => people.timeline(c.id), { events: PEOPLE_EVENTS })
-  const mems = useHubQuery(["people", "memories", c.id], () => people.memories(c.id), { events: PEOPLE_EVENTS })
-  const accts = useHubQuery(["people", "accounts", c.id], () => people.accounts(c.id), { events: PEOPLE_EVENTS })
+  const orgId = c.org?.id
+  const items = useHubQuery(["people", "items", c.id], () => people.items(c.id), {
+    enabled: tab === "activity",
+    events: ["party", "item"],
+    filter: (e) => e.type === "item" || (e.type === "party" && e.id === c.id),
+  })
+  const tl = useHubQuery(["people", "timeline", c.id], () => people.timeline(c.id), {
+    enabled: tab === "activity",
+    events: ["party"],
+    filter: (e) => e.type === "party" && e.id === c.id,
+  })
+  const mems = useHubQuery(["people", "memories", c.id], () => people.memories(c.id), {
+    enabled: tab === "activity" || del,
+    events: ["party", "mm"],
+    filter: (e) => e.type === "mm" || (e.type === "party" && e.id === c.id),
+  })
+  const accts = useHubQuery(["people", "accounts", c.id], () => people.accounts(c.id), {
+    events: ["party", "account_config"],
+    filter: (e) => e.type === "account_config" || (e.type === "party" && e.id === c.id),
+  })
   const identities = accts.data ? groupPersonIdentities(accts.data, c.name) : []
   const inspected = inspectKey ? identities.find((x) => x.key === inspectKey) ?? null : null
-  const orgId = c.org?.id
-  const org = useHubQuery(["people", "org", orgId ?? null], () => (orgId ? people.org(orgId) : Promise.resolve(null)), { events: PEOPLE_EVENTS })
+  const org = useHubQuery(["people", "org", orgId ?? null], () => (orgId ? people.org(orgId) : Promise.resolve(null)), {
+    enabled: Boolean(orgId),
+    events: ["party"],
+    filter: (e) => e.type === "party" && (e.id === c.id || e.id === orgId),
+  })
   const rels = c.rels.filter((r) => r !== "me"), unconfirmed = c.kind === "unconfirmed"
   const mates = (org.data?.people ?? []).filter((x) => x.id !== c.id)
   const setRels = (r: string) => void act(people.patchContact(c.id, { rels: c.rels.includes(r) ? c.rels.filter((x) => x !== r) : [...c.rels, r] }))
@@ -428,7 +456,7 @@ export function AttrRow({ a, readOnly, onChanged }: { a: Attr; readOnly?: boolea
 export function NewAttr({ party, init, onDone }: { party: string; init: { key?: string; label: string }; onDone: () => void }) {
   const t = useT()
   const [label, setLabel] = useState(init.label), [v, setV] = useState(""), [busy, setBusy] = useState(false)
-  const defs = useHubQuery(["people", "attr-defs"], () => people.attrDefs().catch(() => []), { events: PEOPLE_EVENTS })
+  const defs = useHubQuery(["people", "attr-defs"], () => people.attrDefs().catch(() => []), { events: ["party"] })
   const save = async () => {
     const l = label.trim(), d = defs.data?.find((x) => x.label === l || x.key === l)
     setBusy(true)
@@ -492,7 +520,7 @@ function EditDialog({ c, onClose, onSaved }: { c: Contact; onClose: () => void; 
 
 function JobDialog({ c, onClose, onSaved }: { c: Contact; onClose: () => void; onSaved: () => void }) {
   const t = useT()
-  const orgs = useHubQuery(["people", "orgs"], () => people.orgs(), { events: PEOPLE_EVENTS })
+  const orgs = useHubQuery(["people", "orgs"], () => people.orgs(), { events: ["party"] })
   const [orgId, setOrgId] = useState(c.jobs.find((j) => !j.to)?.org_id ?? ""), [title, setTitle] = useState(c.jobs.find((j) => !j.to)?.title ?? ""), [dept, setDept] = useState(c.jobs.find((j) => !j.to)?.dept ?? ""), [busy, setBusy] = useState(false)
   const choose = (id: string) => { setOrgId(id); const j = c.jobs.find((x) => x.org_id === id); setTitle(j?.title ?? ""); setDept(j?.dept ?? "") }
   const save = async () => {

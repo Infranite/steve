@@ -886,6 +886,32 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         vec![steve_types::SpaceEventKind::Config],
         "MetadataChanged updating both name and v2 metadata must emit 1 Config Space event, got {combined_kinds:?}"
     );
+
+    // g. AvatarChanged without rename emits Data; Renamed emits Config.
+    let mut avatar_only = meta_with("Final", ExternalBoundary::HasExternal);
+    avatar_only.avatar_asset_id = Some("a.ext.group.01".into());
+    send_update(SpaceChangeKind::AvatarChanged, Some(avatar_only), &mut seq).await;
+    let avatar_kinds = space_event_kinds(env.take_events());
+    assert_eq!(
+        avatar_kinds,
+        vec![steve_types::SpaceEventKind::Data],
+        "avatar-only AvatarChanged must emit Data Space event, got {avatar_kinds:?}"
+    );
+
+    let mut renamed_with_avatar = meta_with("Final Renamed", ExternalBoundary::HasExternal);
+    renamed_with_avatar.avatar_asset_id = Some("a.ext.group.02".into());
+    send_update(
+        SpaceChangeKind::Renamed,
+        Some(renamed_with_avatar),
+        &mut seq,
+    )
+    .await;
+    let renamed_kinds = space_event_kinds(env.take_events());
+    assert_eq!(
+        renamed_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "Renamed must emit Config Space event, got {renamed_kinds:?}"
+    );
 }
 
 #[test]

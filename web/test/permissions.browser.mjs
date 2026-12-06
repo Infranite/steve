@@ -225,7 +225,7 @@ try {
   }
 
   // 4. DelegatedApprovalPanel ignores `decision`, refreshes once on `delegated_approval_policy`,
-  //    refreshes when tab becomes visible after cooldown, and refetches on remount (`refetchOnMount: "always"`).
+  //    refreshes when tab becomes visible after cooldown, and refetches on remount (`staleTimeMs: 0`).
   {
     const PERMISSIONS_CLOCK_START_MS = Date.UTC(2030, 0, 1, 12, 0, 0)
     // Exceeds DELEGATED_POLICY_DEBOUNCE_MS (400ms) so any unintended debounced refetch would fire.
@@ -297,7 +297,7 @@ try {
     assert.equal(remountRefresh.status(), 200)
     await page.locator('[data-delegated-approval]').waitFor()
     await page.clock.runFor(50)
-    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refetch on remount (refetchOnMount: "always"), got ${delegatedGets}`)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refetch on remount (staleTimeMs: 0), got ${delegatedGets}`)
     await page.close()
   }
 

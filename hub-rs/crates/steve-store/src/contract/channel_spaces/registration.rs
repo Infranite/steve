@@ -486,7 +486,12 @@ pub fn fill_empty_metadata_cas(
     if w.exec(&update)? == 0 {
         return Ok(EmptySpaceFill::Stale);
     }
-    emit(w, p.ws, p.space_id, steve_types::SpaceEventKind::Data);
+    let event_kind = if !trimmed.is_empty() {
+        steve_types::SpaceEventKind::Config
+    } else {
+        steve_types::SpaceEventKind::Data
+    };
+    emit(w, p.ws, p.space_id, event_kind);
     Ok(EmptySpaceFill::Updated)
 }
 
