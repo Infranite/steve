@@ -25,6 +25,7 @@ pub struct Registration {
     pub id: String,
     pub ws: String,
     pub initiator: String,
+    pub brand_requested: String,
     pub brand: String,
     pub switched: bool,
     pub device_item: Option<String>,
@@ -48,6 +49,7 @@ fn query() -> SelectStatement {
             "id",
             "workspace_id",
             "initiator",
+            "brand_requested",
             "brand",
             "switched",
             "device_item",
@@ -73,21 +75,22 @@ fn decode(row: &Row<'_>) -> Result<Registration> {
         id: row.get(0)?,
         ws: row.get(1)?,
         initiator: row.get(2)?,
-        brand: row.get(3)?,
-        switched: row.get::<i64>(4)? != 0,
-        device_item: row.get(5)?,
-        user_code: row.get(6)?,
-        verification_uri_complete: row.get(7)?,
-        interval_s: row.get(8)?,
-        expires_at: row.get(9)?,
-        state: row.get(10)?,
-        error: row.get(11)?,
-        error_kind: row.get(12)?,
-        app_may_exist: row.get::<i64>(13)? != 0,
-        client_id: row.get(14)?,
-        vault_item: row.get(15)?,
-        connection_id: row.get(16)?,
-        account_id: row.get(17)?,
+        brand_requested: row.get(3)?,
+        brand: row.get(4)?,
+        switched: row.get::<i64>(5)? != 0,
+        device_item: row.get(6)?,
+        user_code: row.get(7)?,
+        verification_uri_complete: row.get(8)?,
+        interval_s: row.get(9)?,
+        expires_at: row.get(10)?,
+        state: row.get(11)?,
+        error: row.get(12)?,
+        error_kind: row.get(13)?,
+        app_may_exist: row.get::<i64>(14)? != 0,
+        client_id: row.get(15)?,
+        vault_item: row.get(16)?,
+        connection_id: row.get(17)?,
+        account_id: row.get(18)?,
     })
 }
 
@@ -303,7 +306,6 @@ pub fn save(
 pub fn claim_verification(w: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
     Ok(w.exec(
         from_state(id, state::SAVED)
-            .and_where(Expr::col("vault_item").is_not_null())
             .and_where(Expr::col("error").is_null())
             .and_where(Expr::col("error_kind").is_null())
             .values([

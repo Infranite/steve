@@ -2,14 +2,21 @@
 //! who the bot or user is, that the app is a 企业自建应用, and which
 //! permissions are actually enabled.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Value, json};
 use steve_modules::accounts::connections::{
-    AccountInfo, ConnCx, Integration, Owner, ProviderError, StewardHint,
+    AccountInfo, ConnCx, Integration, Owner, ProviderError, SecretError, StewardHint,
 };
+use zeroize::Zeroizing;
 
+use super::auth::{APP_SECRET, MintError, mint_tenant_token_with_timeout};
 use super::client::{
-    Domain, FeishuClient, FeishuError, TokenSource, VerifyTokens, data, is_grant_link, is_scope,
+    self, Domain, FeishuClient, FeishuError, NetworkKind, TokenSource, VerifyTokens, data,
+    is_grant_link, is_scope, scrub_detail,
 };
 use super::ws;
 
@@ -404,12 +411,32 @@ pub struct BotInfo {
     pub activate_status: i64,
 }
 
+pub(crate) enum BotInfoError {
+    Request(FeishuError),
+    EmptyOpenId,
+}
+
 /// `GET /open-apis/bot/v3/info` (answers `bot` at the top level).
 pub async fn bot_info(
     client: &FeishuClient,
     tokens: &dyn TokenSource,
 ) -> Result<BotInfo, FeishuError> {
-    let v = client.get(tokens, "/open-apis/bot/v3/info", &[]).await?;
+    bot_info_detailed(client, tokens)
+        .await
+        .map_err(|e| match e {
+            BotInfoError::Request(err) => err,
+            BotInfoError::EmptyOpenId => FeishuError::Decode,
+        })
+}
+
+pub(crate) async fn bot_info_detailed(
+    client: &FeishuClient,
+    tokens: &dyn TokenSource,
+) -> Result<BotInfo, BotInfoError> {
+    let v = client
+        .get(tokens, "/open-apis/bot/v3/info", &[])
+        .await
+        .map_err(BotInfoError::Request)?;
     let b = v.get("bot").unwrap_or_else(|| data(&v));
     let s = |k: &str| {
         b.get(k)
@@ -427,7 +454,7 @@ pub async fn bot_info(
             .unwrap_or(0),
     };
     if info.open_id.is_empty() {
-        return Err(FeishuError::Decode);
+        return Err(BotInfoError::EmptyOpenId);
     }
     Ok(info)
 }
@@ -439,6 +466,8 @@ pub enum AppKind {
     SelfBuilt,
     /// 应用商店应用 (or a personal store app): `scene_type`.
     Store(i64),
+    /// The long-connection endpoint refused the app (403) when `application/v6` was unavailable.
+    WsForbidden,
     /// Neither check could tell.
     Unknown,
 }
@@ -478,13 +507,14 @@ pub async fn app_info(
             }
         }
         Err(e) => {
-            tracing::debug!(error = %e, "feishu: app info not readable, probing the long connection")
+            let detail = scrub_detail(&e.to_string(), &[app_secret]);
+            tracing::debug!(error = %detail, "feishu: app info not readable, probing the long connection");
         }
     }
     let kind = match ws::fetch_endpoint(client.http(), client.base(), app_id, app_secret).await {
         Ok(_) => AppKind::SelfBuilt,
         Err(ws::WsError::Client { code, .. }) if code == super::pbbp2::code::FORBIDDEN => {
-            AppKind::Store(-1)
+            AppKind::WsForbidden
         }
         Err(_) => AppKind::Unknown,
     };
@@ -587,25 +617,304 @@ pub fn check_user_scopes(granted: &[String]) -> Vec<PermissionCheck> {
 /// only work for self-built apps).
 pub const NOT_SELF_BUILT: &str = "这不是企业自建应用。Steve 只支持企业自建应用：请在飞书开发者后台新建一个企业自建应用并打开机器人能力";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyStage {
+    Token,
+    BotInfo,
+}
+
+impl VerifyStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::BotInfo => "bot_info",
+        }
+    }
+}
+
+/// Typed failure of [`verify_app_with_timeout`], preserving step, Feishu code, `scene_type`, and
+/// scrubbed log details without losing structure across `ProviderError`.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AppVerifyError {
+    #[error("缺少 App ID")]
+    MissingAppId,
+    #[error("{0}")]
+    Secret(#[from] SecretError),
+    #[error("{0}")]
+    Mint(#[from] MintError),
+    #[error("飞书不认这个令牌（{}）", .code.map_or_else(|| "unknown".into(), |c| c.to_string()))]
+    TokenRejected { code: Option<i64>, detail: String },
+    #[error("{provider_error}")]
+    BotUnavailable {
+        code: Option<i64>,
+        detail: String,
+        provider_error: ProviderError,
+    },
+    #[error("{NOT_SELF_BUILT}")]
+    NotSelfBuilt {
+        scene_type: Option<i64>,
+        feishu_code: Option<i64>,
+        detail: String,
+    },
+    #[error("飞书限流了，请稍后再试")]
+    RateLimited {
+        stage: VerifyStage,
+        code: Option<i64>,
+        detail: String,
+    },
+    #[error("飞书请求超时")]
+    Timeout { stage: VerifyStage, detail: String },
+    #[error("{provider_error}")]
+    Network {
+        stage: VerifyStage,
+        detail: String,
+        provider_error: ProviderError,
+    },
+}
+
+impl From<AppVerifyError> for ProviderError {
+    fn from(e: AppVerifyError) -> Self {
+        match e {
+            AppVerifyError::MissingAppId => Self::Config("缺少 App ID".into()),
+            AppVerifyError::Secret(s) => Self::from(s),
+            AppVerifyError::Mint(m) => Self::from(m),
+            AppVerifyError::TokenRejected { code, .. } => Self::Auth(
+                FeishuError::TokenInvalid {
+                    code: code.unwrap_or(0),
+                }
+                .to_string(),
+            ),
+            AppVerifyError::BotUnavailable { provider_error, .. } => provider_error,
+            AppVerifyError::NotSelfBuilt { .. } => Self::Rejected(NOT_SELF_BUILT.into()),
+            AppVerifyError::RateLimited { .. } => Self::Transient(
+                FeishuError::RateLimited {
+                    code: 0,
+                    reset: None,
+                }
+                .to_string(),
+            ),
+            AppVerifyError::Timeout { .. } => {
+                Self::Transient(FeishuError::Network(NetworkKind::Timeout).to_string())
+            }
+            AppVerifyError::Network { provider_error, .. } => provider_error,
+        }
+    }
+}
+
+struct DirectVerifyTokens<'a> {
+    cx: &'a ConnCx,
+    base: String,
+    app_id: String,
+    app_secret: Zeroizing<String>,
+    timeout: Duration,
+    cached: tokio::sync::Mutex<Option<Zeroizing<String>>>,
+    last_error: Mutex<Option<MintError>>,
+    known_secrets: Arc<Mutex<Vec<Zeroizing<String>>>>,
+}
+
+impl<'a> DirectVerifyTokens<'a> {
+    fn new(
+        cx: &'a ConnCx,
+        base: String,
+        app_id: String,
+        app_secret: Zeroizing<String>,
+        timeout: Duration,
+        known_secrets: Arc<Mutex<Vec<Zeroizing<String>>>>,
+    ) -> Self {
+        Self {
+            cx,
+            base,
+            app_id,
+            app_secret,
+            timeout,
+            cached: tokio::sync::Mutex::new(None),
+            last_error: Mutex::new(None),
+            known_secrets,
+        }
+    }
+
+    fn take_last_error(&self) -> Option<MintError> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn known_secret_strings(&self) -> Vec<String> {
+        self.known_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl TokenSource for DirectVerifyTokens<'_> {
+    async fn bearer(&self) -> Result<Zeroizing<String>, ProviderError> {
+        let mut c = self.cached.lock().await;
+        if let Some(t) = c.as_ref() {
+            return Ok(t.clone());
+        }
+        let now = self.cx.connections().modules().clock.now();
+        match mint_tenant_token_with_timeout(
+            self.cx.http(),
+            &self.base,
+            &self.app_id,
+            &self.app_secret,
+            now,
+            self.timeout,
+        )
+        .await
+        {
+            Ok(minted) => {
+                self.known_secrets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(minted.token.clone());
+                self.cx.cache_minted(&minted);
+                let bearer = Zeroizing::new(format!("Bearer {}", minted.token.as_str()));
+                *c = Some(bearer.clone());
+                Ok(bearer)
+            }
+            Err(e) => {
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+                Err(ProviderError::from(e))
+            }
+        }
+    }
+
+    async fn invalidate(&self) {
+        *self.cached.lock().await = None;
+        self.cx.invalidate_token().await;
+    }
+
+    async fn refused_again(&self, _code: i64) {}
+}
+
+fn map_bot_error(err: BotInfoError, tokens: &DirectVerifyTokens<'_>) -> AppVerifyError {
+    let known = tokens.known_secret_strings();
+    let known_refs: Vec<&str> = known.iter().map(String::as_str).collect();
+    match err {
+        BotInfoError::EmptyOpenId => AppVerifyError::BotUnavailable {
+            code: None,
+            detail: "bot/v3/info returned empty open_id".into(),
+            provider_error: FeishuError::Decode.into(),
+        },
+        BotInfoError::Request(FeishuError::Token(p)) => match tokens.take_last_error() {
+            Some(mint) => AppVerifyError::Mint(mint),
+            None => {
+                let detail = scrub_detail(&p.to_string(), &known_refs);
+                AppVerifyError::Network {
+                    stage: VerifyStage::Token,
+                    detail,
+                    provider_error: p,
+                }
+            }
+        },
+        BotInfoError::Request(FeishuError::TokenInvalid { code }) => {
+            let code_opt = (code != 0).then_some(code);
+            AppVerifyError::TokenRejected {
+                code: code_opt,
+                detail: format!("bot/v3/info token rejected (code={code})"),
+            }
+        }
+        BotInfoError::Request(
+            e @ (FeishuError::NoScope { code, .. } | FeishuError::Api { code, .. }),
+        ) => {
+            let detail = scrub_detail(&e.to_string(), &known_refs);
+            AppVerifyError::BotUnavailable {
+                code: Some(code),
+                detail,
+                provider_error: e.into(),
+            }
+        }
+        BotInfoError::Request(e @ FeishuError::RateLimited { code, .. }) => {
+            let detail = scrub_detail(&e.to_string(), &known_refs);
+            AppVerifyError::RateLimited {
+                stage: VerifyStage::BotInfo,
+                code: (code != 0).then_some(code),
+                detail,
+            }
+        }
+        BotInfoError::Request(e @ FeishuError::Network(NetworkKind::Timeout)) => {
+            AppVerifyError::Timeout {
+                stage: VerifyStage::BotInfo,
+                detail: scrub_detail(&e.to_string(), &known_refs),
+            }
+        }
+        BotInfoError::Request(e) => {
+            let detail = scrub_detail(&e.to_string(), &known_refs);
+            AppVerifyError::Network {
+                stage: VerifyStage::BotInfo,
+                detail,
+                provider_error: e.into(),
+            }
+        }
+    }
+}
+
 /// `verify()` of the bot connection: bot info (`app_name`, the bot's `open_id`), self-built check,
 /// permission check. Account: handle `app_id` (`feishu_app`), display name `app_name`, the bot's
 /// `open_id` as a handle under this connection, owned by a bot party of its own.
 pub async fn verify_app(cx: &ConnCx) -> Result<AccountInfo, ProviderError> {
+    verify_app_with_timeout(cx, client::TIMEOUT, None)
+        .await
+        .map_err(ProviderError::from)
+}
+
+pub(crate) async fn verify_app_with_timeout(
+    cx: &ConnCx,
+    timeout: Duration,
+    known_secrets: Option<Arc<Mutex<Vec<Zeroizing<String>>>>>,
+) -> Result<AccountInfo, AppVerifyError> {
     let app_id = cx
         .config_str("app_id")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProviderError::Config("缺少 App ID".into()))?
+        .ok_or(AppVerifyError::MissingAppId)?
         .to_string();
-    let client = FeishuClient::for_cx(cx);
-    let tokens = VerifyTokens::new(cx);
-    let bot = bot_info(&client, &tokens).await?;
-    let secret = cx.secret("app_secret").await?;
+    let secret = cx.secret_detailed(APP_SECRET).await?;
+    let known = known_secrets.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+    known
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(secret.clone());
+    let base = client::api_base(cx.config());
+    let client = FeishuClient::new(cx.http().clone(), &base)
+        .with_timeout(timeout)
+        .with_known_secret(secret.clone());
+    let tokens = DirectVerifyTokens::new(cx, base, app_id.clone(), secret.clone(), timeout, known);
+    let bot = bot_info_detailed(&client, &tokens)
+        .await
+        .map_err(|e| map_bot_error(e, &tokens))?;
     let (kind, owner) = app_info(&client, &tokens, &app_id, &secret).await;
     drop(secret);
-    if let AppKind::Store(t) = kind {
-        tracing::info!(scene_type = t, "feishu: not a self-built app");
-        return Err(ProviderError::Rejected(NOT_SELF_BUILT.into()));
+    match kind {
+        AppKind::Store(t) => {
+            tracing::info!(scene_type = t, "feishu: not a self-built app");
+            return Err(AppVerifyError::NotSelfBuilt {
+                scene_type: Some(t),
+                feishu_code: None,
+                detail: format!("application/v6 scene_type={t}"),
+            });
+        }
+        AppKind::WsForbidden => {
+            tracing::info!(
+                feishu_code = super::pbbp2::code::FORBIDDEN,
+                "feishu: not a self-built app"
+            );
+            return Err(AppVerifyError::NotSelfBuilt {
+                scene_type: None,
+                feishu_code: Some(super::pbbp2::code::FORBIDDEN),
+                detail: format!(
+                    "callback/ws/endpoint returned {}",
+                    super::pbbp2::code::FORBIDDEN
+                ),
+            });
+        }
+        AppKind::SelfBuilt | AppKind::Unknown => {}
     }
     let perms = check_bot_permissions(&client, &tokens).await;
     let mut a = AccountInfo::new(app_id, bot.app_name.clone());

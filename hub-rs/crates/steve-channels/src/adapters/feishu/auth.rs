@@ -36,7 +36,7 @@ use steve_modules::accounts::connections::{
 use steve_modules::{ApiError, Caller, Modules};
 use zeroize::Zeroizing;
 
-use super::client::{self, Domain, FeishuClient, short};
+use super::client::{self, Domain, FeishuClient, NetworkKind};
 use super::verify;
 
 /// `connections.adapter` and `systems.id` of the bot.
@@ -53,6 +53,113 @@ pub const ENCRYPT_KEY: &str = "encrypt_key";
 
 /// Wrong App ID / App Secret (10014), invalid app_id (10003).
 const BAD_APP_CODES: &[i64] = &[10003, 10014];
+const TENANT_TOKEN_PATH: &str = "/open-apis/auth/v3/tenant_access_token/internal";
+pub(crate) const TENANT_TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Typed failure of [`mint_tenant_token_with_timeout`]. Any provider `msg` field is scrubbed of
+/// `app_secret` and any echoed `tenant_access_token` before construction.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum MintError {
+    #[error("{0}")]
+    HostForbidden(String),
+    #[error("飞书暂时连不上（{0}）")]
+    Network(NetworkKind),
+    #[error("App ID 或 App Secret 不对（{code}）")]
+    CredentialsRejected { code: i64, msg: String, status: u16 },
+    #[error("App ID 或 App Secret 不对（HTTP {status}）")]
+    Unauthorized { status: u16, msg: String },
+    #[error("飞书限流了，请稍后再试")]
+    RateLimited {
+        code: Option<i64>,
+        msg: String,
+        status: u16,
+    },
+    #[error("飞书暂时不可用（HTTP {status}）")]
+    Server {
+        status: u16,
+        code: Option<i64>,
+        msg: String,
+    },
+    #[error("飞书没有给出应用令牌（{code}）")]
+    Rejected { code: i64, msg: String, status: u16 },
+    #[error("飞书的回答看不懂")]
+    Decode { status: u16 },
+    #[error("飞书没有给出应用令牌")]
+    MissingToken,
+}
+
+impl MintError {
+    pub(crate) fn code(&self) -> Option<i64> {
+        match self {
+            Self::CredentialsRejected { code, .. } | Self::Rejected { code, .. } => Some(*code),
+            Self::RateLimited { code, .. } | Self::Server { code, .. } => *code,
+            Self::HostForbidden(_)
+            | Self::Network(_)
+            | Self::Unauthorized { .. }
+            | Self::Decode { .. }
+            | Self::MissingToken => None,
+        }
+    }
+
+    pub(crate) fn metric_label(&self) -> &'static str {
+        match self {
+            Self::HostForbidden(_) => "forbidden",
+            Self::Network(_) => "network",
+            Self::CredentialsRejected { .. } | Self::Unauthorized { .. } => "auth",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Server { .. } => "server",
+            Self::Rejected { .. } => "api",
+            Self::Decode { .. } | Self::MissingToken => "decode",
+        }
+    }
+
+    pub(crate) fn log_detail(&self) -> String {
+        fn with_msg(base: String, msg: &str) -> String {
+            if msg.is_empty() {
+                base
+            } else {
+                format!("{base}: {msg}")
+            }
+        }
+        match self {
+            Self::HostForbidden(m) => m.clone(),
+            Self::Network(k) => k.label().to_string(),
+            Self::CredentialsRejected { code, msg, status }
+            | Self::Rejected { code, msg, status } => {
+                with_msg(format!("HTTP {status}, code={code}"), msg)
+            }
+            Self::Unauthorized { status, msg } => with_msg(format!("HTTP {status}"), msg),
+            Self::RateLimited { code, msg, status } | Self::Server { status, code, msg } => {
+                let base = match code {
+                    Some(c) => format!("HTTP {status}, code={c}"),
+                    None => format!("HTTP {status}"),
+                };
+                with_msg(base, msg)
+            }
+            Self::Decode { status } => format!("HTTP {status}, invalid json or missing code"),
+            Self::MissingToken => "empty tenant_access_token".to_string(),
+        }
+    }
+}
+
+impl From<MintError> for ProviderError {
+    fn from(e: MintError) -> Self {
+        match e {
+            MintError::HostForbidden(m) => ProviderError::Config(m),
+            MintError::CredentialsRejected { .. } | MintError::Unauthorized { .. } => {
+                ProviderError::Auth(e.to_string())
+            }
+            MintError::Rejected { .. } => ProviderError::Rejected(e.to_string()),
+            MintError::Server { status, .. } => {
+                ProviderError::Transient(format!("飞书暂时不可用（HTTP {status}）"))
+            }
+            MintError::Network(_)
+            | MintError::RateLimited { .. }
+            | MintError::Decode { .. }
+            | MintError::MissingToken => ProviderError::Transient(e.to_string()),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tenant token.
@@ -66,12 +173,50 @@ pub async fn mint_tenant_token(
     app_secret: &str,
     now: i64,
 ) -> Result<Minted, ProviderError> {
+    mint_tenant_token_with_timeout(http, base, app_id, app_secret, now, TENANT_TOKEN_TIMEOUT)
+        .await
+        .map_err(ProviderError::from)
+}
+
+pub(crate) async fn mint_tenant_token_with_timeout(
+    http: &reqwest::Client,
+    base: &str,
+    app_id: &str,
+    app_secret: &str,
+    now: i64,
+    timeout: Duration,
+) -> Result<Minted, MintError> {
+    let endpoint = client::feishu_endpoint_label(TENANT_TOKEN_PATH);
+    let started = std::time::Instant::now();
+    let outcome = mint_tenant_token_inner(http, base, app_id, app_secret, now, timeout).await;
+    let result_label = match &outcome {
+        Ok(_) => "ok",
+        Err(e) => e.metric_label(),
+    };
+    client::record_feishu_api(endpoint, result_label, started.elapsed().as_secs_f64());
+    if let Err(e) = &outcome {
+        tracing::warn!(
+            endpoint,
+            result = result_label,
+            feishu_code = e.code(),
+            detail = %e.log_detail(),
+            "feishu: tenant token mint failed"
+        );
+    }
+    outcome
+}
+
+async fn mint_tenant_token_inner(
+    http: &reqwest::Client,
+    base: &str,
+    app_id: &str,
+    app_secret: &str,
+    now: i64,
+    timeout: Duration,
+) -> Result<Minted, MintError> {
     let body = Zeroizing::new(json!({"app_id": app_id, "app_secret": app_secret}).to_string());
-    let url = format!(
-        "{}/open-apis/auth/v3/tenant_access_token/internal",
-        base.trim_end_matches('/')
-    );
-    client::guard_url(&url).map_err(|e| ProviderError::Config(e.to_string()))?;
+    let url = format!("{}{TENANT_TOKEN_PATH}", base.trim_end_matches('/'));
+    client::guard_url(&url).map_err(|e| MintError::HostForbidden(e.to_string()))?;
     let res = http
         .post(url)
         .header(
@@ -79,37 +224,60 @@ pub async fn mint_tenant_token(
             "application/json; charset=utf-8",
         )
         .body(body.to_string())
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| ProviderError::Transient(format!("飞书暂时连不上（{}）", short(&e))))?;
+        .map_err(|e| MintError::Network(NetworkKind::from_reqwest(&e)))?;
     let status = res.status().as_u16();
-    let v: Value = res.json().await.unwrap_or(Value::Null);
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| MintError::Network(NetworkKind::from_reqwest(&e)))?;
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let code = v.get("code").and_then(Value::as_i64);
+    let raw_msg = v.get("msg").and_then(Value::as_str).unwrap_or_default();
+    let body_token = v
+        .get("tenant_access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let msg = client::scrub_detail(raw_msg, &[app_secret, body_token]);
     match code {
-        Some(0) => {}
+        Some(0) if (200..300).contains(&status) => {}
         Some(c) if BAD_APP_CODES.contains(&c) => {
-            return Err(ProviderError::Auth(format!(
-                "App ID 或 App Secret 不对（{c}）"
-            )));
+            return Err(MintError::CredentialsRejected {
+                code: c,
+                msg,
+                status,
+            });
         }
-        _ if status == 429 || status >= 500 => {
-            return Err(ProviderError::Transient(format!(
-                "飞书暂时不可用（HTTP {status}）"
-            )));
+        Some(c) if client::RATE_LIMIT_CODES.contains(&c) => {
+            return Err(MintError::RateLimited {
+                code: Some(c),
+                msg,
+                status,
+            });
+        }
+        _ if status == 429 => {
+            return Err(MintError::RateLimited { code, msg, status });
+        }
+        _ if status >= 500 => {
+            return Err(MintError::Server { status, code, msg });
         }
         Some(c) => {
-            return Err(ProviderError::Rejected(format!(
-                "飞书没有给出应用令牌（{c}）"
-            )));
+            return Err(MintError::Rejected {
+                code: c,
+                msg,
+                status,
+            });
         }
-        None => return Err(ProviderError::Transient("飞书的回答看不懂".into())),
+        None if status == 401 => return Err(MintError::Unauthorized { status, msg }),
+        None => return Err(MintError::Decode { status }),
     }
     let token = v
         .get("tenant_access_token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| ProviderError::Transient("飞书没有给出应用令牌".into()))?;
+        .ok_or(MintError::MissingToken)?;
     let expire = v
         .get("expire")
         .and_then(Value::as_i64)
