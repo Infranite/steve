@@ -48,18 +48,22 @@ async function waitForSseClient(timeoutMs = SSE_CONNECT_TIMEOUT_MS) {
   })
 }
 
-async function readSyncVersions(page) {
+async function readWorkSummaryVersion(page) {
   return page.evaluate(async () => {
-    const [{ table }, { workSummaryVersion }] = await Promise.all([
-      import("/src/data/sync.ts"),
-      import("/src/running-pill.tsx"),
-    ])
-    return {
-      sv: table().kindVersion("session"),
-      iv: table().kindVersion("item"),
-      wv: workSummaryVersion(),
-    }
+    const { workSummaryVersion } = await import("/src/running-pill.tsx")
+    return workSummaryVersion()
   })
+}
+
+async function waitForPatchRows(page, rev, rowKeys) {
+  await page.waitForFunction(
+    async ({ rev, rowKeys }) => {
+      const { table } = await import("/src/data/sync.ts")
+      const { rows } = table()
+      return rowKeys.every((key) => (rows.get(key)?.rev ?? 0) >= rev)
+    },
+    { rev, rowKeys },
+  )
 }
 
 async function waitForPaint(page) {
@@ -653,7 +657,7 @@ try {
       await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
       await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
       await waitForSseClient()
-      const beforeMeta = await readSyncVersions(page)
+      const beforeMetaWv = await readWorkSummaryVersion(page)
 
       const st205Updated = { ...baseItems[2], project_id: "proj_we", bot_id: "bot_codex", source: "mail", updated: NOW - 1 * 60_000, revision: 2 }
       const st206Updated = { ...baseItems[3], bot_id: "bot_codex", source: "mail", updated: NOW - 2 * 60_000, revision: 2 }
@@ -665,38 +669,37 @@ try {
         bot_id: "bot_claude",
         model: "claude-opus-4",
       }
-      pushPatch([
+      const metaRev = pushPatch([
         { type: "item", op: "upsert", id: "ST-205", view: st205Updated },
         { type: "item", op: "upsert", id: "ST-206", view: st206Updated },
         { type: "session", op: "upsert", id: "sess_stand_run", view: standUpdated },
       ])
 
-      await page.waitForFunction(
-        async ({ sv, iv, wv }) => {
-          const [{ table }, { workSummaryVersion }] = await Promise.all([
-            import("/src/data/sync.ts"),
-            import("/src/running-pill.tsx"),
-          ])
-          return table().kindVersion("session") > sv && table().kindVersion("item") > iv && workSummaryVersion() > wv
-        },
-        beforeMeta,
-      )
+      await waitForPatchRows(page, metaRev, ["item:ST-205", "item:ST-206", "session:sess_stand_run"])
       await waitForPaint(page)
 
-      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor()
-      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor()
-      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor()
-      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"][data-chat-todo-project-id="proj_oh"]', {
-        hasText: "改名后的独立运行会话",
-      })
-      await standRow.waitFor()
+      const st205Row = pane.locator('[data-chat-todo-row="item:ST-205"]')
+      assert.equal(await st205Row.count(), 1, "item:ST-205 must be rendered immediately after metadata SSE patch")
+      assert.equal(await st205Row.getAttribute("data-chat-todo-project-id"), "proj_we")
+      assert.ok((await st205Row.innerText()).includes("WE"), `expected WE project tag on item:ST-205, got: ${await st205Row.innerText()}`)
+
+      const st206Row = pane.locator('[data-chat-todo-row="item:ST-206"]')
+      assert.equal(await st206Row.count(), 1, "item:ST-206 must be rendered immediately after metadata SSE patch")
+      assert.ok((await st206Row.innerText()).includes("邮件"), `expected 邮件 source label on item:ST-206, got: ${await st206Row.innerText()}`)
+
+      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"]')
+      assert.equal(await standRow.count(), 1, "session:sess_stand_run must be rendered immediately after metadata SSE patch")
+      assert.equal(await standRow.getAttribute("data-chat-todo-project-id"), "proj_oh")
       const standText = await standRow.innerText()
-      assert.ok(standText.includes("OH") && standText.includes("claude-opus-4"), `expected OH + claude-opus-4, got: ${standText}`)
+      assert.ok(
+        standText.includes("改名后的独立运行会话") && standText.includes("OH") && standText.includes("claude-opus-4"),
+        `expected renamed title + OH + claude-opus-4, got: ${standText}`,
+      )
 
-      const beforeHeartbeat = await readSyncVersions(page)
-      assert.ok(beforeHeartbeat.wv > beforeMeta.wv, "workSummaryVersion should advance on metadata SSE patch")
+      const beforeHeartbeatWv = await readWorkSummaryVersion(page)
+      assert.ok(beforeHeartbeatWv > beforeMetaWv, "workSummaryVersion should advance on metadata SSE patch")
 
-      pushPatch([
+      const hbRev = pushPatch([
         {
           type: "session",
           op: "upsert",
@@ -720,16 +723,10 @@ try {
         },
       ])
 
-      await page.waitForFunction(
-        async ({ sv, iv }) => {
-          const { table } = await import("/src/data/sync.ts")
-          return table().kindVersion("session") > sv && table().kindVersion("item") > iv
-        },
-        beforeHeartbeat,
-      )
+      await waitForPatchRows(page, hbRev, ["session:sess_stand_run", "item:ST-205"])
       await waitForPaint(page)
-      const afterWv = (await readSyncVersions(page)).wv
-      assert.equal(afterWv, beforeHeartbeat.wv, "heartbeat-only SSE patch must not bump workSummaryVersion")
+      const afterWv = await readWorkSummaryVersion(page)
+      assert.equal(afterWv, beforeHeartbeatWv, "heartbeat-only SSE patch must not bump workSummaryVersion")
     } finally {
       await context.close()
     }
@@ -785,6 +782,8 @@ try {
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
       await page.waitForFunction(
         () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+        undefined,
+        { timeout: 2000 },
       )
 
       if (label === "blocked-sessionStorage") {
@@ -800,6 +799,8 @@ try {
         await page.keyboard.press("Enter")
         await page.waitForFunction(
           () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+          undefined,
+          { timeout: 2000 },
         )
         assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "bottom clear restores focus to trigger")
       }
