@@ -921,3 +921,47 @@ test("Inline card links wrap naturally and heading/note/blockquote hierarchy sta
   assert.match(html, /bg-muted\/30/)
   assert.match(html, /data-v2-note/)
 })
+
+test("routeSpaceLiveEvent tracks steve.thinking mid/phase without bleeding into main and shell locales cover all phases", () => {
+  const { zh, en } = (() => {
+    const zhShell = loadTs("../src/i18n/locales/zh-CN/shell.ts", {}).default
+    const enShell = loadTs("../src/i18n/locales/en/shell.ts", {}).default
+    return { zh: zhShell, en: enShell }
+  })()
+  const phases = ["start", "route", "research", "answer", "supplement", "config", "item"]
+  for (const k of phases) {
+    assert.equal(typeof zh.chat.phase[k], "string", `zh-CN shell.chat.phase.${k} missing`)
+    assert.ok(zh.chat.phase[k].length > 0, `zh-CN shell.chat.phase.${k} empty`)
+    assert.equal(typeof en.chat.phase[k], "string", `en shell.chat.phase.${k} missing`)
+    assert.ok(en.chat.phase[k].length > 0, `en shell.chat.phase.${k} empty`)
+  }
+
+  let map = new Map()
+  const t0 = 1_700_000_000_000
+  const r1 = routeSpaceLiveEvent(
+    map,
+    { type: "steve.thinking", on: true, ws: "default", space: "chan:sp1", mid: "m1", phase: "route", started_at: t0, at: t0 + 10 },
+    t0 + 10,
+  )
+  assert.equal(r1.target, "chan:sp1")
+  map = r1.next
+  assert.equal(map.get("chan:sp1")?.thinking, true)
+  assert.equal(map.get("chan:sp1")?.phase, "route")
+  assert.equal(map.get("chan:sp1")?.thinkingStartedAt, t0)
+
+  const r2 = routeSpaceLiveEvent(
+    map,
+    { type: "steve.thinking", on: true, ws: "default", space: "chan:sp1", mid: "m1", phase: "research", at: t0 + 50 },
+    t0 + 50,
+  )
+  assert.equal(r2.next.get("chan:sp1")?.phase, "research")
+  assert.equal(r2.next.get("chan:sp1")?.thinkingStartedAt, t0)
+
+  const mainEv = routeSpaceLiveEvent(
+    r2.next,
+    { type: "steve.thinking", on: true, ws: "default", phase: "route", started_at: t0 + 99 },
+    t0 + 99,
+  )
+  assert.equal(mainEv.target, "main")
+  assert.equal(mainEv.next.get("chan:sp1")?.phase, "research")
+})

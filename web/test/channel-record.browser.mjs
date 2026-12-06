@@ -302,6 +302,28 @@ try {
       // read up to the newest message shown
       for (let i = 0; i < 50 && !reads.length; i++) await page.waitForTimeout(20)
       assert.deepEqual(reads, [page1.at(-1).created])
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("fixture-space-live", {
+          detail: {
+            space: "chan:sp_ops",
+            event: { type: "steve.thinking", on: true, ws: "default", space: "chan:sp_ops", mid: "cm_late", phase: "route", started_at: Date.now() - 2000, at: Date.now() },
+          },
+        }))
+      })
+      const imLive = page.locator('[data-im-live-steps="chan:sp_ops"] [data-live-steps="route"]')
+      await imLive.waitFor()
+      assert.match(await imLive.innerText(), /正在理解/)
+      await page.locator('[data-im-live-steps="chan:sp_ops"] [data-im-live-stop]').waitFor()
+      await fits(); await shot("live-route")
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("fixture-space-live", {
+          detail: {
+            space: "chan:sp_ops",
+            event: { type: "steve.thinking", on: false, ws: "default", space: "chan:sp_ops", mid: "cm_late", at: Date.now() },
+          },
+        }))
+      })
+      await imLive.waitFor({ state: "detached" })
       await fits(); await shot("record")
       // earlier messages, a page at a time: scroll-to-top auto-loads local page, then manual click loads remote >7d page to history end
       await page.locator("[data-record-older] button").waitFor()

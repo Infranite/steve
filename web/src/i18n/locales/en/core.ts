@@ -153,6 +153,7 @@ export default {
     delivered: "Delivered",
     requeued: "Back in the queue",
     sent: "Sent",
+    duplicateInFlight: "The previous identical message is still being processed",
     interruptedThenSend: "Turn interrupted, the queued message goes next",
     cannotSendYet: "Can't send yet, it's first in line",
     goalUpdated: "Goal updated",

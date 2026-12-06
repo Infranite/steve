@@ -98,7 +98,7 @@ const chunk = (seq, text = "ABC"[seq - 1]) => ({ seq, ts: seq, kind: "text", dat
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve() }
 const defer = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
 const session = (id) => ({ id, no: 1, item_id: null, status: "running", created: 1, updated: 2, queued: 0, harness: "codex" })
-function harness(local = { getItem: () => "1" }) {
+function harness(local = { getItem: () => "1" }, doc = { querySelector: () => null }) {
   const state = { workspace: { id: "ws", item_prefix: "ST" }, workspaces: [], bots: [], allBots: [], projects: [], tags: [], settings: {}, devices: [], runtimes: [] }
   let onEvent, onOpen, cursorFn, opens = 0, closes = 0
   const timers = [], cues = [], notices = [], pageWs = [], looks = []
@@ -130,7 +130,7 @@ function harness(local = { getItem: () => "1" }) {
       if (id === "@tanstack/react-query") return { isCancelledError }
       if (id === "react") return { useSyncExternalStore: (subscribe, read) => ({ subscribe, read }), useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
       throw new Error(id)
-    }, window: {}, document: { querySelector: () => null }, localStorage: local, location: {},
+    }, window: {}, document: doc, localStorage: local, location: {},
     setTimeout: (f, ms) => { const timer = { f, ms }; timers.push(timer); return timer }, clearTimeout: (timer) => { if (timer) timer.cancelled = true },
     requestAnimationFrame: (f) => { timers.push({ f, ms: 0 }); return 1 }, crypto: { randomUUID: () => "client-1" },
     AbortController, AbortSignal,
@@ -1013,4 +1013,31 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     { id: "ST-77", text: "只重跑 rust-test", preserveUntrusted: true },
     { id: "ST-78", text: "改成 Python 脚本", preserveUntrusted: undefined },
   ])
+})
+
+test("chatSend surfaces duplicateInFlight toast and focuses live steps only when api.say reports in_flight: true", async () => {
+  const scrolled = []
+  const doc = {
+    querySelector: (sel) => (sel === "[data-live-steps]" ? { scrollIntoView: (opts) => scrolled.push(opts) } : null),
+  }
+  const h = harness(undefined, doc), s = h.store
+  h.api.say = async () => ({ ok: true, message_id: "m_1", duplicate: true, in_flight: true })
+  assert.equal(await s.chatSend("在途重发测试"), true)
+  await h.tick(10)
+  assert.deepEqual(h.notices, ["上一条相同消息仍在处理中"])
+  assert.equal(scrolled.length, 1, "in_flight duplicate should scroll live steps into view")
+
+  const h2 = harness(undefined, doc), s2 = h2.store
+  h2.api.say = async () => ({ ok: true, message_id: "m_2", duplicate: true, in_flight: false })
+  assert.equal(await s2.chatSend("同 key 重试"), true)
+  await h2.tick(10)
+  assert.deepEqual(h2.notices, [])
+  assert.equal(scrolled.length, 1, "same-client_id replay must not show in-flight duplicate toast or scroll")
+
+  const h3 = harness(undefined, doc), s3 = h3.store
+  h3.api.say = async () => ({ ok: true })
+  assert.equal(await s3.chatSend("正常发送"), true)
+  await h3.tick(10)
+  assert.deepEqual(h3.notices, [])
+  assert.equal(scrolled.length, 1)
 })
