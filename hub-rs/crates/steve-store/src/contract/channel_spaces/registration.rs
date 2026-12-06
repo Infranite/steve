@@ -150,6 +150,7 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: n.ws.into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(true)
 }
@@ -411,19 +412,20 @@ pub fn clear_membership_verified_for_connection(
 }
 
 /// Updates only the display name of `space` without altering membership counts or verification.
-pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<()> {
+pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<bool> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    w.exec(
+    let updated = w.exec(
         Query::update()
             .table("spaces")
             .value("name", trimmed)
             .value("updated", now)
-            .and_where(Expr::col("id").eq(space)),
+            .and_where(Expr::col("id").eq(space))
+            .and_where(Expr::col("name").ne(trimmed)),
     )?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 /// Result of attempting a compare-and-swap backfill of an empty-name space row.
@@ -484,7 +486,12 @@ pub fn fill_empty_metadata_cas(
     if w.exec(&update)? == 0 {
         return Ok(EmptySpaceFill::Stale);
     }
-    emit(w, p.ws, p.space_id);
+    let event_kind = if !trimmed.is_empty() {
+        steve_types::SpaceEventKind::Config
+    } else {
+        steve_types::SpaceEventKind::Data
+    };
+    emit(w, p.ws, p.space_id, event_kind);
     Ok(EmptySpaceFill::Updated)
 }
 
@@ -606,14 +613,15 @@ pub fn name_direct_message(w: &mut W<'_>, ws: &str, space: &str, name: &str) -> 
             .and_where(Expr::col("id").eq(space))
             .and_where(Expr::col("workspace_id").eq(ws)),
     )?;
-    emit(w, ws, space);
+    emit(w, ws, space, steve_types::SpaceEventKind::Config);
     Ok(())
 }
 
-pub fn emit(w: &mut W<'_>, ws: &str, space: &str) {
+pub fn emit(w: &mut W<'_>, ws: &str, space: &str, kind: steve_types::SpaceEventKind) {
     w.emit(steve_types::ChannelsEvent::Space {
         id: space.into(),
         ws: ws.into(),
+        kind,
     });
 }
 

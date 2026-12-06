@@ -685,7 +685,8 @@ impl Channels {
                     || s.bot_count.is_none()
                     || s.membership_verified_conn.is_none()
                     || s.membership_verified_at.is_none_or(|at| {
-                        now.saturating_sub(at) >= crate::disclosure::MEMBERSHIP_VERIFY_TTL_MS
+                        now.saturating_sub(at)
+                            >= steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS
                     })
                     || s.status == "left"
                     || s.via.is_empty())
@@ -1352,7 +1353,12 @@ impl InboundWrite<'_> {
                 now,
             )? && !msg.backfill
             {
-                steve_store::channel_spaces::registration::emit(w, ws, &space.id);
+                steve_store::channel_spaces::registration::emit(
+                    w,
+                    ws,
+                    &space.id,
+                    steve_types::SpaceEventKind::Data,
+                );
             }
         }
         let (sender_account, sender_party) = match &sender {

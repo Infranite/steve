@@ -1,7 +1,7 @@
-//! Where GitHub changes go: signal events to S1's `steve_flow::ingest`, and
-//! the `{type:"gh", id, ws}` SSE notices. Both are small traits here so this crate does not depend
-//! on steve-flow or on a `BusEvent` variant that does not exist yet; the integrator forwards them
-//! (see the crate docs). `{type:"item", id}` goes straight through the store (`WorkEvent::Item`).
+//! Where GitHub changes go: signal events to S1's `steve_flow::ingest`, and the split
+//! `{type:"gh", id, ws}` (data-plane sync/PR/issue/delivery) vs `{type:"gh_config", id, ws}`
+//! (repository/manifest/grant config) SSE notices. Both are small traits here so this crate does not
+//! depend on steve-flow or on a `BusEvent` variant; `{type:"item", id}` goes straight through the store.
 
 use std::sync::{Arc, Mutex};
 
@@ -58,6 +58,15 @@ pub trait EventSink: Send + Sync {
 pub(crate) fn emit(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
     w.emit(steve_types::DomainEvent::from(
         steve_types::IntegrationsEvent::Gh {
+            id: id.to_owned(),
+            ws: ws.into(),
+        },
+    ));
+}
+
+pub(crate) fn emit_config(w: &mut steve_store::W<'_>, ws: &str, id: &str) {
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::IntegrationsEvent::GhConfig {
             id: id.to_owned(),
             ws: ws.into(),
         },

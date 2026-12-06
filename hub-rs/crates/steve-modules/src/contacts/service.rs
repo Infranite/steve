@@ -977,7 +977,7 @@ pub fn delete_contact(m: &Modules, ports: &Ports, who: &Caller, id: &str) -> Api
         let attrs = Attributes(tx).delete_party_values(&who.ws, &p.id)?;
         let mems = super::memory::delete_only_about(tx, &who.ws, &p.id)?;
         let teams = Teams(tx).remove_memberships(&who.ws, &p.id)?;
-        steve_store::Stewards(tx).forget_party(&who.ws, &p.id)?;
+        super::stewards::forget_party(tx, &who.ws, &p.id)?;
         for h in &ports.hooks {
             h.on_delete(tx, &who.ws, &p.id)?;
         }

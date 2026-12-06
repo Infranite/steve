@@ -379,8 +379,8 @@ function DetailBody({
 
   const C = useHubQuery(
     ["integrations", "channels", "detail", c.id],
-    () => (hasIm ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    () => (hasIm ? channelsApi.accounts(x) : Promise.resolve([])),
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const chan = chans?.find((a) => a.connection.id === c.id) ?? null
@@ -772,7 +772,7 @@ function ChannelSettingsBlock({
   const spaces = allSpaces ?? chan.spaces
 
   return (
-    <div className="mt-4 flex flex-col gap-2" data-channel-settings>
+    <div className="mt-4 flex flex-col gap-2" data-channel-settings data-spaces-loaded={kind !== "you" || !chan.trigger || allSpaces !== null ? "true" : "false"}>
       <SectionLabel className="mb-0">{t("integrations:detail.channelSettings")}</SectionLabel>
       <Group>
         <Row title={kind === "steve" ? t("integrations:inst.defaultNew") : t("integrations:inst.defaultAny")} data-default-role={v}>

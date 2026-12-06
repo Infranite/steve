@@ -1294,3 +1294,58 @@ async fn must_2_non_owner_channel_space_does_not_reuse_or_persist_resume_session
         "MAIN space follow-up must still resume within window"
     );
 }
+
+#[tokio::test]
+async fn guest_channel_turn_emits_route_and_answer_thinking_phases() {
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host.clone()));
+    let routed = Arc::new(Mutex::new(vec![]));
+    router(
+        &k,
+        routed.clone(),
+        |_| json!({"kind": "answer", "confidence": 0.9}),
+    );
+
+    let origin = turn(
+        &k,
+        "今天上午我们在运维群里同步了服务器扩容方案，请你帮我总结并回复",
+        guest(true, false),
+    );
+    let _ms = settle(&k, SPACE, 2).await;
+    assert_eq!(routed.lock().unwrap().len(), 1);
+    assert_eq!(host.answered.lock().unwrap().len(), 1);
+
+    let ev = k.events.lock().unwrap().clone();
+    let phases: Vec<(Option<String>, Option<String>)> = ev
+        .iter()
+        .filter_map(|e| match e {
+            steve_types::BusEvent::Live(steve_types::LiveEvent::Work(
+                steve_types::WorkLiveEvent::SteveThinking {
+                    on: true,
+                    ws,
+                    space: Some(s),
+                    mid,
+                    phase,
+                    ..
+                },
+            )) if ws.as_str() == WS && s == SPACE => {
+                Some((mid.as_ref().map(|m| m.as_str().to_owned()), phase.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        phases.iter().any(
+            |(mid, p)| mid.as_deref() == Some(origin.as_str()) && p.as_deref() == Some("route")
+        ),
+        "guest channel turn must emit route thinking phase with mid for {origin}, got {phases:?}"
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(mid, p)| mid.as_deref() == Some(origin.as_str())
+                && p.as_deref() == Some("answer")),
+        "guest_answer must emit answer thinking phase with mid for {origin}, got {phases:?}"
+    );
+}

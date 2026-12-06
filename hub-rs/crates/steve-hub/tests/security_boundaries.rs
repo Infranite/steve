@@ -2738,7 +2738,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
     let hub = TestHub::start().await;
 
     let member_token = "tok_member_settings_a5";
-    steve_store::testkit::hub::api::seed_member_session(
+    let member_user_id = steve_store::testkit::hub::api::seed_member_session(
         &hub.store,
         "sub_member_settings_a5",
         "MemberSettingsA5",
@@ -2776,14 +2776,14 @@ async fn shared_workspace_settings_require_workspace_owner() {
     .unwrap();
     let ws_owner_cookie = format!("steve_session={ws_owner_token}");
 
-    // 1. All 3 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
+    // 1. Remaining shared workspace switches (`quiet`, `noExecutor`), invalid values on shared switches, and mixed patches refuse non-owners with 403.
     let mut mixed_payloads = vec![
-        json!({ "awayH": "8" }),
         json!({ "quiet": "22:00 – 09:00" }),
         json!({ "noExecutor": "steve" }),
-        json!({ "awayH": "bogus_invalid" }),
-        json!({ "depsAfter": "提醒我开始", "awayH": "8" }),
+        json!({ "quiet": "bogus_invalid" }),
+        json!({ "depsAfter": "提醒我开始", "quiet": "22:00 – 09:00" }),
         json!({ "depsAfter": "提醒我开始", "noExecutor": "steve" }),
+        json!({ "awayH": "8", "quiet": "22:00 – 09:00" }),
     ];
     for cookie in [&member_cookie, &admin_member_cookie] {
         for payload in &mixed_payloads {
@@ -2810,6 +2810,20 @@ async fn shared_workspace_settings_require_workspace_owner() {
         .get("default", "depsAfter", String::new())
         .unwrap();
     assert_ne!(initial_deps_after, "提醒我开始");
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| {
+                steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+            })
+            .unwrap(),
+        None
+    );
 
     // English localization on 403.
     let en_resp = hub
@@ -2826,7 +2840,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
                 .header("x-steve-ws", "default")
                 .header("content-type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
-                .body(Body::from(json!({ "awayH": "8" }).to_string()))
+                .body(Body::from(json!({ "quiet": "22:00 – 09:00" }).to_string()))
                 .unwrap(),
         )
         .await
@@ -2843,7 +2857,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
         "expected en 403: {en_body}"
     );
 
-    // 2. Non-owner workspace setting (e.g. `depsAfter`) stays writable by workspace members.
+    // 2. Non-owner workspace setting (`depsAfter`) and per-member `awayH` stay writable by workspace members without affecting other members.
     let (s, ok_out) = hub
         .call_as(
             &member_cookie,
@@ -2857,6 +2871,79 @@ async fn shared_workspace_settings_require_workspace_owner() {
         s, 200,
         "member PATCH /api/settings depsAfter must still succeed: {ok_out}"
     );
+    let (s, ok_away) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "2" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "member PATCH /api/settings awayH must succeed per-member: {ok_away}"
+    );
+    let member_away = hub
+        .store
+        .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+        .unwrap();
+    assert_eq!(member_away.as_deref(), Some("2"));
+    let (s, mixed_member_body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8", "quiet": "22:00 – 09:00" })),
+        )
+        .await;
+    assert_eq!(
+        (s, mixed_member_body["error"].as_str()),
+        (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+        "mixed awayH + owner setting PATCH must return 403: {mixed_member_body}"
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "rejected mixed PATCH must keep member's existing awayH unchanged"
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| {
+                steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+            })
+            .unwrap(),
+        None
+    );
+    let (s, ok_admin_away) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "admin member PATCH /api/settings awayH must succeed per-member: {ok_admin_away}"
+    );
+    let admin_member_away = hub
+        .store
+        .read(|r| {
+            steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+        })
+        .unwrap();
+    let other_away = hub
+        .store
+        .read(|r| steve_store::MemberSettings(r).away_hours("default", "usr_ws_owner_settings_a5"))
+        .unwrap();
+    assert_eq!(admin_member_away.as_deref(), Some("8"));
+    assert_eq!(other_away, None);
 
     // Retired device-local `reduceMotion` is rejected as an invalid key (400) for everyone, not 403.
     for cookie in [&member_cookie, &ws_owner_cookie] {
@@ -2875,8 +2962,8 @@ async fn shared_workspace_settings_require_workspace_owner() {
         );
     }
 
-    // 3. Workspace owner (users.role = member) succeeds on all 3 shared switches.
-    for payload in mixed_payloads.drain(..3) {
+    // 3. Workspace owner (users.role = member) succeeds on remaining shared workspace switches.
+    for payload in mixed_payloads.drain(..2) {
         let (s, ok_out) = hub
             .call_as(
                 &ws_owner_cookie,
@@ -2889,12 +2976,8 @@ async fn shared_workspace_settings_require_workspace_owner() {
         assert_eq!(s, 200, "ws owner PATCH /api/settings {payload}: {ok_out}");
     }
 
-    // 4. Draft apply & undo over HTTP for all 3 shared switches require workspace owner.
-    for patch in [
-        json!({ "awayH": "2" }),
-        json!({ "quiet": "关闭" }),
-        json!({ "noExecutor": "steve" }),
-    ] {
+    // 4. Draft apply & undo over HTTP for shared workspace switches (`quiet`, `noExecutor`) require workspace owner.
+    for patch in [json!({ "quiet": "关闭" }), json!({ "noExecutor": "steve" })] {
         let draft_id = hub
             .store
             .write::<_, steve_store::StoreError>(|w| {

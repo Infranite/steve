@@ -785,7 +785,7 @@ impl GitHub {
                 &json!({"full_name": row.full_name, "connection": connection, "project": project, "ingest": row.ingest}),
             )
             .map_err(ApiError::from)?;
-            crate::events::emit(tx, ws, &row.id);
+            crate::events::emit_config(tx, ws, &row.id);
             Ok::<_, steve_modules::vault::VaultError>(repo_out(tx, row).map_err(ApiError::from)?)
         })
     }
@@ -916,7 +916,7 @@ impl GitHub {
         self.store().write(|w| {
             let (repo, changed) = patch_repo_tx(w, &ws, &who.me, id, &p, now)?;
             if changed {
-                crate::events::emit(w, &ws, id);
+                crate::events::emit_config(w, &ws, id);
             }
             Ok(repo_out(w, &repo).map_err(ApiError::from)?)
         })
@@ -939,7 +939,7 @@ impl GitHub {
                 &json!({"full_name": r.full_name}),
             )
             .map_err(ApiError::from)?;
-            crate::events::emit(tx, &who.ws, id);
+            crate::events::emit_config(tx, &who.ws, id);
             Ok::<_, ApiError>(())
         })?;
         Ok(json!({"ok": true}))

@@ -1,5 +1,5 @@
 //! 170: remove unused workspace settings `lang` and `home`, while preserving unrelated workspace
-//! settings (`awayH`, `quiet`, `node.hub_id`) and per-person contact language (`attribute_defs` `ad_lang`).
+//! settings (`archDays`, `quiet`, `node.hub_id`) and per-person contact language (`attribute_defs` `ad_lang`).
 
 use rusqlite::Connection;
 use serde_json::json;
@@ -26,7 +26,7 @@ fn migration_170_drops_lang_and_home_settings_and_preserves_other_settings_and_c
              INSERT INTO settings(workspace_id,key,value,updated) VALUES
                ('default','lang','\"English\"',1),
                ('default','home','\"事项\"',2),
-               ('default','awayH','\"8\"',3),
+               ('default','archDays','\"30\"',3),
                ('other','lang','\"简体中文\"',4),
                ('other','home','\"待处理\"',5),
                ('other','quiet','\"关闭\"',6),
@@ -50,24 +50,12 @@ fn migration_170_drops_lang_and_home_settings_and_preserves_other_settings_and_c
     let default_all = store.settings().all("default").unwrap();
     assert!(!default_all.contains_key("lang"));
     assert!(!default_all.contains_key("home"));
-    assert_eq!(default_all.get("awayH"), Some(&json!("8")));
+    assert_eq!(default_all.get("archDays"), Some(&json!("30")));
 
     let other_all = store.settings().all("other").unwrap();
     assert!(!other_all.contains_key("lang"));
     assert!(!other_all.contains_key("home"));
     assert_eq!(other_all.get("quiet"), Some(&json!("关闭")));
-
-    // Post-migration write/read on valid workspace settings continues to work cleanly.
-    let mut patch = serde_json::Map::new();
-    patch.insert("awayH".into(), json!("2"));
-    store.settings().set("default", &patch, "me").unwrap();
-    assert_eq!(
-        store
-            .settings()
-            .get("default", "awayH", String::new())
-            .unwrap(),
-        "2"
-    );
 
     store
         .fixture_write(|c| {

@@ -310,7 +310,15 @@ async function apiFetch(method: string, path: string, body?: unknown, signal?: A
   return scope ? p : p.catch(refused)
 }
 /** what a command on a decision answers: the decision as it now stands */
-export type DecisionAnswer = { id: string; revision: number; status: string; kind: string; subject_type: string; result?: any }
+export type DecisionAnswer = {
+  id: string
+  revision: number
+  status: string
+  kind: string
+  subject_type: string
+  result?: any
+  undo?: { operation: string } | null
+}
 /* the newest revision a command committed (`x-steve-rev`), by its answer: the views catch up to it (data/sync.ts) */
 const writeRevs = new WeakMap<object, number>()
 export const revOf = (answer: unknown): number => (answer && typeof answer === "object" ? writeRevs.get(answer) ?? 0 : 0)
@@ -433,7 +441,7 @@ export const api = {
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
   me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),

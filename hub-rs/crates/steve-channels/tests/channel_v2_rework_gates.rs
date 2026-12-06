@@ -103,9 +103,15 @@ impl CapturingThread {
 }
 
 impl Thread for CapturingThread {
-    fn say(&self, _ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.turns.lock().unwrap().push(turn);
-        Ok(format!("m_turn_{}", self.turns.lock().unwrap().len()))
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            format!("m_turn_{}", self.turns.lock().unwrap().len()),
+        ))
     }
 }
 
@@ -314,6 +320,7 @@ fn seed_private_dm_space_and_msg(
                     bot_member_count: Some(1),
                     verified_conn: Some(conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);
@@ -728,6 +735,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: false,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 10,
             )
         })
@@ -892,6 +900,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: true,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 50,
             )
         })
@@ -2062,6 +2071,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2097,6 +2107,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2291,6 +2302,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 17,
             )
         })
@@ -2545,6 +2557,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2608,6 +2621,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 20,
             )?;
             registration::clear_membership_verified_for_connection(w, &h.bot_con, now + 30)?;
@@ -2764,14 +2778,18 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
         turns: Mutex<Vec<(String, Turn)>>,
     }
     impl Thread for StoreRecordingThread {
-        fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+        fn say(
+            &self,
+            ws: &str,
+            turn: Turn,
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push((id.clone(), turn));
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
     let thread = Arc::new(StoreRecordingThread {
@@ -3798,7 +3816,7 @@ async fn command_turn_audience_classification_and_tier_c_audit_follow_disclosure
                     bot_member_count,
                     verified_conn,
                 };
-                space_v2::update_meta(w, WS, &sp, &update, now)?;
+                space_v2::update_meta(w, WS, &sp, &update, steve_types::SpaceEventKind::Data, now)?;
                 Ok(sp)
             })
             .unwrap();
@@ -3968,14 +3986,14 @@ async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards
             &self,
             ws: &str,
             turn: steve_channels::conversations::Turn,
-        ) -> Result<String, String> {
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push(id.clone());
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
 

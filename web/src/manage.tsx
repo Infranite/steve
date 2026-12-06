@@ -762,18 +762,14 @@ function Pane({ id }: { id: SettingsCatId }) {
       { keys: ["@"], label: t("core:sidebar.shortcuts.mention") },
       { keys: ["/"], label: t("core:sidebar.shortcuts.slash") },
     ]
-    const wsOwner = isWorkspaceOwner()
     const awayVal = c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH
-    const awayLabel = awayOpts.find(([k]) => k === awayVal)?.[1] ?? awayVal
     return <div className="flex flex-col gap-8">
       <Panel>
         <Row icon={<ActorAvatar actorId="steve" size={36} />} title={t("manage:general.assistantRow", { name: st.bots.steve?.n ?? "Steve" })} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row>
       </Panel>
       <Panel>
-        <Row title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind="ws">{t("manage:settings.scopeWsShared")}</ScopeHint></span>}>
-          {wsOwner
-            ? <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
-            : <span className="type-callout text-muted-foreground" data-away-owner-only>{awayLabel} · {t("manage:settings.ownerOnlyEditable")}</span>}
+        <Row title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind="user">{t("manage:settings.scopeMemberWs")}</ScopeHint></span>}>
+          <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
         </Row>
       </Panel>
       {(st.owner || !isMobile) && (

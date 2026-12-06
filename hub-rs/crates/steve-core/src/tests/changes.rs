@@ -39,7 +39,12 @@ async fn bot_card_apply_rechecks_current_catalogue_and_keeps_rejected_draft_retr
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"},{"key":"role","value":"changed"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "换模型和职责")
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "换模型和职责",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     let before = serde_json::to_value(k.db().bot("dev").unwrap()).unwrap();
@@ -75,9 +80,9 @@ async fn new_bot_card_cannot_create_an_unsupported_model() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("bot", Some("new:Selection")),
             "创建 Bot",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -93,7 +98,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "提高强度")
+        .draft(WS, target("bot", Some("dev")), "提高强度", Some("usr_dev"))
         .await
         .unwrap();
     // Canonical effort stays valid even when a harness only offers a subset (adapter maps it).
@@ -113,7 +118,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"a note"}]}"#.into()));
     let note = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "改备注")
+        .draft(WS, target("bot", Some("dev")), "改备注", Some("usr_dev"))
         .await
         .unwrap();
     k.core.apply(&note.id, "me", WS).unwrap();
@@ -136,9 +141,9 @@ async fn a_bot_draft_encodes_labels_and_undo_restores() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("bot", Some("dev")),
             "以后自动验收，积极一点",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -243,9 +248,9 @@ async fn a_new_bot_is_drafted_made_and_undone() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("bot", Some("new:验收")),
             "加一个验收 Bot",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -296,16 +301,21 @@ async fn a_new_bot_needs_a_name_nobody_has() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("bot", Some("new:Steve 开发")),
             "再加一个开发",
+            Some("usr_dev"),
         )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "已经有叫「Steve 开发」的 Bot，改它就行");
     let e = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("new")), "加一个 Bot")
+        .draft(
+            WS,
+            target("bot", Some("new")),
+            "加一个 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "新 Bot 要有个名字");
@@ -317,13 +327,13 @@ async fn a_draft_of_another_workspace_cannot_be_applied() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"persona","value":"热情"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("steve")), "热情点")
+        .draft(WS, target("bot", Some("steve")), "热情点", Some("usr_dev"))
         .await
         .unwrap();
     assert!(k.core.apply(&p.id, "me", "other").is_err());
     assert!(
         k.core
-            .draft(WS, "usr_dev", target("bot", Some("ghost")), "x")
+            .draft(WS, target("bot", Some("ghost")), "x", Some("usr_dev"))
             .await
             .is_err()
     );
@@ -341,9 +351,9 @@ async fn a_project_draft() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("project", Some(&pr.id)),
             "默认交给开发，开 worktree",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -379,7 +389,7 @@ async fn a_settings_draft_with_the_item_prefix() {
     });
     let p = k
         .core
-        .draft(WS, "usr_dev", target("settings", Some("items")), "x")
+        .draft(WS, target("settings", Some("items")), "x", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(
@@ -410,7 +420,7 @@ async fn tags_are_created_and_described_then_undone() {
     k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"domain","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"domain","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("tags", None), "加个健康标签")
+        .draft(WS, target("tags", None), "加个健康标签", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(
@@ -438,7 +448,7 @@ async fn global_requests_pick_a_target_and_fall_back_to_general() {
     });
     let p = k
         .core
-        .draft(WS, "usr_dev", target("global", None), "随便")
+        .draft(WS, target("global", None), "随便", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(p.title, "设置 · 通用");
@@ -456,7 +466,7 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
 
     let (ask, drafted) = k
         .core
-        .config_request(WS, "免打扰：关闭", None)
+        .config_request(WS, "飞书自动拉取的安静时段：关闭", None)
         .await
         .unwrap();
     assert!(!ask);
@@ -464,11 +474,13 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
     let proposal = drafted[0].proposal.as_ref().expect("proposal");
     assert_eq!(
         proposal["target"],
-        json!({"kind": "settings", "id": "notify"})
+        json!({"kind": "settings", "id": "myconn"})
     );
+    assert_eq!(proposal["title"], json!("设置 · 我的连接"));
+    assert_eq!(proposal["href"], json!("#/settings/myconn"));
     assert_eq!(
         proposal["changes"],
-        json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "关闭"}])
+        json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "关闭"}])
     );
 }
 
@@ -480,23 +492,24 @@ async fn prose_question_negation_or_compound_setting_request_still_uses_model_pi
     k.gw.set(move |p, _| {
         seen_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"],"ask":true}"#.into())
+            Ok(r#"{"targets":["settings:myconn"],"ask":true}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
     for req in [
-        "现在免打扰是几点",
-        "免打扰现在是关闭吗",
-        "不要把免打扰改成关闭",
+        "现在飞书自动拉取的安静时段是几点",
+        "飞书自动拉取的安静时段现在是关闭吗",
+        "不要把飞书自动拉取的安静时段改成关闭",
         "字号太大了",
         "is tz UTC",
-        "免打扰=关闭，字号=大",
+        "飞书自动拉取的安静时段=关闭，字号=大",
+        "现在免打扰是几点",
     ] {
         let picked = k.core.pick_targets(WS, req, None).await.unwrap();
         assert!(picked.ask, "request must go through model picker: {req}");
     }
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 7);
 }
 
 #[tokio::test]
@@ -515,9 +528,9 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("models", None),
             "分流用 sonnet，不行再 haiku；对话用 Codex；研究想深一点；Codex 默认 gpt-6-sol",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -599,9 +612,9 @@ async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("tags", None),
             "UI 改名前端放到主题里，删掉旧的和在用的",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -648,7 +661,12 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     });
     let b = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "停用开发 Bot")
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "停用开发 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -659,7 +677,12 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     assert!(!k.db().bot("dev").unwrap().unwrap().enabled);
     let p = k
         .core
-        .draft(WS, "usr_dev", target("project", Some(&pr.id)), "归档 Web")
+        .draft(
+            WS,
+            target("project", Some(&pr.id)),
+            "归档 Web",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -671,7 +694,10 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     k.core.undo(&p.id, "me", WS).unwrap();
     assert!(!k.db().project(Some(&pr.id)).unwrap().unwrap().archived);
     /* the main bot has no switch */
-    let (_, _, now) = k.core.describe(WS, &target("bot", Some("steve"))).unwrap();
+    let (_, _, now) = k
+        .core
+        .describe(WS, &target("bot", Some("steve")), None)
+        .unwrap();
     assert!(!now.iter().any(|(l, _)| l == "启用状态"));
 }
 
@@ -680,7 +706,7 @@ async fn describe_shows_settings_as_the_user_sees_them() {
     let k = Kit::new();
     let (title, href, now) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert_eq!(
         (title.as_str(), href.as_str()),
@@ -701,7 +727,7 @@ async fn describe_shows_settings_as_the_user_sees_them() {
     );
     assert!(
         k.core
-            .describe(WS, &target("settings", Some("nope")))
+            .describe(WS, &target("settings", Some("nope")), None)
             .is_err()
     );
 }
@@ -718,9 +744,9 @@ async fn an_undo_keeps_a_field_changed_since() {
         .core
         .draft(
             WS,
-            "usr_dev",
             target("bot", Some("dev")),
             "以后自动验收，积极一点",
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -740,7 +766,7 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, "usr_dev", target("settings", Some("items")), "x")
+        .draft(WS, target("settings", Some("items")), "x", Some("usr_dev"))
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -760,7 +786,7 @@ async fn bot_card_apply_uses_the_target_node_instead_of_a_different_nodes_offer(
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "换模型")
+        .draft(WS, target("bot", Some("dev")), "换模型", Some("usr_dev"))
         .await
         .unwrap();
     let mut target = crate::harnesses::Harness::declared("claude-code", None);
@@ -798,7 +824,7 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"accept_mode","value":"自动验收"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, "usr_dev", target("bot", Some("dev")), "自动验收")
+        .draft(WS, target("bot", Some("dev")), "自动验收", Some("usr_dev"))
         .await
         .unwrap();
     // Restart before apply: draft is persisted in SQLite `changesets`.
@@ -812,11 +838,245 @@ async fn core_drafts_and_undos_survive_hub_restart() {
 }
 
 #[tokio::test]
+async fn away_hours_conversational_config_is_scoped_to_speaker_with_undo() {
+    let k = Kit::new();
+    k.gw.set(|p, _| panic!("deterministic setting change must not call gateway: {p}"));
+
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "owner")
+        .unwrap();
+    let bob = store
+        .users()
+        .create("sub-bob", "Bob", None, "member")
+        .unwrap();
+
+    // Missing caller identity cannot draft/persist a personal setting.
+    let anon_err = k
+        .core
+        .config_request(WS, "离开期间汇报：8 小时", None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        anon_err.to_string(),
+        steve_i18n::t!("core.settings.member_only_self")
+    );
+    assert_eq!(k.db().member_away_hours(WS, &alice).unwrap(), None);
+    assert!(!k.db().settings_all(WS).unwrap().contains_key("awayH"));
+
+    // Alice changes her own threshold -> auto-applied only for Alice; Bob remains on default "4".
+    let (ask, drafted_alice) = k
+        .core
+        .config_request(WS, "离开期间汇报：8 小时", Some(&alice))
+        .await
+        .unwrap();
+    assert!(!ask);
+    assert_eq!(drafted_alice.len(), 1);
+    let proposal_alice = drafted_alice[0].proposal.as_ref().expect("alice proposal");
+    let alice_id = proposal_alice["id"].as_str().unwrap().to_string();
+    let applied = k
+        .core
+        .config_auto_apply(WS, Some(&alice), &drafted_alice)
+        .await;
+    assert_eq!(applied.applied, vec![alice_id.clone()]);
+    assert!(applied.refused.is_empty());
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+    assert_eq!(k.db().member_away_hours(WS, &bob).unwrap(), None);
+    assert!(!k.db().settings_all(WS).unwrap().contains_key("awayH"));
+
+    let (_, _, alice_desc) = k
+        .core
+        .describe(WS, &target("settings", Some("general")), Some(&alice))
+        .unwrap();
+    let (_, _, bob_desc) = k
+        .core
+        .describe(WS, &target("settings", Some("general")), Some(&bob))
+        .unwrap();
+    assert!(alice_desc.contains(&("离开期间汇报".into(), "8 小时".into())));
+    assert!(bob_desc.contains(&("离开期间汇报".into(), "4 小时".into())));
+
+    // Bob sets his own threshold -> does not affect Alice.
+    let (_, drafted_bob) = k
+        .core
+        .config_request(WS, "离开期间汇报：2 小时", Some(&bob))
+        .await
+        .unwrap();
+    let bob_id = drafted_bob[0].proposal.as_ref().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob_applied = k.core.config_auto_apply(WS, Some(&bob), &drafted_bob).await;
+    assert_eq!(bob_applied.applied, vec![bob_id]);
+    assert!(bob_applied.refused.is_empty());
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &bob).unwrap().as_deref(),
+        Some("2")
+    );
+
+    // Bob cannot undo Alice's personal setting card.
+    let cross_undo = k.core.undo(&alice_id, &bob, WS).unwrap_err();
+    assert!(
+        cross_undo
+            .to_string()
+            .contains(&steve_i18n::t!("core.settings.member_only_self")),
+        "{cross_undo}"
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("8")
+    );
+
+    // Alice undoes her own card -> restores Alice to "4", Bob stays "2".
+    k.core.undo(&alice_id, &alice, WS).unwrap();
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &bob).unwrap().as_deref(),
+        Some("2")
+    );
+}
+
+#[tokio::test]
+async fn away_hours_draft_rejects_blank_speaker() {
+    let k = Kit::new();
+    k.gw.set(|p, _| panic!("deterministic setting change must not call gateway: {p}"));
+
+    for blank in ["", "   ", "\t\n"] {
+        let err = k
+            .core
+            .config_request(WS, "离开期间汇报：8 小时", Some(blank))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            steve_i18n::t!("core.settings.member_only_self")
+        );
+    }
+}
+
+#[tokio::test]
+async fn away_hours_apply_rejects_draft_without_user_id() {
+    let k = Kit::new();
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "member")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::MemberSettings(w).set_away_hours(WS, &alice, "2", steve_store::now())
+        })
+        .unwrap();
+
+    for op in [
+        json!({ "op": "core.settings.patch", "patch": { "awayH": "8" } }),
+        json!({ "op": "core.settings.patch", "user_id": "", "patch": { "awayH": "8" } }),
+        json!({ "op": "core.settings.patch", "user_id": "   ", "patch": { "awayH": "8" } }),
+    ] {
+        let cs = store
+            .write(|w| {
+                steve_store::base::changesets::ChangeSets(w).create(
+                    WS,
+                    &steve_store::base::changesets::NewChangeset {
+                        target_type: "settings".into(),
+                        target_id: Some("general".into()),
+                        title: "设置 · 通用".into(),
+                        href: "#/settings/general".into(),
+                        ops: vec![op],
+                        origin: "me".into(),
+                        created_by: alice.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let err = k.core.apply(&cs.id, &alice, WS).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&steve_i18n::t!("core.settings.member_only_self")),
+            "{err}"
+        );
+        assert_eq!(
+            k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+            Some("2"),
+            "missing/blank user_id draft must not modify clicker's away_hours"
+        );
+    }
+}
+
+#[tokio::test]
+async fn away_hours_undo_rejects_legacy_record_without_member_owner() {
+    let k = Kit::new();
+    let store = k.db().store();
+    let alice = store
+        .users()
+        .create("sub-alice", "Alice", None, "member")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::MemberSettings(w).set_away_hours(WS, &alice, "2", steve_store::now())
+        })
+        .unwrap();
+
+    let legacy_op = json!({ "op": "core.settings.patch", "patch": { "awayH": "2" } });
+    let legacy_before = json!({
+        "op": legacy_op,
+        "before": {
+            "before": { "awayH": "8" },
+            "after": { "awayH": "2" }
+        }
+    });
+    let cs = store
+        .write(|w| {
+            let mut sets = steve_store::base::changesets::ChangeSets(w);
+            let cs = sets.create(
+                WS,
+                &steve_store::base::changesets::NewChangeset {
+                    target_type: "settings".into(),
+                    target_id: Some("general".into()),
+                    title: "设置 · 通用".into(),
+                    href: "#/settings/general".into(),
+                    ops: vec![legacy_op],
+                    origin: "me".into(),
+                    created_by: "me".into(),
+                    ..Default::default()
+                },
+            )?;
+            let applied = sets.mark_applied(&cs, &[legacy_before])?;
+            assert!(applied);
+            Ok::<_, steve_store::StoreError>(cs)
+        })
+        .unwrap();
+
+    let err = k.core.undo(&cs.id, &alice, WS).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&steve_i18n::t!("core.settings.member_only_self")),
+        "{err}"
+    );
+    assert_eq!(
+        k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
+        Some("2"),
+        "pre-migration applied undo without member_user/user_id must not alter member away_hours"
+    );
+}
+
+#[tokio::test]
 async fn retired_reduce_motion_setting_is_omitted_and_rejected() {
     let k = Kit::new();
     let (title, href, now) = k
         .core
-        .describe(WS, &target("settings", Some("look")))
+        .describe(WS, &target("settings", Some("look")), None)
         .unwrap();
     assert_eq!(
         (title.as_str(), href.as_str()),
@@ -1345,7 +1605,6 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
     };
 
     for (key, initial, next_val, overwrite_val) in [
-        ("awayH", "4", "8", "2"),
         ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
         ("noExecutor", "ask", "steve", "ask"),
     ] {
@@ -1405,10 +1664,10 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
     let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
     k.gw.set(|p, _| {
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"]}"#.into())
+            Ok(r#"{"targets":["settings:myconn"]}"#.into())
         } else {
             assert!(
-                p.contains("Steve settings · notify"),
+                p.contains("Steve settings · myconn"),
                 "unexpected prompt: {p}"
             );
             Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
@@ -1479,7 +1738,7 @@ async fn retired_lang_and_home_settings_are_omitted_and_rejected() {
         .unwrap();
     let (title, href, now) = k
         .core
-        .describe(WS, &target("settings", Some("general")))
+        .describe(WS, &target("settings", Some("general")), None)
         .unwrap();
     assert_eq!(
         (title.as_str(), href.as_str()),
@@ -1521,9 +1780,9 @@ async fn retired_lang_and_home_settings_are_omitted_and_rejected() {
         .core
         .draft(
             WS,
-            "usr_ws_owner",
             target("settings", Some("general")),
             "改通用设置",
+            Some("usr_ws_owner"),
         )
         .await
         .unwrap();
@@ -1532,9 +1791,21 @@ async fn retired_lang_and_home_settings_are_omitted_and_rejected() {
         Some(json!({ "awayH": "8" }).as_object().unwrap().clone())
     );
     k.core.apply(&p.id, "usr_ws_owner", WS).unwrap();
-    assert_eq!(k.db().setting(WS, "awayH", "").unwrap(), "8");
+    assert_eq!(
+        k.db()
+            .member_away_hours(WS, "usr_ws_owner")
+            .unwrap()
+            .as_deref(),
+        Some("8")
+    );
     let all = k.db().settings_all(WS).unwrap();
     assert!(!all.contains_key("lang") && !all.contains_key("home"));
     k.core.undo(&p.id, "usr_ws_owner", WS).unwrap();
-    assert_eq!(k.db().setting(WS, "awayH", "").unwrap(), "4");
+    assert_eq!(
+        k.db()
+            .member_away_hours(WS, "usr_ws_owner")
+            .unwrap()
+            .as_deref(),
+        Some("4")
+    );
 }

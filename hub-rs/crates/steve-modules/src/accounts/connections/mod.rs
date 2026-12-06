@@ -48,7 +48,7 @@ pub mod repo;
 mod service;
 
 pub use api::{callback_routes, routes};
-pub use cx::{AccessToken, ConnCx, StartCx};
+pub use cx::{AccessToken, ConnCx, SecretError, StartCx};
 pub use decision::ConnectionDecision;
 pub use fake::FakeProvider;
 pub use integration::{
@@ -63,9 +63,9 @@ pub use provider::{
     TokenKind, UpstreamCredentialInfo, UpstreamRevoke, UpstreamRevokeStatus, fields_shown,
 };
 pub use service::{
-    AdapterOut, CALLBACK_PATH, Connected, ConnectionOut, ConnectionUsage, Connections,
-    ConnectionsBuilder, ConnectionsConfig, DeviceOut, DisconnectOut, EXTRA_SCOPES, HealthOut,
-    LiveHealthOutcome, REAUTH_OPTIONS, SUBJECT, Usage, UsageRef, WAITING, WriteRefusal,
+    AdapterOut, BindExistingError, CALLBACK_PATH, Connected, ConnectionOut, ConnectionUsage,
+    Connections, ConnectionsBuilder, ConnectionsConfig, DeviceOut, DisconnectOut, EXTRA_SCOPES,
+    HealthOut, LiveHealthOutcome, REAUTH_OPTIONS, SUBJECT, Usage, UsageRef, WAITING, WriteRefusal,
     apply_explicit_caps, converge_caps, error_location, may_write, may_write_in,
 };
 

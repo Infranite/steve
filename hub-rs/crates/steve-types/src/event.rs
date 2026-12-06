@@ -339,7 +339,7 @@ impl From<crate::WorkLiveEvent> for BusEvent {
 /// Every SSE wire type a bus event can have, one per variant across all domain and live sub-enums.
 /// Tests on both sides of the wire iterate this list (steve-types `tests/wire.rs` checks it against the
 /// variant counts), so a new variant cannot be missed by one of them.
-pub const WIRE_TYPES: [&str; 41] = [
+pub const WIRE_TYPES: [&str; 47] = [
     "item",
     "decision",
     "session",
@@ -364,12 +364,16 @@ pub const WIRE_TYPES: [&str; 41] = [
     "mm",
     "changeset",
     "account",
+    "account_config",
+    "steward",
     "connection",
     "vault",
+    "vault_config",
     "signal",
     "flow",
     "run",
     "space",
+    "space_cleanup",
     "chan_message",
     "persona",
     "digest",
@@ -380,5 +384,7 @@ pub const WIRE_TYPES: [&str; 41] = [
     "stats",
     "kb",
     "gh",
+    "gh_config",
     "mail",
+    "mail_config",
 ];

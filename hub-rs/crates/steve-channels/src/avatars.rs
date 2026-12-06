@@ -216,6 +216,7 @@ pub fn sync_space_v2_metadata(
     meta: &SpaceMetadata,
     members_complete: bool,
     verified_conn: Option<&str>,
+    kind: steve_types::SpaceEventKind,
     updated_at: i64,
 ) -> ChannelResult<bool> {
     let existing = space_v2::get_meta(w, space_id)?;
@@ -247,6 +248,7 @@ pub fn sync_space_v2_metadata(
             bot_member_count: meta.bot_member_count,
             verified_conn,
         },
+        kind,
         updated_at,
     )?)
 }

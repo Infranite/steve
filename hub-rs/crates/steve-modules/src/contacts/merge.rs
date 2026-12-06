@@ -31,7 +31,7 @@ use steve_store::{
 
 use super::repo::{self, AttrDef, AttrValue, PARTY, Party, PartyPatch};
 use super::service::{self as svc, ContactBrief};
-use super::{PartyHooks, Ports};
+use super::{MergeOrigin, PartyHooks, Ports};
 use crate::decisions::{self, DecisionCx, DecisionHandler, DecisionOutcome};
 use crate::{ApiError, ApiResult, Body, Caller, Modules, Registry};
 
@@ -232,7 +232,15 @@ pub fn merge_tx(
     from_id: &str,
     into_id: &str,
 ) -> ApiResult<String> {
-    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, false)
+    merge_tx_inner(
+        tx,
+        hooks,
+        viewer,
+        actor,
+        from_id,
+        into_id,
+        MergeOrigin::Background,
+    )
 }
 
 /// Confirmed merge path allowing `into` to be “我”.
@@ -249,7 +257,15 @@ pub fn merge_tx_confirmed(
     from_id: &str,
     into_id: &str,
 ) -> ApiResult<String> {
-    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, true)
+    merge_tx_inner(
+        tx,
+        hooks,
+        viewer,
+        actor,
+        from_id,
+        into_id,
+        MergeOrigin::Confirmed,
+    )
 }
 
 fn merge_tx_inner(
@@ -259,8 +275,9 @@ fn merge_tx_inner(
     actor: &str,
     from_id: &str,
     into_id: &str,
-    allow_into_me: bool,
+    origin: MergeOrigin,
 ) -> ApiResult<String> {
+    let allow_into_me = origin == MergeOrigin::Confirmed;
     let ws = viewer.ws.as_str();
     let from = own_contact(tx, viewer, from_id)?;
     let into = own_contact(tx, viewer, into_id)?;
@@ -296,7 +313,7 @@ fn merge_tx_inner(
     moved.stewards = super::stewards::merge_move(tx, ws, &from.id, &into.id)?;
 
     for h in hooks {
-        let v = h.on_merge(tx, ws, &from.id, &into.id)?;
+        let v = h.on_merge(tx, ws, &from.id, &into.id, origin)?;
         moved.hooks.insert(h.name().to_string(), v);
     }
 

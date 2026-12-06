@@ -57,10 +57,20 @@ struct FakeThread {
     turns: Mutex<Vec<(String, Turn)>>,
     /// The turn is stored, then taking it fails with this.
     fail: Mutex<Option<String>>,
+    /// Optional explicit receipt returned by `say` (e.g. simulating same-`submit_key` vs
+    /// `in_flight_duplicate` receipts from `Core::say_in_as`).
+    receipt_override: Mutex<Option<conversations::SayReceipt>>,
 }
 
 impl Thread for FakeThread {
-    fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(&self, ws: &str, turn: Turn) -> Result<conversations::SayReceipt, String> {
+        if let Some(receipt) = self.receipt_override.lock().unwrap().clone() {
+            self.turns
+                .lock()
+                .unwrap()
+                .push((receipt.message_id.clone(), turn));
+            return Ok(receipt);
+        }
         let id = self
             .store
             .messages()
@@ -70,7 +80,7 @@ impl Thread for FakeThread {
         if let Some(e) = self.fail.lock().unwrap().clone() {
             return Err(e);
         }
-        Ok(id)
+        Ok(conversations::SayReceipt::accepted(id))
     }
 }
 
@@ -228,6 +238,7 @@ async fn setup_with_groups(with_thread: bool, composed: &str, preseed_bot_groups
             store: env.store().clone(),
             turns: Mutex::new(vec![]),
             fail: Mutex::new(None),
+            receipt_override: Mutex::new(None),
         })
     });
     let mut b = Channels::builder(env.modules.clone(), conns, Arc::new(flow.clone()))
@@ -7130,9 +7141,8 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_only_privacy_boundary_rework_regressions() {
     use steve_channels::channel::{HandleRef, MemberInfo, SpaceEvent};
-    use steve_channels::disclosure::{
-        self, AudienceReason, AudienceScope, MEMBERSHIP_VERIFY_TTL_MS,
-    };
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+    use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
     use steve_store::channel_spaces::{members as member_repo, registration, rows as space_rows};
 
     let h = setup(true).await;
@@ -8106,6 +8116,7 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok::<_, steve_store::StoreError>(())
@@ -8498,6 +8509,7 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok::<_, steve_store::StoreError>(())
@@ -8565,4 +8577,80 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
         .unwrap()
         .0;
     assert!(matches!(d_dm, Delivered::Sent { .. }), "{d_dm:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_submit_key_replay_leaves_ack_and_sends_no_duplicate_notice() {
+    let h = setup(true).await;
+    let thread = h.thread.as_ref().expect("thread");
+
+    let first = push(
+        &h,
+        &h.bot,
+        msg("C_OPS", "sk-1", "ulilei", "总结昨晚发布", true, false),
+    )
+    .await;
+    assert_eq!(thread.turns.lock().unwrap().len(), 1);
+    let first_origin = thread.turns.lock().unwrap()[0].0.clone();
+
+    // Simulate a same-`submit_key` idempotent replay (`duplicate: true, in_flight_duplicate: false`):
+    // `converse` must NOT clear 👀 or emit an in-flight duplicate notice.
+    let replay_in =
+        h.ch.on_inbound(
+            WS,
+            &h.bot,
+            msg("C_OPS", "sk-2", "ulilei", "总结昨晚发布", true, false),
+        )
+        .await
+        .expect("inbound");
+    *thread.receipt_override.lock().unwrap() = Some(conversations::SayReceipt {
+        message_id: first_origin.clone(),
+        duplicate: true,
+        in_flight_duplicate: false,
+    });
+    let sent_before = sent(&h).len();
+    let _ = h.ch.respond(WS, &h.bot, &replay_in).await.expect("respond");
+    assert_eq!(
+        state(&h, &replay_in.message_id),
+        "ack",
+        "same-submit_key replay must NOT clear 👀"
+    );
+    assert_eq!(
+        sent(&h).len(),
+        sent_before,
+        "same-submit_key replay must NOT send duplicate notice"
+    );
+
+    // By contrast, `in_flight_duplicate: true` on Act::Draft clears 👀 and writes the audit event,
+    // while sending 0 IM notices and creating 0 approval drafts.
+    let draft_in =
+        h.ch.on_inbound(
+            WS,
+            &h.bot,
+            msg("C_OPS", "sk-3", "ulilei", "总结昨晚发布", true, false),
+        )
+        .await
+        .expect("inbound");
+    set_rules(
+        &h,
+        &h.bot,
+        json!([{"when": {"kind": "mention_or_dm"}, "act": "draft"}]),
+    );
+    *thread.receipt_override.lock().unwrap() = Some(conversations::SayReceipt {
+        message_id: first_origin,
+        duplicate: true,
+        in_flight_duplicate: true,
+    });
+    let _ = h.ch.respond(WS, &h.bot, &draft_in).await.expect("respond");
+    assert_eq!(
+        state(&h, &draft_in.message_id),
+        "cleared",
+        "Act::Draft in-flight duplicate must still clear 👀"
+    );
+    assert_eq!(
+        sent(&h).len(),
+        sent_before,
+        "Act::Draft in-flight duplicate must send 0 IM notices"
+    );
+    let _ = first;
 }

@@ -357,6 +357,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "External channel feed messages retained as dead letters instead of closing the session. Labels: reason.",
     ),
     MetricSpec::counter(
+        "steve_channel_fail_dismiss_total",
+        Count,
+        "Channel fail-card dismissals routed by lifecycle state. Labels: path (discard, stale_dismiss).",
+    ),
+    MetricSpec::counter(
         "steve_channel_group_gate_total",
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",
@@ -1087,6 +1092,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_mail_sync_total",
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
+    ),
+    MetricSpec::counter(
+        "steve_member_settings_updates_total",
+        Count,
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
     ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
@@ -2005,6 +2015,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
+    ),
+    MetricSpec::counter(
+        "steve_thread_submit_inflight_dedup_total",
+        Count,
+        "Thread message submissions deduplicated against an identical in-flight (queued or claimed) task.",
     ),
     MetricSpec::counter(
         "steve_thread_tag_guards_total",

@@ -84,7 +84,9 @@ export { ProviderGlyph }
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
-const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+// Subscribe strictly to config-plane events so Connections overview does not refetch during
+// background member sync, space metadata updates, messages, calendar/mail sync, or contact edits.
+const INTEGRATIONS_EVENTS = ["connection", "account_config", "channel", "persona"] as const
 const PLUGIN_EVENTS = ["connection"] as const
 const PLUGINS_QUERY_KEY = ["integrations", "plugins"] as const
 
@@ -123,7 +125,7 @@ export function IntegrationsRoute({
   const pageTitle = titleProp ?? t("integrations:page.title")
   const isConnectionDetail = id === "connections" && Boolean(sub)
   const needsPlugins = !isConnectionDetail
-  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS, refetchOnVisible: true })
   const P = useHubQuery(PLUGINS_QUERY_KEY, () => pluginsApi.list(), {
     events: PLUGIN_EVENTS,
     enabled: needsPlugins,
@@ -920,8 +922,8 @@ function ProviderView({
   const insts = installationsOf(x, p.id)
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
-    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts(x) : Promise.resolve([])),
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const botIds = botAdapterIds(p.adapters)
@@ -1115,7 +1117,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
 
 function Leftovers({ p }: { p: IProvider }) {
   const t = useT()
-  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space"] })
+  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space_cleanup"] })
   const [pick, setPick] = useState<Leftover | null>(null)
   if (L.error) {
     return (

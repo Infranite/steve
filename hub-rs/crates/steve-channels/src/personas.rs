@@ -130,6 +130,34 @@ pub fn owner_internal_name(
     )
 }
 
+struct OwnerAddressBook {
+    fallback: String,
+    profile: Option<steve_modules::contacts::profile::AddressProfile>,
+}
+
+impl OwnerAddressBook {
+    fn load(r: &mut impl steve_store::Read, ws: &str) -> ChannelResult<Self> {
+        let Some(id) = steve_store::Members::new(r).first(ws)? else {
+            return Ok(Self {
+                fallback: "你".into(),
+                profile: None,
+            });
+        };
+        let fallback = steve_store::UserRows(r)
+            .name(&id)?
+            .unwrap_or_else(|| "你".into());
+        let profile = steve_modules::contacts::profile::AddressProfile::load(r, ws, &id)?;
+        Ok(Self { fallback, profile })
+    }
+
+    fn resolve(&self, external: bool, persona: Option<&str>, space: Option<&str>) -> String {
+        self.profile
+            .as_ref()
+            .map(|p| p.resolve(external, persona, space))
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+}
+
 fn owner_address(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -137,16 +165,7 @@ fn owner_address(
     persona: Option<&str>,
     space: Option<&str>,
 ) -> ChannelResult<String> {
-    let Some(id) = steve_store::Members::new(r).first(ws)? else {
-        return Ok("你".into());
-    };
-    let name = steve_store::UserRows(r)
-        .name(&id)?
-        .unwrap_or_else(|| "你".into());
-    Ok(
-        steve_modules::contacts::profile::address(r, ws, &id, external, persona, space)?
-            .unwrap_or(name),
-    )
+    Ok(OwnerAddressBook::load(r, ws)?.resolve(external, persona, space))
 }
 
 /// A live persona of this workspace, else `404 没有这个对外身份`.
@@ -475,13 +494,8 @@ pub(crate) fn sent(v: Option<String>, field: &str) -> Option<String> {
     v.map(|v| seeded::stored(&v, keys).unwrap_or(v))
 }
 
-fn out_with_used(
-    r: &mut impl steve_store::Read,
-    p: &PersonaRow,
-    used_by: UsedBy,
-) -> ChannelResult<PersonaOut> {
-    let owner = owner_name_in(r, &p.workspace_id, Some(&p.id), None)?;
-    Ok(PersonaOut {
+fn out_with_owner_and_used(p: &PersonaRow, owner: &str, used_by: UsedBy) -> PersonaOut {
+    PersonaOut {
         id: p.id.clone(),
         name: p.name.clone(),
         avatar: p.avatar.clone(),
@@ -492,10 +506,10 @@ fn out_with_used(
         reveal: p.reveal,
         signature: p.signature.clone(),
         is_default: p.is_default,
-        intro_preview: intro_of(&p.name, &p.intro, &p.reveal, &owner),
+        intro_preview: intro_of(&p.name, &p.intro, &p.reveal, owner),
         used_by,
         revision: p.revision,
-    })
+    }
 }
 
 pub fn out(
@@ -504,16 +518,25 @@ pub fn out(
     p: &PersonaRow,
 ) -> ChannelResult<PersonaOut> {
     let used_by = bindings::used_by(r, viewer, p)?;
-    out_with_used(r, p, used_by)
+    let owner = owner_name_in(r, &p.workspace_id, Some(&p.id), None)?;
+    Ok(out_with_owner_and_used(p, &owner, used_by))
 }
 
 /// Renders every live persona of `viewer.ws` in a single batched read pass.
 pub fn list_out(r: &mut impl steve_store::Read, viewer: &Viewer) -> ChannelResult<Vec<PersonaOut>> {
     let rows = list(r, &viewer.ws)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut used = bindings::used_by_all(r, viewer, &rows)?;
-    rows.iter()
-        .map(|p| out_with_used(r, p, used.remove(&p.id).unwrap_or_default()))
-        .collect()
+    let owner_book = OwnerAddressBook::load(r, &viewer.ws)?;
+    Ok(rows
+        .iter()
+        .map(|p| {
+            let owner = owner_book.resolve(true, Some(&p.id), None);
+            out_with_owner_and_used(p, &owner, used.remove(&p.id).unwrap_or_default())
+        })
+        .collect())
 }
 
 /// Whether `ws` has a Bot that can back the default persona yet has not seeded one.

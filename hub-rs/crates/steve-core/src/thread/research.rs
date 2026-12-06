@@ -1042,7 +1042,12 @@ impl Core {
         let history = self.history_before(ws, mid)?;
         let earlier = self.earlier_files(ws, space, mid, files, None)?;
         let cf = self.chat_files(files, &earlier);
-        self.phase_in(ws, (space != super::MAIN).then_some(space), "answer");
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "answer",
+        );
         let a0 = now();
         let cx = self.chat_context(ws, task.user_id.as_deref(), text);
         let extra = cx.as_ref().map(|(_, c)| c.text.as_str()).unwrap_or("");
@@ -1197,6 +1202,12 @@ impl Core {
         let ws = &task.workspace_id;
         let space = &task.space;
         let mid = &task.origin_message_id;
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "answer",
+        );
         let a0 = now();
         // Race host.answer against stop so guest cancellation unblocks promptly.
         let r = tokio::select! {
@@ -1369,7 +1380,12 @@ impl Core {
             return Ok(());
         }
         lock(&self.0.thread.running_phase).insert((ws.clone(), space.clone()), "research");
-        self.phase_in(ws, (space != super::MAIN).then_some(space), "research");
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "research",
+        );
 
         let space_only = space != super::MAIN
             && self

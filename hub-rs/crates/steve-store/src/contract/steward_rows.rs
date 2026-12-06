@@ -2,6 +2,7 @@ use sea_query::{Expr, ExprTrait, OnConflict, Order, Query, SelectStatement};
 use serde::{Deserialize, Serialize};
 
 use super::Row;
+use crate::contract::Q;
 use crate::{Read, Result, W, now};
 
 pub struct Stewards<'a, C>(pub &'a mut C);
@@ -266,16 +267,42 @@ impl Stewards<'_, W<'_>> {
         Ok(())
     }
 
-    pub fn forget_party(&mut self, ws: &str, party: &str) -> Result<usize> {
-        Ok(self.0.exec(
-            Query::delete()
-                .from_table("stewards")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(
-                    Expr::col("person_id").eq(party).or(Expr::col("object_type")
-                        .eq("party")
-                        .and(Expr::col("object_id").eq(party))),
-                ),
-        )? as usize)
+    fn party_involvement(ws: &str, party: &str) -> sea_query::Condition {
+        sea_query::Cond::all()
+            .add(Expr::col("workspace_id").eq(ws))
+            .add(
+                Expr::col("person_id").eq(party).or(Expr::col("object_type")
+                    .eq("party")
+                    .and(Expr::col("object_id").eq(party))),
+            )
+    }
+
+    pub fn forget_party(&mut self, ws: &str, party: &str) -> Result<Vec<Key>> {
+        let cond = Self::party_involvement(ws, party);
+        let keys = self.0.all(
+            Query::select()
+                .from("stewards")
+                .columns(["object_type", "object_id", "person_id", "role"])
+                .cond_where(cond.clone())
+                .order_by_columns([
+                    ("object_type", Order::Asc),
+                    ("object_id", Order::Asc),
+                    ("person_id", Order::Asc),
+                    ("role", Order::Asc),
+                ]),
+            |r| {
+                Ok(Key {
+                    object_type: r.get(0)?,
+                    object_id: r.get(1)?,
+                    person_id: r.get(2)?,
+                    role: r.get(3)?,
+                })
+            },
+        )?;
+        if !keys.is_empty() {
+            self.0
+                .exec(Query::delete().from_table("stewards").cond_where(cond))?;
+        }
+        Ok(keys)
     }
 }

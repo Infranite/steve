@@ -11,8 +11,6 @@ use crate::bus::Bus;
 use crate::error::BResult;
 use crate::wire::store::{Obj, StoreBackend};
 
-use steve_store::NOTIFY_SEEN;
-
 /// Maximum notice rows scanned when filtering visible conversation messages.
 const WINDOW: i64 = 500;
 
@@ -341,25 +339,26 @@ fn visible(r: &StoreBackend, ws: &str, msgs: Vec<Obj>) -> BResult<Vec<Obj>> {
 }
 
 /// Missing cursors start at zero so existing notifications can be read without a write.
-pub fn seen(r: &StoreBackend, ws: &str) -> BResult<i64> {
-    Ok(r.setting_raw(ws, NOTIFY_SEEN)?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0))
+pub fn seen(r: &StoreBackend, ws: &str, user: &str) -> BResult<i64> {
+    r.member_notify_seen_at(ws, user)
 }
 
-/// Everything up to `at` has been seen; publishes `settings` (no revision row).
-pub fn mark_seen(r: &StoreBackend, bus: &Bus, ws: &str, at: i64) -> BResult<i64> {
-    r.setting_put_raw(ws, NOTIFY_SEEN, &at.to_string())?;
-    bus.publish(steve_types::DomainEvent::from(
-        steve_types::ConfigEvent::Settings {
-            ws: ws.into(),
-            id: {
-                let value: String = ws.into();
-                steve_types::WorkspaceId::from(value)
+/// Everything up to `at` has been seen by `user` (monotonic `max(existing, at)`); publishes
+/// `settings` only when the stored cursor actually advances.
+pub fn mark_seen(r: &StoreBackend, bus: &Bus, ws: &str, user: &str, at: i64) -> BResult<i64> {
+    let (seen, advanced) = r.mark_member_notify_seen(ws, user, at)?;
+    if advanced {
+        bus.publish(steve_types::DomainEvent::from(
+            steve_types::ConfigEvent::Settings {
+                ws: ws.into(),
+                id: {
+                    let value: String = ws.into();
+                    steve_types::WorkspaceId::from(value)
+                },
             },
-        },
-    ));
-    Ok(at)
+        ));
+    }
+    Ok(seen)
 }
 
 #[cfg(test)]

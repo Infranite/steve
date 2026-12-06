@@ -36,8 +36,10 @@ function mergeLinkedRepo(repos: GhRepo[], repo: GhRepo): GhRepo[] {
 }
 export type Load<T> = { s: "loading" } | { s: "error"; msg: string } | { s: "ok"; v: T }
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-/** GET /github, re-read on the `gh` / `connection` stream notices and when the tab comes back into view */
-export function useOverview() {
+export const GH_CONFIG_EVENTS = ["gh_config", "connection"] as const
+
+/** GET /github, re-read on config-plane `gh_config` / `connection` stream notices and when the tab comes back into view */
+export function useOverview(events: readonly string[] = GH_CONFIG_EVENTS) {
   const [ov, setOv] = useState<Load<GhOverview>>({ s: "loading" })
   const load = useCallback(() => gh.overview().then((v) => setOv({ s: "ok", v })).catch((e) => {
     if (e instanceof Unauthenticated) { location.reload(); return }
@@ -48,7 +50,7 @@ export function useOverview() {
     const h = () => { if (document.visibilityState === "visible") void load() }
     document.addEventListener("visibilitychange", h); return () => document.removeEventListener("visibilitychange", h)
   }, [load])
-  useHubEvents(["gh", "connection"], () => void load())
+  useHubEvents(events, () => void load())
   return [ov, load] as const
 }
 /** how a repository's events arrive (r.ingest, a backend value) as a label; unknown kinds show as they are */
@@ -92,6 +94,7 @@ export function GitHubView({ repo, embedded = false }: { repo?: string; embedded
 /** Compact linked repositories & suggestions section embedded under 代码托管 in 设置 · 连接与账号 (settings-conn-1512-full.png). */
 export function GitHubReposSection() {
   const t = useT()
+  // Default config-plane subscription (`gh_config`, `connection`) refreshes when GitHub repos/links change while ignoring `gh` sync frames.
   const [ov, load] = useOverview()
   const [adding, setAdding] = useState<{ project?: string; connection?: string; gh_id?: number } | null>(null)
   if (ov.s === "loading") return null

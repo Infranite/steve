@@ -48,8 +48,14 @@ use tokio_util::sync::CancellationToken;
 struct NoopThread;
 
 impl Thread for NoopThread {
-    fn say(&self, _ws: &str, _turn: steve_channels::conversations::Turn) -> Result<String, String> {
-        Ok("m_unused".to_owned())
+    fn say(
+        &self,
+        _ws: &str,
+        _turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            "m_unused",
+        ))
     }
 }
 
@@ -385,6 +391,7 @@ fn seed_space(store: &Store, con: &str, space_id: &str, ext_id: &str, name: &str
                 space_id,
                 Some(&asset),
                 None,
+                steve_types::SpaceEventKind::Config,
                 1,
             )
         })

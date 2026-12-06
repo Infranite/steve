@@ -164,7 +164,7 @@ impl H {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_then_text_purge() {
-    let (h, con, _) = setup().await;
+    let (h, con, acc) = setup().await;
     let base = inspect::spaces::spaces_for_connection(h.env.store(), &con).unwrap();
     h.seed("", &con, "");
 
@@ -217,6 +217,7 @@ async fn preview_then_text_purge() {
         0,
         "a preview changes nothing"
     );
+    h.env.take_events();
 
     let (st, v) = h
         .call(
@@ -227,6 +228,16 @@ async fn preview_then_text_purge() {
         .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["messages"], 3);
+    let evs = h.env.take_events();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            steve_types::BusEvent::Domain(steve_types::DomainEvent::Channels(
+                steve_types::ChannelsEvent::SpaceCleanup { id, ws }
+            )) if id.as_str() == acc && ws.as_str() == WS
+        )),
+        "cleanup::run must emit ChannelsEvent::SpaceCleanup for {acc}, got {evs:?}"
+    );
     let backup = v["backup"].as_str().expect("backup");
     assert!(steve_types::backup::SnapshotId::try_from(backup.to_owned()).is_ok());
     assert_eq!(

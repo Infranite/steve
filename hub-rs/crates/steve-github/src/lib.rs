@@ -28,7 +28,8 @@
 //!    `steve_flow::EventSink::ingest(ws, Some(connection_id), RawEvent { source: "github", .. })`
 //!    (field mapping on [`EventSink`]); register `github` as an event source with the types
 //!    `github.check_failed|check_passed|review_requested|review|pr_comment|pr_merged|pr_closed|issue_opened`;
-//! 6. SSE: the store publishes `IntegrationsEvent::Gh { id, ws }` after commit;
+//! 6. SSE: the store publishes `IntegrationsEvent::Gh { id, ws }` on data-plane sync/activity
+//!    and `IntegrationsEvent::GhConfig { id, ws }` on repository/manifest/grant config mutations;
 //! 7. `tokio::spawn(gh.run_jobs())` once the runtime is up (poll every 30 s what is due, prune deliveries).
 //!
 //! G3 (items, opening and merging PRs: [`link`], [`accept`], [`push`], [`flow`]):

@@ -3,6 +3,7 @@
 use sea_query::{
     Expr, ExprTrait, Func, JoinType, LikeExpr, Order, Query, SelectStatement, SubQueryStatement,
 };
+use std::collections::HashMap;
 
 use crate::contract::Row;
 use crate::{Read, Result};
@@ -142,6 +143,154 @@ pub fn list(
         )
         .order_by(("s", "id"), Order::Asc);
     r.all(&query, read)
+}
+
+/// Active space paired with its resolved speaking connection (`voice`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSpaceVoice {
+    pub id: String,
+    pub name: String,
+    pub connection_id: String,
+}
+
+/// Lists active spaces of `ws` and resolves each space's speaking `connection_id` in three
+/// bounded queries (`spaces`, `space_prefs`, `space_identities`) instead of per-row correlated subqueries.
+pub fn list_active_voices(r: &mut impl Read, ws: &str) -> Result<Vec<ActiveSpaceVoice>> {
+    let spaces: Vec<(String, String, String)> = r.all(
+        Query::select()
+            .columns([("s", "id"), ("s", "name"), ("s", "connection_id")])
+            .from_as("spaces", "s")
+            .and_where(Expr::col(("s", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("s", "status")).eq("active"))
+            .order_by_expr(
+                Func::coalesce([
+                    Expr::col(("s", "last_message")),
+                    Expr::col(("s", "created")),
+                ])
+                .into(),
+                Order::Desc,
+            )
+            .order_by(("s", "id"), Order::Asc),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<Option<String>>(2)?.unwrap_or_default(),
+            ))
+        },
+    )?;
+    if spaces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut chosen: HashMap<String, String> = HashMap::new();
+    for (space_id, voice_conn) in r.all(
+        Query::select()
+            .columns([("p", "space_id"), ("p", "voice")])
+            .from_as("space_prefs", "p")
+            .join_as(
+                JoinType::InnerJoin,
+                "spaces",
+                "s",
+                Expr::col(("s", "id"))
+                    .eq(Expr::col(("p", "space_id")))
+                    .and(Expr::col(("s", "workspace_id")).eq(ws))
+                    .and(Expr::col(("s", "status")).eq("active")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "space_identities",
+                "i",
+                Expr::col(("i", "space_id"))
+                    .eq(Expr::col(("p", "space_id")))
+                    .and(Expr::col(("i", "connection_id")).eq(Expr::col(("p", "voice"))))
+                    .and(Expr::col(("i", "left_at")).is_null()),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "c",
+                Expr::col(("c", "id")).eq(Expr::col(("i", "connection_id"))),
+            )
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "voice")).is_not_null()),
+        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+    )? {
+        chosen.entry(space_id).or_insert(voice_conn);
+    }
+
+    let mut first: HashMap<String, (bool, i64, String)> = HashMap::new();
+    for (space_id, conn_id, joined, user_id) in r.all(
+        Query::select()
+            .columns([
+                ("i", "space_id"),
+                ("i", "connection_id"),
+                ("i", "joined"),
+                ("p", "user_id"),
+            ])
+            .from_as("space_identities", "i")
+            .join_as(
+                JoinType::InnerJoin,
+                "spaces",
+                "s",
+                Expr::col(("s", "id"))
+                    .eq(Expr::col(("i", "space_id")))
+                    .and(Expr::col(("s", "workspace_id")).eq(ws))
+                    .and(Expr::col(("s", "status")).eq("active")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "c",
+                Expr::col(("c", "id")).eq(Expr::col(("i", "connection_id"))),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "accounts",
+                "a",
+                Expr::col(("a", "id")).eq(Expr::col(("c", "account_id"))),
+            )
+            .join_as(
+                JoinType::LeftJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id")).eq(Expr::col(("a", "party_id"))),
+            )
+            .and_where(Expr::col(("i", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("i", "left_at")).is_null()),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<i64>(2)?,
+                row.get::<Option<String>>(3)?,
+            ))
+        },
+    )? {
+        let candidate = (user_id.is_some(), joined, conn_id);
+        match first.get_mut(&space_id) {
+            Some(best) if candidate < *best => *best = candidate,
+            None => {
+                first.insert(space_id, candidate);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(spaces
+        .into_iter()
+        .map(|(id, name, fallback_conn_id)| {
+            let connection_id = chosen
+                .remove(&id)
+                .or_else(|| first.remove(&id).map(|(_, _, c)| c))
+                .unwrap_or(fallback_conn_id);
+            ActiveSpaceVoice {
+                id,
+                name,
+                connection_id,
+            }
+        })
+        .collect())
 }
 
 fn select() -> SelectStatement {
