@@ -2758,12 +2758,16 @@ mod routed_tests {
         // a remote Node's reason arrives in its handshake report, and goes once it links
         let n2 = steve_node_api::NodeId::new("n2").unwrap();
         let attempt = fleet.begin_link_attempt();
-        assert!(fleet.link_failed(
-            &n2,
-            7,
-            "invalid: a welcome whose signature does not hold",
-            attempt
-        ));
+        assert!(
+            fleet
+                .link_failed(
+                    &n2,
+                    7,
+                    "invalid: a welcome whose signature does not hold",
+                    attempt
+                )
+                .is_ok()
+        );
         assert_eq!(
             fleet.link_failure("n2"),
             Some((7, "invalid: a welcome whose signature does not hold".into()))

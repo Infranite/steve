@@ -246,12 +246,16 @@ async fn devices_offline_reason_and_duration_follow_link_evidence() {
             "protocol_mismatch",
         ),
     ] {
-        assert!(h.fleet.link_failed(
-            &node,
-            first["created"].as_i64().unwrap(),
-            message,
-            h.fleet.begin_link_attempt(),
-        ));
+        assert!(
+            h.fleet
+                .link_failed(
+                    &node,
+                    first["created"].as_i64().unwrap(),
+                    message,
+                    h.fleet.begin_link_attempt(),
+                )
+                .is_ok()
+        );
         assert_eq!(read().await["offline"]["reason"], reason);
     }
 

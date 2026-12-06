@@ -822,20 +822,22 @@ async fn stale_link_failure_report_does_not_overwrite_newer_link_state() {
     assert_eq!(h.fleet.offline(&node), None);
     assert_eq!(h.fleet.protocol(node.as_str()), Some(PROTOCOL));
 
-    // A wire failure report arriving while linked is discarded.
+    // A wire failure report arriving while linked is discarded without `noted`, so the Node
+    // does not suppress retries if the fault persists after the link drops.
     let (mut sink, mut stream) = tls::connect(&h.ws_url(), &Trust::LoopbackPlaintext)
         .await
         .unwrap();
-    handshake::report(
+    let live_err = handshake::report(
         &mut sink,
         &mut stream,
         &node,
         &id,
         Some(&h.svc.hub_id),
-        "late: arrived while linked",
+        "internal: arrived while linked",
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(live_err.code, "offline", "{live_err}");
     assert_eq!(h.fleet.link_failure(node.as_str()), None);
     assert_eq!(h.fleet.offline(&node), None);
 
@@ -849,14 +851,15 @@ async fn stale_link_failure_report_does_not_overwrite_newer_link_state() {
     .await;
     assert_eq!(h.fleet.link_failure(node.as_str()), None);
     assert_eq!(h.fleet.offline(&node).as_deref(), Some("未连接"));
-    assert!(
-        !h.fleet
-            .link_failed(&node, 200, "stale: predates newer link", stale_before_link,)
+    assert_eq!(
+        h.fleet
+            .link_failed(&node, 200, "stale: predates newer link", stale_before_link),
+        Err(steve_hub::nodes::LinkFailureDiscardReason::StaleAttempt)
     );
     assert_eq!(h.fleet.link_failure(node.as_str()), None);
     assert_eq!(h.fleet.offline(&node).as_deref(), Some("未连接"));
 
-    // A genuinely new report after disconnect is accepted normally.
+    // Retrying the same report after the old link detaches is accepted and noted.
     let (mut sink, mut stream) = tls::connect(&h.ws_url(), &Trust::LoopbackPlaintext)
         .await
         .unwrap();
@@ -866,16 +869,16 @@ async fn stale_link_failure_report_does_not_overwrite_newer_link_state() {
         &node,
         &id,
         Some(&h.svc.hub_id),
-        "internal: failed after disconnect",
+        "internal: arrived while linked",
     )
     .await
     .unwrap();
     assert_eq!(
         h.fleet.link_failure(node.as_str()).map(|f| f.1),
-        Some("internal: failed after disconnect".into())
+        Some("internal: arrived while linked".into())
     );
     assert_eq!(
         h.fleet.offline(&node).as_deref(),
-        Some("internal: failed after disconnect")
+        Some("internal: arrived while linked")
     );
 }

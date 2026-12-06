@@ -21,18 +21,25 @@ use crate::wire::node_files::NodeFiles;
 use crate::wire::node_runtime::{NodeDomain, NodeRuntime, Sink};
 use crate::wire::node_tools::{NodeTools, Service};
 
-/// Monotonic identifier of one Hub-side Node link or handshake-report attempt.
+/// Monotonic identifier of one Hub-side Node handshake attempt or report.
+///
+/// [`NodeFleet::attach_link`] mints a fresh watermark under the fleet lock rather than reusing
+/// the connected socket's `Admit` attempt, so any failure report started before that link was
+/// installed is strictly older and discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkAttempt(u64);
 
+/// Why [`NodeFleet::link_failed`] discarded a handshake failure report without storing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkFailureDiscardReason {
+pub enum LinkFailureDiscardReason {
+    /// A live link is already attached (`remote.generation().is_some()`).
     LiveLink,
+    /// The report's attempt does not strictly follow the latest recorded/attached watermark.
     StaleAttempt,
 }
 
 impl LinkFailureDiscardReason {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::LiveLink => "live_link",
             Self::StaleAttempt => "stale_attempt",
@@ -50,7 +57,8 @@ struct Entry {
     /// What a remote Node last reported it could not link with, and when (ms), since it last
     /// linked (handshake `report`).
     link_failure: Option<(i64, String)>,
-    /// Highest attempt watermark that either established a link or recorded a failure report.
+    /// Highest attempt watermark from either [`NodeFleet::attach_link`] or an accepted
+    /// [`NodeFleet::link_failed`] call.
     last_attempt: Option<LinkAttempt>,
 }
 
@@ -236,8 +244,10 @@ impl NodeFleet {
             }
             e.proto = Some(proto);
             e.link_failure = None;
+            // Minted under `nodes` after any attempt allocated outside the lock, so this is
+            // strictly greater than any previously stored watermark.
             let watermark = self.begin_link_attempt();
-            e.last_attempt = Some(e.last_attempt.map_or(watermark, |prev| prev.max(watermark)));
+            e.last_attempt = Some(watermark);
             true
         })
     }
@@ -269,8 +279,14 @@ impl NodeFleet {
 
     /// A remote Node said why it could not link (a handshake `report`): shown until it links.
     /// Discards the report when `node` currently has a live link or when `attempt` is not newer
-    /// than the latest accepted report/link watermark, incrementing a counter metric.
-    pub fn link_failed(&self, node: &NodeId, at: i64, why: &str, attempt: LinkAttempt) -> bool {
+    /// than the latest accepted report/link watermark, emitting `steve_node_link_failure_reports_total`.
+    pub fn link_failed(
+        &self,
+        node: &NodeId,
+        at: i64,
+        why: &str,
+        attempt: LinkAttempt,
+    ) -> Result<(), LinkFailureDiscardReason> {
         let why = steve_node_wire::handshake::clip_report(why).to_string();
         let outcome = self.entry(node, |e| {
             if e.remote.generation().is_some() {
@@ -283,18 +299,17 @@ impl NodeFleet {
             e.link_failure = Some((at, why));
             Ok(())
         });
-        match outcome {
-            Ok(()) => true,
-            Err(reason) => {
-                ::metrics::counter!(
-                    "steve_node_link_failure_reports_discarded_total",
-                    "node" => node.to_string(),
-                    "reason" => reason.as_str(),
-                )
-                .increment(1);
-                false
-            }
-        }
+        let outcome_label = match outcome {
+            Ok(()) => "recorded",
+            Err(reason) => reason.as_str(),
+        };
+        ::metrics::counter!(
+            "steve_node_link_failure_reports_total",
+            "node" => node.to_string(),
+            "outcome" => outcome_label,
+        )
+        .increment(1);
+        outcome
     }
 
     /// Gives `node` a coordinator the Hub built itself (the Hub's own Node in a process of its
@@ -459,14 +474,14 @@ impl NodeFleet {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex};
 
     use steve_node_api::NodeId;
     use steve_node_api::PROTOCOL;
     use steve_node_api::testkit::FakeNode;
     use steve_node_wire::{Conn, NodeServer, close};
 
-    use super::NodeFleet;
+    use super::{LinkFailureDiscardReason, NodeFleet};
 
     fn test_fleet() -> (tempfile::TempDir, Arc<NodeFleet>) {
         let dir = tempfile::tempdir().unwrap();
@@ -503,7 +518,10 @@ mod tests {
 
         // Older generation rejected by RemoteNode::attach leaves proto & link_failure intact.
         let initial_attempt = fleet.begin_link_attempt();
-        assert!(fleet.link_failed(&node, 10, "invalid: before link", initial_attempt));
+        assert_eq!(
+            fleet.link_failed(&node, 10, "invalid: before link", initial_attempt),
+            Ok(())
+        );
         let (conn10_h, conn10_n) = spawn_conn(10);
         let (conn5_h, conn5_n) = spawn_conn(5);
         assert!(fleet.attach_link(&node, conn10_h.clone(), false, PROTOCOL));
@@ -520,8 +538,11 @@ mod tests {
 
         // Concurrent reader observing `generation() == Some(g)` must immediately observe
         // `link_failure() == None`, `offline() == None`, and the new generation's `proto`.
-        let rounds = 48u64;
-        let conns: Vec<_> = (1..=rounds)
+        // Repeated cross-thread barrier rounds catch split updates deterministically without sleep.
+        const CONCURRENT_ATTACH_ROUNDS: u64 = 48;
+        // Bounded spin budget so a missing generation update fails cleanly instead of hanging.
+        const READER_SPIN_LIMIT: usize = 1_000_000;
+        let conns: Vec<_> = (1..=CONCURRENT_ATTACH_ROUNDS)
             .map(|i| {
                 let generation = 20 + i;
                 let proto = PROTOCOL + (i as u32 % 3);
@@ -533,6 +554,8 @@ mod tests {
         let expected_gen = Arc::new(AtomicU64::new(0));
         let expected_proto = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let round_aborted = Arc::new(AtomicBool::new(false));
+        let failures = Arc::new(Mutex::new(Vec::<String>::new()));
         let b_start = Arc::new(Barrier::new(2));
         let b_end = Arc::new(Barrier::new(2));
 
@@ -541,6 +564,8 @@ mod tests {
         let expected_gen_r = expected_gen.clone();
         let expected_proto_r = expected_proto.clone();
         let stop_r = stop.clone();
+        let round_aborted_r = round_aborted.clone();
+        let failures_r = failures.clone();
         let b_start_r = b_start.clone();
         let b_end_r = b_end.clone();
 
@@ -552,12 +577,40 @@ mod tests {
                 } {
                     let want_gen = expected_gen_r.load(Ordering::Acquire);
                     let want_proto = expected_proto_r.load(Ordering::Acquire);
+                    let mut spins = 0usize;
+                    let mut timed_out = false;
                     while fleet_r.remote(&node_r).generation() != Some(want_gen) {
+                        if round_aborted_r.load(Ordering::Acquire) {
+                            break;
+                        }
+                        spins += 1;
+                        if spins >= READER_SPIN_LIMIT {
+                            timed_out = true;
+                            failures_r.lock().unwrap().push(format!(
+                                "reader exceeded {READER_SPIN_LIMIT} spins waiting for generation {want_gen}"
+                            ));
+                            break;
+                        }
                         std::thread::yield_now();
                     }
-                    assert_eq!(fleet_r.link_failure(node_r.as_str()), None);
-                    assert_eq!(fleet_r.offline(&node_r), None);
-                    assert_eq!(fleet_r.protocol(node_r.as_str()), Some(want_proto));
+                    if !round_aborted_r.load(Ordering::Acquire) && !timed_out {
+                        if let Some(failure) = fleet_r.link_failure(node_r.as_str()) {
+                            failures_r.lock().unwrap().push(format!(
+                                "generation {want_gen}: expected link_failure None, got {failure:?}"
+                            ));
+                        }
+                        if let Some(offline) = fleet_r.offline(&node_r) {
+                            failures_r.lock().unwrap().push(format!(
+                                "generation {want_gen}: expected offline None, got {offline:?}"
+                            ));
+                        }
+                        if fleet_r.protocol(node_r.as_str()) != Some(want_proto) {
+                            failures_r.lock().unwrap().push(format!(
+                                "generation {want_gen}: expected protocol {want_proto}, got {:?}",
+                                fleet_r.protocol(node_r.as_str())
+                            ));
+                        }
+                    }
                     b_end_r.wait();
                 }
             });
@@ -568,16 +621,26 @@ mod tests {
                     fleet.remote(&node).detach(pg);
                 }
                 let a = fleet.begin_link_attempt();
-                assert!(fleet.link_failed(
-                    &node,
-                    *generation as i64,
-                    &format!("fault-{generation}"),
-                    a
-                ));
+                if let Err(reason) =
+                    fleet.link_failed(&node, *generation as i64, &format!("fault-{generation}"), a)
+                {
+                    failures.lock().unwrap().push(format!(
+                        "generation {generation}: expected link_failed Ok, got {reason:?}"
+                    ));
+                    break;
+                }
                 expected_gen.store(*generation, Ordering::Release);
                 expected_proto.store(*proto, Ordering::Release);
+                round_aborted.store(false, Ordering::Release);
                 b_start.wait();
-                assert!(fleet.attach_link(&node, hc.clone(), false, *proto));
+                if !fleet.attach_link(&node, hc.clone(), false, *proto) {
+                    failures.lock().unwrap().push(format!(
+                        "generation {generation}: attach_link returned false"
+                    ));
+                    round_aborted.store(true, Ordering::Release);
+                    b_end.wait();
+                    break;
+                }
                 b_end.wait();
                 prev_gen = Some(*generation);
             }
@@ -589,6 +652,12 @@ mod tests {
             hc.close(None, close::GOODBYE, "done");
             nc.close(None, close::GOODBYE, "done");
         }
+        let recorded_failures = failures.lock().unwrap();
+        assert!(
+            recorded_failures.is_empty(),
+            "concurrent attach_link invariants failed:\n{}",
+            recorded_failures.join("\n")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -601,9 +670,15 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             let a1 = fleet.begin_link_attempt();
             let a2 = fleet.begin_link_attempt();
-            assert!(fleet.link_failed(&node, 20, "newer failure", a2));
-            assert!(!fleet.link_failed(&node, 10, "older failure", a1));
-            assert!(!fleet.link_failed(&node, 21, "duplicate attempt", a2));
+            assert_eq!(fleet.link_failed(&node, 20, "newer failure", a2), Ok(()));
+            assert_eq!(
+                fleet.link_failed(&node, 10, "older failure", a1),
+                Err(LinkFailureDiscardReason::StaleAttempt)
+            );
+            assert_eq!(
+                fleet.link_failed(&node, 21, "duplicate attempt", a2),
+                Err(LinkFailureDiscardReason::StaleAttempt)
+            );
             assert_eq!(
                 fleet.link_failure(node.as_str()),
                 Some((20, "newer failure".into()))
@@ -616,7 +691,10 @@ mod tests {
 
         metrics::with_local_recorder(&recorder, || {
             let a_while_live = fleet.begin_link_attempt();
-            assert!(!fleet.link_failed(&node, 30, "arrived while linked", a_while_live));
+            assert_eq!(
+                fleet.link_failed(&node, 30, "arrived while linked", a_while_live),
+                Err(LinkFailureDiscardReason::LiveLink)
+            );
             assert_eq!(fleet.link_failure(node.as_str()), None);
         });
 
@@ -625,10 +703,16 @@ mod tests {
         nc.close(None, close::GOODBYE, "done");
 
         metrics::with_local_recorder(&recorder, || {
-            assert!(!fleet.link_failed(&node, 40, "stale after disconnect", a_pre_link));
+            assert_eq!(
+                fleet.link_failed(&node, 40, "stale after disconnect", a_pre_link),
+                Err(LinkFailureDiscardReason::StaleAttempt)
+            );
             assert_eq!(fleet.link_failure(node.as_str()), None);
             let a_after = fleet.begin_link_attempt();
-            assert!(fleet.link_failed(&node, 50, "fresh after disconnect", a_after));
+            assert_eq!(
+                fleet.link_failed(&node, 50, "fresh after disconnect", a_after),
+                Ok(())
+            );
             assert_eq!(
                 fleet.link_failure(node.as_str()),
                 Some((50, "fresh after disconnect".into()))
@@ -636,17 +720,18 @@ mod tests {
         });
 
         let text = handle.render();
-        let count_for = |reason: &str| -> u64 {
+        let count_for = |outcome: &str| -> u64 {
             text.lines()
                 .find_map(|l| {
-                    (l.starts_with("steve_node_link_failure_reports_discarded_total{")
+                    (l.starts_with("steve_node_link_failure_reports_total{")
                         && l.contains("node=\"n_guard\"")
-                        && l.contains(&format!("reason=\"{reason}\"")))
+                        && l.contains(&format!("outcome=\"{outcome}\"")))
                     .then(|| l.split_whitespace().last()?.parse().ok())
                     .flatten()
                 })
                 .unwrap_or(0)
         };
+        assert_eq!(count_for("recorded"), 2, "\n{text}");
         assert_eq!(count_for("stale_attempt"), 3, "\n{text}");
         assert_eq!(count_for("live_link"), 1, "\n{text}");
     }
