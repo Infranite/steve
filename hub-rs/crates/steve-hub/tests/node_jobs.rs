@@ -546,8 +546,8 @@ async fn an_execution_timeout_stops_the_job_without_a_retry() {
         tokio::time::timeout(EXECUTION_TIMEOUT_BUDGET, responding.notified())
             .await
             .expect("adapter emitted first chunk while hanging");
-        // Yield so `wire/node_jobs` finishes polling `on_text` and parks back on `next_think_news`.
-        tokio::task::yield_now().await;
+        // `steve-acp/src/oneshot.rs:311-314` advances to `GatewayPhase::Responding` before
+        // emitting text events, so once `on_text` notifies on `"写到一半"`, `phase` is already `Responding`.
         tokio::time::pause();
         tokio::time::advance(EXECUTION_TIMEOUT_BUDGET).await;
     };
