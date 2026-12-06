@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
+use axum::http::header::RETRY_AFTER;
 use axum::http::{Request, StatusCode};
 use futures::StreamExt;
 use node_harness::*;
@@ -18,8 +19,11 @@ use sha2::{Digest, Sha256};
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
-use steve_hub::nodes::upgrade::{LiveFleet, Timing, Upgrades};
-use steve_hub::nodes::{self, NodeRegistry, node_router, now};
+use steve_hub::nodes::upgrade::{
+    LiveFleet, Timing, UPGRADE_SOURCE_LIMIT_BURST, UPGRADE_SOURCE_LIMIT_PER, UpgradeHttpLimiter,
+    Upgrades,
+};
+use steve_hub::nodes::{self, NodeRegistry, NodeService, node_router, now};
 use steve_node_api::upgrade_bridge::ARTIFACT_PREFIX;
 use steve_node_wire::{Identity, identity};
 use steve_store::Store;
@@ -1295,4 +1299,330 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
         .status(),
         StatusCode::CONFLICT
     );
+}
+
+#[tokio::test]
+async fn unverified_requests_do_not_consume_node_quota_and_pre_verify_caps_source_floods() {
+    let h = Hub::start().await;
+    let (id_a, node_a) = h.paired("u1").await;
+    let (id_b, node_b) = h.paired("u1").await;
+    let payload = b"archive-bytes-for-rate-limit";
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_a",
+        node_a.as_str(),
+        "staging",
+        payload,
+    );
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_b",
+        node_b.as_str(),
+        "staging",
+        payload,
+    );
+    h.fleet
+        .upgrade_transfers()
+        .begin("nup_a", payload.len() as u64);
+    h.fleet
+        .upgrade_transfers()
+        .begin("nup_b", payload.len() as u64);
+
+    let send_progress_req = |app: &axum::Router,
+                             peer: SocketAddr,
+                             op: &str,
+                             extra: &[(&str, &str)],
+                             body_bytes: Vec<u8>| {
+        let app = app.clone();
+        let uri = format!("/node/upgrades/{op}/progress");
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("content-type", "application/json");
+        for (k, v) in extra {
+            builder = builder.header(*k, *v);
+        }
+        let mut req = builder.body(Body::from(body_bytes)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        async move { app.oneshot(req).await.unwrap() }
+    };
+    let prog_headers =
+        |hub_id: &str, signer: &Identity, node_id: &str, op: &str, at: i64, rec: u64| {
+            let msg = identity::upgrade_progress_message(hub_id, node_id, op, at, rec);
+            let sig = signer.sign(&msg);
+            [
+                (identity::UPGRADE_FETCH_NODE_HEADER, node_id.to_string()),
+                (identity::UPGRADE_FETCH_AT_HEADER, at.to_string()),
+                (identity::UPGRADE_FETCH_SIG_HEADER, hex::encode(sig)),
+            ]
+        };
+
+    // Case 1: Unverified GET floods (missing headers, wrong signature, clock skew) must not touch
+    // a verified Node's archive download quota.
+    let clock = Arc::new(steve_runtime::FakeClock::new(0));
+    let svc = NodeService::with_upgrade_limiter(
+        h.store.clone(),
+        h.fleet.clone(),
+        None,
+        UpgradeHttpLimiter::with_clock(clock.clone()),
+    )
+    .unwrap();
+    let app = node_router(svc.clone());
+    let local_a: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+
+    for _ in 0..15 {
+        let res = send_router(&app, local_a, "/node/upgrades/nup_a", &[]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    for _ in 0..15 {
+        let bad_key = signed_headers(&svc.hub_id, node_a.as_str(), "nup_a", now(), &id_b);
+        let hdrs: Vec<(&str, &str)> = bad_key
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let res = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    for _ in 0..15 {
+        let skewed_at = now() - (identity::UPGRADE_FETCH_MAX_SKEW_MS + 60_000);
+        let skewed = signed_headers(&svc.hub_id, node_a.as_str(), "nup_a", skewed_at, &id_a);
+        let hdrs: Vec<(&str, &str)> = skewed
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let res = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    let signed_a = signed_headers(&svc.hub_id, node_a.as_str(), "nup_a", now(), &id_a);
+    let hdrs_a: Vec<(&str, &str)> = signed_a
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    for i in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+        let res = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs_a).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "full verified archive burst must stay intact after unverified attempts (attempt {i})"
+        );
+    }
+    let throttled = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs_a).await;
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(throttled.headers().get(RETRY_AFTER).unwrap(), "10");
+
+    let signed_b = signed_headers(&svc.hub_id, node_b.as_str(), "nup_b", now(), &id_b);
+    let hdrs_b: Vec<(&str, &str)> = signed_b
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let ok_b = send_router(&app, local_a, "/node/upgrades/nup_b", &hdrs_b).await;
+    assert_eq!(ok_b.status(), StatusCode::OK);
+
+    clock.advance(identity::UPGRADE_HTTP_RATE_LIMIT_PER.as_millis() as i64 - 1);
+    let still_throttled = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs_a).await;
+    assert_eq!(still_throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    clock.advance(1);
+    let refilled = send_router(&app, local_a, "/node/upgrades/nup_a", &hdrs_a).await;
+    assert_eq!(refilled.status(), StatusCode::OK);
+
+    // Case 2: Unauthenticated / malformed / forged POST /progress floods must not drain a Node's
+    // progress-reporting quota.
+    let prog_clock = Arc::new(steve_runtime::FakeClock::new(0));
+    let prog_svc = NodeService::with_upgrade_limiter(
+        h.store.clone(),
+        h.fleet.clone(),
+        None,
+        UpgradeHttpLimiter::with_clock(prog_clock.clone()),
+    )
+    .unwrap();
+    let prog_app = node_router(prog_svc.clone());
+    prog_svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_a", payload.len() as u64);
+
+    for _ in 0..15 {
+        let res = send_progress_req(
+            &prog_app,
+            local_a,
+            "nup_a",
+            &[],
+            br#"{"received":4}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    for _ in 0..15 {
+        let ph = prog_headers(&prog_svc.hub_id, &id_a, node_a.as_str(), "nup_a", now(), 4);
+        let refs: Vec<(&str, &str)> = ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let res = send_progress_req(&prog_app, local_a, "nup_a", &refs, b"{bad".to_vec()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+    for _ in 0..15 {
+        let wrong_ph = prog_headers(&prog_svc.hub_id, &id_b, node_a.as_str(), "nup_a", now(), 4);
+        let refs: Vec<(&str, &str)> = wrong_ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let res = send_progress_req(
+            &prog_app,
+            local_a,
+            "nup_a",
+            &refs,
+            br#"{"received":4}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    for i in 1..=identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+        let rec = i as u64 * 4;
+        let ph = prog_headers(
+            &prog_svc.hub_id,
+            &id_a,
+            node_a.as_str(),
+            "nup_a",
+            now(),
+            rec,
+        );
+        let refs: Vec<(&str, &str)> = ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = serde_json::to_vec(&json!({ "received": rec })).unwrap();
+        let res = send_progress_req(&prog_app, local_a, "nup_a", &refs, body).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NO_CONTENT,
+            "full verified progress burst must stay intact after unverified attempts (attempt {i})"
+        );
+    }
+    let extra_ph = prog_headers(&prog_svc.hub_id, &id_a, node_a.as_str(), "nup_a", now(), 24);
+    let extra_refs: Vec<(&str, &str)> = extra_ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let prog_429 = send_progress_req(
+        &prog_app,
+        local_a,
+        "nup_a",
+        &extra_refs,
+        br#"{"received":24}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(prog_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(prog_429.headers().get(RETRY_AFTER).unwrap(), "10");
+
+    // GET /node/upgrades/nup_a remains unaffected while POST /progress is depleted.
+    let get_prog_a = signed_headers(&prog_svc.hub_id, node_a.as_str(), "nup_a", now(), &id_a);
+    let get_prog_refs: Vec<(&str, &str)> = get_prog_a
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        send_router(&prog_app, local_a, "/node/upgrades/nup_a", &get_prog_refs)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Case 3: Coarser per-source limit caps unauthenticated floods across both endpoints without
+    // touching other peer addresses or any verified Node's quota.
+    let flood_clock = Arc::new(steve_runtime::FakeClock::new(0));
+    let flood_svc = NodeService::with_upgrade_limiter(
+        h.store.clone(),
+        h.fleet.clone(),
+        None,
+        UpgradeHttpLimiter::with_clock(flood_clock.clone()),
+    )
+    .unwrap();
+    let flood_app = node_router(flood_svc.clone());
+    flood_svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_a", payload.len() as u64);
+    let attacker: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let clean_peer: SocketAddr = "[::1]:41002".parse().unwrap();
+
+    for i in 0..UPGRADE_SOURCE_LIMIT_BURST {
+        let res = if i % 2 == 0 {
+            send_router(&flood_app, attacker, "/node/upgrades/nup_a", &[]).await
+        } else {
+            send_progress_req(
+                &flood_app,
+                attacker,
+                "nup_a",
+                &[],
+                br#"{"received":1}"#.to_vec(),
+            )
+            .await
+        };
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    let pre_verify_get_429 = send_router(&flood_app, attacker, "/node/upgrades/nup_a", &[]).await;
+    assert_eq!(pre_verify_get_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(pre_verify_get_429.headers().get(RETRY_AFTER).unwrap(), "1");
+
+    let pre_verify_prog_429 = send_progress_req(
+        &flood_app,
+        attacker,
+        "nup_a",
+        &[],
+        br#"{"received":1}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(pre_verify_prog_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(pre_verify_prog_429.headers().get(RETRY_AFTER).unwrap(), "1");
+
+    // Even validly signed GET from the flooded source IP is shed at pre_verify while depleted,
+    // leaving node_a's verified quota full when accessed from a distinct peer address.
+    let signed_flood_a = signed_headers(&flood_svc.hub_id, node_a.as_str(), "nup_a", now(), &id_a);
+    let hdrs_flood_a: Vec<(&str, &str)> = signed_flood_a
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        send_router(&flood_app, attacker, "/node/upgrades/nup_a", &hdrs_flood_a)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    for i in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+        let res = send_router(
+            &flood_app,
+            clean_peer,
+            "/node/upgrades/nup_a",
+            &hdrs_flood_a,
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "verified archive burst on clean peer must stay full after source flood (attempt {i})"
+        );
+    }
+    for i in 1..=identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+        let rec = i as u64 * 4;
+        let ph = prog_headers(
+            &flood_svc.hub_id,
+            &id_a,
+            node_a.as_str(),
+            "nup_a",
+            now(),
+            rec,
+        );
+        let refs: Vec<(&str, &str)> = ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = serde_json::to_vec(&json!({ "received": rec })).unwrap();
+        let res = send_progress_req(&flood_app, clean_peer, "nup_a", &refs, body).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NO_CONTENT,
+            "verified progress burst on clean peer must stay full after source flood (attempt {i})"
+        );
+    }
+
+    flood_clock.advance(UPGRADE_SOURCE_LIMIT_PER.as_millis() as i64);
+    let signed_flood_b = signed_headers(&flood_svc.hub_id, node_b.as_str(), "nup_b", now(), &id_b);
+    let hdrs_flood_b: Vec<(&str, &str)> = signed_flood_b
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let recovered_b =
+        send_router(&flood_app, attacker, "/node/upgrades/nup_b", &hdrs_flood_b).await;
+    assert_eq!(recovered_b.status(), StatusCode::OK);
 }

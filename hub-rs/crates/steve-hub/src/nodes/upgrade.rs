@@ -27,6 +27,7 @@
 //! restart an unfinished upgrade is settled from the Node's state, never run on.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use steve_node_api::*;
 use steve_node_wire::identity;
+use steve_runtime::policy::{Limiter as RateLimiter, RateLimit};
 use steve_store::Store;
 use steve_store::nodes::{self as store_nodes, UPGRADE_DONE, UpgradeRow};
 use steve_types::devices::{
@@ -84,6 +86,95 @@ pub struct UpgradeRequester {
 /// 256 KiB amortizes read syscalls across ~100 MB archives, aligns with streaming chunk scale,
 /// and keeps per-blocking-task heap allocation small.
 const SHA_VERIFY_BUF_BYTES: usize = 256 * 1024;
+
+/// Replenishment period for the coarser pre-verification per-source-address bucket (50 req/s).
+/// Bounds unauthenticated database key lookups and Ed25519 verifications without starving a
+/// reverse proxy or loopback tunnel listener multiplexing several Nodes on one TCP peer IP.
+pub const UPGRADE_SOURCE_LIMIT_PER: Duration = Duration::from_millis(20);
+/// Burst allowance for the pre-verification per-source-address bucket.
+pub const UPGRADE_SOURCE_LIMIT_BURST: u32 = 120;
+
+const UPGRADE_SOURCE_QUOTA: RateLimit = RateLimit::Gcra {
+    units: std::num::NonZeroU32::MIN,
+    per: UPGRADE_SOURCE_LIMIT_PER,
+    burst: UPGRADE_SOURCE_LIMIT_BURST,
+};
+
+const UPGRADE_VERIFIED_QUOTA: RateLimit = RateLimit::Gcra {
+    units: std::num::NonZeroU32::MIN,
+    per: identity::UPGRADE_HTTP_RATE_LIMIT_PER,
+    burst: identity::UPGRADE_HTTP_RATE_LIMIT_BURST,
+};
+
+/// Rate-limiting stage on Node upgrade HTTP endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradeRateLimitStage {
+    /// Coarse per-TCP-peer-IP gate evaluated before signature verification.
+    PreVerify,
+    /// Fine per-verified `(node_id, operation)` gate evaluated after Ed25519 verification.
+    VerifiedNode,
+}
+
+impl UpgradeRateLimitStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreVerify => "pre_verify",
+            Self::VerifiedNode => "verified_node",
+        }
+    }
+}
+
+/// Two-stage GCRA rate limiter for Node upgrade HTTP endpoints:
+/// 1. [`Self::check_source`] caps unauthenticated signature/store work per TCP peer IP.
+/// 2. [`Self::check_verified`] caps requests per cryptographically verified `(node_id, operation)`.
+pub struct UpgradeHttpLimiter {
+    source: RateLimiter<IpAddr>,
+    verified: RateLimiter<String>,
+}
+
+impl Default for UpgradeHttpLimiter {
+    fn default() -> Self {
+        Self {
+            source: RateLimiter::new(UPGRADE_SOURCE_QUOTA),
+            verified: RateLimiter::new(UPGRADE_VERIFIED_QUOTA),
+        }
+    }
+}
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+impl UpgradeHttpLimiter {
+    pub fn with_clock(clock: Arc<dyn steve_runtime::Clock>) -> Self {
+        Self {
+            source: RateLimiter::with_clock(UPGRADE_SOURCE_QUOTA, clock.clone()),
+            verified: RateLimiter::with_clock(UPGRADE_VERIFIED_QUOTA, clock),
+        }
+    }
+
+    pub fn check_source(&self, peer: IpAddr) -> Result<(), Duration> {
+        self.source
+            .check(&normalize_peer_ip(peer))
+            .map_err(|wait| wait.0)
+    }
+
+    pub fn check_verified(
+        &self,
+        scope: &str,
+        node_id: &str,
+        operation: &str,
+    ) -> Result<(), Duration> {
+        let key = super::pairing::code_hash(&format!("{scope}:{node_id}:{operation}"));
+        self.verified.check(&key).map_err(|wait| wait.0)
+    }
+}
 
 struct UpgradeEndError {
     phase: String,
@@ -1856,6 +1947,13 @@ impl UpgradeHttpEndpoint {
         }
     }
 
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Progress => "progress",
+        }
+    }
+
     fn count(self, status: &'static str, reason: &'static str) {
         match self {
             Self::Archive => metrics::counter!(
@@ -1876,6 +1974,21 @@ impl UpgradeHttpEndpoint {
     fn denied(self, reason: &'static str) -> Response {
         self.count("403", reason);
         StatusCode::FORBIDDEN.into_response()
+    }
+
+    fn rate_limited(self, stage: UpgradeRateLimitStage, wait: Duration) -> Response {
+        self.count("429", "rate_limit");
+        metrics::counter!(
+            "steve_hub_node_upgrade_http_rate_limited_total",
+            "endpoint" => self.metric_label(),
+            "stage" => stage.as_str(),
+        )
+        .increment(1);
+        let mut resp = err(429, "slow down");
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, v);
+        }
+        resp
     }
 }
 
@@ -1909,8 +2022,18 @@ async fn authenticate_upgrade_peer(
     if !svc.ingress.allows(peer, headers) {
         return Err(Box::new(endpoint.denied("ingress")));
     }
+    let Some(peer_addr) = peer else {
+        return Err(Box::new(endpoint.denied("ingress")));
+    };
     if headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE) {
         return Err(Box::new(endpoint.denied("owner_credential")));
+    }
+    // Rate-limit on the actual TCP peer IP before parsing or looking up keys so unauthenticated
+    // floods cannot exhaust Ed25519 verifications or consume any verified Node's quota.
+    if let Err(wait) = svc.upgrade_limiter.check_source(peer_addr.ip()) {
+        return Err(Box::new(
+            endpoint.rate_limited(UpgradeRateLimitStage::PreVerify, wait),
+        ));
     }
     let (Some(node_id), Some(at_raw), Some(sig_hex)) = (
         single_header(headers, identity::UPGRADE_FETCH_NODE_HEADER).filter(|s| !s.is_empty()),
@@ -1922,17 +2045,6 @@ async fn authenticate_upgrade_peer(
     let (Ok(at_ms), Ok(sig)) = (at_raw.trim().parse::<i64>(), hex::decode(sig_hex.trim())) else {
         return Err(Box::new(endpoint.denied("malformed_headers")));
     };
-    if let Err(wait) = svc.limiter.check_wait(&super::pairing::code_hash(&format!(
-        "{}:{node_id}:{operation}",
-        endpoint.limiter_prefix()
-    ))) {
-        endpoint.count("429", "rate_limit");
-        let mut resp = err(429, "slow down");
-        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
-            resp.headers_mut().insert(RETRY_AFTER, v);
-        }
-        return Err(Box::new(resp));
-    }
     let hub_ms = now();
     if hub_ms.abs_diff(at_ms) > identity::UPGRADE_FETCH_MAX_SKEW_MS as u64 {
         endpoint.count("403", "clock_skew");
@@ -1968,6 +2080,27 @@ async fn authenticate_upgrade_peer(
         sig,
         pubkey,
     })
+}
+
+fn verify_and_limit_upgrade_request(
+    svc: &NodeService,
+    auth: &AuthenticatedUpgradePeer,
+    msg: &[u8],
+    operation: &str,
+    endpoint: UpgradeHttpEndpoint,
+) -> Result<(), Box<Response>> {
+    if !identity::verify(&auth.pubkey, msg, &auth.sig) {
+        return Err(Box::new(endpoint.denied("bad_signature")));
+    }
+    if let Err(wait) =
+        svc.upgrade_limiter
+            .check_verified(endpoint.limiter_prefix(), &auth.node_id, operation)
+    {
+        return Err(Box::new(
+            endpoint.rate_limited(UpgradeRateLimitStage::VerifiedNode, wait),
+        ));
+    }
+    Ok(())
 }
 
 async fn load_staging_upgrade_row(
@@ -2209,8 +2342,8 @@ pub async fn serve_archive(
         Err(resp) => return *resp,
     };
     let msg = identity::upgrade_fetch_message(&svc.hub_id, &auth.node_id, &operation, auth.at_ms);
-    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
-        return endpoint.denied("bad_signature");
+    if let Err(resp) = verify_and_limit_upgrade_request(&svc, &auth, &msg, &operation, endpoint) {
+        return *resp;
     }
     let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
     {
@@ -2371,8 +2504,8 @@ pub async fn report_progress(
         auth.at_ms,
         parsed.received,
     );
-    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
-        return endpoint.denied("bad_signature");
+    if let Err(resp) = verify_and_limit_upgrade_request(&svc, &auth, &msg, &operation, endpoint) {
+        return *resp;
     }
     let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
     {
@@ -5074,5 +5207,106 @@ mod tests {
         for (raw, total, expected) in cases {
             assert_eq!(parse_byte_range(raw, total), expected, "raw={raw}");
         }
+    }
+
+    #[test]
+    fn upgrade_http_limiter_separates_source_and_verified_quotas_and_normalizes_ipv4_mapped() {
+        let clock = Arc::new(steve_runtime::FakeClock::new(0));
+        let limiter = UpgradeHttpLimiter::with_clock(clock.clone());
+        let ipv4: IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped_ipv6: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let other_ipv6: IpAddr = "::1".parse().unwrap();
+
+        for _ in 0..UPGRADE_SOURCE_LIMIT_BURST {
+            assert_eq!(limiter.check_source(ipv4), Ok(()));
+        }
+        assert!(limiter.check_source(ipv4).is_err());
+        assert!(limiter.check_source(mapped_ipv6).is_err());
+        assert_eq!(limiter.check_source(other_ipv6), Ok(()));
+
+        clock.advance(UPGRADE_SOURCE_LIMIT_PER.as_millis() as i64 - 1);
+        assert!(limiter.check_source(ipv4).is_err());
+        clock.advance(1);
+        assert_eq!(limiter.check_source(mapped_ipv6), Ok(()));
+
+        for _ in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+            assert_eq!(limiter.check_verified("upgrade", "n_a", "op_1"), Ok(()));
+        }
+        assert!(limiter.check_verified("upgrade", "n_a", "op_1").is_err());
+        assert_eq!(limiter.check_verified("upgrade", "n_a", "op_2"), Ok(()));
+        assert_eq!(limiter.check_verified("upgrade", "n_b", "op_1"), Ok(()));
+        assert_eq!(
+            limiter.check_verified("upgrade-progress", "n_a", "op_1"),
+            Ok(())
+        );
+
+        clock.advance(identity::UPGRADE_HTTP_RATE_LIMIT_PER.as_millis() as i64 - 1);
+        assert!(limiter.check_verified("upgrade", "n_a", "op_1").is_err());
+        clock.advance(1);
+        assert_eq!(limiter.check_verified("upgrade", "n_a", "op_1"), Ok(()));
+    }
+
+    #[test]
+    fn upgrade_rate_limited_emits_endpoint_stage_metrics_and_retry_after() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            for ep in [UpgradeHttpEndpoint::Archive, UpgradeHttpEndpoint::Progress] {
+                let pre =
+                    ep.rate_limited(UpgradeRateLimitStage::PreVerify, Duration::from_millis(20));
+                assert_eq!(pre.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(pre.headers().get(RETRY_AFTER).unwrap(), "1");
+
+                let verified = ep.rate_limited(
+                    UpgradeRateLimitStage::VerifiedNode,
+                    Duration::from_millis(9_100),
+                );
+                assert_eq!(verified.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(verified.headers().get(RETRY_AFTER).unwrap(), "10");
+            }
+        });
+
+        let text = handle.render();
+        let count_metric = |prefix: &str, l1: &str, l2: &str| -> u64 {
+            text.lines()
+                .find_map(|l| {
+                    (l.starts_with(prefix) && l.contains(l1) && l.contains(l2))
+                        .then(|| l.split_whitespace().last()?.parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0)
+        };
+        for endpoint in ["archive", "progress"] {
+            for stage in ["pre_verify", "verified_node"] {
+                assert_eq!(
+                    count_metric(
+                        "steve_hub_node_upgrade_http_rate_limited_total{",
+                        &format!("endpoint=\"{endpoint}\""),
+                        &format!("stage=\"{stage}\""),
+                    ),
+                    1,
+                    "missing endpoint={endpoint} stage={stage}:\n{text}"
+                );
+            }
+        }
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_http_requests_total{",
+                "status=\"429\"",
+                "reason=\"rate_limit\"",
+            ),
+            2,
+            "\n{text}"
+        );
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_progress_reports_total{",
+                "status=\"429\"",
+                "reason=\"rate_limit\"",
+            ),
+            2,
+            "\n{text}"
+        );
     }
 }
