@@ -56,7 +56,7 @@ impl Journal {
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(internal)?;
-        if version > 2 {
+        if version > 3 {
             return Err(Error::new(Code::Unsupported, "newer tool journal"));
         }
         tx.execute_batch(
@@ -65,7 +65,7 @@ impl Journal {
                 catalog TEXT NOT NULL, deadline INTEGER NOT NULL, created INTEGER NOT NULL,
                 updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0);
              UPDATE calls SET state='unknown' WHERE state='running';
-             PRAGMA user_version=2;",
+             PRAGMA user_version=3;",
         ).map_err(internal)?;
         if version == 1 {
             tx.execute_batch(
@@ -92,6 +92,27 @@ impl Journal {
                    'safe_detail',COALESCE(json_extract(result,'$.error.safe_detail'),'')))
                  WHERE json_extract(result,'$.status')='failed'
                    AND json_type(result,'$.error.retry')='text';",
+            )
+            .map_err(internal)?;
+        }
+        if version < 3 {
+            // `steve_debug` diagnostics run only as a direct call; through `steve_tool_call` they are
+            // refused. Receipts an indirect call left before that rule carry diagnostics that no audience
+            // recheck covers, so they are deleted (#1120).
+            tx.execute_batch(
+                "DELETE FROM calls WHERE key IN (
+                   SELECT key FROM (
+                     SELECT key, json_extract(result,'$.parts[0].text') AS t FROM calls
+                      WHERE name='steve_tool_call' AND state='done'
+                        AND json_extract(result,'$.status')='completed'
+                        AND json_extract(result,'$.parts[0].type')='text')
+                    WHERE CASE WHEN json_valid(t) THEN
+                        json_extract(t,'$.access') IN ('full','summary')
+                        AND (COALESCE(json_extract(t,'$.item_id'),'')<>''
+                             OR COALESCE(json_extract(t,'$.item.id'),'')<>'')
+                        AND (json_type(t,'$.can_capture') IN ('true','false')
+                             OR json_type(t,'$.snapshot_cursor')='integer')
+                      ELSE 0 END)",
             )
             .map_err(internal)?;
         }
@@ -343,14 +364,79 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         drop(db);
 
-        // Reopening at v2 is idempotent and preserves migrated errors.
+        // Reopening at v3 is idempotent and preserves migrated errors.
         let journal2 = Journal::open(dir.path()).unwrap();
         assert_eq!(
             journal2.read("k_offline", None).unwrap().unwrap().result,
             offline
         );
+    }
+
+    #[test]
+    fn opening_deletes_indirect_diagnostics_receipts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-tools.sqlite3");
+        drop(Journal::open(dir.path()).unwrap());
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA user_version=2;").unwrap();
+            let digest = Digest::sha256(b"d").to_string();
+            let text = |v: serde_json::Value| {
+                serde_json::json!({"status":"completed","end_turn":false,
+                    "parts":[{"type":"text","text":v.to_string()}]})
+                .to_string()
+            };
+            let cases = [
+                (
+                    "k_explain",
+                    "steve_tool_call",
+                    text(serde_json::json!(
+                    {"item":{"id":"i1"},"can_capture":true,"access":"full"})),
+                ),
+                (
+                    "k_events",
+                    "steve_tool_call",
+                    text(serde_json::json!(
+                    {"item_id":"i1","snapshot_cursor":4,"access":"summary"})),
+                ),
+                (
+                    "k_connector",
+                    "steve_tool_call",
+                    text(serde_json::json!({"rows":[]})),
+                ),
+                (
+                    "k_plain",
+                    "steve_tool_call",
+                    text(serde_json::json!("not a receipt")),
+                ),
+                (
+                    "k_direct",
+                    "steve_debug",
+                    text(serde_json::json!(
+                    {"item_id":"i1","snapshot_cursor":4,"access":"full"})),
+                ),
+            ];
+            for (k, name, res) in cases {
+                db.execute(
+                    "INSERT INTO calls(key,digest,operation,node,session,workspace,name,catalog,deadline,created,updated,state,result)
+                     VALUES (?1,?2,'op','n1','s1','default',?3,'cat_1',999,1,1,'done',?4)",
+                    params![k, digest, name, res],
+                )
+                .unwrap();
+            }
+        }
+        let journal = Journal::open(dir.path()).unwrap();
+        for gone in ["k_explain", "k_events"] {
+            assert!(journal.read(gone, None).unwrap().is_none(), "{gone} kept");
+        }
+        for kept in ["k_connector", "k_plain", "k_direct"] {
+            assert!(
+                journal.read(kept, None).unwrap().is_some(),
+                "{kept} deleted"
+            );
+        }
     }
 }
