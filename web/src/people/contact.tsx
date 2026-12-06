@@ -1,4 +1,4 @@
-import { getItem } from "@/store"
+import { getItem, st } from "@/store"
 /* #/contacts/:id and #/contacts/me — one contact (prototype people.tsx ContactView) */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { itemDisplayStatus } from "@/store"
@@ -48,16 +48,17 @@ const MEM_FOLD = 5
 
 export function ContactView({ id }: { id: string }) {
   const t = useT()
-  const contactIdRef = useRef<string | null>(id === "me" ? null : id)
+  const knownTargetId = id === "me" ? (st.me?.party_id ?? null) : id
+  const contactIdRef = useRef<string | null>(knownTargetId)
   const { data: c, error: err, status, reload } = useHubQuery(["people", "contact", id], () => people.contact(id), {
     events: ["party"],
     filter: (e) => {
       if (e.type !== "party") return false
-      const targetId = contactIdRef.current ?? (id === "me" ? null : id)
-      return !targetId || e.id === targetId
+      const targetId = contactIdRef.current ?? (id === "me" ? (st.me?.party_id ?? null) : id)
+      return targetId !== null && e.id === targetId
     },
   })
-  contactIdRef.current = c?.id ?? (id === "me" ? null : id)
+  contactIdRef.current = c?.id ?? knownTargetId
   const back: [string, string] = ["#/contacts", t("people:shared.contacts")]
   if (err) return <Page title={t("people:shared.contacts")} back={back}><Empty title={status === 404 ? t("people:contact.notFound") : t("people:contact.loadFailed")} sub={status === 404 ? t("people:contact.goneSub") : err.message} /></Page>
   if (!c) return <Page title={t("people:shared.contacts")} back={back}><Loading /></Page>
