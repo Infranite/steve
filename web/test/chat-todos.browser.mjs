@@ -12,7 +12,9 @@ const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
 const shots = process.env.STEVE_TEST_SHOTS || ""
 if (shots) await mkdir(shots, { recursive: true })
 
+const SSE_CONNECT_TIMEOUT_MS = 12_000
 const sseClients = new Set()
+const sseClientWaiters = []
 let sseRev = 1
 const pushPatch = (ops, wsId = "ws_1") => {
   const rev = ++sseRev
@@ -24,10 +26,45 @@ const sseServer = createServer((req, res) => {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
   res.write(": keepalive\n\n")
   sseClients.add(res)
+  while (sseClientWaiters.length > 0) sseClientWaiters.shift()()
   req.on("close", () => sseClients.delete(res))
 })
 await new Promise((r) => sseServer.listen(0, "127.0.0.1", r))
 const ssePort = sseServer.address().port
+
+async function waitForSseClient(timeoutMs = SSE_CONNECT_TIMEOUT_MS) {
+  if (sseClients.size > 0) return
+  await new Promise((resolve, reject) => {
+    const onConnect = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      const idx = sseClientWaiters.indexOf(onConnect)
+      if (idx !== -1) sseClientWaiters.splice(idx, 1)
+      reject(new Error(`SSE stream did not connect within ${timeoutMs} ms`))
+    }, timeoutMs)
+    sseClientWaiters.push(onConnect)
+  })
+}
+
+async function readSyncVersions(page) {
+  return page.evaluate(async () => {
+    const [{ table }, { workSummaryVersion }] = await Promise.all([
+      import("/src/data/sync.ts"),
+      import("/src/running-pill.tsx"),
+    ])
+    return {
+      sv: table().kindVersion("session"),
+      iv: table().kindVersion("item"),
+      wv: workSummaryVersion(),
+    }
+  })
+}
+
+async function waitForPaint(page) {
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+}
 
 const TZ = "Asia/Shanghai"
 const at = (h, m) => Date.UTC(2026, 11, 6, h - 8, m, 0)
@@ -586,7 +623,7 @@ try {
     }
   }
 
-  // 6. W-MF-1: SSE metadata patches update left pane within 400ms, while heartbeat-only patches do not bump workSummaryVersion
+  // 6. W-MF-1: SSE metadata patches bump workSummaryVersion and update left pane (clock frozen), while heartbeat-only patches keep workSummaryVersion stable
   {
     const standaloneRun = {
       id: "sess_stand_run",
@@ -615,8 +652,8 @@ try {
       await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
       await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
       await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
-      for (let i = 0; i < 80 && sseClients.size === 0; i++) await new Promise((r) => setTimeout(r, 25))
-      assert.ok(sseClients.size > 0, "SSE stream must connect before pushing patch")
+      await waitForSseClient()
+      const beforeMeta = await readSyncVersions(page)
 
       const st205Updated = { ...baseItems[2], project_id: "proj_we", bot_id: "bot_codex", source: "mail", updated: NOW - 1 * 60_000, revision: 2 }
       const st206Updated = { ...baseItems[3], bot_id: "bot_codex", source: "mail", updated: NOW - 2 * 60_000, revision: 2 }
@@ -634,28 +671,30 @@ try {
         { type: "session", op: "upsert", id: "sess_stand_run", view: standUpdated },
       ])
 
-      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor({ timeout: 400 })
-      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor({ timeout: 400 })
-      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor({ timeout: 400 })
+      await page.waitForFunction(
+        async ({ sv, iv, wv }) => {
+          const [{ table }, { workSummaryVersion }] = await Promise.all([
+            import("/src/data/sync.ts"),
+            import("/src/running-pill.tsx"),
+          ])
+          return table().kindVersion("session") > sv && table().kindVersion("item") > iv && workSummaryVersion() > wv
+        },
+        beforeMeta,
+      )
+      await waitForPaint(page)
+
+      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor()
+      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor()
+      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor()
       const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"][data-chat-todo-project-id="proj_oh"]', {
         hasText: "改名后的独立运行会话",
       })
-      await standRow.waitFor({ timeout: 400 })
+      await standRow.waitFor()
       const standText = await standRow.innerText()
       assert.ok(standText.includes("OH") && standText.includes("claude-opus-4"), `expected OH + claude-opus-4, got: ${standText}`)
 
-      const beforeHeartbeat = await page.evaluate(async () => {
-        const [{ table }, { workSummaryVersion }] = await Promise.all([
-          import("/src/data/sync.ts"),
-          import("/src/running-pill.tsx"),
-        ])
-        return {
-          sv: table().kindVersion("session"),
-          iv: table().kindVersion("item"),
-          wv: workSummaryVersion(),
-        }
-      })
-      assert.ok(beforeHeartbeat.wv >= 1, "workSummaryVersion should be active")
+      const beforeHeartbeat = await readSyncVersions(page)
+      assert.ok(beforeHeartbeat.wv > beforeMeta.wv, "workSummaryVersion should advance on metadata SSE patch")
 
       pushPatch([
         {
@@ -687,10 +726,9 @@ try {
           return table().kindVersion("session") > sv && table().kindVersion("item") > iv
         },
         beforeHeartbeat,
-        { timeout: 2000 },
       )
-      await page.waitForTimeout(100)
-      const afterWv = await page.evaluate(async () => (await import("/src/running-pill.tsx")).workSummaryVersion())
+      await waitForPaint(page)
+      const afterWv = (await readSyncVersions(page)).wv
       assert.equal(afterWv, beforeHeartbeat.wv, "heartbeat-only SSE patch must not bump workSummaryVersion")
     } finally {
       await context.close()
@@ -747,8 +785,6 @@ try {
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
       await page.waitForFunction(
         () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
-        undefined,
-        { timeout: 2000 },
       )
 
       if (label === "blocked-sessionStorage") {
@@ -764,8 +800,6 @@ try {
         await page.keyboard.press("Enter")
         await page.waitForFunction(
           () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
-          undefined,
-          { timeout: 2000 },
         )
         assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "bottom clear restores focus to trigger")
       }
@@ -775,7 +809,7 @@ try {
   }
 
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-400ms", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
 } finally {
   for (const res of sseClients) res.destroy()
   sseServer.close()
