@@ -19,7 +19,7 @@ export default {
       "draining": "等运行中的工作结束",
       "switching": "切换中",
       "succeeded": "已升级",
-      "failed": "失败，未切换",
+      "failed": "失败 · 未切换",
       "rolled_back": "已回滚",
       "abandoned": "已放弃",
       "unknown": "结果未知"

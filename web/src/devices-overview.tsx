@@ -3,7 +3,7 @@
  * system health alerts for the owner), then four numbers (sessions, Nodes online, Nodes on the Hub's version, clients
  * online), then the map of how everything connects (devices-map.tsx) and the Node cards. */
 import { useState, type ReactNode } from "react"
-import { ActivityIcon, ArrowUpCircleIcon, CircleAlertIcon, LoaderIcon, MessageCircleIcon, RotateCcwIcon, ShieldAlertIcon, WifiOffIcon } from "lucide-react"
+import { ActivityIcon, ArrowUpCircleIcon, CircleAlertIcon, LoaderIcon, MessageCircleIcon, RotateCcwIcon, ShieldAlertIcon, TriangleAlertIcon, WifiOffIcon } from "lucide-react"
 import { useT } from "@/i18n"
 import { longDur } from "@/i18n/format"
 import { useNow } from "@/lib/use-now"
@@ -48,6 +48,10 @@ export function OverviewTab() {
     if (s.kind === "pending") rows.push({ key: v.id, tone: "warn", icon: ShieldAlertIcon, text: t("devices:attn.pending", { name }),
       actions: st.owner ? <Button size="xs" onClick={() => openSheet("addDevice", { kind: "node", node: v.id })} data-attention-confirm={v.id}>{t("devices:attn.confirm")}</Button> : open(v) })
     else if (s.kind === "rolledBack") rows.push({ key: v.id, tone: "bad", icon: RotateCcwIcon, text: t("devices:attn.failed", { name, to: s.version ?? "", from: s.from ?? "" }), actions: open(v, t("devices:attn.why"), "version") })
+    else if (s.kind === "upgradeFailed") {
+      const key = s.failureStep === "staging" ? "devices:attn.failedStaging" : "devices:attn.failedNoSwitch"
+      rows.push({ key: v.id, tone: "bad", icon: TriangleAlertIcon, text: t(key, { name, to: s.version ?? "", from: s.from ?? "" }), actions: open(v, t("devices:attn.why"), "version") })
+    }
     else if (v.local && v.localUpdating) {
       const u = v.localUpdating
       const to = u.to_version || v.hubVersion || hubVersion || "?"

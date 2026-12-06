@@ -486,12 +486,9 @@ pub fn fill_empty_metadata_cas(
     if w.exec(&update)? == 0 {
         return Ok(EmptySpaceFill::Stale);
     }
-    let event_kind = if !trimmed.is_empty() {
-        steve_types::SpaceEventKind::Config
-    } else {
-        steve_types::SpaceEventKind::Data
-    };
-    emit(w, p.ws, p.space_id, event_kind);
+    // Both `name` and `kind` belong to config-plane space identity (`kind` drives DM/group rules,
+    // quiet-group heuristics, and empty-name fallback titles), and `:467` already skipped no-ops.
+    emit(w, p.ws, p.space_id, steve_types::SpaceEventKind::Config);
     Ok(EmptySpaceFill::Updated)
 }
 
