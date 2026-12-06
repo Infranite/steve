@@ -17,6 +17,7 @@ pub mod policy;
 pub mod registry;
 pub mod removal;
 pub mod tailcat;
+pub mod transfer;
 pub mod upgrade;
 pub mod vitals;
 pub use ingress::Ingress;
@@ -249,6 +250,7 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
     Router::new()
         .route("/node/pair", post(pairing::claim))
         .route("/node/rotate", post(pairing::rotate))
+        .route("/node/upgrades/{operation}", get(upgrade::serve_archive))
         .route("/node/ws", get(listener::upgrade))
         .layer(axum::Extension(door))
         .with_state(svc)
