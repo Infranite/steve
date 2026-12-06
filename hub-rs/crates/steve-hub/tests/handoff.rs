@@ -29,7 +29,7 @@ use steve_store::{NoPublisher, Store};
 use tower::ServiceExt;
 
 const HUB_FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, tempfile
 
 ctrl_dir = os.environ["FAKE_HANDOFF_CTRL"]
 adapter_kind = os.environ.get("FAKE_ADAPTER_KIND", "primary")
@@ -39,6 +39,20 @@ def log(obj):
     if os.path.basename(os.getcwd()) != "probe":
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(obj) + "\n")
+
+def write_atomic(path, text):
+    parent = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def send(obj):
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
@@ -92,8 +106,7 @@ for raw in sys.stdin:
         if "PeerBot" in text:
             session_is_peer = True
         if "HUB:MANUAL" in text and "主人手动将事项交接" not in text:
-            with open(os.path.join(os.getcwd(), "manual1.txt"), "w", encoding="utf-8") as f:
-                f.write("m1")
+            write_atomic(os.path.join(os.getcwd(), "manual1.txt"), "m1")
             update(sid, {
                 "sessionUpdate": "tool_call",
                 "toolCallId": "t-m1",
@@ -111,11 +124,9 @@ for raw in sys.stdin:
                 "usage": {"inputTokens": 500, "outputTokens": 100, "cachedReadTokens": 0, "cachedWriteTokens": 0, "totalTokens": 600},
             }})
         elif "HUB:MANUAL" in text and adapter_kind != "alt-harness":
-            with open(os.path.join(ctrl_dir, "m2.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
+            write_atomic(os.path.join(ctrl_dir, "m2.prompt"), text)
             m1 = open(os.path.join(os.getcwd(), "manual1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "manual2.txt"), "w", encoding="utf-8") as f:
-                f.write(m1 + "+m2")
+            write_atomic(os.path.join(os.getcwd(), "manual2.txt"), m1 + "+m2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Manual step 2 done on primary"}})
             update(sid, {"sessionUpdate": "usage_update", "used": 1500, "size": 10000})
             send({"id": mid, "result": {
@@ -123,13 +134,10 @@ for raw in sys.stdin:
                 "usage": {"inputTokens": 300, "outputTokens": 60, "cachedReadTokens": 0, "cachedWriteTokens": 0, "totalTokens": 360},
             }})
         elif "HUB:MANUAL" in text and adapter_kind == "alt-harness":
-            with open(os.path.join(ctrl_dir, "m3.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
-            with open(os.path.join(ctrl_dir, "m3.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+            write_atomic(os.path.join(ctrl_dir, "m3.prompt"), text)
+            write_atomic(os.path.join(ctrl_dir, "m3.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             m2 = open(os.path.join(os.getcwd(), "manual2.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "manual3.txt"), "w", encoding="utf-8") as f:
-                f.write(m2 + "+m3")
+            write_atomic(os.path.join(os.getcwd(), "manual3.txt"), m2 + "+m3")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Manual step 3 done on alt"}})
             update(sid, {"sessionUpdate": "usage_update", "used": 1100, "size": 20000})
             send({"id": mid, "result": {
@@ -140,58 +148,46 @@ for raw in sys.stdin:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "near quota hit"}})
             send({"id": mid, "error": {"code": -32000, "message": "API Error: 429 · upstream account quota exhausted; try again in 5m"}})
         elif "HUB:QUOTA_FAR" in text and adapter_kind != "alt-harness":
-            with open(os.path.join(os.getcwd(), "quota1.txt"), "w", encoding="utf-8") as f:
-                f.write("q1")
+            write_atomic(os.path.join(os.getcwd(), "quota1.txt"), "q1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "quota1 done before 429"}})
             send({"id": mid, "error": {"code": -32000, "message": "API Error: 429 · upstream account quota exhausted; try again in 3h"}})
         elif "HUB:QUOTA_FAR" in text and adapter_kind == "alt-harness":
-            with open(os.path.join(ctrl_dir, "quota.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
-            with open(os.path.join(ctrl_dir, "quota.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+            write_atomic(os.path.join(ctrl_dir, "quota.prompt"), text)
+            write_atomic(os.path.join(ctrl_dir, "quota.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             q1 = open(os.path.join(os.getcwd(), "quota1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "quota2.txt"), "w", encoding="utf-8") as f:
-                f.write(q1 + "+q2")
+            write_atomic(os.path.join(os.getcwd(), "quota2.txt"), q1 + "+q2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "quota fallback completed"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
                 "usage": {"inputTokens": 200, "outputTokens": 40, "cachedReadTokens": 20, "cachedWriteTokens": 0, "totalTokens": 260},
             }})
         elif ("HUB:PROV_SWITCH" in text or session_scenario == "HUB:PROV_SWITCH") and adapter_kind != "alt-harness":
-            with open(os.path.join(os.getcwd(), "prov1.txt"), "w", encoding="utf-8") as f:
-                f.write("p1")
+            write_atomic(os.path.join(os.getcwd(), "prov1.txt"), "p1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prov primary failed"}})
             send({"id": mid, "error": {"code": -32000, "message": "upstream provider error: gateway rejected request"}})
         elif ("HUB:PROV_SWITCH" in text or session_scenario == "HUB:PROV_SWITCH") and adapter_kind == "alt-harness":
             prov_prompt = os.path.join(ctrl_dir, "prov.prompt")
             if not os.path.exists(prov_prompt):
-                with open(prov_prompt, "w", encoding="utf-8") as f:
-                    f.write(text)
-            with open(os.path.join(ctrl_dir, "prov.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+                write_atomic(prov_prompt, text)
+            write_atomic(os.path.join(ctrl_dir, "prov.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             p1 = open(os.path.join(os.getcwd(), "prov1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "prov2.txt"), "w", encoding="utf-8") as f:
-                f.write(p1 + "+p2")
+            write_atomic(os.path.join(os.getcwd(), "prov2.txt"), p1 + "+p2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prov fallback completed"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
                 "usage": {"inputTokens": 180, "outputTokens": 35, "cachedReadTokens": 10, "cachedWriteTokens": 0, "totalTokens": 225},
             }})
         elif ("HUB:ALL_DOWN" in text or session_scenario == "HUB:ALL_DOWN") and not session_is_peer:
-            with open(os.path.join(os.getcwd(), "all1.txt"), "w", encoding="utf-8") as f:
-                f.write("a1")
+            write_atomic(os.path.join(os.getcwd(), "all1.txt"), "a1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"all_down fail on {adapter_kind}"}})
             send({"id": mid, "error": {"code": -32000, "message": f"upstream provider failure on {adapter_kind}"}})
         elif ("HUB:ALL_DOWN" in text or session_scenario == "HUB:ALL_DOWN") and session_is_peer:
             peer_prompt = os.path.join(ctrl_dir, "peer.prompt")
             if not os.path.exists(peer_prompt):
-                with open(peer_prompt, "w", encoding="utf-8") as f:
-                    f.write(text)
+                write_atomic(peer_prompt, text)
             a1 = open(os.path.join(os.getcwd(), "all1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "all2.txt"), "w", encoding="utf-8") as f:
-                f.write(a1 + "+peer")
-            with open(os.path.join(ctrl_dir, "peer.cwd"), "w", encoding="utf-8") as f:
-                f.write(os.getcwd())
+            write_atomic(os.path.join(os.getcwd(), "all2.txt"), a1 + "+peer")
+            write_atomic(os.path.join(ctrl_dir, "peer.cwd"), os.getcwd())
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "peer bot finished"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
