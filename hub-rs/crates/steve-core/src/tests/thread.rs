@@ -1281,3 +1281,105 @@ async fn receipts_record_dispatch_refs_for_create_append_and_plain_replies() {
         Some(promoted.id.as_str())
     );
 }
+
+#[tokio::test]
+async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
+    let k = Kit::new();
+    k.db().store().maintenance_set(true).unwrap();
+
+    // First send from web user u1 -> not a duplicate.
+    let first = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_1"),
+        )
+        .unwrap();
+    assert!(!first.duplicate);
+    assert!(!first.in_flight_duplicate);
+
+    // Same client_key retry -> duplicate = true, in_flight_duplicate = false.
+    let same_key = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_1"),
+        )
+        .unwrap();
+    assert_eq!(same_key.message_id, first.message_id);
+    assert!(same_key.duplicate);
+    assert!(!same_key.in_flight_duplicate);
+
+    // New client_key while still queued -> duplicate = true, in_flight_duplicate = true!
+    let resend = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_2"),
+        )
+        .unwrap();
+    assert_eq!(resend.message_id, first.message_id);
+    assert!(resend.duplicate);
+    assert!(resend.in_flight_duplicate);
+
+    // Channel group chat (`user: None`) isolates distinct `meta.chan.party` senders while
+    // deduplicating identical in-flight resends from the same party.
+    let conv = crate::thread::Conv {
+        space: "chan:sp_group".into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: false,
+        hands_on: false,
+    };
+    let alice_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_a1", "party": "pty_alice"}}),
+            None,
+        )
+        .unwrap();
+    let alice_2 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_a2", "party": "pty_alice"}}),
+            None,
+        )
+        .unwrap();
+    let bob_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv,
+            "在吗",
+            &json!({"chan": {"message": "cm_b1", "party": "pty_bob"}}),
+            None,
+        )
+        .unwrap();
+    assert_eq!(alice_2, alice_1, "same IM party in-flight resend must dedup");
+    assert_ne!(
+        bob_1, alice_1,
+        "different IM party in same space must not be deduplicated"
+    );
+}

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query};
+use sea_query::{Alias, Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde::Serialize;
 use serde_json::{Value, json};
 use steve_types::{DomainEvent, WorkEvent};
@@ -14,6 +14,10 @@ use crate::{Read, Result, StoreError, W, now, sha, uid};
 
 /// The main conversation space.
 pub const MAIN_SPACE: &str = "steve";
+
+/// Task statuses considered actively in-flight for exact-digest resend deduplication.
+/// Matches `thread_reply_tasks.status` CHECK constraint (`queued | claimed | settled | withdrawn`).
+const INFLIGHT_TASK_STATUSES: [&str; 2] = ["queued", "claimed"];
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -50,6 +54,9 @@ pub enum SubmitOutcome {
         message_id: String,
         task_id: Option<String>,
         input_seq: i64,
+        /// `true` when matched against a different `submit_key` whose task is still
+        /// `queued` or `claimed` with an identical `payload_digest`.
+        in_flight: bool,
     },
     Conflict {
         reason: &'static str,
@@ -724,6 +731,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
             message_id,
             task_id,
             input_seq,
+            in_flight: false,
         });
     }
 
@@ -777,6 +785,45 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     reason: "invalid_file",
                 });
             }
+        }
+    }
+
+    // 2b. Exact-digest in-flight deduplication: if the same actor in the same space already has a
+    //     queued or claimed reply task with an identical payload_digest, reuse it rather than
+    //     creating a duplicate message/item.
+    if input.enqueue_task && !input.payload_digest.is_empty() {
+        let inflight: Option<(String, String, i64)> = w.one(
+            Query::select()
+                .columns([("t", "origin_message_id"), ("t", "id")])
+                .column(("k", "input_seq"))
+                .from_as("thread_reply_tasks", "t")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "thread_submit_keys",
+                    "k",
+                    Expr::col(("k", "message_id")).equals(("t", "origin_message_id")),
+                )
+                .and_where(Expr::col(("t", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("t", "space")).eq(input.space))
+                .and_where(Expr::col(("t", "status")).is_in(INFLIGHT_TASK_STATUSES))
+                .and_where(Expr::col(("k", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("k", "space")).eq(input.space))
+                .and_where(Expr::col(("k", "actor_key")).eq(input.actor_key))
+                .and_where(Expr::col(("k", "state")).eq("active"))
+                .and_where(Expr::col(("k", "payload_digest")).eq(input.payload_digest))
+                .order_by(("t", "input_seq"), Order::Desc)
+                .order_by(("t", "reply_revision"), Order::Desc)
+                .limit(1),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some((message_id, task_id, input_seq)) = inflight {
+            metrics::counter!("steve_thread_submit_inflight_dedup_total").increment(1);
+            return Ok(SubmitOutcome::Duplicate {
+                message_id,
+                task_id: Some(task_id),
+                input_seq,
+                in_flight: true,
+            });
         }
     }
 

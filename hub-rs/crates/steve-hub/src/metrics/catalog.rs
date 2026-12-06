@@ -1997,6 +1997,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
     ),
     MetricSpec::counter(
+        "steve_thread_submit_inflight_dedup_total",
+        Count,
+        "Thread message submissions deduplicated against an identical in-flight (queued or claimed) task.",
+    ),
+    MetricSpec::counter(
         "steve_thread_tag_guards_total",
         Count,
         "Conservative category tag guard strips on thread item creation. Labels: action (stripped_low_confidence, stripped_bug_on_design).",
