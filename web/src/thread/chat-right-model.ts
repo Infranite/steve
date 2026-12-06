@@ -1,8 +1,6 @@
 /* Pure data and layout logic for the Chat page right rail (UX v2 Phase 1 C2).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
 import {
-  browserTz,
-  colorOf,
   dayIn,
   hmIn,
   isBannerEvent,
@@ -11,7 +9,9 @@ import {
   layoutDay,
   onDay,
   plusDays,
+  resolveTodayTz,
   safeUrl,
+  todayKeyIn,
   type CalEvent,
 } from "../calendar/model.ts"
 import { isSnoozed, type Todo } from "../todos/model.ts"
@@ -24,12 +24,17 @@ export const CHAT_RIGHT_SELECTION_PREFIX = "steve-chat-right-selection:"
 export const TIMELINE_DEFAULT_START_HOUR = 9
 export const TIMELINE_DEFAULT_END_HOUR = 19
 export const TIMELINE_HOUR_HEIGHT_PX = 40
+export const TIMELINE_PX_PER_MIN = TIMELINE_HOUR_HEIGHT_PX / 60
+/** Minimum visual height (px) of a timed calendar event block (~33 min on a 40 px/hr grid). */
+export const TIMELINE_EVENT_MIN_HEIGHT_PX = 22
+/** Threshold height (px) below which timed calendar events switch to compact inline layout. */
+export const TIMELINE_EVENT_COMPACT_HEIGHT_PX = 36
+
 export const ACTION_ROW_HEIGHT_PX = 24
 export const ACTION_ROW_GAP_PX = 4
 export const ACTION_DEFAULT_VISIBLE_COUNT = 4
 export const MIN_VISIBLE_ACTIONS = 2
 export const MAX_VISIBLE_ACTIONS = 28
-export const DONE_MARKER_GAP_MIN = 18
 /** Eagerly fetch diffs for only the first N changed files; the rest load lazily on scroll or click. */
 export const INITIAL_EAGER_DIFF_FILES = 3
 /** Hide static hour labels within this many minutes of the red now indicator to avoid label collision. */
@@ -474,28 +479,14 @@ export type TodayTimedBlock = {
   id: string
   title: string
   location?: string
-  meetingUrl?: string
-  attendees?: number
-  color: string
   startHm: string
   endHm: string
-  topMin: number
-  bottomMin: number
+  topPx: number
+  heightPx: number
   col: number
   cols: number
   span: number
   status: "past" | "current" | "upcoming"
-  awaitsReply: boolean
-}
-
-export type TodayDoneMarker = {
-  key: string
-  title: string
-  hm: string
-  minutes: number
-  slotMinutes: number
-  lane: number
-  row: ChatTodoRow
 }
 
 export type TomorrowAgendaEntry = {
@@ -521,7 +512,6 @@ export type TodayTimelineModel = {
   showNowLine: boolean
   allDayEvents: CalEvent[]
   timedEvents: TodayTimedBlock[]
-  doneMarkers: TodayDoneMarker[]
   tomorrowEntries: TomorrowAgendaEntry[]
 }
 
@@ -533,13 +523,12 @@ function hmToMinutes(hm: string): number {
 export function buildTodayTimelineModel(input: {
   events: readonly CalEvent[]
   todos: readonly Todo[]
-  doneRows: readonly ChatTodoRow[]
   nowMs: number
   tz?: string | null
 }): TodayTimelineModel {
-  const tz = input.tz?.trim() || browserTz()
+  const tz = resolveTodayTz(input.tz)
   const nowMs = input.nowMs
-  const todayDay = dayIn(nowMs, tz)
+  const todayDay = todayKeyIn(nowMs, tz)
   const tomorrowDay = plusDays(todayDay, 1)
   const tomorrowWeekdayIdx = isoWeekday(tomorrowDay) % 7
   const nowMinutes = hmToMinutes(hmIn(nowMs, tz))
@@ -571,59 +560,25 @@ export function buildTodayTimelineModel(input: {
     (_, i) => minStartHour + i,
   )
 
-  const timedEvents: TodayTimedBlock[] = placed.map((p, idx) => {
+  const timedEvents: TodayTimedBlock[] = placed.map((p) => {
     const status: TodayTimedBlock["status"] =
       p.e.end_ms <= nowMs ? "past" : p.e.start_ms <= nowMs ? "current" : "upcoming"
+    const topMin = Math.max(startMin, p.top)
+    const bottomMin = Math.min(endMin, Math.max(p.bottom, p.top + 1))
+    const topPx = (topMin - startMin) * TIMELINE_PX_PER_MIN
+    const heightPx = Math.max(TIMELINE_EVENT_MIN_HEIGHT_PX, (bottomMin - topMin) * TIMELINE_PX_PER_MIN)
     return {
       id: p.e.id,
       title: p.e.title || "",
       location: p.e.location,
-      meetingUrl: p.e.meeting_url,
-      attendees: p.e.attendees,
-      color: colorOf(p.e.calendar.color, idx),
       startHm: hmIn(p.e.start_ms, tz),
       endHm: hmIn(p.e.end_ms, tz),
-      topMin: Math.max(startMin, p.top),
-      bottomMin: Math.min(endMin, Math.max(p.bottom, p.top + 22)),
+      topPx,
+      heightPx,
       col: p.col,
       cols: p.cols,
       span: p.span,
       status,
-      awaitsReply: p.e.my_rsvp === "needs_action",
-    }
-  })
-
-  const rawDone = input.doneRows
-    .map((row) => {
-      const at = row.time.kind === "hm" ? row.time.at : row.sortAt
-      if (!at || dayIn(at, tz) !== todayDay) return null
-      const hm = hmIn(at, tz)
-      const minutes = hmToMinutes(hm)
-      return { row, hm, minutes }
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null)
-    .sort((a, b) => a.minutes - b.minutes || a.row.key.localeCompare(b.row.key))
-
-  const lastSlotByLane: [number, number] = [-Infinity, -Infinity]
-  const doneMarkers: TodayDoneMarker[] = rawDone.map(({ row, hm, minutes }) => {
-    const baseMin = Math.max(startMin + 4, Math.min(endMin - DONE_MARKER_GAP_MIN, minutes))
-    let lane = 0
-    if (baseMin - lastSlotByLane[0] < DONE_MARKER_GAP_MIN) {
-      lane = baseMin - lastSlotByLane[1] >= DONE_MARKER_GAP_MIN ? 1 : 0
-    }
-    const slotMinutes = Math.min(
-      endMin - DONE_MARKER_GAP_MIN,
-      Math.max(baseMin, lastSlotByLane[lane] + DONE_MARKER_GAP_MIN),
-    )
-    lastSlotByLane[lane] = slotMinutes
-    return {
-      key: row.key,
-      title: row.title,
-      hm,
-      minutes,
-      slotMinutes,
-      lane,
-      row,
     }
   })
 
@@ -677,7 +632,6 @@ export function buildTodayTimelineModel(input: {
     showNowLine,
     allDayEvents,
     timedEvents,
-    doneMarkers,
     tomorrowEntries: [...tomorrowMeetings, ...tomorrowTodos],
   }
 }
