@@ -49,6 +49,7 @@ pub mod people;
 pub mod placement;
 pub mod projects;
 pub mod raw;
+pub mod routes;
 pub mod settings;
 pub mod stats;
 pub mod stream;
