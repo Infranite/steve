@@ -619,6 +619,9 @@ pub struct NodeUpgradeState {
     pub previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Typed failure facts emitted by the Node on ordinary-mode links; absent on frozen v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<steve_types::devices::NodeUpgradeFailure>,
     /// When it last changed (ms).
     pub updated: Timestamp,
 }

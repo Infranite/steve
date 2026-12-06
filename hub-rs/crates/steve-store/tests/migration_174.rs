@@ -1,4 +1,4 @@
-//! Migration 173: purge historical untyped Steve main-thread notices and obsolete `gh_notice`
+//! Migration 174: purge historical untyped Steve main-thread notices and obsolete `gh_notice`
 //! dedupe links while structurally preserving normal replies, onboard messages, and any referenced
 //! rows.
 
@@ -34,11 +34,11 @@ fn surviving_link_keys(c: &Connection) -> Vec<(String, String, String, String, S
 }
 
 #[test]
-fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_idempotently() {
+fn migration_174_purges_untyped_github_notices_and_preserves_referenced_rows_idempotently() {
     let idx = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("AND object_type = 'gh_notice'"))
-        .expect("migration 173 in MIGRATIONS");
+        .expect("migration 174 in MIGRATIONS");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve.sqlite3");
@@ -291,7 +291,7 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
     assert_eq!(ps3, serde_json::json!({"pulls_etag": "e2"}));
     assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
 
-    // Executing migration 173 a second time must be idempotent and leave identical rows.
+    // Executing migration 174 a second time must be idempotent and leave identical rows.
     c.execute_batch(db::MIGRATIONS[idx]).unwrap();
     assert_eq!(surviving_message_ids(&c), after_first);
     assert_eq!(surviving_link_keys(&c), links_after_first);
