@@ -17,7 +17,7 @@ try{for(const lang of ['zh-CN','en'])for(const width of [1440,390])for(const the
  const routeText=lang==='zh-CN'?/正在理解/:/Understanding/
  assert.equal(await p.locator('[data-live-steps="route"]').count(),1,'waiting stage must report route phase')
  assert.match(await live.innerText(),routeText)
- if(shots&&width===1440&&theme==='light')await p.screenshot({path:`${shots}/thinking-route-${lang}-${width}-${theme}.png`})
+ if(shots&&width===1440&&theme==='light'){await settle(p);await p.screenshot({path:`${shots}/thinking-route-${lang}-${width}-${theme}.png`})}
  assert.equal(await p.locator('[data-chat-draft] .ui-tklc').count(),0,'waiting uses Thinking State, not Thinking Loader')
  assert.equal(await live.locator('.ui-thinkc__time').count(),1,'total elapsed time shows immediately from turn start')
  assert.equal(await live.locator('[data-silence-hint]').count(),0,'silence hint stays hidden before threshold')

@@ -5,6 +5,7 @@
  * the identity switch. No request reaches a Hub. */
 import assert from "node:assert/strict"
 import { mkdirSync } from "node:fs"
+import { settle } from "./settle.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5193"
@@ -314,7 +315,7 @@ try {
       await imLive.waitFor()
       assert.match(await imLive.innerText(), /正在理解/)
       await page.locator('[data-im-live-steps="chan:sp_ops"] [data-im-live-stop]').waitFor()
-      await fits(); await shot("live-route")
+      await fits(); if (shots) { await settle(page); await shot("live-route") }
       await page.evaluate(() => {
         window.dispatchEvent(new CustomEvent("fixture-space-live", {
           detail: {
