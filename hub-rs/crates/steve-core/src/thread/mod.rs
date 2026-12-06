@@ -296,6 +296,14 @@ pub struct SayTo {
     pub reply_to: Option<String>,
 }
 
+/// Outcome returned after submitting a message to a thread space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SayReceipt {
+    pub message_id: String,
+    pub duplicate: bool,
+    pub in_flight_duplicate: bool,
+}
+
 /// `meta.steps` on a Steve reply.
 #[derive(Default)]
 pub(crate) struct Steps {
@@ -538,12 +546,29 @@ impl Core {
         to: SayTo,
         client_key: Option<&str>,
     ) -> Result<String> {
-        self.say_with_key(ws, user, text, files, mentions, to, Map::new(), client_key)
+        self.say_to_with_key_receipt(ws, user, text, files, mentions, to, client_key)
+            .map(|r| r.message_id)
+    }
+
+    /// [`Core::say_to_with_key`] returning full submission and deduplication status.
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_to_with_key_receipt(
+        &self,
+        ws: &str,
+        user: Option<&str>,
+        text: &str,
+        files: &[FileRef],
+        mentions: &[Mention],
+        to: SayTo,
+        client_key: Option<&str>,
+    ) -> Result<SayReceipt> {
+        self.say_with_key_receipt(ws, user, text, files, mentions, to, Map::new(), client_key)
     }
 
     /// A turn in conversation `conv` (guest / channel space).
     pub fn say_in(&self, ws: &str, conv: Conv, text: &str, meta: &Value) -> Result<String> {
-        self.say_in_as(ws, conv, text, meta, None)
+        self.say_in_as(ws, conv, text, meta, None, true)
+            .map(|r| r.message_id)
     }
 
     pub fn say_in_as(
@@ -553,7 +578,8 @@ impl Core {
         text: &str,
         meta: &Value,
         user: Option<&str>,
-    ) -> Result<String> {
+        dedup_in_flight: bool,
+    ) -> Result<SayReceipt> {
         if text.trim().is_empty() {
             return Err(CoreError::Status(
                 400,
@@ -570,7 +596,13 @@ impl Core {
         let to = SayTo::default();
         let digest = submit_digest(text, &to, &[], &[]);
         let conv_json = serde_json::to_string(&conv)?;
-        let actor_key = user.unwrap_or("");
+        let chan_party = meta
+            .get("chan")
+            .and_then(|c| c.get("party"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("party:{p}"));
+        let actor_key = user.or(chan_party.as_deref()).unwrap_or("");
         let outcome = self.store().store().write(|w| {
             thread::submit_message(
                 w,
@@ -592,6 +624,7 @@ impl Core {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight,
                     validate_refs: true,
                 },
             )
@@ -599,9 +632,21 @@ impl Core {
         match outcome {
             SubmitOutcome::Accepted { message_id, .. } => {
                 self.wake_space(ws, &conv.space);
-                Ok(message_id)
+                Ok(SayReceipt {
+                    message_id,
+                    duplicate: false,
+                    in_flight_duplicate: false,
+                })
             }
-            SubmitOutcome::Duplicate { message_id, .. } => Ok(message_id),
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight,
+                ..
+            } => Ok(SayReceipt {
+                message_id,
+                duplicate: true,
+                in_flight_duplicate: in_flight,
+            }),
             SubmitOutcome::Conflict { reason } => Err(conflict_err(reason)),
         }
     }
@@ -615,9 +660,25 @@ impl Core {
         files: &[FileRef],
         mentions: &[Mention],
         to: SayTo,
-        mut meta: Map<String, Value>,
+        meta: Map<String, Value>,
         client_key: Option<&str>,
     ) -> Result<String> {
+        self.say_with_key_receipt(ws, user, text, files, mentions, to, meta, client_key)
+            .map(|r| r.message_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn say_with_key_receipt(
+        &self,
+        ws: &str,
+        user: Option<&str>,
+        text: &str,
+        files: &[FileRef],
+        mentions: &[Mention],
+        to: SayTo,
+        mut meta: Map<String, Value>,
+        client_key: Option<&str>,
+    ) -> Result<SayReceipt> {
         if text.trim().is_empty() {
             return Err(CoreError::Status(
                 400,
@@ -674,6 +735,7 @@ impl Core {
                     files_json: files_json.as_deref(),
                     mentions_json: mentions_json.as_deref(),
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -681,9 +743,21 @@ impl Core {
         match outcome {
             SubmitOutcome::Accepted { message_id, .. } => {
                 self.wake_space(ws, MAIN);
-                Ok(message_id)
+                Ok(SayReceipt {
+                    message_id,
+                    duplicate: false,
+                    in_flight_duplicate: false,
+                })
             }
-            SubmitOutcome::Duplicate { message_id, .. } => Ok(message_id),
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight,
+                ..
+            } => Ok(SayReceipt {
+                message_id,
+                duplicate: true,
+                in_flight_duplicate: in_flight,
+            }),
             SubmitOutcome::Conflict { reason } => Err(conflict_err(reason)),
         }
     }
@@ -1427,11 +1501,7 @@ impl Core {
         Ok(serde_json::from_value(m.meta["files"].clone()).unwrap_or_default())
     }
 
-    pub(crate) fn phase(&self, ws: &str, phase: &str) {
-        self.phase_in(ws, None, phase);
-    }
-
-    pub(crate) fn phase_in(&self, ws: &str, space: Option<&str>, phase: &str) {
+    pub(crate) fn phase_in(&self, ws: &str, space: Option<&str>, mid: Option<&str>, phase: &str) {
         let at = now();
         let started_at = if space.is_none() {
             let mut live = lock(&self.0.thread.live_main);
@@ -1462,6 +1532,7 @@ impl Core {
                 on: true,
                 ws: ws.to_owned().into(),
                 space: space.map(str::to_owned),
+                mid: mid.map(|m| m.to_owned().into()),
                 phase: Some(phase.into()),
                 started_at,
                 at: Some(steve_types::Millis(at)),

@@ -171,6 +171,7 @@ export default {
     delivered: "已送达",
     requeued: "已放回队列",
     sent: "已发送",
+    duplicateInFlight: "上一条相同消息仍在处理中",
     interruptedThenSend: "已中断当前回合，排队的消息接着发送",
     cannotSendYet: "暂时发不出去，排在最前面",
     goalUpdated: "目标已更新",

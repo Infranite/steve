@@ -43,6 +43,9 @@ use crate::outbound_v2::{
 /// Bounded shutdown deadline for terminalizing all open live turns before Hub exits.
 pub const LIVE_TURN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Stable `TurnEvent` activity identifier for the high-level thinking/routing phase row.
+const THINKING_PHASE_ACTIVITY_ID: &str = "phase";
+
 /// Default expiration TTL for interactive Bot approval prompts (15 minutes).
 pub const APPROVAL_PROMPT_TTL_MS: i64 = 15 * 60_000;
 
@@ -277,6 +280,7 @@ struct ActiveTurn {
     started_at: Instant,
     last_thought: Mutex<String>,
     last_draft_text: Mutex<String>,
+    active_phase: Mutex<Option<String>>,
     started_activities: Mutex<HashSet<String>>,
     active_unnamed_tools: Mutex<HashMap<String, String>>,
 }
@@ -1021,6 +1025,7 @@ impl LiveTurnBridge {
             started_at: Instant::now(),
             last_thought: Mutex::new(String::new()),
             last_draft_text: Mutex::new(String::new()),
+            active_phase: Mutex::new(None),
             started_activities: Mutex::new(HashSet::new()),
             active_unnamed_tools: Mutex::new(HashMap::new()),
         });
@@ -1262,6 +1267,7 @@ impl LiveTurnBridge {
                 if !turn.driver_turn_unopened
                     && check_driver_writable(WriteGatePath::LiveTurnClose, &hello).is_ok()
                 {
+                    finish_open_phase_activity(bound, &turn, TurnTerminalStatus::Blocked).await;
                     let _ = bound
                         .driver()
                         .close_turn(CloseTurnReq {
@@ -1309,6 +1315,7 @@ impl LiveTurnBridge {
                 .await?;
             (rcpt, cm_id)
         } else {
+            finish_open_phase_activity(bound, &turn, params.status).await;
             let req = CloseTurnReq {
                 turn_id: turn_id.clone(),
                 idempotency_key: params.idempotency_key.clone(),
@@ -2691,9 +2698,68 @@ fn translate_work_live_event(turn: &ActiveTurn, live: &WorkLiveEvent) -> Vec<Tur
             }
             ThreadProgressKind::Stage { .. } => {}
         },
-        WorkLiveEvent::SteveThinking { .. } | WorkLiveEvent::Event { .. } => {}
+        WorkLiveEvent::SteveThinking { on, phase, .. } => {
+            if *on {
+                if let Some(raw) = phase.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let label = phase_label(raw, turn.locale.as_deref());
+                    let mut active = lock(&turn.active_phase);
+                    if active.as_deref() == Some(label.as_str()) {
+                        return out;
+                    }
+                    let mut started = lock(&turn.started_activities);
+                    if started.insert(THINKING_PHASE_ACTIVITY_ID.to_owned()) {
+                        out.push(TurnEvent::ActivityStarted {
+                            activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                            category: ToolCategory::Other,
+                            name: phase_activity_name(turn.locale.as_deref()),
+                            detail: Some(label.clone()),
+                        });
+                    } else {
+                        out.push(TurnEvent::ActivityUpdated {
+                            activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                            detail: label.clone(),
+                        });
+                    }
+                    *active = Some(label);
+                }
+            } else if lock(&turn.active_phase).take().is_some() {
+                lock(&turn.started_activities).remove(THINKING_PHASE_ACTIVITY_ID);
+                out.push(TurnEvent::ActivityFinished {
+                    activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                    status: ActivityStatus::Succeeded,
+                    duration_ms: None,
+                    detail: None,
+                    error: None,
+                });
+            }
+        }
+        WorkLiveEvent::Event { .. } => {}
     }
     out
+}
+
+fn phase_locale(locale: Option<&str>) -> &'static str {
+    locale
+        .and_then(steve_i18n::match_tag)
+        .unwrap_or_else(steve_i18n::current)
+}
+
+fn phase_activity_name(locale: Option<&str>) -> String {
+    steve_i18n::with(phase_locale(locale), || {
+        steve_i18n::t!("channels.live_turn.phase_activity")
+    })
+}
+
+fn phase_label(phase: &str, locale: Option<&str>) -> String {
+    steve_i18n::with(phase_locale(locale), || match phase {
+        "route" | "triage" => steve_i18n::t!("channels.live_turn.phase.route"),
+        "research" => steve_i18n::t!("channels.live_turn.phase.research"),
+        "answer" => steve_i18n::t!("channels.live_turn.phase.answer"),
+        "item" => steve_i18n::t!("channels.live_turn.phase.item"),
+        "supplement" => steve_i18n::t!("channels.live_turn.phase.supplement"),
+        "config" => steve_i18n::t!("channels.live_turn.phase.config"),
+        _ => steve_i18n::t!("channels.live_turn.phase.start"),
+    })
 }
 
 fn sanitize_id_fragment(raw: &str) -> String {
@@ -2793,6 +2859,53 @@ fn persist_turn_receipt(
         }
     }
     primary_persisted
+}
+
+async fn finish_open_phase_activity(
+    bound: &BoundDriver,
+    turn: &ActiveTurn,
+    status: TurnTerminalStatus,
+) {
+    if turn.driver_turn_unopened || lock(&turn.active_phase).take().is_none() {
+        return;
+    }
+    lock(&turn.started_activities).remove(THINKING_PHASE_ACTIVITY_ID);
+    let phase_status = match status {
+        TurnTerminalStatus::Completed => ActivityStatus::Succeeded,
+        TurnTerminalStatus::Cancelled => ActivityStatus::Cancelled,
+        TurnTerminalStatus::Failed | TurnTerminalStatus::Blocked | TurnTerminalStatus::Limited => {
+            ActivityStatus::Failed
+        }
+    };
+    let seq = turn.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let ev = TurnEvent::ActivityFinished {
+        activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+        status: phase_status,
+        duration_ms: None,
+        detail: None,
+        error: None,
+    };
+    let kind_label = turn_event_label(&ev);
+    let res = bound
+        .driver()
+        .push_turn_event(TurnEventReq {
+            turn_id: turn.turn_id.clone(),
+            seq,
+            event: ev,
+        })
+        .await;
+    metrics::counter!(
+        "steve_channel_live_turn_events_total",
+        "kind" => kind_label,
+        "result" => if res.is_ok() { "ok" } else { "error" }
+    )
+    .increment(1);
+    if let Err(err) = res {
+        tracing::debug!(
+            turn_id = %turn.turn_id,
+            "best-effort close of open phase activity failed: {err}"
+        );
+    }
 }
 
 fn turn_event_label(ev: &TurnEvent) -> &'static str {

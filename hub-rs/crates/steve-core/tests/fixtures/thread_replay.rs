@@ -1921,8 +1921,10 @@ async fn w34_thread_replay_core_acl_07_guest_owner_only_full_requires_owner() {
             "看看电脑",
             &json!({"chan": {"owner_only": true}}),
             Some(&member),
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .message_id;
     settle_replies(&k, WS, "chan:sp_own", &m_mem, 1).await;
     let m_own = k
         .core
@@ -1932,8 +1934,10 @@ async fn w34_thread_replay_core_acl_07_guest_owner_only_full_requires_owner() {
             "再看看电脑",
             &json!({"chan": {"owner_only": true}}),
             Some(&owner),
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .message_id;
     settle_replies(&k, WS, "chan:sp_own", &m_own, 1).await;
     let seen = fr.seen.lock().unwrap();
     let mem_full = seen.iter().find(|r| r.mid == m_mem).unwrap().full;

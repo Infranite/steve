@@ -255,6 +255,10 @@ pub enum WorkLiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         space: Option<String>,
+        /// Optional originating user message ID for exact per-turn correlation (e.g. IM Bot live cards).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        mid: Option<MessageId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         phase: Option<String>,

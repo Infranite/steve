@@ -1479,6 +1479,7 @@ mod tests {
                 on: true,
                 ws: "a".into(),
                 space: None,
+                mid: None,
                 phase: None,
                 started_at: None,
                 at: None,
