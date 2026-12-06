@@ -557,13 +557,15 @@ impl EventCapability {
     fn for_wire_type(ty: &str) -> Result<Self, EventTypeRefusal> {
         match ty {
             "vault" => Err(EventTypeRefusal::VaultForbidden),
-            "space" | "chan_message" | "channel" | "persona" | "connection" => Ok(Self::Channels),
+            "space" | "space_cleanup" | "chan_message" | "channel" | "persona" | "connection" => {
+                Ok(Self::Channels)
+            }
             "item" | "decision" | "session" | "event" | "message" | "steve.thinking"
             | "steve.draft" | "steve.tool" | "steve.progress" | "workflow.run" => Ok(Self::Work),
             "bot" | "project" | "tag" | "workspace" | "settings" | "mm" | "changeset" => {
                 Ok(Self::Config)
             }
-            "party" | "account" => Ok(Self::People),
+            "party" | "account" | "account_config" | "steward" => Ok(Self::People),
             "signal" | "flow" | "run" | "digest" => Ok(Self::Automation),
             "kb" => Ok(Self::Knowledge),
             "calendar" => Ok(Self::Calendar),

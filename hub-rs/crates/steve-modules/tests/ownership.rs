@@ -514,3 +514,44 @@ async fn low_confidence_steward_proposal_is_silent_and_high_confidence_applies_w
     records::undo(&t.modules, &me(), &cs_id).expect("undo");
     assert!(rows(&t).contains(&format!("bot steve {zhang} maintainer chat proposed")));
 }
+
+#[tokio::test]
+async fn steward_events_track_object_ownership_changes() {
+    let t = env();
+    let r = app(&t);
+    let alice = ok(&r, "POST", "/contacts", Some(json!({ "name": "Alice" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let has_steward = |evs: &[steve_types::BusEvent], kind: &str, obj_id: &str| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                    steve_types::PeopleEvent::Steward { object_type, id, ws }
+                )) if object_type == kind && id == obj_id && ws.as_str() == WS
+            )
+        })
+    };
+
+    t.take_events();
+    ok(
+        &r,
+        "PUT",
+        "/stewards/bot/steve",
+        Some(json!({ "person_id": alice })),
+    )
+    .await;
+    let put_evs = t.take_events();
+    assert!(
+        has_steward(&put_evs, "bot", "steve"),
+        "PUT steward must emit PeopleEvent::Steward, got {put_evs:?}"
+    );
+
+    ok(&r, "DELETE", "/stewards/bot/steve", None).await;
+    let del_evs = t.take_events();
+    assert!(
+        has_steward(&del_evs, "bot", "steve"),
+        "DELETE steward must emit PeopleEvent::Steward, got {del_evs:?}"
+    );
+}

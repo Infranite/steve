@@ -84,7 +84,9 @@ export { ProviderGlyph }
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
-const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+// Subscribe strictly to config-plane events so Connections overview does not refetch during
+// background member sync, space metadata updates, messages, calendar/mail sync, or contact edits.
+const INTEGRATIONS_EVENTS = ["connection", "account_config", "channel", "persona"] as const
 const PLUGIN_EVENTS = ["connection"] as const
 const PLUGINS_QUERY_KEY = ["integrations", "plugins"] as const
 
@@ -921,7 +923,7 @@ function ProviderView({
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
     () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    { events: ["connection", "channel", "persona"] },
   )
   const chans = C.data ?? null
   const botIds = botAdapterIds(p.adapters)
@@ -1115,7 +1117,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
 
 function Leftovers({ p }: { p: IProvider }) {
   const t = useT()
-  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space"] })
+  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space_cleanup"] })
   const [pick, setPick] = useState<Leftover | null>(null)
   if (L.error) {
     return (

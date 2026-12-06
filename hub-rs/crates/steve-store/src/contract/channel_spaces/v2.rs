@@ -4,10 +4,20 @@
 
 use std::collections::BTreeMap;
 
-use sea_query::{Expr, ExprTrait, Query};
+use sea_query::{Cond, Expr, ExprTrait, Query};
 use steve_channel_api::ExternalBoundary;
 
+use crate::contract::Q;
 use crate::{Read, Result, W};
+
+/// Maximum age of a non-DM space's live membership verification snapshot (`member_count` +
+/// `bot_count`). Because providers like Feishu do not push third-party bot join/leave events and
+/// transient disconnects can drop membership webhooks, non-DM spaces must re-verify within this
+/// window or fail closed to `MembershipUnverified`.
+pub const MEMBERSHIP_VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+/// Silent verification renewal threshold (TTL / 2): refreshes `membership_verified_at` in place
+/// once past half the TTL without bumping `spaces.updated` or emitting `ChannelsEvent::Space`.
+const MEMBERSHIP_VERIFY_REFRESH_INTERVAL_MS: i64 = MEMBERSHIP_VERIFY_TTL_MS / 2;
 
 /// Maps [`ExternalBoundary`] to its checked SQL column value.
 pub const fn external_boundary_str(boundary: ExternalBoundary) -> &'static str {
@@ -79,6 +89,11 @@ pub fn update_meta(
             u.external_boundary
         };
 
+    let next_verified_conn = (u.members_complete
+        && effective_boundary == ExternalBoundary::InternalOnly)
+        .then_some(u.verified_conn)
+        .flatten();
+
     let mut q = Query::update();
     q.table("spaces")
         .value("avatar_asset_id", u.avatar_asset_id)
@@ -98,10 +113,7 @@ pub fn update_meta(
         .and_where(Expr::col("workspace_id").eq(ws))
         .and_where(Expr::col("id").eq(space_id));
 
-    if u.members_complete
-        && effective_boundary == ExternalBoundary::InternalOnly
-        && let Some(conn) = u.verified_conn
-    {
+    if let Some(conn) = next_verified_conn {
         q.value("membership_verified_conn", Some(conn))
             .value("membership_verified_at", Some(updated_at));
     } else {
@@ -113,8 +125,60 @@ pub fn update_meta(
         q.value("member_count", i64::from(total));
     }
 
+    let d = w.db().dialect();
+    let mut diff = Cond::any()
+        .add(d.null_safe_ne(Expr::col("avatar_asset_id"), Expr::val(u.avatar_asset_id)))
+        .add(d.null_safe_ne(Expr::col("native_url"), Expr::val(u.native_url)))
+        .add(d.null_safe_ne(
+            Expr::col("external_boundary"),
+            Expr::val(external_boundary_str(effective_boundary)),
+        ))
+        .add(d.null_safe_ne(
+            Expr::col("members_complete"),
+            Expr::val(i64::from(u.members_complete)),
+        ))
+        .add(d.null_safe_ne(
+            Expr::col("human_member_count"),
+            Expr::val(u.human_member_count.map(i64::from)),
+        ))
+        .add(d.null_safe_ne(
+            Expr::col("bot_count"),
+            Expr::val(u.bot_member_count.map(i64::from)),
+        ))
+        .add(d.null_safe_ne(
+            Expr::col("has_external"),
+            Expr::val(i64::from(
+                effective_boundary == ExternalBoundary::HasExternal,
+            )),
+        ));
+    if let Some(total) = u.member_count {
+        diff = diff.add(d.null_safe_ne(Expr::col("member_count"), Expr::val(i64::from(total))));
+    }
+    if let Some(conn) = next_verified_conn {
+        diff = diff
+            .add(d.null_safe_ne(Expr::col("membership_verified_conn"), Expr::val(Some(conn))))
+            .add(Expr::col("membership_verified_at").is_null());
+    } else {
+        diff = diff
+            .add(Expr::col("membership_verified_conn").is_not_null())
+            .add(Expr::col("membership_verified_at").is_not_null());
+    }
+    q.cond_where(diff);
+
     let changed = w.exec(&q)?;
     if changed == 0 {
+        if let Some(conn) = next_verified_conn {
+            let refresh_before = updated_at.saturating_sub(MEMBERSHIP_VERIFY_REFRESH_INTERVAL_MS);
+            let mut renew = Query::update();
+            renew
+                .table("spaces")
+                .value("membership_verified_at", Some(updated_at))
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(space_id))
+                .and_where(Expr::col("membership_verified_conn").eq(conn))
+                .and_where(Expr::col("membership_verified_at").lte(refresh_before));
+            let _ = w.exec(&renew)?;
+        }
         return Ok(false);
     }
     w.emit(steve_types::ChannelsEvent::Space {
@@ -134,6 +198,7 @@ pub fn update_presentation_meta(
     native_url: Option<&str>,
     updated_at: i64,
 ) -> Result<bool> {
+    let d = w.db().dialect();
     let changed = w.exec(
         Query::update()
             .table("spaces")
@@ -141,7 +206,12 @@ pub fn update_presentation_meta(
             .value("native_url", native_url)
             .value("updated", updated_at)
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(space_id)),
+            .and_where(Expr::col("id").eq(space_id))
+            .cond_where(
+                Cond::any()
+                    .add(d.null_safe_ne(Expr::col("avatar_asset_id"), Expr::val(avatar_asset_id)))
+                    .add(d.null_safe_ne(Expr::col("native_url"), Expr::val(native_url))),
+            ),
     )?;
     if changed == 0 {
         return Ok(false);

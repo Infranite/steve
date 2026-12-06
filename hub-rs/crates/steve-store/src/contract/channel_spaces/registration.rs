@@ -421,7 +421,8 @@ pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<(
             .table("spaces")
             .value("name", trimmed)
             .value("updated", now)
-            .and_where(Expr::col("id").eq(space)),
+            .and_where(Expr::col("id").eq(space))
+            .and_where(Expr::col("name").ne(trimmed)),
     )?;
     Ok(())
 }

@@ -1112,7 +1112,7 @@ const AUDIENCE_SHOWN_MAX: usize = 8;
 /// `bot_count`). Because providers like Feishu do not push third-party bot join/leave events and
 /// transient disconnects can drop membership webhooks, non-DM spaces must re-verify within this
 /// window or fail closed to [`AudienceReason::MembershipUnverified`].
-pub const MEMBERSHIP_VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+pub use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
 
 /// Effective visibility scope derived deterministically for a space's audience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

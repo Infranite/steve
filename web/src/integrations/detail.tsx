@@ -380,7 +380,7 @@ function DetailBody({
   const C = useHubQuery(
     ["integrations", "channels", "detail", c.id],
     () => (hasIm ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    { events: ["connection", "channel", "persona"] },
   )
   const chans = C.data ?? null
   const chan = chans?.find((a) => a.connection.id === c.id) ?? null

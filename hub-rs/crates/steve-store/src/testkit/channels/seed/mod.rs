@@ -14,6 +14,7 @@ pub mod knowledge;
 pub mod messages;
 pub mod outbox;
 pub mod people;
+pub mod personas_perf;
 pub mod spaces;
 
 fn fixture_write<T>(store: &Store, apply: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

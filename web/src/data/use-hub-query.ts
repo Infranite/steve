@@ -1,8 +1,8 @@
 /* Single TanStack Query hook for Hub data reads across all views and modules.
  * Scopes cache entries by workspace/Hub (`scopeKey()`), refetches on Hub SSE
  * events (debounced), and routes expired sessions (`Unauthenticated`) to sign-in. */
-import { useCallback, useRef } from "react"
-import { useQuery, type QueryKey } from "@tanstack/react-query"
+import { useCallback, useEffect, useRef } from "react"
+import { hashKey, useQuery, type QueryKey } from "@tanstack/react-query"
 import { HubError, Unauthenticated, type HubEvent } from "@/api"
 import { qc, scopeKey } from "@/data/sync"
 import { emit, st, useHubEvents, type ModuleEvent } from "@/store"
@@ -48,6 +48,41 @@ const QUERY_GC_MS = 5 * 60_000
 /** Builds the workspace-scoped TanStack Query key for a Hub query. */
 export const hubQueryKey = (key: readonly unknown[], scope = scopeKey()): QueryKey => ["hub", scope, ...key]
 
+type QueryCoalescer = {
+  inFlight: boolean
+  dirtySeq: number
+  fetchStartedSeq: number
+  activeRefetchers: Set<() => Promise<unknown>>
+}
+
+let globalEventSeq = 0
+const eventSeqs = new WeakMap<object, number>()
+const queryCoalescers = new Map<string, QueryCoalescer>()
+
+function seqOfEvent(e: HubEvent | ModuleEvent): number {
+  let seq = eventSeqs.get(e)
+  if (seq === undefined) {
+    seq = ++globalEventSeq
+    eventSeqs.set(e, seq)
+  }
+  return seq
+}
+
+function coalescerFor(keyHash: string): QueryCoalescer {
+  let state = queryCoalescers.get(keyHash)
+  if (!state) {
+    state = { inFlight: false, dirtySeq: 0, fetchStartedSeq: 0, activeRefetchers: new Set() }
+    queryCoalescers.set(keyHash, state)
+  }
+  return state
+}
+
+function deleteCoalescerIfIdle(keyHash: string, state: QueryCoalescer): void {
+  if (!state.inFlight && state.activeRefetchers.size === 0 && state.dirtySeq <= state.fetchStartedSeq) {
+    queryCoalescers.delete(keyHash)
+  }
+}
+
 export function useHubQuery<T>(
   key: readonly unknown[],
   fn: (signal: AbortSignal) => Promise<T>,
@@ -55,14 +90,19 @@ export function useHubQuery<T>(
 ): HubQuery<T> {
   const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, staleTimeMs = 0, enabled = true, abortable = false } = options
   const fullKey = hubQueryKey(key)
+  const keyHash = hashKey(fullKey)
   const fnRef = useRef(fn)
   fnRef.current = fn
   const keyRef = useRef(fullKey)
   keyRef.current = fullKey
+  const keyHashRef = useRef(keyHash)
+  keyHashRef.current = keyHash
 
   const q = useQuery<T, Error>({
     queryKey: fullKey,
     queryFn: async (ctx) => {
+      const state = coalescerFor(keyHash)
+      state.fetchStartedSeq = Math.max(state.fetchStartedSeq, globalEventSeq, state.dirtySeq)
       try {
         return await (abortable ? fnRef.current(ctx.signal) : (fnRef.current as () => Promise<T>)())
       } catch (e) {
@@ -84,6 +124,8 @@ export function useHubQuery<T>(
   const refetchRef = useRef(q.refetch)
   refetchRef.current = q.refetch
 
+  const runEventRefetch = useCallback(() => Promise.resolve(refetchRef.current({ cancelRefetch: false })), [])
+
   const reload = useCallback(async () => {
     await refetchRef.current()
   }, [])
@@ -93,9 +135,54 @@ export function useHubQuery<T>(
   }, [])
 
   const subscribed = live && enabled && events.length > 0
+  useEffect(() => {
+    if (!subscribed) return
+    const state = coalescerFor(keyHash)
+    state.activeRefetchers.add(runEventRefetch)
+    return () => {
+      state.activeRefetchers.delete(runEventRefetch)
+      deleteCoalescerIfIdle(keyHash, state)
+    }
+  }, [keyHash, runEventRefetch, subscribed])
+
+  const pendingSeqRef = useRef(0)
+  const wrappedFilter = (e: HubEvent | ModuleEvent): boolean => {
+    if (filter && !filter(e)) return false
+    const seq = seqOfEvent(e)
+    if (seq > pendingSeqRef.current) pendingSeqRef.current = seq
+    return true
+  }
+
+  // `debounceMs` (150ms, maxWait 1000ms) only coalesces bursty back-to-back SSE frames into fewer wakeups;
+  // overlap safety and zero dropped events are guaranteed deterministically via `{ cancelRefetch: false }` + `dirtySeq`.
   useHubEvents(subscribed ? events : EMPTY_EVENTS, () => {
-    if (subscribed) void refetchRef.current()
-  }, debounceMs, { filter })
+    if (!subscribed) return
+    const eventSeq = pendingSeqRef.current > 0 ? pendingSeqRef.current : ++globalEventSeq
+    pendingSeqRef.current = 0
+    const activeHash = keyHashRef.current
+    const state = coalescerFor(activeHash)
+    state.dirtySeq = Math.max(state.dirtySeq, eventSeq)
+    if (state.inFlight || state.dirtySeq <= state.fetchStartedSeq) return
+
+    const alreadyFetching = qc.getQueryState?.(keyRef.current)?.fetchStatus === "fetching"
+    state.inFlight = true
+    if (!alreadyFetching) {
+      state.fetchStartedSeq = Math.max(state.fetchStartedSeq, state.dirtySeq)
+    }
+
+    const drain = () => {
+      if (state.dirtySeq > state.fetchStartedSeq) {
+        const nextRunner = state.activeRefetchers.values().next().value ?? runEventRefetch
+        state.fetchStartedSeq = state.dirtySeq
+        Promise.resolve(nextRunner()).catch(() => {}).finally(drain)
+        return
+      }
+      state.inFlight = false
+      deleteCoalescerIfIdle(activeHash, state)
+    }
+
+    Promise.resolve(runEventRefetch()).catch(() => {}).finally(drain)
+  }, debounceMs, { filter: wrappedFilter })
 
   const unauth = q.error instanceof Unauthenticated
   const error = unauth ? null : (q.error as (Error & { status?: number }) | null)

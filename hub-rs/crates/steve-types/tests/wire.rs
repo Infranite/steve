@@ -466,6 +466,27 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     fixtures.insert("account.json".to_owned());
     peopleevent.insert("account");
     check(
+        PeopleEvent::AccountConfig {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "account_config",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("account_config.json".to_owned());
+    peopleevent.insert("account_config");
+    check(
+        PeopleEvent::Steward {
+            object_type: "connection".into(),
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "steward",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("steward.json".to_owned());
+    peopleevent.insert("steward");
+    check(
         ChannelsEvent::Connection {
             id: "entity-1".into(),
             ws: "workspace-a".into(),
@@ -526,6 +547,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     );
     fixtures.insert("space.json".to_owned());
     channelsevent.insert("space");
+    check(
+        ChannelsEvent::SpaceCleanup {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "space_cleanup",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("space_cleanup.json".to_owned());
+    channelsevent.insert("space_cleanup");
     check(
         ChannelsEvent::ChanMessage {
             id: "entity-1".into(),

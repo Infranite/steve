@@ -2206,19 +2206,9 @@ impl Connections {
                 .get(id)?
                 .is_some_and(|r| r.workspace_id == ws)
             {
+                // Data-plane sync bookkeeping (`last_sync`) does not change connection config or
+                // status; keep config subscribers quiet while background syncs run.
                 ConnectionRows(tx).set_last_sync(id, now)?;
-                tx.emit(steve_types::DomainEvent::from(
-                    steve_types::ChannelsEvent::Connection {
-                        id: {
-                            let value: String = id.into();
-                            steve_types::ConnectionId::from(value)
-                        },
-                        ws: {
-                            let value: String = ws.into();
-                            steve_types::WorkspaceId::from(value)
-                        },
-                    },
-                ));
             }
             Ok::<_, VaultError>(())
         })

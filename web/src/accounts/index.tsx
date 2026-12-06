@@ -60,7 +60,7 @@ export function AccountsSummarySection() {
     ])
     const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[])
     return { mine, company, rules, systems, adapters }
-  }, { events: ["account", "connection"] })
+  }, { events: ["account_config", "connection"] })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
   if (L.loading && !L.data) return null
   if (L.error || !L.data || !Array.isArray(L.data.mine) || !Array.isArray(L.data.company)) {

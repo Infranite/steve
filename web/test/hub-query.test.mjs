@@ -18,31 +18,42 @@ class Unauthenticated extends Error {
   constructor(login) { super("unauthenticated"); this.login = login }
 }
 
-function harness(queryResult, initialScope = 1) {
+function harness(queryResult, initialScope = 1, extra = {}) {
   let scope = initialScope, emitted = 0, lastQueryOpts = null, lastEvents = null, lastSet = null
+  const hooks = []
   const st = { login: null }
-  const qc = { setQueryData: (key, v) => { lastSet = { key, v } } }
+  const qc = {
+    setQueryData: (key, v) => { lastSet = { key, v } },
+    ...(extra.getQueryState ? { getQueryState: extra.getQueryState } : {}),
+  }
   const exports = {}
   runInNewContext(source, {
     exports,
     require: (id) => {
       if (id === "react") return {
         useCallback: (fn) => fn,
+        useEffect: (fn) => { hooks.push(fn()) },
         useRef: (initial) => ({ current: initial }),
       }
       if (id === "@tanstack/react-query") return {
-        useQuery: (opts) => { lastQueryOpts = opts; return queryResult },
+        hashKey: (k) => JSON.stringify(k),
+        useQuery: (opts) => { lastQueryOpts = opts; return typeof queryResult === "function" ? queryResult() : queryResult },
       }
       if (id === "@/api") return { HubError, Unauthenticated }
       if (id === "@/data/sync") return { qc, scopeKey: () => scope }
       if (id === "@/store") return {
         st,
         emit: () => { emitted++ },
-        useHubEvents: (events, fn, ms) => { lastEvents = { events, fn, ms } },
+        useHubEvents: (events, fn, ms, opts = {}) => { lastEvents = { events, fn, ms, filter: opts.filter } },
       }
       throw new Error(`unexpected require: ${id}`)
     },
   })
+  const triggerEvent = (ev = { type: lastEvents?.events?.[0] ?? "space", id: "e1", ws: "default" }) => {
+    if (!lastEvents) return
+    if (!lastEvents.filter || lastEvents.filter(ev)) lastEvents.fn()
+  }
+  const cleanup = () => { for (const c of hooks) if (typeof c === "function") c() }
   return {
     exports,
     st,
@@ -51,6 +62,8 @@ function harness(queryResult, initialScope = 1) {
     get lastEvents() { return lastEvents },
     get lastSet() { return lastSet },
     setScope(n) { scope = n },
+    triggerEvent,
+    cleanup,
   }
 }
 
@@ -133,4 +146,172 @@ test("useHubQuery only reads lazy ctx.signal when abortable is explicitly enable
   h1.exports.useHubQuery(["with-signal"], async (signal) => signal, { abortable: true })
   assert.equal(await h1.lastQueryOpts.queryFn(makeCtx()), ac.signal)
   assert.equal(reads, 1)
+})
+
+const flush = () => new Promise((r) => setTimeout(r, 0))
+
+test("useHubQuery keeps max 1 in-flight with cancelRefetch:false and runs 1 trailing dirty refetch after SSE bursts", async () => {
+  const calls = []
+  const deferreds = []
+  let inFlight = 0, maxInFlight = 0
+  const h = harness({
+    data: undefined,
+    error: null,
+    isPending: false,
+    dataUpdatedAt: 0,
+    refetch: async (opts) => {
+      calls.push(opts)
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      return new Promise((resolve) => deferreds.push(() => {
+        inFlight--
+        resolve()
+      }))
+    },
+  }, 11)
+  try {
+    h.exports.useHubQuery(["channels", "personas"], async () => [], { events: ["space"] })
+    assert.deepEqual([...h.lastEvents.events], ["space"])
+
+    // Burst 3 SSE events while refetch #1 stays unresolved: must NOT cancel or start #2 concurrently.
+    h.triggerEvent({ type: "space", id: "sp_1" })
+    h.triggerEvent({ type: "space", id: "sp_2" })
+    h.triggerEvent({ type: "space", id: "sp_3" })
+    await flush()
+
+    assert.equal(calls.length, 1, "must start at most one refetch while first is in-flight")
+    assert.equal(calls[0]?.cancelRefetch, false, "must pass cancelRefetch: false")
+    assert.equal(maxInFlight, 1, "max concurrent in-flight refetch must be 1")
+
+    // Settle refetch #1 -> trailing dirty refetch #2 runs once covering sp_2 & sp_3.
+    deferreds.shift()()
+    await flush()
+    assert.equal(calls.length, 2, "must run one trailing dirty refetch after settlement")
+    assert.equal(calls[1]?.cancelRefetch, false)
+    assert.equal(maxInFlight, 1)
+
+    deferreds.shift()()
+    await flush()
+    assert.equal(calls.length, 2, "no third refetch without new events")
+  } finally {
+    h.cleanup()
+  }
+})
+
+test("useHubQuery joins an active initial load and performs 1 trailing dirty refetch when events arrive mid-load", async () => {
+  let fetchStatus = "fetching"
+  const refetchCalls = []
+  let resolveInitial, resolveTrailing
+  const initialPromise = new Promise((r) => { resolveInitial = () => { fetchStatus = "idle"; r() } })
+  const trailingPromise = new Promise((r) => { resolveTrailing = r })
+  const h = harness({
+    data: undefined,
+    error: null,
+    isPending: true,
+    dataUpdatedAt: 0,
+    refetch: async (opts) => {
+      refetchCalls.push(opts)
+      return refetchCalls.length === 1 ? initialPromise : trailingPromise
+    },
+  }, 12, { getQueryState: () => ({ fetchStatus }) })
+  try {
+    h.exports.useHubQuery(["integrations", "channels"], async () => [], { events: ["space"] })
+    h.triggerEvent({ type: "space", id: "sp_during_init" })
+    await flush()
+    assert.equal(refetchCalls.length, 1)
+    assert.equal(refetchCalls[0]?.cancelRefetch, false)
+
+    resolveInitial()
+    await flush()
+    assert.equal(refetchCalls.length, 2, "event during initial fetch must not be dropped")
+    resolveTrailing()
+    await flush()
+  } finally {
+    h.cleanup()
+  }
+})
+
+test("useHubQuery deduplicates identical SSE event across sibling hooks sharing the same queryKey and does not loop on rejection", async () => {
+  const sharedSubs = []
+  let refetches = 0, shouldReject = true
+  const exportsA = {}, exportsB = {}
+  const sharedQc = { setQueryData: () => {}, getQueryState: () => ({ fetchStatus: "idle" }) }
+  const makeReq = (exportsTarget) => (id) => {
+    if (id === "react") return {
+      useCallback: (fn) => fn,
+      useEffect: (fn) => { fn() },
+      useRef: (initial) => ({ current: initial }),
+    }
+    if (id === "@tanstack/react-query") return {
+      hashKey: (k) => JSON.stringify(k),
+      useQuery: () => ({
+        data: undefined,
+        error: null,
+        isPending: false,
+        dataUpdatedAt: 0,
+        refetch: async () => {
+          refetches++
+          if (shouldReject) throw new Error("transient fail")
+        },
+      }),
+    }
+    if (id === "@/api") return { HubError, Unauthenticated }
+    if (id === "@/data/sync") return { qc: sharedQc, scopeKey: () => 99 }
+    if (id === "@/store") return {
+      st: { login: null },
+      emit: () => {},
+      useHubEvents: (events, fn, _ms, opts = {}) => { sharedSubs.push({ events, fn, filter: opts.filter, target: exportsTarget }) },
+    }
+    throw new Error(`unexpected require: ${id}`)
+  }
+  runInNewContext(source, { exports: exportsA, require: makeReq(exportsA) })
+  // Load second module consumer via same shared module state? Test two hooks inside same module instance!
+  const multiExports = {}
+  const multiSubs = []
+  runInNewContext(source, {
+    exports: multiExports,
+    require: (id) => {
+      if (id === "react") return {
+        useCallback: (fn) => fn,
+        useEffect: (fn) => { fn() },
+        useRef: (initial) => ({ current: initial }),
+      }
+      if (id === "@tanstack/react-query") return {
+        hashKey: (k) => JSON.stringify(k),
+        useQuery: () => ({
+          data: undefined,
+          error: null,
+          isPending: false,
+          dataUpdatedAt: 0,
+          refetch: async () => {
+            refetches++
+            if (shouldReject) return Promise.reject(new Error("boom"))
+          },
+        }),
+      }
+      if (id === "@/api") return { HubError, Unauthenticated }
+      if (id === "@/data/sync") return { qc: sharedQc, scopeKey: () => 99 }
+      if (id === "@/store") return {
+        st: { login: null },
+        emit: () => {},
+        useHubEvents: (_events, fn, _ms, opts = {}) => { multiSubs.push({ fn, filter: opts.filter }) },
+      }
+      throw new Error(`unexpected require: ${id}`)
+    },
+  })
+
+  multiExports.useHubQuery(["channels", "personas"], async () => [], { events: ["space"] })
+  multiExports.useHubQuery(["channels", "personas"], async () => [], { events: ["space"] })
+  assert.equal(multiSubs.length, 2)
+
+  const sameEvent = { type: "space", id: "sp_shared" }
+  for (const s of multiSubs) if (!s.filter || s.filter(sameEvent)) s.fn()
+  await flush()
+  assert.equal(refetches, 1, "same SSE event across two hooks sharing a queryKey must trigger 1 fetch, not 2, and rejection must not loop")
+
+  shouldReject = false
+  const nextEvent = { type: "space", id: "sp_next" }
+  if (!multiSubs[0].filter || multiSubs[0].filter(nextEvent)) multiSubs[0].fn()
+  await flush()
+  assert.equal(refetches, 2)
 })

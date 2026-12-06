@@ -1,9 +1,10 @@
 //! Channel behavior and history counters scoped to a connection.
 
-use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Query};
+use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::base::Viewer;
 use crate::contract::Json;
 
 use crate::{Read, Result, W};
@@ -118,6 +119,108 @@ pub fn bot_connections(r: &mut impl Read, ws: &str) -> Result<Vec<String>> {
             .and_where(Expr::col("mode").eq("bot")),
         |row| row.get(0),
     )
+}
+
+/// Live bot connection joined to its visible owner party and account metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotConnectionAccount {
+    pub connection_id: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub handle_display: String,
+}
+
+/// Returns true when the workspace has at least one live (non-revoked) bot connection.
+/// Uses `LIMIT 1` so personal-only workspaces skip scanning active spaces on `GET /personas`.
+pub fn has_any_bot_connection(r: &mut impl Read, ws: &str) -> Result<bool> {
+    let row = r.one(
+        Query::select()
+            .column(("c", "id"))
+            .from_as("channel_settings", "cs")
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "c",
+                Expr::col(("c", "id"))
+                    .eq(Expr::col(("cs", "connection_id")))
+                    .and(Expr::col(("c", "workspace_id")).eq(ws))
+                    .and(Expr::col(("c", "status")).ne("revoked")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "accounts",
+                "a",
+                Expr::col(("a", "id"))
+                    .eq(Expr::col(("c", "account_id")))
+                    .and(Expr::col(("a", "workspace_id")).eq(ws)),
+            )
+            .and_where(Expr::col(("cs", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("cs", "mode")).eq("bot"))
+            .limit(1),
+        |row| row.get::<String>(0),
+    )?;
+    Ok(row.is_some())
+}
+
+/// Lists non-revoked bot connections and their visible accounts without scanning workspace contacts.
+pub fn visible_bot_accounts(
+    r: &mut impl Read,
+    ws: &str,
+    viewer: &Viewer,
+) -> Result<Vec<BotConnectionAccount>> {
+    let mut query = Query::select();
+    query
+        .columns([
+            ("cs", "connection_id"),
+            ("a", "id"),
+            ("a", "display_name"),
+            ("a", "handle_display"),
+        ])
+        .from_as("channel_settings", "cs")
+        .join_as(
+            JoinType::InnerJoin,
+            "connections",
+            "c",
+            Expr::col(("c", "id"))
+                .eq(Expr::col(("cs", "connection_id")))
+                .and(Expr::col(("c", "workspace_id")).eq(ws))
+                .and(Expr::col(("c", "status")).ne("revoked")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            "accounts",
+            "a",
+            Expr::col(("a", "id"))
+                .eq(Expr::col(("c", "account_id")))
+                .and(Expr::col(("a", "workspace_id")).eq(viewer.ws.as_str())),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            "parties",
+            "p",
+            Expr::col(("p", "id"))
+                .eq(Expr::col(("a", "party_id")))
+                .and(Expr::col(("p", "workspace_id")).eq(viewer.ws.as_str()))
+                .and(Expr::col(("p", "status")).ne("deleted")),
+        )
+        .and_where(Expr::col(("cs", "workspace_id")).eq(ws))
+        .and_where(Expr::col(("cs", "mode")).eq("bot"))
+        .order_by_columns([
+            (("a", "display_name"), Order::Asc),
+            (("a", "id"), Order::Asc),
+            (("cs", "connection_id"), Order::Asc),
+        ]);
+    if viewer.is_service() {
+        query.and_where(Expr::col(("p", "visibility")).eq("workspace"));
+    }
+    r.all(&query, |row| {
+        Ok(BotConnectionAccount {
+            connection_id: row.get(0)?,
+            account_id: row.get(1)?,
+            display_name: row.get(2)?,
+            handle_display: row.get(3)?,
+        })
+    })
 }
 
 pub fn initialize(
