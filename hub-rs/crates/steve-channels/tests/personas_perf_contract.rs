@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use digest_env::TestEnv;
 use steve_channel_api::{
-    ChannelDriver, ExternalBoundary, MemberRole, PrincipalRef, RemoteSpaceId,
-    SpaceKind as V2SpaceKind, SpaceMember, SpaceMetadata,
+    ChannelDriver, EventId, ExternalBoundary, InboundEnvelope, InboundEvent, MemberRole,
+    PrincipalRef, RemoteSpaceId, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMember,
+    SpaceMetadata, SpaceUpdatedEvent, TimestampMs,
 };
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::fake::v2::{
     CapabilityProfile, DEFAULT_GROUP_SPACE, DEFAULT_OWNER_ID, DEFAULT_PEER_ID, FakeChannelDriver,
 };
-use steve_channels::{Channels, bindings, personas};
+use steve_channels::{Channels, bindings, inbound_v2, personas};
 use steve_flow::testkit::FakeCore;
 use steve_flow::{FlowSetup, LinearExecutor};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
@@ -506,6 +507,265 @@ async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
     assert_eq!(
         swap_spaces, 1,
         "member-swap sync with identical counts and name must emit 1 Space event, got {swap_spaces}"
+    );
+}
+
+#[tokio::test]
+async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_list() {
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .adapter(fake)
+        .build();
+    let (con, _) = FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("conn");
+
+    let count_space_events = |evs: Vec<BusEvent>| -> usize {
+        evs.into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
+                )
+            })
+            .count()
+    };
+
+    let meta_with = |name: &str, boundary: ExternalBoundary| SpaceMetadata {
+        space_id: RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        kind: V2SpaceKind::Group,
+        name: name.to_string(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        member_count: Some(2),
+        human_member_count: None,
+        bot_member_count: Some(0),
+        external_boundary: boundary,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    };
+
+    // Fake adapter without member-listing capability (`DegradedScope` -> `audience` Unavailable).
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DegradedScope));
+    driver.upsert_space(
+        meta_with("Before", ExternalBoundary::Unknown),
+        Vec::new(),
+        false,
+    );
+    let hello = driver.hello().await.unwrap();
+    ch.drivers().register(con.clone(), driver.clone(), hello);
+    let bound = ch.drivers().get(&con).expect("bound driver");
+
+    env.store()
+        .write(|w| {
+            steve_store::channel_spaces::registration::create(
+                w,
+                &steve_store::channel_spaces::registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: &con,
+                    kind: "group",
+                    external: DEFAULT_GROUP_SPACE,
+                    name: "Before",
+                    member_count: 2,
+                    bot_count: Some(0),
+                    membership_verified_conn: None,
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("example"),
+                    now: ch.now(),
+                },
+            )
+        })
+        .unwrap();
+    let space_id = env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::list(r, WS, None, None))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.external_id == DEFAULT_GROUP_SPACE)
+        .expect("seeded group space")
+        .id;
+    let _ = env.take_events();
+
+    let mut seq = 0i64;
+    let send_update = |change: SpaceChangeKind, metadata: Option<SpaceMetadata>, seq: &mut i64| {
+        *seq += 1;
+        let ev_id = format!("ev_space_upd_{}", *seq);
+        let ts = TimestampMs::new(ch.now() + *seq);
+        let bound = bound.clone();
+        let ch = ch.clone();
+        async move {
+            inbound_v2::handle_envelope(
+                &ch,
+                WS,
+                &bound,
+                InboundEnvelope {
+                    event_id: EventId::new(ev_id),
+                    cursor: None,
+                    occurred_at: ts,
+                    time_precision_ms: 1,
+                    received_at: ts,
+                    payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                        space_id: RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+                        change,
+                        metadata,
+                    }),
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // Prime v2 metadata columns to steady state before testing pure rename & unarchive events.
+    send_update(
+        SpaceChangeKind::MetadataChanged,
+        Some(meta_with("Before", ExternalBoundary::Unknown)),
+        &mut seq,
+    )
+    .await;
+    let _ = env.take_events();
+
+    // a. MetadataChanged renaming "Before" -> "After" without member listing must emit 1 Space.
+    send_update(
+        SpaceChangeKind::MetadataChanged,
+        Some(meta_with("After", ExternalBoundary::Unknown)),
+        &mut seq,
+    )
+    .await;
+    let rename_events = count_space_events(env.take_events());
+    let row_after = env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row");
+    assert_eq!(row_after.name, "After");
+    assert_eq!(
+        rename_events, 1,
+        "MetadataChanged rename without member listing must emit 1 Space event, got {rename_events}"
+    );
+
+    // b. Identical MetadataChanged push with new event_id must emit 0 Space events.
+    send_update(
+        SpaceChangeKind::MetadataChanged,
+        Some(meta_with("After", ExternalBoundary::Unknown)),
+        &mut seq,
+    )
+    .await;
+    assert_eq!(
+        count_space_events(env.take_events()),
+        0,
+        "unchanged MetadataChanged repeat must emit 0 Space events"
+    );
+
+    // c. Unarchived with identical metadata must restore active status and emit 1 Space event.
+    env.store()
+        .write(|w| {
+            steve_store::channel_spaces::registration::set_state(
+                w,
+                &space_id,
+                steve_store::channel_spaces::registration::State::Archived,
+                ch.now(),
+            )
+        })
+        .unwrap();
+    let _ = env.take_events();
+    send_update(
+        SpaceChangeKind::Unarchived,
+        Some(meta_with("After", ExternalBoundary::Unknown)),
+        &mut seq,
+    )
+    .await;
+    let unarchive_events = count_space_events(env.take_events());
+    let row_unarchived = env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row");
+    assert_eq!(row_unarchived.status, "active");
+    assert_eq!(
+        unarchive_events, 1,
+        "Unarchived with identical metadata must emit 1 Space event, got {unarchive_events}"
+    );
+
+    // d. Repeated Unarchived on an already-active space with identical metadata must emit 0 Space events.
+    send_update(
+        SpaceChangeKind::Unarchived,
+        Some(meta_with("After", ExternalBoundary::Unknown)),
+        &mut seq,
+    )
+    .await;
+    assert_eq!(
+        count_space_events(env.take_events()),
+        0,
+        "unchanged Unarchived repeat must emit 0 Space events"
+    );
+
+    // e. Unarchived with metadata: None restores active status and emits 1 Space event; repeat emits 0.
+    env.store()
+        .write(|w| {
+            steve_store::channel_spaces::registration::set_state(
+                w,
+                &space_id,
+                steve_store::channel_spaces::registration::State::Archived,
+                ch.now(),
+            )
+        })
+        .unwrap();
+    let _ = env.take_events();
+    send_update(SpaceChangeKind::Unarchived, None, &mut seq).await;
+    let none_unarchive_events = count_space_events(env.take_events());
+    let row_none_unarchived = env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row");
+    assert_eq!(row_none_unarchived.status, "active");
+    assert_eq!(
+        none_unarchive_events, 1,
+        "Unarchived without metadata must emit 1 Space event, got {none_unarchive_events}"
+    );
+    send_update(SpaceChangeKind::Unarchived, None, &mut seq).await;
+    assert_eq!(
+        count_space_events(env.take_events()),
+        0,
+        "repeated Unarchived without metadata on active space must emit 0 Space events"
+    );
+
+    // f. MetadataChanged changing both name and external_boundary must emit at most 1 Space event.
+    send_update(
+        SpaceChangeKind::MetadataChanged,
+        Some(meta_with("Final", ExternalBoundary::HasExternal)),
+        &mut seq,
+    )
+    .await;
+    let combined_events = count_space_events(env.take_events());
+    assert_eq!(
+        combined_events, 1,
+        "MetadataChanged updating both name and v2 metadata must emit 1 Space event, got {combined_events}"
     );
 }
 

@@ -174,12 +174,13 @@ export function useHubQuery<T>(
   }, [keyHash, runEventRefetch, tracksCoalescer])
 
   const scheduleCoalescedRefetch = useCallback((eventSeq: number) => {
+    const activeKey = keyRef.current
     const activeHash = keyHashRef.current
     const state = coalescerFor(activeHash)
     state.dirtySeq = Math.max(state.dirtySeq, eventSeq)
     if (state.inFlight || state.dirtySeq <= state.fetchStartedSeq) return
 
-    const alreadyFetching = qc.getQueryState?.(keyRef.current)?.fetchStatus === "fetching"
+    const alreadyFetching = qc.getQueryState?.(activeKey)?.fetchStatus === "fetching"
     state.inFlight = true
     if (!alreadyFetching) {
       state.fetchStartedSeq = Math.max(state.fetchStartedSeq, state.dirtySeq)
@@ -191,7 +192,7 @@ export function useHubQuery<T>(
         if (!nextRunner) {
           state.inFlight = false
           deleteCoalescerIfIdle(activeHash, state)
-          void qc.invalidateQueries?.({ queryKey: keyRef.current, refetchType: "none" })
+          void qc.invalidateQueries?.({ queryKey: activeKey, refetchType: "none" })
           return
         }
         state.fetchStartedSeq = state.dirtySeq

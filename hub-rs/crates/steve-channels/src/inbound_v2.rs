@@ -3041,9 +3041,9 @@ async fn handle_space_updated(
                     ev.metadata.as_ref(),
                     now,
                 )?;
-                if matches!(ev.change, SpaceChangeKind::Unarchived) {
-                    registration::set_state(w, &space.id, registration::State::Active, now)?;
-                }
+                let unarchived = matches!(ev.change, SpaceChangeKind::Unarchived)
+                    && space.status != "active"
+                    && registration::set_state(w, &space.id, registration::State::Active, now)?;
                 let mut renamed_avatar_changed = false;
                 if let Some(meta) = ev.metadata.as_ref() {
                     match ev.change {
@@ -3071,26 +3071,43 @@ async fn handle_space_updated(
                             // Metadata/boundary/unarchive updates invalidate verification until full
                             // paginated member sync re-verifies completeness (`members_complete = false`,
                             // `verified_conn = None`).
-                            if !meta.name.trim().is_empty() {
-                                registration::describe(
-                                    w,
-                                    &space.id,
-                                    meta.name.trim(),
-                                    meta.member_count
-                                        .and_then(|c| i64::try_from(c).ok())
-                                        .unwrap_or(space.member_count),
-                                    meta.bot_member_count.map(i64::from),
-                                    meta.external_boundary == ExternalBoundary::HasExternal,
-                                    None,
-                                    now,
-                                )?;
-                            }
+                            let trimmed_name = meta.name.trim();
+                            let described = if !trimmed_name.is_empty() {
+                                let next_members = meta
+                                    .member_count
+                                    .and_then(|c| i64::try_from(c).ok())
+                                    .unwrap_or(space.member_count);
+                                let next_bot_count = meta.bot_member_count.map(i64::from);
+                                let next_has_external = space.has_external
+                                    || meta.external_boundary == ExternalBoundary::HasExternal;
+                                let changed = space.name != trimmed_name
+                                    || (next_members > 0 && space.member_count != next_members)
+                                    || space.bot_count != next_bot_count
+                                    || space.has_external != next_has_external
+                                    || space.membership_verified_conn.is_some()
+                                    || space.membership_verified_at.is_some();
+                                if changed {
+                                    registration::describe(
+                                        w,
+                                        &space.id,
+                                        trimmed_name,
+                                        next_members,
+                                        next_bot_count,
+                                        meta.external_boundary == ExternalBoundary::HasExternal,
+                                        None,
+                                        now,
+                                    )?;
+                                }
+                                changed
+                            } else {
+                                false
+                            };
                             let mut invalidated = meta.clone();
                             invalidated.human_member_count = None;
                             if invalidated.external_boundary != ExternalBoundary::HasExternal {
                                 invalidated.external_boundary = ExternalBoundary::Unknown;
                             }
-                            crate::avatars::sync_space_v2_metadata(
+                            let meta_emitted = crate::avatars::sync_space_v2_metadata(
                                 w,
                                 ws,
                                 &space.id,
@@ -3099,6 +3116,9 @@ async fn handle_space_updated(
                                 None,
                                 now,
                             )?;
+                            if (unarchived || described) && !meta_emitted {
+                                registration::emit(w, ws, &space.id);
+                            }
                         }
                     }
                 } else if !matches!(
@@ -3107,7 +3127,20 @@ async fn handle_space_updated(
                 ) {
                     // Even when `ev.metadata` is omitted, boundary/metadata/unarchive updates MUST
                     // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
-                    registration::clear_membership_verified(w, &space.id, now)?;
+                    let prev_meta = space_v2::get_meta(w, &space.id)?;
+                    let had_verified_state = space.membership_verified_conn.is_some()
+                        || space.membership_verified_at.is_some()
+                        || prev_meta.as_ref().is_some_and(|m| {
+                            m.members_complete
+                                || m.external_boundary != ExternalBoundary::Unknown
+                                || m.human_member_count.is_some()
+                        });
+                    if had_verified_state {
+                        registration::clear_membership_verified(w, &space.id, now)?;
+                    }
+                    if unarchived || had_verified_state {
+                        registration::emit(w, ws, &space.id);
+                    }
                 }
                 // Invalidate caches *inside* the SQLite write transaction (lock order:
                 // `store.write -> cache state`) so no in-flight background task can observe stale valid

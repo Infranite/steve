@@ -807,16 +807,34 @@ async function runDataPlaneQuietAndConfigRefresh() {
   let inFlight = {}
   let maxInFlight = {}
   let delayPersonasMs = 0
+  let personasGate = null
   let resolveIdle = []
+  let countWaiters = []
   const resetCounts = () => {
     counts = {}
     maxInFlight = {}
   }
-  const waitIdle = () => new Promise((r) => {
-    const active = Object.values(inFlight).some((n) => n > 0)
-    if (!active) return r()
-    resolveIdle.push(r)
+  const checkCountWaiters = () => {
+    const remaining = []
+    for (const w of countWaiters) {
+      if ((counts[w.key] ?? 0) >= w.target && (inFlight[w.key] ?? 0) === 0) w.resolve()
+      else remaining.push(w)
+    }
+    countWaiters = remaining
+  }
+  const waitForCount = (key, target) => new Promise((resolve) => {
+    if ((counts[key] ?? 0) >= target && (inFlight[key] ?? 0) === 0) return resolve()
+    countWaiters.push({ key, target, resolve })
   })
+  const waitIdle = async () => {
+    while (true) {
+      if (Object.values(inFlight).some((n) => n > 0)) {
+        await new Promise((r) => resolveIdle.push(r))
+      }
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0))))
+      if (!Object.values(inFlight).some((n) => n > 0)) return
+    }
+  }
   const bump = (key) => {
     counts[key] = (counts[key] ?? 0) + 1
     inFlight[key] = (inFlight[key] ?? 0) + 1
@@ -824,6 +842,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
   }
   const done = (key) => {
     inFlight[key] = Math.max(0, (inFlight[key] ?? 1) - 1)
+    checkCountWaiters()
     if (Object.values(inFlight).every((n) => n === 0)) {
       for (const fn of resolveIdle.splice(0)) fn()
     }
@@ -869,7 +888,14 @@ async function runDataPlaneQuietAndConfigRefresh() {
       }
       if (p === "/spaces" && m === "GET") return await json([])
       if (p === "/personas" && m === "GET") {
-        if (delayPersonasMs > 0) await new Promise((r) => setTimeout(r, delayPersonasMs))
+        if (personasGate) {
+          const gate = personasGate
+          personasGate = null
+          gate.markStarted()
+          await gate.wait
+        } else if (delayPersonasMs > 0) {
+          await new Promise((r) => setTimeout(r, delayPersonasMs))
+        }
         return await json([])
       }
       if (p === "/channels/cleanup/leftovers" && m === "GET") {
@@ -996,18 +1022,24 @@ async function runDataPlaneQuietAndConfigRefresh() {
     await waitIdle()
     assert.deepEqual(counts, { "/stewards/connection/con_29eaf": 1 }, "steward event must refresh only the target connection's OwnerChip once")
 
-    // Persona burst coalescing (6 events while /personas takes 1200ms -> maxInFlight=1, <=2 requests)
-    delayPersonasMs = 1200
+    // Persona burst coalescing (6 events while first /personas stays held -> maxInFlight=1, 2 total requests)
+    let markFirstPersonasStarted, releaseFirstPersonas
+    const firstPersonasStarted = new Promise((r) => { markFirstPersonasStarted = r })
+    const firstPersonasGate = new Promise((r) => { releaseFirstPersonas = r })
+    personasGate = { markStarted: markFirstPersonasStarted, wait: firstPersonasGate }
     resetCounts()
-    for (let i = 0; i < 6; i++) {
+    await emitEvents([{ type: "persona", id: "per_0" }])
+    await firstPersonasStarted
+    for (let i = 1; i < 6; i++) {
       await emitEvents([{ type: "persona", id: "per_" + i }])
-      await page.waitForTimeout(220)
     }
-    await page.waitForTimeout(600)
+    await page.evaluate(() => new Promise((r) => setTimeout(r, 250)))
+    releaseFirstPersonas()
+    await waitForCount("/accounts/acc_chat", 2)
     await waitIdle()
-    delayPersonasMs = 0
+    personasGate = null
     assert.equal(maxInFlight["/personas"], 1, `max /personas in-flight must be 1, got ${maxInFlight["/personas"]}`)
-    assert.ok(counts["/personas"] >= 1 && counts["/personas"] <= 2, `6-event persona burst must coalesce cleanly, got ${counts["/personas"]}`)
+    assert.equal(counts["/personas"], 2, `6-event persona burst must coalesce cleanly to 2 requests, got ${counts["/personas"]}`)
 
     // 3. Connection detail views (#/integrations/connections/con_29eaf and con_43a8)
     resetCounts()
@@ -1038,8 +1070,8 @@ async function runDataPlaneQuietAndConfigRefresh() {
     await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/connections/con_43a8`)
     await page.locator('[data-connection-detail="con_43a8"]').waitFor()
     await page.locator('[data-calendar-section="con_43a8"]').waitFor()
+    await page.locator('[data-owner-chip="connection:con_43a8"]').waitFor()
     await waitIdle()
-    await page.waitForTimeout(100)
     resetCounts()
 
     for (let wave = 0; wave < 2; wave++) {

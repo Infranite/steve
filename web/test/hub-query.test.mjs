@@ -452,3 +452,90 @@ test("useHubQuery refetchOnVisible refreshes once after cooldown on visibility/f
   assert.equal(winListeners.get("focus")?.size ?? 0, 0, "cleanup removes focus listener")
   assert.equal(winListeners.get("blur")?.size ?? 0, 0, "cleanup removes blur listener")
 })
+
+test("useHubQuery invalidates the drained key instead of a newer switched queryKey", async () => {
+  const invalidated = []
+  const deferreds = []
+  const refSlots = []
+  const prevEffects = new Map()
+  let refIdx = 0
+  let effectIdx = 0
+  let activeSub = null
+  const exports = {}
+  const qc = {
+    setQueryData: () => {},
+    getQueryState: () => ({ fetchStatus: "idle" }),
+    invalidateQueries: (arg) => { invalidated.push(arg) },
+  }
+  runInNewContext(source, {
+    exports,
+    require: (id) => {
+      if (id === "react") return {
+        useCallback: (fn) => fn,
+        useEffect: (fn, deps) => {
+          const i = effectIdx++
+          const prev = prevEffects.get(i)
+          const changed = !prev || !deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]))
+          if (changed) {
+            if (typeof prev?.cleanup === "function") prev.cleanup()
+            prevEffects.set(i, { deps, cleanup: fn() })
+          }
+        },
+        useRef: (initial) => {
+          const i = refIdx++
+          if (i >= refSlots.length) refSlots.push({ current: initial })
+          return refSlots[i]
+        },
+      }
+      if (id === "@tanstack/react-query") return {
+        hashKey: (k) => JSON.stringify(k),
+        useQuery: () => ({
+          data: [],
+          error: null,
+          isPending: false,
+          dataUpdatedAt: 1,
+          refetch: async () => new Promise((resolve) => deferreds.push(resolve)),
+        }),
+      }
+      if (id === "@/api") return { HubError, Unauthenticated }
+      if (id === "@/data/sync") return { qc, scopeKey: () => 23 }
+      if (id === "@/store") return {
+        st: { login: null },
+        emit: () => {},
+        useHubEvents: (_events, fn, _ms, opts = {}) => { activeSub = { fn, filter: opts.filter } },
+      }
+      throw new Error(`unexpected require: ${id}`)
+    },
+  })
+
+  const renderWith = (conn) => {
+    refIdx = 0
+    effectIdx = 0
+    exports.useHubQuery(["conn", conn], async () => [], { events: ["connection"] })
+  }
+
+  try {
+    renderWith("con_a")
+    assert.equal(exports.coalescerCountForTest(), 1)
+
+    // Start refetch for con_a, enqueue another dirty event on con_a, then switch the hook to con_b.
+    activeSub.fn()
+    await flush()
+    assert.equal(deferreds.length, 1)
+    activeSub.fn()
+    renderWith("con_b")
+    assert.equal(exports.coalescerCountForTest(), 2)
+
+    // Settling con_a's in-flight refetch must invalidate con_a (not con_b) and remove con_a's coalescer.
+    deferreds.shift()()
+    await flush()
+    assert.equal(invalidated.length, 1)
+    assert.deepEqual([...invalidated[0].queryKey], ["hub", 23, "conn", "con_a"])
+    assert.equal(invalidated[0]?.refetchType, "none")
+    assert.equal(exports.coalescerCountForTest(), 1)
+  } finally {
+    for (const entry of prevEffects.values()) {
+      if (typeof entry.cleanup === "function") entry.cleanup()
+    }
+  }
+})
