@@ -6,6 +6,7 @@
 //! `effective = manifest ∩ runtime (hello / CapabilitiesChanged) ∩ hub_policy ∩ user_toggles`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use steve_channel_api::{
@@ -29,6 +30,8 @@ pub struct BoundDriver {
     /// Optional user-level capability allowlist (from `connections.caps` / UI switches).
     /// `None` means all runtime-advertised capabilities are enabled.
     enabled_caps: RwLock<Option<BTreeSet<CapabilityKey>>>,
+    /// Session-scoped circuit breaker tripped when `get_space` returns `CapabilityUnsupported`.
+    get_space_unsupported: AtomicBool,
 }
 
 impl BoundDriver {
@@ -42,6 +45,7 @@ impl BoundDriver {
             driver,
             hello: RwLock::new(hello),
             enabled_caps: RwLock::new(None),
+            get_space_unsupported: AtomicBool::new(false),
         }
     }
 
@@ -57,8 +61,18 @@ impl BoundDriver {
         read_lock(&self.hello).clone()
     }
 
+    pub fn is_get_space_unsupported(&self) -> bool {
+        self.get_space_unsupported.load(Ordering::Acquire)
+    }
+
+    pub fn mark_get_space_unsupported(&self) {
+        self.get_space_unsupported.store(true, Ordering::Release);
+    }
+
     pub fn update_capabilities(&self, capabilities: ChannelCapabilities) {
         write_lock(&self.hello).capabilities = capabilities;
+        // Runtime capability renegotiation may enable `get_space` on the same session.
+        self.get_space_unsupported.store(false, Ordering::Release);
     }
 
     pub fn update_auth_state(&self, auth_state: AuthState) {
@@ -147,20 +161,44 @@ impl DriverRegistry {
         Self::default()
     }
 
+    /// Inserts an already-constructed [`BoundDriver`] into the registry under its
+    /// `connection_id`, replacing any prior instance.
+    pub fn register_bound(&self, bound: Arc<BoundDriver>) -> Arc<BoundDriver> {
+        let id = bound.connection_id().to_owned();
+        write_lock(&self.inner).insert(id, Arc::clone(&bound));
+        bound
+    }
+
     pub fn register(
         &self,
         connection_id: impl Into<String>,
         driver: Arc<dyn ChannelDriver>,
         hello: ChannelHello,
     ) -> Arc<BoundDriver> {
-        let id = connection_id.into();
-        let bound = Arc::new(BoundDriver::new(id.clone(), driver, hello));
-        write_lock(&self.inner).insert(id, Arc::clone(&bound));
-        bound
+        self.register_bound(Arc::new(BoundDriver::new(connection_id, driver, hello)))
     }
 
     pub fn unregister(&self, connection_id: &str) -> Option<Arc<BoundDriver>> {
         write_lock(&self.inner).remove(connection_id)
+    }
+
+    /// Removes the registered driver for `connection_id` only if the slot still points to the
+    /// exact `expected` [`BoundDriver`] instance (`Arc::ptr_eq`). Prevents a slow-unwinding
+    /// previous session from evicting a newly registered replacement session.
+    pub fn unregister_if(
+        &self,
+        connection_id: &str,
+        expected: &Arc<BoundDriver>,
+    ) -> Option<Arc<BoundDriver>> {
+        let mut map = write_lock(&self.inner);
+        if map
+            .get(connection_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+        {
+            map.remove(connection_id)
+        } else {
+            None
+        }
     }
 
     pub fn get(&self, connection_id: &str) -> Option<Arc<BoundDriver>> {

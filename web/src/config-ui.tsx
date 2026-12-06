@@ -6,7 +6,7 @@ import { SparklesIcon, ArrowRightIcon, CheckIcon, ArrowUpIcon } from "lucide-rea
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Spinner } from "@/components/ui/spinner"
-import { proposalOf, toast } from "@/store"
+import { canDropProposal, isWorkspaceOwner, proposalMemberSettingLocked, proposalOf, proposalRequiresInstanceAdmin, proposalRequiresWorkspaceOwner, st, toast, useShellStore } from "@/store"
 import { api } from "@/api"
 import { go } from "@/ui"
 import { diffWords } from "@/components/affect/inline-diff-clean"
@@ -17,25 +17,40 @@ export type Ctx = { kind: "bot" | "project" | "settings" | "models" | "tags" | "
 
 export function ProposalCard({ p, inChat = false, disabled = false, settled }: { p: any; inChat?: boolean; disabled?: boolean; settled?: React.ReactNode }) {
   const [busy, setBusy] = useState(false), t = useT()
+  useShellStore()
   const empty = (v: string) => !v || v === t("shell:config.emptyValue", { lng: "zh-CN" }) || v === enShell.config.emptyValue
   const added = p.changes.filter((c: any) => empty(c.from) && !empty(c.to)).length
   const removed = p.changes.filter((c: any) => !empty(c.from) && empty(c.to)).length
   const modified = p.changes.length - added - removed
   const done = p.state === "applied", dropped = p.state === "dropped"
+  const adminLocked = !st.owner && proposalRequiresInstanceAdmin(p)
+  const wsOwnerLocked = !isWorkspaceOwner() && proposalRequiresWorkspaceOwner(p)
+  const memberSelfLocked = proposalMemberSettingLocked(p)
+  const applyUndoLocked = adminLocked || wsOwnerLocked || memberSelfLocked
+  const targetObj = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
+  const applyUndoOwnerMsg = adminLocked
+    ? t("shell:config.mainBotModelOwnerOnly")
+    : wsOwnerLocked
+      ? t(targetObj?.kind === "settings" ? "shell:config.settingsOwnerOnly" : "shell:config.modelsOwnerOnly")
+      : t("shell:config.memberSettingSelfOnly")
+  const dropLocked = !done && !dropped && !canDropProposal(p)
   const run = async (f: () => Promise<void>) => { setBusy(true); try { await f() } finally { setBusy(false) } }
   const [open, setOpen] = useState(false)
   /* settled in the conversation: one line (what it changed, how it ended), the full card on demand */
   if (inChat && (done || dropped) && !open) {
     const first = p.changes[0], more = p.changes.length - 1
     return (
-      <div className="flex w-[min(520px,88vw)] min-w-0 items-center gap-2 rounded-lg bg-muted/50 py-1 pl-3 pr-1 type-callout" data-proposal={p.state} data-proposal-line>
-        {done ? <CheckIcon className="size-3.5 shrink-0 text-success" /> : <SparklesIcon className="size-3.5 shrink-0 text-tertiary" />}
-        <button type="button" onClick={() => setOpen(true)} className={cn("flex min-h-7 min-w-0 flex-1 items-baseline gap-1.5 text-left hover:text-foreground", dropped ? "text-muted-foreground" : "text-foreground/85")} aria-expanded={false} data-proposal-open>
-          <span className="shrink-0">{p.title}</span>
-          {first && <span className="min-w-0 truncate text-muted-foreground">· {first.label} → {first.to}{more > 0 ? " " + t("shell:config.more", { count: more }) : ""}</span>}
-        </button>
-        <span className="shrink-0 type-footnote text-tertiary">{done ? t("shell:config.applied") : t("shell:config.dropped")}</span>
-        {done && !settled && <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" disabled={busy || disabled} onClick={() => run(p.undo)} data-undo>{t("shell:config.undo")}</Button>}
+      <div className="flex w-[min(520px,88vw)] min-w-0 flex-col gap-1" data-proposal={p.state} data-proposal-line>
+        <div className="flex min-w-0 items-center gap-2 rounded-lg bg-muted/50 py-1 pl-3 pr-1 type-callout">
+          {done ? <CheckIcon className="size-3.5 shrink-0 text-success" /> : <SparklesIcon className="size-3.5 shrink-0 text-tertiary" />}
+          <button type="button" onClick={() => setOpen(true)} className={cn("flex min-h-7 min-w-0 flex-1 items-baseline gap-1.5 text-left hover:text-foreground", dropped ? "text-muted-foreground" : "text-foreground/85")} aria-expanded={false} data-proposal-open>
+            <span className="shrink-0">{p.title}</span>
+            {first && <span className="min-w-0 truncate text-muted-foreground">· {first.label} → {first.to}{more > 0 ? " " + t("shell:config.more", { count: more }) : ""}</span>}
+          </button>
+          <span className="shrink-0 type-footnote text-tertiary">{done ? t("shell:config.applied") : t("shell:config.dropped")}</span>
+          {done && !settled && <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" disabled={busy || disabled || applyUndoLocked} onClick={() => run(p.undo)} data-undo>{t("shell:config.undo")}</Button>}
+        </div>
+        {done && !settled && applyUndoLocked && <p className="px-3 type-footnote text-muted-foreground" data-proposal-owner-only>{applyUndoOwnerMsg}</p>}
       </div>
     )
   }
@@ -50,10 +65,12 @@ export function ProposalCard({ p, inChat = false, disabled = false, settled }: {
           <span className="w-full type-footnote text-muted-foreground sm:w-40 sm:shrink-0">{c.label}</span>
           {Math.max(c.from.length, c.to.length) > 120 ? <LongChange before={c.from} after={c.to} /> : <><span className="min-w-0 break-words text-muted-foreground line-through decoration-tertiary">{c.from}</span><ArrowRightIcon className="size-3 shrink-0 self-center text-tertiary" /><span className="min-w-0 break-words text-foreground">{c.to}</span></>}
         </div>))}</div>
+      {applyUndoLocked && !dropped && !settled && <div className="border-t bg-muted/30 px-3 py-2 type-footnote text-muted-foreground" data-proposal-owner-only>{applyUndoOwnerMsg}</div>}
+      {dropLocked && !settled && <div className="border-t bg-muted/30 px-3 py-2 type-footnote text-muted-foreground" data-proposal-drop-owner-only>{t("shell:config.dropOwnerOnly")}</div>}
       <div className="flex items-center justify-end gap-2 border-t px-3 py-2.5">
-        {settled ?? (done ? <><span className="mr-auto inline-flex items-center gap-1.5 type-footnote text-muted-foreground"><CheckIcon className="size-3.5 text-success" />{t("shell:config.applied")}</span><Button variant="ghost" disabled={busy || disabled} onClick={() => run(p.undo)} data-undo>{t("shell:config.undo")}</Button></>
+        {settled ?? (done ? <><span className="mr-auto inline-flex items-center gap-1.5 type-footnote text-muted-foreground"><CheckIcon className="size-3.5 text-success" />{t("shell:config.applied")}</span><Button variant="ghost" disabled={busy || disabled || applyUndoLocked} onClick={() => run(p.undo)} data-undo>{t("shell:config.undo")}</Button></>
           : dropped ? <span className="mr-auto type-footnote text-muted-foreground">{t("shell:config.dropped")}</span>
-          : <><Button variant="ghost" disabled={busy || disabled} onClick={() => run(p.drop)} data-drop>{t("shell:config.drop")}</Button><Button disabled={busy || disabled} onClick={() => run(p.apply)} data-apply>{busy && <Spinner className="size-3.5" />}{t("shell:config.apply")}</Button></>)}
+          : <><Button variant="ghost" disabled={busy || disabled || dropLocked} onClick={() => run(p.drop)} data-drop>{t("shell:config.drop")}</Button><Button disabled={busy || disabled || applyUndoLocked} onClick={() => run(p.apply)} data-apply>{busy && <Spinner className="size-3.5" />}{t("shell:config.apply")}</Button></>)}
       </div>
     </Card>
   )

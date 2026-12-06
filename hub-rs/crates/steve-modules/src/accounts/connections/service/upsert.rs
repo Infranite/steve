@@ -95,28 +95,6 @@ impl Upserting<'_, '_> {
         let system = self.system;
         let ws = self.viewer.ws.as_str();
         let known = Accounts(tx).by_handle(ws, &system.family, &h.handle)?;
-        let owner = match &u.info.owner {
-            Owner::Me => tx.contacts().me(ws, actor)?,
-            Owner::SelfOrg => tx.contacts().own_org(ws)?,
-            Owner::Team(id) => tx
-                .contacts()
-                .party(id)?
-                .filter(|t| t.kind == "team" && t.workspace_id == ws && t.status == "active"),
-            // a new app bot gets its own bot party; a known one keeps its party
-            Owner::Bot if known.is_none() => Some(stewards::new_bot_party(
-                tx,
-                ws,
-                actor,
-                if u.info.display_name.trim().is_empty() {
-                    &h.display
-                } else {
-                    &u.info.display_name
-                },
-                "connect",
-            )?),
-            Owner::Bot => tx.contacts().own_org(ws)?,
-        }
-        .ok_or_else(|| ApiError::not_found("联系人"))?;
         let mut personal_of: Option<String> = None;
         let account = match known {
             Some(id) => {
@@ -157,6 +135,23 @@ impl Upserting<'_, '_> {
                     ))
                     .into());
                 }
+                // Only new accounts need an initial owning party; existing accounts keep their
+                // bound party (`Owner::Bot` must never fall back to `own_org`).
+                let owner = match &u.info.owner {
+                    Owner::Me => tx.contacts().me(ws, actor)?,
+                    Owner::Bot => Some(stewards::new_bot_party(
+                        tx,
+                        ws,
+                        actor,
+                        if u.info.display_name.trim().is_empty() {
+                            &h.display
+                        } else {
+                            &u.info.display_name
+                        },
+                        "connect",
+                    )?),
+                }
+                .ok_or_else(|| ApiError::not_found("联系人"))?;
                 asvc::record(
                     tx,
                     viewer,

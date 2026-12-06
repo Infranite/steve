@@ -226,7 +226,7 @@ try {
     const note = (await page.locator("[data-price-note]").innerText()).replace(/\s+/g, " ")
     assert.match(note, /费用未完整估算：1 个模型没有价格（mystery-1），500 tokens 未计入/)
     assert.match(note, /单价来自价格表和 Models\.dev（\d+月\d+日 \d\d:\d\d 同步），最近一次同步失败，用的是上次的价格。管理价格/)
-    assert.equal(await page.locator("[data-price-note] a").getAttribute("href"), "#/settings/stats")
+    assert.equal(await page.locator("[data-price-note] a").getAttribute("href"), "#/settings/models")
 
     /* the Bots compared: one summary per Bot, sortable; a row filters the page by that Bot */
     const bots = page.locator('[data-compare="bots"]')

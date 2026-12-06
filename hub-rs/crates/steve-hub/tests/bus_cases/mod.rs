@@ -38,6 +38,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             on: true,
             ws: ws.into(),
             space: None,
+            mid: None,
             phase: None,
             started_at: None,
             at: None,
@@ -149,6 +150,17 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             ws: ws.into(),
         })
         .into(),
+        "account_config" => DomainEvent::from(PeopleEvent::AccountConfig {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
+        "steward" => DomainEvent::from(PeopleEvent::Steward {
+            object_type: "connection".into(),
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
         "connection" => DomainEvent::from(ChannelsEvent::Connection {
             id: "entity".into(),
             ws: ws.into(),
@@ -176,6 +188,11 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         })
         .into(),
         "space" => DomainEvent::from(ChannelsEvent::Space {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
+        "space_cleanup" => DomainEvent::from(ChannelsEvent::SpaceCleanup {
             id: "entity".into(),
             ws: ws.into(),
         })

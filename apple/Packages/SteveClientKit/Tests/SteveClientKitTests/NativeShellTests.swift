@@ -152,13 +152,13 @@ final class NativeShellTests: XCTestCase {
     #endif
 
     func testRouteAllowlistAndCanonicalActions() {
-        for route in ["javascript:alert(1)", "https://example.test/#/", "#//devices", "#/items/../settings", "#/items/%2e%2e/settings", "#/items/%5c", "#/items/%00", "#/items/%23", "#/unknown", "#/hub/delete", "#/hub/add?run=1", "#/pair?code=secret"] {
+        for route in ["javascript:alert(1)", "https://example.test/#/", "#//devices", "#/items/../settings", "#/items/%2e%2e/settings", "#/items/%5c", "#/items/%00", "#/items/%23", "#/unknown", "#/devices/hub", "#/hub/delete", "#/hub/add?run=1", "#/pair?code=secret"] {
             XCTAssertNil(NativeShellRoute.validated(route), route)
         }
         XCTAssertEqual(NativeShellRoute.validated("/inbox"), "#/inbox")
         XCTAssertEqual(NativeShellRoute.destination("#/hub/add"), "#/")
         XCTAssertEqual(NativeShellRoute.destination("#/hub/pair"), "#/")
-        XCTAssertEqual(NativeShellRoute.destination("#/devices/hub"), "#/devices/hub")
+        XCTAssertEqual(NativeShellRoute.destination("#/settings/devices"), "#/settings/devices")
     }
 
     func testChromeRequiresExplicitMacOptIn() {

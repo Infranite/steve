@@ -96,6 +96,11 @@ impl Db {
     pub fn settings_set(&self, ws: &str, p: &Map<String, Value>, author: &str) -> Result<()> {
         Ok(self.s.settings().set(ws, p, author)?)
     }
+    pub fn member_away_hours(&self, ws: &str, user: &str) -> Result<Option<String>> {
+        Ok(self
+            .s
+            .read(|r| steve_store::MemberSettings(r).away_hours(ws, user))?)
+    }
 
     /* ── projects ── */
     pub fn projects(&self, ws: &str) -> Result<Vec<Project>> {

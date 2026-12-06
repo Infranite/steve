@@ -1621,14 +1621,73 @@ fn removing_bot_from_one_workspace_preserves_other_workspaces_and_refuses_foreig
     );
 
     // Removing `dev` from `ws2` only hands over `item_ws2` and leaves `WS` untouched.
-    let moved = k
-        .core
-        .remove_bot_from_workspace(&ws2, "dev", "steve", "me")
+    let mem_ws2 = k
+        .db()
+        .store()
+        .memories()
+        .add("dev", &ws2, "WS2_MEM_STAY", "manual")
         .unwrap();
-    assert_eq!(moved, vec![item_ws2.id.clone()]);
+    assert!(!mem_ws2.is_empty());
+    let member_id = k
+        .db()
+        .store()
+        .users()
+        .create("sub_member_ws2", "MemberWs2", None, "member")
+        .unwrap();
+    k.db()
+        .store()
+        .write(|w| steve_store::Members::new(w).add(&ws2, &member_id, "member", 1))
+        .unwrap();
+
+    // Non-owner member cannot remove `dev` from `ws2` (with delete or keep), leaving no partial state.
+    let err = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &member_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(403, _)),
+        "non-owner memory delete must return 403, got {err:?}"
+    );
+    assert!(k.db().bot_in_workspace("dev", &ws2).unwrap());
+    assert_eq!(
+        k.db()
+            .item(&item_ws2.id)
+            .unwrap()
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some("dev")
+    );
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        1
+    );
+
+    let removed = k
+        .core
+        .remove_bot_from_workspace(
+            &ws2,
+            "dev",
+            "steve",
+            &owner_id,
+            crate::WorkspaceBotMemoryMode::Delete,
+        )
+        .unwrap();
+    assert_eq!(removed.moved, vec![item_ws2.id.clone()]);
+    assert!(removed.exported_memories.is_empty());
     assert!(k.db().bot("dev").unwrap().is_some());
     assert!(!k.db().bot_in_workspace("dev", &ws2).unwrap());
     assert!(k.db().bot_in_workspace("dev", WS).unwrap());
+    assert_eq!(
+        k.db().store().memories().list("dev", &ws2).unwrap().len(),
+        0
+    );
     assert_eq!(
         k.db()
             .item(&item_ws1.id)
@@ -2451,7 +2510,7 @@ fn split_and_compose_goal_trust_preserves_provenance_and_fails_closed() {
 }
 
 #[test]
-fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
+fn ci_failure_proposals_dedupe_and_merge_per_repo_head_sha_and_failed_job_set() {
     use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, quote_untrusted};
     use steve_types::{
         CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
@@ -2466,11 +2525,18 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         },
         head_sha: Some("1111aaaa".into()),
         url: Some("https://github.com/acme/widget/commit/1111aaaa".into()),
-        failed: vec![CiFailedCheck {
-            name: "ubuntu-test".into(),
-            conclusion: Some("failure".into()),
-            url: Some("https://github.com/acme/widget/actions/runs/1/job/10".into()),
-        }],
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "ubuntu-test".into(),
+                conclusion: Some("failure".into()),
+                url: Some("https://github.com/acme/widget/actions/runs/1/job/10".into()),
+            },
+        ],
         category: CiFailureCategory::Infrastructure,
         suggested_action: CiSuggestedAction::RerunFailedJobs,
         configured_goal: None,
@@ -2479,21 +2545,22 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"ubuntu-test\"]}"),
             title: "CI failure 1".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(prompt_1),
             proposal_draft: Some(
-                r#"{"repo":"acme/widget","failed":[{"name":"ubuntu-test","conclusion":"failure"}]}"#
+                r#"{"repo":"acme/widget","failed":[{"name":"CI Gate","conclusion":"failure"},{"name":"ubuntu-test","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
         })
         .unwrap();
 
-    // Subsequent status update on the SAME (repo, branch, head_sha) merges into the SAME card.
+    // Subsequent status update on the SAME (repo, head_sha, sorted failed job set) in reversed
+    // order/case merges into the SAME open card instead of creating a duplicate card.
     let prompt_2 = DecisionPrompt::CiFailureProposal {
         repo: "ACME/WIDGET".into(),
         target: CiFailureTarget::Branch {
@@ -2503,14 +2570,14 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         url: Some("https://github.com/acme/widget/commit/1111aaaa".into()),
         failed: vec![
             CiFailedCheck {
-                name: "macos-test".into(),
+                name: "ubuntu-test".into(),
                 conclusion: Some("failure".into()),
                 url: Some("https://github.com/acme/widget/actions/runs/1/job/11".into()),
             },
             CiFailedCheck {
-                name: "CI Gate".into(),
+                name: "ci gate".into(),
                 conclusion: Some("failure".into()),
-                url: None,
+                url: Some("https://github.com/acme/widget/actions/runs/1/job/12".into()),
             },
         ],
         category: CiFailureCategory::CodeFailure,
@@ -2521,14 +2588,14 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"macos-test\",\"CI Gate\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"ci gate\"]}"),
             title: "CI failure 2".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(prompt_2.clone()),
             proposal_draft: Some(
-                r#"{"repo":"acme/widget","failed":[{"name":"macos-test","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                r#"{"repo":"acme/widget","failed":[{"name":"ubuntu-test","conclusion":"failure"},{"name":"ci gate","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
@@ -2552,7 +2619,7 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         panic!("expected CiFailureProposal");
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["ubuntu-test", "macos-test", "CI Gate"]);
+    assert_eq!(names, vec!["CI Gate", "ubuntu-test"]);
     assert_eq!(category, &CiFailureCategory::CodeFailure);
     assert_eq!(suggested_action, &CiSuggestedAction::FixCode);
 
@@ -2560,15 +2627,16 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
     let goal = k.db().goal(&item_1.id).unwrap();
     assert!(goal.contains(UNTRUSTED_OPEN));
     assert!(goal.contains(UNTRUSTED_CLOSE));
-    assert!(goal.contains("macos-test"));
+    assert!(goal.contains("ci gate"));
 
-    // Owner declines the proposal for sha1 -> a later update for sha1 does NOT reopen a second card.
+    // Owner declines the proposal for `(acme/widget, 1111aaaa, ["CI Gate", "ubuntu-test"])` ->
+    // re-evaluating that exact identity does NOT reopen a second card.
     k.core.resolve(&decs[0].id, "no", "", "me").unwrap();
     let suppressed = k
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"late-shard\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"ubuntu-test\"]}"),
             title: "CI failure 3".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
@@ -2580,6 +2648,51 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
         .unwrap();
     assert_eq!(suppressed.id, item_1.id);
     assert_eq!(k.db().decisions_of_item(&item_1.id).unwrap().len(), 1);
+
+    // A DIFFERENT failed job set on the SAME `head_sha` (`1111aaaa`) MUST be distinguished and
+    // open its own proposal item & card!
+    let prompt_diff_jobs = DecisionPrompt::CiFailureProposal {
+        repo: "acme/widget".into(),
+        target: CiFailureTarget::Branch {
+            name: "main".into(),
+        },
+        head_sha: Some("1111aaaa".into()),
+        url: None,
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "macos-test".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+        ],
+        category: CiFailureCategory::CodeFailure,
+        suggested_action: CiSuggestedAction::FixCode,
+        configured_goal: None,
+    };
+    let diff_jobs_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: quote_untrusted("{\"failed\":[\"CI Gate\",\"macos-test\"]}"),
+            title: "CI failure 4 diff jobs".into(),
+            bot: Some("steve".into()),
+            source: Some(("GitHub".into(), "sig".into())),
+            propose: true,
+            proposal_prompt: Some(prompt_diff_jobs),
+            proposal_draft: Some("{\"repo\":\"acme/widget\"}".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(diff_jobs_item.id, item_1.id);
+    assert_eq!(
+        k.db().decisions_of_item(&diff_jobs_item.id).unwrap().len(),
+        1
+    );
 
     // A different head_sha opens a brand-new proposal item and card.
     let prompt_sha2 = DecisionPrompt::CiFailureProposal {
@@ -2616,34 +2729,19 @@ fn ci_failure_proposals_dedupe_and_merge_per_repo_target_and_head_sha() {
     let decs_2 = k.db().decisions_of_item(&item_2.id).unwrap();
     assert_eq!(decs_2.len(), 1);
 
-    // Approving sha2's card starts the item; a later failure on the same sha2 appends a timeline
-    // update instead of opening a duplicate card.
+    // Approving sha2's card starts the item; a later failure on the exact same `(repo, sha2,
+    // ["ubuntu-test"])` appends a timeline update instead of opening a duplicate card.
     k.core.resolve(&decs_2[0].id, "yes", "", "me").unwrap();
     let after_yes = k
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\",\"lint\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"ubuntu-test\"]}"),
             title: "CI failure sha2 update".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
-            proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
-                repo: "acme/widget".into(),
-                target: CiFailureTarget::Branch {
-                    name: "main".into(),
-                },
-                head_sha: Some("2222bbbb".into()),
-                url: None,
-                failed: vec![CiFailedCheck {
-                    name: "lint".into(),
-                    conclusion: Some("failure".into()),
-                    url: None,
-                }],
-                category: CiFailureCategory::Unknown,
-                suggested_action: CiSuggestedAction::FixCode,
-                configured_goal: None,
-            }),
+            proposal_prompt: Some(prompt_sha2),
             proposal_draft: Some("{}".into()),
             ..Default::default()
         })
@@ -2670,11 +2768,18 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         },
         head_sha: Some("90c91a1f7501".into()),
         url: Some("https://github.com/Infranite/steve/pull/866".into()),
-        failed: vec![CiFailedCheck {
-            name: "macos-test".into(),
-            conclusion: Some("failure".into()),
-            url: Some("https://github.com/Infranite/steve/actions/runs/100/job/1".into()),
-        }],
+        failed: vec![
+            CiFailedCheck {
+                name: "CI Gate".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            },
+            CiFailedCheck {
+                name: "macos-test".into(),
+                conclusion: Some("cancelled".into()),
+                url: Some("https://github.com/Infranite/steve/actions/runs/100/job/1".into()),
+            },
+        ],
         category: CiFailureCategory::Infrastructure,
         suggested_action: CiSuggestedAction::RerunFailedJobs,
         configured_goal: None,
@@ -2692,7 +2797,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
             question: String::new(),
             question_template: Some(infra_prompt),
             draft: Some(
-                r#"{"repo":"Infranite/steve","run_ids":[100],"failed":[{"name":"macos-test","conclusion":"failure"}]}"#
+                r#"{"repo":"Infranite/steve","run_ids":[100],"failed":[{"name":"CI Gate","conclusion":"failure"},{"name":"macos-test","conclusion":"cancelled"}]}"#
                     .into(),
             ),
             options: Some(vec!["yes".into(), "no".into()]),
@@ -2704,7 +2809,8 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         })
         .unwrap();
 
-    // Shard 2 hits a real code failure on the exact same (repo, PR #866, head_sha).
+    // Exact same `(repo, head_sha, sorted failed job set)` escalates to CodeFailure and supersedes
+    // the open `gh_ci_rerun` card.
     let code_prompt = DecisionPrompt::CiFailureProposal {
         repo: "Infranite/steve".into(),
         target: CiFailureTarget::PullRequest {
@@ -2716,7 +2822,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         url: Some("https://github.com/Infranite/steve/pull/866".into()),
         failed: vec![
             CiFailedCheck {
-                name: "web".into(),
+                name: "macos-test".into(),
                 conclusion: Some("failure".into()),
                 url: None,
             },
@@ -2734,14 +2840,14 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         .core
         .create_item(CreateItem {
             ws: WS.into(),
-            goal: quote_untrusted("{\"failed\":[\"web\",\"CI Gate\"]}"),
+            goal: quote_untrusted("{\"failed\":[\"macos-test\",\"CI Gate\"]}"),
             title: "CI failure escalated".into(),
             bot: Some("steve".into()),
             source: Some(("GitHub".into(), "sig".into())),
             propose: true,
             proposal_prompt: Some(code_prompt),
             proposal_draft: Some(
-                r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                r#"{"repo":"Infranite/steve","failed":[{"name":"macos-test","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
                     .into(),
             ),
             ..Default::default()
@@ -2752,7 +2858,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     assert_eq!(
         rerun_after.status,
         DecisionStatus::Superseded,
-        "open gh_ci_rerun card must be superseded when SHA escalates to CodeFailure"
+        "open gh_ci_rerun card must be superseded when SHA+failed_jobs escalates to CodeFailure"
     );
     assert_eq!(
         rerun_after.result["reason"],
@@ -2760,7 +2866,11 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     );
 
     let open = k.db().decisions_open(WS).unwrap();
-    assert_eq!(open.len(), 1, "must leave only 1 open CI card for the SHA");
+    assert_eq!(
+        open.len(),
+        1,
+        "must leave only 1 open CI card for the identity"
+    );
     assert_eq!(open[0].subject_type, "item");
     assert_eq!(open[0].item_id.as_deref(), Some(item.id.as_str()));
     let Some(DecisionPrompt::CiFailureProposal {
@@ -2774,14 +2884,13 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"macos-test"), "{names:?}");
-    assert!(names.contains(&"web"), "{names:?}");
     assert!(names.contains(&"CI Gate"), "{names:?}");
     assert_eq!(*category, CiFailureCategory::CodeFailure);
     assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
 }
 
 #[test]
-fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() {
+fn ci_failure_proposals_concurrent_shards_dedupe_atomically_and_distinguish_changed_sets() {
     use std::sync::Barrier;
     use steve_modules::outbound::quote_untrusted;
     use steve_types::{
@@ -2791,9 +2900,10 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
     let k = Kit::new();
     let barrier = Barrier::new(2);
 
-    // Real-world regression (#866 / #870): two webhook shards for the exact same PR + head_sha
-    // arrive concurrently — one without CI Gate and one with CI Gate — and must collapse into a
-    // single item + single merged proposal card with zero TOCTOU duplicates.
+    // Real-world regression (#966): two concurrent evaluations for the EXACT same failed run
+    // `(repo, head_sha, ["CI gate", "rust-test (macos-15, 1/1)"])` (even arriving with jobs in
+    // different order) must collapse atomically inside one write transaction into a single item
+    // and single open card with zero TOCTOU duplicates.
     let (item_a, item_b) = std::thread::scope(|s| {
         let core_a = &k.core;
         let b_a = &barrier;
@@ -2802,28 +2912,26 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
             core_a
                 .create_item(CreateItem {
                     ws: WS.into(),
-                    goal: quote_untrusted("{\"failed\":[\"web\",\"browser-extended (1/2)\"]}"),
-                    title: "PR #866 shard 1".into(),
+                    goal: quote_untrusted("{\"failed\":[\"CI gate\",\"rust-test (macos-15, 1/1)\"]}"),
+                    title: "main CI failure 1".into(),
                     bot: Some("steve".into()),
                     source: Some(("GitHub".into(), "sig".into())),
                     propose: true,
                     proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
                         repo: "Infranite/steve".into(),
-                        target: CiFailureTarget::PullRequest {
-                            number: 866,
-                            title: Some("feat: open issue tool".into()),
-                            branch: Some("feat/github-open-issue-tool".into()),
+                        target: CiFailureTarget::Branch {
+                            name: "main".into(),
                         },
                         head_sha: Some("90c91a1f7501".into()),
-                        url: Some("https://github.com/Infranite/steve/pull/866".into()),
+                        url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
                         failed: vec![
                             CiFailedCheck {
-                                name: "web".into(),
+                                name: "CI gate".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
                             CiFailedCheck {
-                                name: "browser-extended (1/2)".into(),
+                                name: "rust-test (macos-15, 1/1)".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
@@ -2833,7 +2941,7 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                         configured_goal: None,
                     }),
                     proposal_draft: Some(
-                        r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"browser-extended (1/2)","conclusion":"failure"}]}"#
+                        r#"{"repo":"Infranite/steve","failed":[{"name":"CI gate","conclusion":"failure"},{"name":"rust-test (macos-15, 1/1)","conclusion":"failure"}]}"#
                             .into(),
                     ),
                     ..Default::default()
@@ -2849,34 +2957,27 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                 .create_item(CreateItem {
                     ws: WS.into(),
                     goal: quote_untrusted(
-                        "{\"failed\":[\"web\",\"browser-extended (2/2)\",\"CI Gate\"]}",
+                        "{\"failed\":[\"rust-test (macos-15, 1/1)\",\"CI gate\"]}",
                     ),
-                    title: "PR #866 shard 2".into(),
+                    title: "main CI failure 2".into(),
                     bot: Some("steve".into()),
                     source: Some(("GitHub".into(), "sig".into())),
                     propose: true,
                     proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
                         repo: "Infranite/steve".into(),
-                        target: CiFailureTarget::PullRequest {
-                            number: 866,
-                            title: Some("feat: open issue tool".into()),
-                            branch: Some("feat/github-open-issue-tool".into()),
+                        target: CiFailureTarget::Branch {
+                            name: "main".into(),
                         },
                         head_sha: Some("90c91a1f7501".into()),
-                        url: Some("https://github.com/Infranite/steve/pull/866".into()),
+                        url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
                         failed: vec![
                             CiFailedCheck {
-                                name: "web".into(),
+                                name: "rust-test (macos-15, 1/1)".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
                             CiFailedCheck {
-                                name: "browser-extended (2/2)".into(),
-                                conclusion: Some("failure".into()),
-                                url: None,
-                            },
-                            CiFailedCheck {
-                                name: "CI Gate".into(),
+                                name: "CI gate".into(),
                                 conclusion: Some("failure".into()),
                                 url: None,
                             },
@@ -2886,7 +2987,7 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
                         configured_goal: None,
                     }),
                     proposal_draft: Some(
-                        r#"{"repo":"Infranite/steve","failed":[{"name":"web","conclusion":"failure"},{"name":"browser-extended (2/2)","conclusion":"failure"},{"name":"CI Gate","conclusion":"failure"}]}"#
+                        r#"{"repo":"Infranite/steve","failed":[{"name":"rust-test (macos-15, 1/1)","conclusion":"failure"},{"name":"CI gate","conclusion":"failure"}]}"#
                             .into(),
                     ),
                     ..Default::default()
@@ -2899,21 +3000,1140 @@ fn ci_failure_proposals_concurrent_shards_dedupe_atomically_including_ci_gate() 
 
     assert_eq!(
         item_a.id, item_b.id,
-        "concurrent CI shards on the same PR+SHA must resolve to one single item"
+        "concurrent evaluations with identical (repo, head_sha, failed_jobs) must resolve to one single item"
     );
     let open = k.db().decisions_open(WS).unwrap();
     assert_eq!(
         open.len(),
         1,
-        "concurrent CI shards must produce exactly 1 open proposal card"
+        "concurrent evaluations with identical identity must produce exactly 1 open proposal card"
     );
-    assert_eq!(open[0].revision, 2, "second shard must merge into first");
-    let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = &open[0].question_template else {
-        panic!("expected CiFailureProposal");
+    assert_eq!(
+        open[0].revision, 2,
+        "second evaluation must merge into first"
+    );
+
+    // Different failed job set on the EXACT SAME `head_sha` must NOT collapse into Card 1!
+    let item_diff = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: quote_untrusted("{\"failed\":[\"CI gate\",\"web\"]}"),
+            title: "main CI failure diff set".into(),
+            bot: Some("steve".into()),
+            source: Some(("GitHub".into(), "sig".into())),
+            propose: true,
+            proposal_prompt: Some(DecisionPrompt::CiFailureProposal {
+                repo: "Infranite/steve".into(),
+                target: CiFailureTarget::Branch {
+                    name: "main".into(),
+                },
+                head_sha: Some("90c91a1f7501".into()),
+                url: Some("https://github.com/Infranite/steve/commit/90c91a1f7501".into()),
+                failed: vec![
+                    CiFailedCheck {
+                        name: "CI gate".into(),
+                        conclusion: Some("failure".into()),
+                        url: None,
+                    },
+                    CiFailedCheck {
+                        name: "web".into(),
+                        conclusion: Some("failure".into()),
+                        url: None,
+                    },
+                ],
+                category: CiFailureCategory::CodeFailure,
+                suggested_action: CiSuggestedAction::FixCode,
+                configured_goal: None,
+            }),
+            proposal_draft: Some(
+                r#"{"repo":"Infranite/steve","failed":[{"name":"CI gate","conclusion":"failure"},{"name":"web","conclusion":"failure"}]}"#
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(
+        item_diff.id, item_a.id,
+        "different failed job set on the same head_sha must open a separate item"
+    );
+    assert_eq!(
+        k.db().decisions_open(WS).unwrap().len(),
+        2,
+        "different failed job sets on the same head_sha must leave 2 distinct open cards"
+    );
+}
+
+#[test]
+fn handoff_main_bot_default_requires_instance_admin() {
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member",
+                "MemberHandoff",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_ws_owner",
+                "WsOwnerHandoff",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin",
+                "AdminHandoff",
+                "owner",
+                3,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![
+        crate::harnesses::HarnessModel {
+            id: "claude-sonnet".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+        crate::harnesses::HarnessModel {
+            id: "claude-opus".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+    ];
+    claude.efforts = vec!["default".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    let steve_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "主 Bot 交接权限测试".into(),
+            title: "Steve handoff".into(),
+            bot: Some("steve".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let steve_s1 = only_session(&k, &steve_item.id);
+    k.rt.end_turn(&k.core, &steve_s1.id, "cancelled", None);
+
+    let dev_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "普通 Bot 交接权限测试".into(),
+            title: "Dev handoff".into(),
+            bot: Some("dev".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let dev_s1 = only_session(&k, &dev_item.id);
+    k.rt.end_turn(&k.core, &dev_s1.id, "cancelled", None);
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k
+            .core
+            .handoff_item(
+                &steve_item.id,
+                crate::HandoffTarget {
+                    harness: Some("codex".into()),
+                    model: Some("gpt-5.4".into()),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} must get MainBotDefaultOwnerOnly via item handoff, got {err:?}"
+        );
+
+        let err_sess = k
+            .core
+            .handoff_session(
+                &steve_s1.id,
+                crate::HandoffTarget {
+                    effort: Some(ReasoningEffort::High),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_sess,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} must get MainBotDefaultOwnerOnly via session handoff, got {err_sess:?}"
+        );
+
+        let err_switch = k
+            .core
+            .handoff_item(
+                &dev_item.id,
+                crate::HandoffTarget {
+                    bot: Some("steve".into()),
+                    model: Some("claude-opus".into()),
+                    make_bot_default: true,
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_switch,
+                crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+            ),
+            "non-admin {actor} switching to steve with make_bot_default must get MainBotDefaultOwnerOnly, got {err_switch:?}"
+        );
+
+        let cur_steve = k.db().bot("steve").unwrap().unwrap();
+        assert_eq!(cur_steve.harness, before_steve.harness);
+        assert_eq!(cur_steve.model, before_steve.model);
+        assert_eq!(cur_steve.reasoning_effort, before_steve.reasoning_effort);
+        assert_eq!(k.db().sessions_of_item(&steve_item.id).unwrap().len(), 1);
+    }
+
+    // When steve has `model = None` and the harness configures a `default_models` entry, setting
+    // `make_bot_default: true` would pin `steve`'s model to that default, so non-admin is refused.
+    let implicit_pin_err = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some(before_steve.harness.clone()),
+                model: before_steve.model.clone(),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            implicit_pin_err,
+            crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+        ),
+        "implicit default pinning via handoff must return MainBotDefaultOwnerOnly, got {implicit_pin_err:?}"
+    );
+    assert!(k.db().bot("steve").unwrap().unwrap().model.is_none());
+    assert_eq!(k.db().sessions_of_item(&steve_item.id).unwrap().len(), 1);
+
+    // Same-surface handoff without changing steve's explicit defaults succeeds even with flag set.
+    k.db()
+        .bot_patch("steve", &crate::patch![model: "claude-sonnet"], "usr_admin")
+        .unwrap();
+    let same_out = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("claude-code".into()),
+                model: Some("claude-sonnet".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap();
+    assert!(same_out.bot_default_updated.is_none());
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-sonnet")
+    );
+    k.rt.end_turn(&k.core, &same_out.session.id, "cancelled", None);
+
+    // Non-admin handoff on steve without `make_bot_default` succeeds without mutating steve.
+    let one_off = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: false,
+                ..Default::default()
+            },
+            "usr_ws_owner",
+        )
+        .unwrap();
+    assert!(one_off.bot_default_updated.is_none());
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().harness,
+        before_steve.harness
+    );
+    k.rt.end_turn(&k.core, &one_off.session.id, "cancelled", None);
+
+    // Non-admin handoff updating a non-main bot's defaults succeeds.
+    let dev_out = k
+        .core
+        .handoff_item(
+            &dev_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap();
+    assert_eq!(
+        dev_out.bot_default_updated.as_ref().map(|u| u.bot.as_str()),
+        Some("dev")
+    );
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "codex");
+
+    // Instance admin can update steve defaults via handoff.
+    let admin_out = k
+        .core
+        .handoff_item(
+            &steve_item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .unwrap();
+    assert_eq!(
+        admin_out
+            .bot_default_updated
+            .as_ref()
+            .map(|u| u.bot.as_str()),
+        Some("steve")
+    );
+    let after_steve = k.db().bot("steve").unwrap().unwrap();
+    assert_eq!(after_steve.harness, "codex");
+    assert_eq!(after_steve.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(after_steve.reasoning_effort, ReasoningEffort::High);
+}
+
+#[test]
+fn handoff_mid_flight_role_change_skips_main_bot_default_and_audits() {
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member_mid",
+                "MemberMid",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin_mid",
+                "AdminMid",
+                "owner",
+                2,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![crate::harnesses::HarnessModel {
+        id: "claude-sonnet".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    claude.efforts = vec!["default".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    let item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "Mid-flight handoff authorization check".into(),
+            title: "Mid-flight handoff".into(),
+            bot: Some("steve".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let s1 = only_session(&k, &item.id);
+    k.rt.end_turn(&k.core, &s1.id, "cancelled", None);
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    // Pre-admission 403 still rejects a member before ending or creating a session.
+    let pre_err = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_member",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            pre_err,
+            crate::CoreError::Handoff(crate::HandoffError::MainBotDefaultOwnerOnly)
+        ),
+        "pre-admission refusal must stay 403 MainBotDefaultOwnerOnly: {pre_err:?}"
+    );
+    assert_eq!(k.db().sessions_of_item(&item.id).unwrap().len(), 1);
+
+    // Demote `usr_admin` in SQLite right after the successor session is created,
+    // simulating an admin demotion between pre-admission and default-update checks.
+    let store = k.db().store().clone();
+    k.rt.st().on_created = Some(std::sync::Arc::new(move |_| {
+        store
+            .write(|w| steve_store::UserRows(w).set_role("usr_admin", "member"))
+            .unwrap();
+    }));
+
+    let outcome = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .expect("already-started handoff session must complete while skipping default update");
+    assert!(outcome.bot_default_updated.is_none());
+    assert_eq!(
+        outcome.bot_default_skipped,
+        Some(crate::BotDefaultSkippedReason::InstanceOwnerRequired)
+    );
+
+    let after_mid = k.db().bot("steve").unwrap().unwrap();
+    assert_eq!(after_mid.harness, before_steve.harness);
+    assert_eq!(after_mid.model, before_steve.model);
+    assert_eq!(after_mid.reasoning_effort, before_steve.reasoning_effort);
+
+    let prev_events = k.db().events_after(&s1.id, 0).unwrap();
+    assert!(
+        prev_events.iter().any(|ev| {
+            ev.kind == "system" && ev.data["handoff"]["to_session"] == outcome.session.id
+        }),
+        "previous session must still record handoff timeline event for {}: {:?}",
+        outcome.session.id,
+        prev_events
+    );
+
+    let audits = steve_store::core_fixture::work::audit(
+        k.db().store(),
+        "bot.handoff_default_skipped",
+        Some("steve"),
+    );
+    assert_eq!(audits.len(), 1, "expected 1 skipped default audit row");
+    assert_eq!(audits[0].actor, "usr_admin");
+    assert_eq!(audits[0].detail["session"], outcome.session.id);
+    assert_eq!(audits[0].detail["item"], item.id);
+    assert_eq!(audits[0].detail["reason"], "instance_owner_required");
+
+    // Restore admin role and verify a fresh handoff applies the default update cleanly.
+    k.rt.st().on_created = None;
+    k.rt.end_turn(&k.core, &outcome.session.id, "cancelled", None);
+    k.core
+        .store()
+        .store()
+        .write(|w| steve_store::UserRows(w).set_role("usr_admin", "owner"))
+        .unwrap();
+    let ok_out = k
+        .core
+        .handoff_item(
+            &item.id,
+            crate::HandoffTarget {
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                effort: Some(ReasoningEffort::High),
+                make_bot_default: true,
+                ..Default::default()
+            },
+            "usr_admin",
+        )
+        .unwrap();
+    assert_eq!(
+        ok_out.bot_default_updated.as_ref().map(|u| u.bot.as_str()),
+        Some("steve")
+    );
+    assert!(ok_out.bot_default_skipped.is_none());
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().harness, "codex");
+}
+
+#[test]
+fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setting() {
+    use steve_store::account_rows::{Account, NewAccount};
+    use steve_store::channel_spaces::{preferences, registration, rows};
+    use steve_store::{ConnRow, HealthState, NewParty};
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+
+    let k = Kit::new();
+    steve_store::core_fixture::workspace(k.db().store(), "ws_other", "别处", "OT", 1, 0);
+    let store = k.db().store();
+    let (space_1, space_2) = store
+        .write(|w| {
+            steve_store::UserRows(w).insert("me", WS, "sub_me", "Owner", "owner", 1)?;
+            steve_store::UserRows(w).insert("member", WS, "sub_member", "Member", "member", 2)?;
+            w.members().add(WS, "me", "owner", 1)?;
+            w.members().add(WS, "member", "member", 2)?;
+            let own_org = match w.contacts().own_org(WS)? {
+                Some(org) => org,
+                None => {
+                    let mut row = NewParty::new("org", "Self", "me");
+                    row.org_kind = Some("self".into());
+                    w.contacts().insert(WS, &row)?
+                }
+            };
+            let acct: Account = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: own_org.id,
+                    kind: "personal".into(),
+                    handle: "owner_handle".into(),
+                    handle_display: "owner_handle".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_id = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_id.clone(),
+                workspace_id: WS.into(),
+                account_id: acct.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            for (ext, name) in [("dm_bot_1", "Bot One"), ("dm_bot_2", "Bot Two")] {
+                registration::create(
+                    w,
+                    &registration::Space {
+                        ws: WS,
+                        system: "fake",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: ext,
+                        name,
+                        member_count: 2,
+                        bot_count: Some(1),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: false,
+                        disclosure: "private",
+                        muted: false,
+                        platform: Some("example"),
+                        now: 1,
+                    },
+                )?;
+            }
+            let s1 = rows::by_chat(w, WS, "dm_bot_1")?.pop().unwrap().id;
+            let s2 = rows::by_chat(w, WS, "dm_bot_2")?.pop().unwrap().id;
+            Ok::<_, steve_store::StoreError>((s1, s2))
+        })
+        .unwrap();
+
+    let base = now();
+    let mk_prompt = |space_id: &str, space_name: &str, mid: &str, at: i64| {
+        DecisionPrompt::BotNoticeProposal(Box::new(BotNoticeProposalPrompt {
+            space_id: space_id.into(),
+            space_name: space_name.into(),
+            sender_id: "bot_1".into(),
+            sender_name: space_name.into(),
+            kind_key: "bot_notice:[\"bot_1\",true,\"schema\",null,\"example.com\"]".into(),
+            link_host: Some("example.com".into()),
+            template: None,
+            bot_notices: "auto".into(),
+            total_count: 1,
+            first_at: at,
+            last_at: at,
+            recent: vec![BotNoticeSample {
+                message_id: mid.into(),
+                summary: format!("Alert {mid}"),
+                url: Some(format!("https://example.com/alerts/{mid}")),
+                at,
+            }],
+        }))
     };
-    let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
-    assert!(names.contains(&"web"), "{names:?}");
-    assert!(names.contains(&"browser-extended (1/2)"), "{names:?}");
-    assert!(names.contains(&"browser-extended (2/2)"), "{names:?}");
-    assert!(names.contains(&"CI Gate"), "{names:?}");
+
+    // 1. Two structurally identical BotNoticeProposal items fold into ONE open item/decision.
+    let item_1 = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "single goal 1".into(),
+            title: "Bot One notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot One".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_1, "Bot One", "101", base)),
+            ..Default::default()
+        })
+        .unwrap();
+    let item_1_fold = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "raw single goal 2 should not overwrite merged goal".into(),
+            title: "Bot One notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot One".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_1, "Bot One", "102", base + 5_000)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(item_1_fold.id, item_1.id);
+    let open = k.db().decisions_open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    let dec_1 = &open[0];
+    assert_eq!(dec_1.options, vec!["yes", "no", "set_record", "set_item"]);
+    let folded_prompt = dec_1
+        .question_template
+        .as_ref()
+        .and_then(DecisionPrompt::bot_notice_proposal)
+        .unwrap();
+    assert_eq!(folded_prompt.total_count, 2);
+    let latest_goal = k.db().goal(&item_1.id).unwrap();
+    assert!(latest_goal.contains("共 2 条"), "{latest_goal}");
+    assert!(!latest_goal.contains("should not overwrite"));
+
+    // 2. Non-owner attempting `set_record` fails closed (403) and leaves `bot_notices` untouched.
+    let owner = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let member = steve_modules::Caller {
+        ws: WS.into(),
+        me: "member".into(),
+    };
+    let err = k
+        .core
+        .decision_command(
+            &member,
+            &dec_1.id,
+            Some(dec_1.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::CoreError::Status(403, _)), "{err:?}");
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_1))
+            .unwrap(),
+        None
+    );
+
+    // 3. `set_record` on an ordinary non-bot-notice proposal fails with 400 Invalid choice.
+    let plain_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "plain propose".into(),
+            title: "Plain".into(),
+            bot: Some("steve".into()),
+            propose: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let plain_dec = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(plain_item.id.as_str()))
+        .unwrap();
+    assert!(
+        k.core
+            .decision_command(
+                &owner,
+                &plain_dec.id,
+                Some(plain_dec.revision),
+                crate::DecisionCommand::Resolve {
+                    choice: "set_record".into(),
+                    text: String::new(),
+                },
+            )
+            .is_err()
+    );
+
+    // 4. Owner choosing `set_record` cancels item_1 and sets `space_prefs.bot_notices = "record"`.
+    k.core
+        .decision_command(
+            &owner,
+            &dec_1.id,
+            Some(dec_1.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let item_1_after = k.db().item(&item_1.id).unwrap().unwrap();
+    assert_eq!(item_1_after.phase, steve_types::ItemPhase::Closed);
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_1))
+            .unwrap()
+            .as_deref(),
+        Some("record")
+    );
+
+    // 5. On space_2, owner choosing `set_item` starts item_2 and sets `bot_notices = "item"`.
+    let item_2 = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "space 2 bot notice".into(),
+            title: "Bot Two notice".into(),
+            bot: Some("steve".into()),
+            source: Some(("Bot Two".into(), "chan".into())),
+            propose: true,
+            proposal_prompt: Some(mk_prompt(&space_2, "Bot Two", "201", base + 10_000)),
+            ..Default::default()
+        })
+        .unwrap();
+    let dec_2 = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(item_2.id.as_str()))
+        .unwrap();
+    k.core
+        .decision_command(
+            &owner,
+            &dec_2.id,
+            Some(dec_2.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_2))
+            .unwrap()
+            .as_deref(),
+        Some("item")
+    );
+    assert!(
+        !k.db().sessions_of_item(&item_2.id).unwrap().is_empty(),
+        "set_item must start the proposed item"
+    );
+}
+
+#[test]
+fn apply_bot_notices_pref_in_enforces_owner_and_space_in_write_tx() {
+    use steve_store::account_rows::{Account, NewAccount};
+    use steve_store::channel_spaces::{preferences, registration, rows};
+    use steve_store::{ConnRow, HealthState, NewParty};
+
+    let k = Kit::new();
+    steve_store::core_fixture::workspace(k.db().store(), "ws_other", "别处", "OT", 1, 0);
+    let store = k.db().store();
+    let (space_ws, space_other) = store
+        .write(|w| {
+            steve_store::UserRows(w).insert("me", WS, "sub_me", "Owner", "owner", 1)?;
+            steve_store::UserRows(w).insert("member", WS, "sub_member", "Member", "member", 2)?;
+            w.members().add(WS, "me", "owner", 1)?;
+            w.members().add(WS, "member", "member", 2)?;
+            let own_org = match w.contacts().own_org(WS)? {
+                Some(org) => org,
+                None => {
+                    let mut row = NewParty::new("org", "Self", "me");
+                    row.org_kind = Some("self".into());
+                    w.contacts().insert(WS, &row)?
+                }
+            };
+            let acct: Account = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: own_org.id,
+                    kind: "personal".into(),
+                    handle: "owner_handle".into(),
+                    handle_display: "owner_handle".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_id = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_id.clone(),
+                workspace_id: WS.into(),
+                account_id: acct.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: "fake",
+                    connection: &conn_id,
+                    kind: "dm",
+                    external: "dm_owner_chk",
+                    name: "Bot One",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: 1,
+                },
+            )?;
+            let s_ws = rows::by_chat(w, WS, "dm_owner_chk")?.pop().unwrap().id;
+
+            // Foreign workspace + space: must fail 404 inside apply_bot_notices_pref_in.
+            let other_org = {
+                let mut row = NewParty::new("org", "OtherOrg", "me");
+                row.org_kind = Some("self".into());
+                w.contacts().insert("ws_other", &row)?
+            };
+            let acct_other = steve_store::Accounts(w).insert(
+                "ws_other",
+                &NewAccount {
+                    system_id: "fake".into(),
+                    family: "slack_user".into(),
+                    party_id: other_org.id,
+                    kind: "personal".into(),
+                    handle: "other_handle".into(),
+                    handle_display: "other_handle".into(),
+                    display_name: "Other".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let conn_other = steve_store::uid("con");
+            steve_store::Connections(w).insert(&ConnRow {
+                id: conn_other.clone(),
+                workspace_id: "ws_other".into(),
+                account_id: acct_other.id,
+                adapter: "fake".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: "me".into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: "ws_other",
+                    system: "fake",
+                    connection: &conn_other,
+                    kind: "dm",
+                    external: "dm_other_ws",
+                    name: "Bot Other",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(&conn_other),
+                    has_external: false,
+                    disclosure: "private",
+                    muted: false,
+                    platform: Some("example"),
+                    now: 1,
+                },
+            )?;
+            let s_other = rows::by_chat(w, "ws_other", "dm_other_ws")?
+                .pop()
+                .unwrap()
+                .id;
+            Ok::<_, steve_store::StoreError>((s_ws, s_other))
+        })
+        .unwrap();
+
+    // 1. Direct write-tx helper refuses non-owner ("member") with 403 and leaves pref + audit untouched.
+    let err = store
+        .write(|w| {
+            crate::orchestrator::apply_bot_notices_pref_in(
+                w, WS, &space_ws, "record", "member", "dec_test", 10,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(err, crate::CoreError::Status(403, _)), "{err:?}");
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_ws))
+            .unwrap(),
+        None
+    );
+
+    // 2. Direct write-tx helper refuses space belonging to another workspace (404).
+    let err_foreign = store
+        .write(|w| {
+            crate::orchestrator::apply_bot_notices_pref_in(
+                w,
+                WS,
+                &space_other,
+                "record",
+                "me",
+                "dec_foreign",
+                20,
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_foreign,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{err_foreign:?}"
+    );
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_other))
+            .unwrap(),
+        None
+    );
+
+    let count_space_patch_audits = || -> i64 {
+        steve_store::testkit::channels::inspect::audit::count_audit_by_space_patch(store).unwrap()
+    };
+    assert_eq!(count_space_patch_audits(), 0);
+
+    // 3. End-to-end `decision_command` for `set_record` and `set_item` when targeting a foreign
+    //    workspace space or called by a member must fail atomically with zero partial writes.
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+    let mk_foreign_item = |mid: &str| {
+        k.core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                goal: "foreign space bot notice".into(),
+                title: "Foreign bot".into(),
+                bot: Some("steve".into()),
+                source: Some(("Bot".into(), "chan".into())),
+                propose: true,
+                proposal_prompt: Some(DecisionPrompt::BotNoticeProposal(Box::new(
+                    BotNoticeProposalPrompt {
+                        space_id: space_other.clone(),
+                        space_name: "Bot Other".into(),
+                        sender_id: "bot_other".into(),
+                        sender_name: "Bot Other".into(),
+                        kind_key: "bot_notice:other".into(),
+                        link_host: Some("other.example.com".into()),
+                        template: None,
+                        bot_notices: "auto".into(),
+                        total_count: 1,
+                        first_at: 100,
+                        last_at: 100,
+                        recent: vec![BotNoticeSample {
+                            message_id: mid.into(),
+                            summary: "Alert".into(),
+                            url: Some("https://other.example.com/1".into()),
+                            at: 100,
+                        }],
+                    },
+                ))),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    let owner = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let member = steve_modules::Caller {
+        ws: WS.into(),
+        me: "member".into(),
+    };
+
+    let itm_rec = mk_foreign_item("m_rec");
+    let dec_rec = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.item_id.as_deref() == Some(itm_rec.id.as_str()))
+        .unwrap();
+    let e_rec = k
+        .core
+        .decision_command(
+            &owner,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_record".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e_rec,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{e_rec:?}"
+    );
+    assert_eq!(
+        k.db()
+            .decisions_open(WS)
+            .unwrap()
+            .iter()
+            .filter(|d| d.id == dec_rec.id)
+            .count(),
+        1,
+        "failed set_record must leave decision Open cleanly rolled back"
+    );
+    assert_ne!(
+        k.db().item(&itm_rec.id).unwrap().unwrap().phase,
+        steve_types::ItemPhase::Closed
+    );
+
+    // Also check member calling `set_item` leaves `bot_notices`, decision, sessions, and audit untouched.
+    let e_mem = k
+        .core
+        .decision_command(
+            &member,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e_mem, crate::CoreError::Status(403, _)),
+        "{e_mem:?}"
+    );
+    let e_item = k
+        .core
+        .decision_command(
+            &owner,
+            &dec_rec.id,
+            Some(dec_rec.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "set_item".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e_item,
+            crate::CoreError::Module(steve_modules::ApiError::NotFound(_))
+        ),
+        "{e_item:?}"
+    );
+    assert!(k.db().sessions_of_item(&itm_rec.id).unwrap().is_empty());
+    assert_eq!(
+        store
+            .read(|r| preferences::bot_notices(r, &space_other))
+            .unwrap(),
+        None
+    );
+    assert_eq!(count_space_patch_audits(), 0);
 }

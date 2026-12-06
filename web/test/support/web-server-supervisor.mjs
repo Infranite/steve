@@ -146,8 +146,15 @@ export function createWebServerSupervisor({
     return lines.join("\n")
   }
 
+  const onProcessExit = () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      sendGroupOrChildSignal(child, "SIGTERM")
+    }
+  }
+
   const stopCurrentChild = async () => {
     stoppingChild = true
+    process.off("exit", onProcessExit)
     const current = child
     child = null
     base = null
@@ -156,7 +163,7 @@ export function createWebServerSupervisor({
     try {
       if (current && current.exitCode === null && current.signalCode === null) {
         try {
-          if (current.connected) current.send({ type: "shutdown" })
+          if (current.connected) current.send({ type: "shutdown" }, () => {})
         } catch {
           // IPC channel may already be closed.
         }
@@ -189,6 +196,8 @@ export function createWebServerSupervisor({
     })
     child = spawned
     pid = spawned.pid ?? null
+    process.off("exit", onProcessExit)
+    process.once("exit", onProcessExit)
 
     spawned.stdout?.on("data", (d) => {
       stdoutFragment = appendLogLines(logLines, d, stdoutFragment, logMaxLines)
@@ -248,6 +257,7 @@ export function createWebServerSupervisor({
     lastHealth = ready.health ?? null
 
     spawned.once("close", (code, signal) => {
+      if (child === spawned) process.off("exit", onProcessExit)
       if (stoppingChild || closed || child !== spawned) return
       const reason = `server exited unexpectedly (code=${code}, signal=${signal})`
       onUnhealthyHandler?.(reason)
@@ -355,6 +365,7 @@ export function createWebServerSupervisor({
   const close = async () => {
     closed = true
     stopWatchdog()
+    process.off("exit", onProcessExit)
     if (recoverPromise) await recoverPromise.catch(() => {})
     await stopCurrentChild()
   }

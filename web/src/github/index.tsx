@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { st, toast } from "@/store"
 import { Unauthenticated } from "@/api"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
 import { HoverCard } from "@/components/affect/hover-card-clean"
 import { Select } from "@/view-shared"
 import { connStatusOf } from "@/api/accounts"
@@ -36,7 +37,7 @@ function mergeLinkedRepo(repos: GhRepo[], repo: GhRepo): GhRepo[] {
 export type Load<T> = { s: "loading" } | { s: "error"; msg: string } | { s: "ok"; v: T }
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /** GET /github, re-read on the `gh` / `connection` stream notices and when the tab comes back into view */
-export function useOverview() {
+export function useOverview(events: readonly string[] = ["gh", "connection"]) {
   const [ov, setOv] = useState<Load<GhOverview>>({ s: "loading" })
   const load = useCallback(() => gh.overview().then((v) => setOv({ s: "ok", v })).catch((e) => {
     if (e instanceof Unauthenticated) { location.reload(); return }
@@ -47,7 +48,7 @@ export function useOverview() {
     const h = () => { if (document.visibilityState === "visible") void load() }
     document.addEventListener("visibilitychange", h); return () => document.removeEventListener("visibilitychange", h)
   }, [load])
-  useHubEvents(["gh", "connection"], () => void load())
+  useHubEvents(events, () => void load())
   return [ov, load] as const
 }
 /** how a repository's events arrive (r.ingest, a backend value) as a label; unknown kinds show as they are */
@@ -71,24 +72,101 @@ function GhMark({ className }: { className?: string }) {
 export const GhIcon = () => <span className={ICO}><GhMark className="size-4" /></span>
 const projectName = (id: string) => st.projects.find((p) => p.id === id)?.name ?? id
 
-/* one-shot query of #/github?error=…|app=created|link=<project>: read, then the hash is cleaned (which remounts the page) */
+/* one-shot query of #/settings/connections/github?error=…|app=created|link=<project>: read, then the hash is cleaned (which remounts the page) */
 let flash: { error?: string; errorCode?: string; app?: string; link?: string } | null = null
 function takeQuery() {
   if (!location.hash.includes("?")) return // StrictMode runs the effect twice; the first run already took it
-  const p = new URLSearchParams(location.hash.split("?")[1] ?? "")
+  const [base, query = ""] = location.hash.split("?")
+  const p = new URLSearchParams(query)
   flash = { error: p.get("error") ?? undefined, errorCode: p.get("error_code") ?? undefined, app: p.get("app") ?? undefined, link: p.get("link") ?? undefined }
-  go("#/github")
+  go(base || "#/settings/connections/github")
 }
 
-export function GitHubView({ repo }: { repo?: string }) {
+export function GitHubView({ repo, embedded = false }: { repo?: string; embedded?: boolean }) {
   const q = !repo && location.hash.includes("?")
   useLayoutEffect(() => { if (q) takeQuery() }, [q])
   if (q) return null
-  return repo ? <RepoView id={repo} /> : <IndexView />
+  return repo ? <RepoView id={repo} embedded={embedded} /> : <IndexView embedded={embedded} />
 }
 
-/* ── #/github ── */
-function IndexView() {
+/** Compact linked repositories & suggestions section embedded under 代码托管 in 设置 · 连接与账号 (settings-conn-1512-full.png). */
+export function GitHubReposSection() {
+  const t = useT()
+  // Config-plane subscription on the Connections page so repo PR/issue sync traffic does not refetch.
+  const [ov, load] = useOverview(["connection"])
+  const [adding, setAdding] = useState<{ project?: string; connection?: string; gh_id?: number } | null>(null)
+  if (ov.s === "loading") return null
+  if (ov.s === "error") {
+    return (
+      <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-gh-repos-embed-error>
+        <span>{ov.msg || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void load()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
+  const v = ov.v
+  if (!v || !Array.isArray(v.repos) || !Array.isArray(v.suggestions) || !Array.isArray(v.connections)) {
+    return (
+      <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-gh-repos-embed-error>
+        <span>{t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void load()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
+  const hasAny = v.repos.length > 0 || v.suggestions.length > 0 || v.connections.length > 0 || (v.apps?.length ?? 0) > 0
+  if (!hasAny) return null
+  return (
+    <div className="mt-3 flex flex-col gap-2" data-gh-repos-embed>
+      <div className="flex items-center justify-between gap-2 px-1">
+        <SectionLabel className="mb-0">{t("github:index.repos", { n: v.repos.length })}</SectionLabel>
+        <div className="flex items-center gap-1">
+          {v.connections.length > 0 && (
+            <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => setAdding({})} data-gh-embed-add>
+              <PlusIcon className="size-3.5" />
+              {t("github:index.addRepo")}
+            </Button>
+          )}
+          <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => go("#/settings/connections/github")} data-gh-embed-manage>
+            {t("manage:connections.manageGithub")}
+          </Button>
+        </div>
+      </div>
+      {(v.repos.length > 0 || v.suggestions.length > 0) && (
+        <Group>
+          {v.repos.map((r) => (
+            <Row
+              key={r.id}
+              icon={<GhIcon />}
+              onClick={() => go("#/settings/connections/github/" + r.id)}
+              data-gh-repo={r.full_name}
+              title={<span className="type-code">{r.full_name}</span>}
+              sub={<Meta><span>{r.project ? t("github:index.project", { name: r.project.name }) : t("github:index.noProject")}</span><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>}
+            >
+              <ChevronRightIcon className="size-4 text-tertiary" />
+            </Row>
+          ))}
+          {v.suggestions.map((s) => (
+            <Row
+              key={s.project_id}
+              icon={<span className={cn(ICO, "bg-blue/10 text-blue")}><SparklesIcon className="size-4" strokeWidth={1.5} /></span>}
+              title={<span><Trans t={t} i18nKey="github:index.suggestTitle" values={{ repo: s.full_name, project: projectName(s.project_id) }} components={{ mono: <span className="type-code font-medium" /> }} /></span>}
+              sub={t("github:shared.linkHint")}
+              data-gh-suggest={s.full_name}
+            >
+              <Button size="xs" variant="outline" onClick={() => void applySuggestion(s).then(() => { toast(t("github:shared.linked", { name: s.full_name })); void load() }, (e) => toast(errMsg(e)))}>
+                {t("github:shared.link")}
+              </Button>
+            </Row>
+          ))}
+        </Group>
+      )}
+      {adding && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go("#/settings/connections/github/" + r.id) }} />}
+    </div>
+  )
+}
+
+/* ── #/settings/connections/github ── */
+function IndexView({ embedded = false }: { embedded?: boolean }) {
   const t = useT()
   const [ov, load] = useOverview()
   const [note] = useState(() => flash)
@@ -104,13 +182,14 @@ function IndexView() {
   const personalOnlyApps = (v?.apps ?? [])
     .map((a) => ({ app: a, owner: personalOnlyOwnerOf(a) }))
     .filter((x) => x.owner)
-  return (
-    <Page title="GitHub" sub={t("github:index.sub")} max={720}
-      actions={connected ? <Button size="sm" onClick={() => setAdding({})} data-gh-add><PlusIcon />{t("github:index.addRepo")}</Button> : undefined}>
+  const repoBase = "#/settings/connections/github/"
+  const actionsNode = connected ? <Button size="sm" onClick={() => setAdding({})} data-gh-add><PlusIcon />{t("github:index.addRepo")}</Button> : undefined
+  const body = (
+    <>
       <div className="flex flex-col gap-8">
         {/* note.error is the Hub's message in the browser's language (a redirect from GitHub carries no UI language);
             a known note.errorCode is rendered from the web's own catalog instead */}
-        {note?.error && <div role="alert" className="rounded-xl bg-destructive/8 px-4 py-3 type-callout anim-in" data-gh-error><div className="type-headline text-destructive">{t("github:index.notDone")}</div><div className="mt-0.5 text-muted-foreground">{note.errorCode === "vault_needed" ? t("github:index.vaultNeeded") : note.error}</div>{note.errorCode === "vault_needed" && <a href="#/vault" className="mt-1 inline-block steve-link">{t("github:index.enableVault")}</a>}</div>}
+        {note?.error && <div role="alert" className="rounded-xl bg-destructive/8 px-4 py-3 type-callout anim-in" data-gh-error><div className="type-headline text-destructive">{t("github:index.notDone")}</div><div className="mt-0.5 text-muted-foreground">{note.errorCode === "vault_needed" ? t("github:index.vaultNeeded") : note.error}</div>{note.errorCode === "vault_needed" && <a href="#/settings/vault" className="mt-1 inline-block steve-link">{t("github:index.enableVault")}</a>}</div>}
         {note?.app === "created" && hasUninstalledApp && <div role="status" className="rounded-xl bg-muted/60 px-4 py-3 type-callout anim-in" data-gh-created><div className="type-headline">{t("github:index.appCreated")}</div><div className="mt-0.5 text-muted-foreground">{t("github:index.appCreatedSub")}</div></div>}
         {ov.s === "loading" ? <Loading /> : ov.s === "error" ? <Failed msg={ov.msg} retry={load} /> : v && <>
           {!connected && !v.apps.length && <ConnectCard onPat={() => setPat(true)} />}
@@ -162,7 +241,7 @@ function IndexView() {
               </Row>))}</Group></section>}
           {connected && <section><SectionLabel>{t("github:index.repos", { n: v.repos.length })}</SectionLabel>
             {v.repos.length ? <Group>{v.repos.map((r) => (
-              <Row key={r.id} icon={<GhIcon />} onClick={() => go("#/github/" + r.id)} data-gh-repo={r.full_name}
+              <Row key={r.id} icon={<GhIcon />} onClick={() => go(repoBase + r.id)} data-gh-repo={r.full_name}
                 title={r.full_name}
                 sub={<Meta><span>{r.project ? t("github:index.project", { name: r.project.name }) : t("github:index.noProject")}</span><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>}>
                 <ChevronRightIcon className="size-4 text-tertiary" /></Row>))}</Group>
@@ -171,9 +250,12 @@ function IndexView() {
       </div>
       {createApp && <CreateAppDialog forOrg={createApp.forOrg} onClose={() => setCreateApp(null)} />}
       {pat && <PatDialog onClose={() => setPat(false)} onDone={() => { setPat(false); void load() }} />}
-      {adding && v && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go("#/github/" + r.id) }} />}
-    </Page>
+      {adding && v && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go(repoBase + r.id) }} />}
+    </>
   )
+  return embedded
+    ? <SettingsFrame title="GitHub" sub={t("github:index.sub")} back={["#/settings/connections", t("manage:settings.catConnections")]} actions={actionsNode} wide paneId="connections">{body}</SettingsFrame>
+    : <Page title="GitHub" sub={t("github:index.sub")} max={720} actions={actionsNode}>{body}</Page>
 }
 
 function CreateAppDialog({ forOrg, onClose }: { forOrg?: boolean; onClose: () => void }) {
@@ -313,15 +395,10 @@ export function GitHubLine({ project, ov, onOv }: { project: string; ov: GhOverv
   const t = useT()
   const r = projectRepo(ov, project), s = ov.suggestions.find((x) => x.project_id === project)
   return r
-    ? <Row icon={<GhIcon />} onClick={() => go("#/github/" + r.id)} title={r.full_name} sub={<Meta><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>} data-gh-line><ChevronRightIcon className="size-4 text-tertiary" /></Row>
+    ? <Row icon={<GhIcon />} onClick={() => go("#/settings/connections/github/" + r.id)} title={r.full_name} sub={<Meta><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>} data-gh-line><ChevronRightIcon className="size-4 text-tertiary" /></Row>
     : s ? <Row icon={<GhIcon />} title={<span><Trans t={t} i18nKey="github:line.suggestTitle" values={{ repo: s.full_name }} components={{ mono: <span className="font-medium" /> }} /></span>} sub={t("github:shared.linkHint")} data-gh-line>
         <Button size="sm" variant="outline" onClick={() => void applySuggestion(s).then((x) => { toast(t("github:shared.linked", { name: x.full_name })); onOv({ ...ov, repos: mergeLinkedRepo(ov.repos, x), suggestions: ov.suggestions.filter((y) => y !== s) }) }, (e) => toast(errMsg(e)))} data-gh-line-suggest>{t("github:shared.link")}</Button></Row>
     : <Row icon={<GhIcon />} title={t("github:shared.noRepo")} sub={ov.connections.length ? t("github:line.linkedSub") : t("github:line.connectFirst")} data-gh-line>
-        <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/github?link=" + encodeURIComponent(project) : "#/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
+        <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/settings/connections/github?link=" + encodeURIComponent(project) : "#/settings/connections/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
 }
 
-/* “我的”列表里的入口（GitHub 不占主导航） */
-export function GitHubMoreRow() {
-  const t = useT()
-  return <Row icon={<GhIcon />} title="GitHub" sub={t("github:index.moreSub")} onClick={() => go("#/github")} data-more-github><ChevronRightIcon className="size-4 text-tertiary" /></Row>
-}

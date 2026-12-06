@@ -8,7 +8,10 @@ document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-sch
 const q = new URLSearchParams(location.search)
 st.ready = true
 st.version = q.get("hub") ?? "0.2.53"
+st.buildChannel = q.get("channel") || null
+st.buildCommit = q.get("commit") || null
 if (q.get("web")) st.webVersion = q.get("web")!
 if (q.get("update")) st.update = { version: q.get("update")!, owner: true }
-function App() { useStore(); return <SidebarProvider><Sidebar route="chat" /><main className="w-full p-6">正文</main></SidebarProvider> }
+// Non-chat views default to expanded desktop sidebar; verify expanded contract on "items".
+function App() { useStore(); return <SidebarProvider><Sidebar route="items" /><main className="w-full p-6">正文</main></SidebarProvider> }
 createRoot(document.getElementById("root")!).render(<App />)

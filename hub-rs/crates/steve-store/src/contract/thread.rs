@@ -1,7 +1,9 @@
 //! Durable thread storage: submit idempotency keys, per-space serial reply tasks,
 //! immutable reply receipts, origin-level dispatch & outbound delivery refs, and typed notices.
 
-use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query};
+use std::collections::HashSet;
+
+use sea_query::{Alias, Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde::Serialize;
 use serde_json::{Value, json};
 use steve_types::{DomainEvent, WorkEvent};
@@ -12,6 +14,10 @@ use crate::{Read, Result, StoreError, W, now, sha, uid};
 
 /// The main conversation space.
 pub const MAIN_SPACE: &str = "steve";
+
+/// Task statuses considered actively in-flight for exact-digest resend deduplication.
+/// Matches `thread_reply_tasks.status` CHECK constraint (`queued | claimed | settled | withdrawn`).
+const INFLIGHT_TASK_STATUSES: [&str; 2] = ["queued", "claimed"];
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -34,6 +40,7 @@ pub struct SubmitInput<'a> {
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub enqueue_task: bool,
+    pub dedup_in_flight: bool,
     pub validate_refs: bool,
 }
 
@@ -48,6 +55,9 @@ pub enum SubmitOutcome {
         message_id: String,
         task_id: Option<String>,
         input_seq: i64,
+        /// `true` when matched against a different `submit_key` whose task is still
+        /// `queued` or `claimed` with an identical `payload_digest`.
+        in_flight: bool,
     },
     Conflict {
         reason: &'static str,
@@ -722,6 +732,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
             message_id,
             task_id,
             input_seq,
+            in_flight: false,
         });
     }
 
@@ -775,6 +786,50 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     reason: "invalid_file",
                 });
             }
+        }
+    }
+
+    // 2b. Exact-digest in-flight deduplication: if the same identified actor in the same space
+    //     already has a queued or claimed reply task with an identical payload_digest, reuse it
+    //     rather than creating a duplicate message/item. Fails open when `dedup_in_flight` is
+    //     false, `actor_key` is empty (unidentified sender), or `payload_digest` is empty.
+    if input.enqueue_task
+        && input.dedup_in_flight
+        && !input.actor_key.is_empty()
+        && !input.payload_digest.is_empty()
+    {
+        let inflight: Option<(String, String, i64)> = w.one(
+            Query::select()
+                .columns([("t", "origin_message_id"), ("t", "id")])
+                .column(("k", "input_seq"))
+                .from_as("thread_reply_tasks", "t")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "thread_submit_keys",
+                    "k",
+                    Expr::col(("k", "message_id")).equals(("t", "origin_message_id")),
+                )
+                .and_where(Expr::col(("t", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("t", "space")).eq(input.space))
+                .and_where(Expr::col(("t", "status")).is_in(INFLIGHT_TASK_STATUSES))
+                .and_where(Expr::col(("k", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("k", "space")).eq(input.space))
+                .and_where(Expr::col(("k", "actor_key")).eq(input.actor_key))
+                .and_where(Expr::col(("k", "state")).eq("active"))
+                .and_where(Expr::col(("k", "payload_digest")).eq(input.payload_digest))
+                .order_by(("t", "input_seq"), Order::Desc)
+                .order_by(("t", "reply_revision"), Order::Desc)
+                .limit(1),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some((message_id, task_id, input_seq)) = inflight {
+            metrics::counter!("steve_thread_submit_inflight_dedup_total").increment(1);
+            return Ok(SubmitOutcome::Duplicate {
+                message_id,
+                task_id: Some(task_id),
+                input_seq,
+                in_flight: true,
+            });
         }
     }
 
@@ -2436,6 +2491,24 @@ pub fn peek_forwarded(r: &mut impl Read, item_id: &str) -> Result<Option<(String
 
 // ── Outbound delivery refs ───────────────────────────────────────────────────
 
+pub fn pending_checking_origins(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+) -> Result<HashSet<String>> {
+    let rows = r.all(
+        Query::select()
+            .column("origin_message_id")
+            .from("thread_delivery_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("state").eq("pending"))
+            .and_where(Expr::col("outbound_message_id").is_null()),
+        |row| row.get::<String>(0),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
 pub fn delivery_refs_of_origin(
     r: &mut impl Read,
     ws: &str,
@@ -2594,6 +2667,26 @@ pub fn post_notice_with_code(
         post_host_line,
         at,
     )
+}
+
+/// Returns parsed `params` JSON of the latest open notice with `causal_key` in `ws`.
+pub fn open_notice_params_by_causal_key(
+    r: &mut impl Read,
+    ws: &str,
+    causal_key: &str,
+) -> Result<Option<Value>> {
+    let raw: Option<Option<String>> = r.one(
+        Query::select()
+            .column("params")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .and_where(Expr::col("closed_at").is_null())
+            .order_by("created", Order::Desc)
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str(&s).ok()))
 }
 
 #[allow(clippy::too_many_arguments)]

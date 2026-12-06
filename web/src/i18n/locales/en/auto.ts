@@ -25,6 +25,7 @@ export default {
     rules: "Flows",
     schedules: "Schedules",
     sources: "Event sources",
+    signals: "Signals",
   },
   pulse: {
     signals_one: "{{count}} signal today",

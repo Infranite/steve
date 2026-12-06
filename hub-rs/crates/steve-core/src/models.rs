@@ -437,6 +437,49 @@ fn validate_surface_field(h: &Harness, key: &str, value: &Value) -> Result<(), S
     Ok(())
 }
 
+/// Field names on a Bot that configure its execution surface/model and require instance admin
+/// for the shared main Bot (`steve`).
+pub const MAIN_BOT_MODEL_FIELDS: &[&str] =
+    &["harness", "model", "reasoning_effort", "fallback_surfaces"];
+
+/// Returns `true` when a serialized Bot object marks the shared main Bot (`steve`).
+pub fn is_main_bot_obj(bot: &Map<String, Value>) -> bool {
+    bot.get("main").and_then(Value::as_bool) == Some(true)
+        || bot.get("main").and_then(Value::as_i64) == Some(1)
+}
+
+/// Returns `true` when a Bot patch/change payload touches any model or runtime field.
+pub fn touches_main_bot_model(patch: &Map<String, Value>) -> bool {
+    MAIN_BOT_MODEL_FIELDS
+        .iter()
+        .any(|field| patch.contains_key(*field))
+}
+
+/// Fail-closed check that `actor` holds instance-wide admin (`users.role = 'owner'`).
+pub fn is_instance_admin(c: &mut impl steve_store::Read, actor: &str) -> steve_store::Result<bool> {
+    Ok(steve_store::UserRows(c).role(actor)?.as_deref() == Some("owner"))
+}
+
+/// Fail-closed check that `actor` is an owner of workspace `ws` (`workspace_members.role = 'owner'`).
+pub fn is_workspace_owner(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    actor: &str,
+) -> steve_store::Result<bool> {
+    Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
+}
+
+/// Workspace-wide settings whose mutation requires a workspace owner (`workspace_members.role == "owner"`).
+pub const WORKSPACE_OWNER_SETTINGS: &[&str] =
+    &["quiet", steve_store::bot_dispatch::NO_EXECUTOR_SETTING];
+
+/// Returns `true` when `map` touches any setting listed in [`WORKSPACE_OWNER_SETTINGS`].
+pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {
+    WORKSPACE_OWNER_SETTINGS
+        .iter()
+        .any(|k| map.contains_key(*k))
+}
+
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
 /// specifying a new `perm_mode`, resets an incompatible carried-over mode to the target harness's
 /// default. Returns `Err("perm_mode")` when an explicitly provided `perm_mode` is not offered.
@@ -814,12 +857,13 @@ impl Models {
     fn resolve(&self, ws: &str, purpose: &str, st: &Steve) -> Choice {
         if let Some(p) = purpose_of(purpose) {
             if let Some(c) = self.custom(ws, p.key) {
-                return self.resolve_choice(Some(c), st);
+                let inherit_effort = p.tier != Tier::Fast || c.models.is_empty();
+                return self.resolve_choice(Some(c), st, inherit_effort);
             }
             if p.key == "dispatch"
                 && let Some(c) = self.custom(ws, "chat")
             {
-                return self.resolve_choice(Some(c), st);
+                return self.resolve_choice(Some(c), st, true);
             }
             if p.tier == Tier::Fast
                 && let Some(c) = self.lightweight_effective(ws)
@@ -827,7 +871,7 @@ impl Models {
                 return c;
             }
         }
-        self.resolve_choice(None, st)
+        self.resolve_choice(None, st, true)
     }
 
     /// A role's empty model list means its own adapter default, even on the primary harness.
@@ -845,7 +889,7 @@ impl Models {
         Some(c)
     }
 
-    fn resolve_choice(&self, choice: Option<Choice>, st: &Steve) -> Choice {
+    fn resolve_choice(&self, choice: Option<Choice>, st: &Steve, inherit_effort: bool) -> Choice {
         match choice {
             Some(c) => {
                 // the same adapter as Steve's (an id, not a name check)
@@ -859,10 +903,11 @@ impl Models {
                         self.defaults
                             .harness_list(self.harness(&c.harness).as_ref())
                     },
-                    effort: c
-                        .effort
-                        .and_then(ReasoningEffort::non_default)
-                        .or_else(|| same.then(|| st.effort.non_default()).flatten()),
+                    effort: c.effort.and_then(ReasoningEffort::non_default).or_else(|| {
+                        (inherit_effort && same)
+                            .then(|| st.effort.non_default())
+                            .flatten()
+                    }),
                     harness: c.harness,
                 }
             }
@@ -1057,7 +1102,7 @@ impl Models {
             .collect();
         json!({
             "lightweight": self.lightweight(ws),
-            "lightweight_effective": self.lightweight_effective(ws).unwrap_or_else(|| self.resolve_choice(None, &st)),
+            "lightweight_effective": self.lightweight_effective(ws).unwrap_or_else(|| self.resolve_choice(None, &st, true)),
             "steve": st,
             "bot_revision": self.store.bots().main().ok().flatten().map(|b| b.revision),
             "purposes": purposes,
@@ -1176,6 +1221,25 @@ impl Models {
             &json!({"before": before, "after": values}),
             ws,
         )
+    }
+
+    /// Atomically verifies `actor` owns `ws` inside the same [`Store::write`] transaction that
+    /// writes `values` and records the audit entry. Returns `Ok(false)` without mutating state
+    /// when `actor` is not an owner of `ws`.
+    pub fn write_if_workspace_owner(
+        &self,
+        ws: &str,
+        values: &Map<String, Value>,
+        actor: &str,
+        action: &str,
+    ) -> steve_store::Result<bool> {
+        self.store.write(|w| {
+            if !is_workspace_owner(w, ws, actor)? {
+                return Ok(false);
+            }
+            self.write(ws, values, actor, action)?;
+            Ok(true)
+        })
     }
 }
 
@@ -1868,5 +1932,130 @@ mod tests {
             Some("claude-sonnet-5-5"),
         );
         assert_eq!(alt.models, vec!["claude-haiku-5-5"]);
+    }
+
+    #[test]
+    fn fast_custom_model_override_does_not_inherit_steve_reasoning_effort() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, CLAUDE_CODE, Some("claude-opus-5-5"));
+        patch_bot(
+            &s,
+            BotPatch {
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..BotPatch::default()
+            },
+        );
+        let m = Models::new(s.clone(), Defaults::default());
+        probed(&m, CLAUDE_CODE, &["claude-opus-5-5", "claude-haiku-5-5"]);
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": ["claude-haiku-5-5"]}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(CLAUDE_CODE, &["claude-haiku-5-5"], None)
+        );
+        assert_eq!(
+            m.for_call_excluding("default", "disclosure", Tier::Fast, Some("claude-opus-5-5")),
+            ch(CLAUDE_CODE, &["claude-haiku-5-5"], None)
+        );
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": ["claude-haiku-5-5"], "effort": "low"}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-haiku-5-5"],
+                Some(ReasoningEffort::Low)
+            )
+        );
+
+        m.apply(
+            "default",
+            &json!({"purposes": {"disclosure": {"models": []}, "draft": {"models": ["claude-opus-5-5"]}}}),
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(
+            m.for_purpose("default", "disclosure"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-opus-5-5"],
+                Some(ReasoningEffort::High)
+            )
+        );
+        assert_eq!(
+            m.for_purpose("default", "draft"),
+            ch(
+                CLAUDE_CODE,
+                &["claude-opus-5-5"],
+                Some(ReasoningEffort::High)
+            )
+        );
+    }
+
+    #[test]
+    fn write_if_workspace_owner_guards_and_writes_in_one_tx() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member_models",
+                "default",
+                "sub_member_models",
+                "Member",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_member_models", "member", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_owner_models",
+                "default",
+                "sub_owner_models",
+                "Owner",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_owner_models", "owner", 2)?;
+            Ok(())
+        })
+        .unwrap();
+        let m = Models::new(s.clone(), Defaults::default());
+        probed(&m, CLAUDE_CODE, &["claude-opus-5-5", "claude-haiku-5-5"]);
+        let values = validate(
+            &json!({"purposes": {"route": {"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]}}}),
+            &m.harnesses(),
+        )
+        .unwrap();
+
+        assert!(
+            !m.write_if_workspace_owner("default", &values, "usr_member_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
+            Value::Null
+        );
+        assert!(
+            m.write_if_workspace_owner("default", &values, "usr_owner_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
+            json!({"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]})
+        );
     }
 }

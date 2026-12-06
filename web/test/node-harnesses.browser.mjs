@@ -44,7 +44,7 @@ await page.route("**/*", async route => {
 const reread = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
 const summary = id => page.locator(`[data-node-row="${id}"] [data-node-harness]`)
 try {
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
   await summary("remote").getByText("可用：Fixture adapter remote-cli", { exact: true }).waitFor()
   assert.equal(await summary("local").innerText(), "可用：Fixture adapter local-cli")
   assert.match(await summary("empty").innerText(), /没有可用/)
@@ -59,7 +59,7 @@ try {
   await page.locator('[data-node-row="remote"]').click()
   await page.locator('[data-node-action="harnessAuth"]').waitFor()
   await page.locator('[data-node-tab="harness"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/remote/harness")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/remote/harness")
   const detail = page.locator('[data-node-harnesses="remote"]')
   await detail.locator('[data-node-harness-models]').getByText("remote/model", { exact: true }).waitFor()
   assert.doesNotMatch(await detail.innerText(), /local-cli|local\/model|Hub-only harness/)
@@ -111,7 +111,7 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "detail fits mobile")
   if (process.env.STEVE_TEST_SHOTS) await page.screenshot({ path: process.env.STEVE_TEST_SHOTS + "/node-harnesses-mobile.png", fullPage: true, animations: "disabled" })
   failedRead = false
-  await page.evaluate(() => { location.hash = "#/devices/nodes" })
+  await page.evaluate(() => { location.hash = "#/settings/mydevices" })
   await summary("remote").waitFor()
   assert.equal(await summary("remote").isVisible(), true, "harness summary is visible on mobile")
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))

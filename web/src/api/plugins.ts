@@ -23,6 +23,7 @@ export type PluginCompanionInfo = {
 }
 export type PluginCapabilityRisk = "read" | "write" | "act_as_user"
 export type PluginCapability = { id: string; risk: PluginCapabilityRisk; label?: PluginText }
+export type PluginUnsupportedReason = "kind" | "protocol_retired" | "protocol_newer" | "min_hub"
 export type PluginVersionSummary = {
   version: string
   released_at?: number | null
@@ -30,6 +31,7 @@ export type PluginVersionSummary = {
   min_hub?: string | null
   changelog?: PluginText | null
   compatible: boolean
+  unsupported?: PluginUnsupportedReason | null
   available: boolean
   has_companion?: boolean
 }
@@ -40,8 +42,8 @@ export type Plugin = {
   homepage: string | null; config: PluginConfigField[]
   /** false: installed, and the library no longer lists it */
   listed: boolean
-  /** this Hub cannot run any listed version: unknown kind, incompatible protocol, or newer min_hub */
-  unsupported: "kind" | "protocol" | "min_hub" | null
+  /** this Hub cannot run any listed version: unknown kind, retired/newer protocol, or newer min_hub */
+  unsupported: PluginUnsupportedReason | null
   /** the library has a build for the Hub's machine (or one for any machine) */
   available: boolean
   installed: {
@@ -62,13 +64,42 @@ export type PluginStoreErrorCode = "stale_index_cache"
 export type PluginStoreListErrorCode = "invalid_store_list"
 export type PluginStoresError = { code: PluginStoreListErrorCode; detail?: string }
 
+/** Category of an unsupported non-v2 leftover directory left on disk. */
+export type PluginLeftoverKind = "install" | "instance"
+/** Low-cardinality reason a disk entry failed v2 deserialization (never carries file contents or host paths). */
+export type PluginLeftoverReason =
+  | "missing_manifest"
+  | "unreadable"
+  | "temporarily_unreadable"
+  | "invalid_manifest"
+  | "invalid_id"
+export type PluginLeftover = {
+  kind: PluginLeftoverKind
+  key: string
+  store?: string
+  plugin?: string
+  id?: string
+  reason: PluginLeftoverReason
+  /** `false` when manifest probing hit a transient I/O error or the entry is still active/referenced. */
+  removable: boolean
+}
+export type PluginLeftoverTarget =
+  | { kind: "install"; store: string; plugin: string }
+  | { kind: "instance"; id: string }
+
 /** `address` and `error` are the owner's to see; low-cardinality `error_code` is exposed to all callers, and non-owners also get `failed` */
 export type PluginStore = {
   id: string; name: PluginText | null; updated_at?: number | null; checked: number | null; official: boolean; private?: boolean
   plugins: Plugin[]; address?: string; error?: string | null; error_code?: PluginStoreErrorCode | null
   needs_refresh?: boolean; failed?: boolean
 }
-export type PluginsView = { target: string; owner: boolean; stores: PluginStore[]; stores_error?: PluginStoresError | null }
+export type PluginsView = {
+  target: string
+  owner: boolean
+  stores: PluginStore[]
+  leftovers?: PluginLeftover[]
+  stores_error?: PluginStoresError | null
+}
 export type PluginTheme = { store: string; plugin: string; version: string; manifest: unknown }
 
 const e = encodeURIComponent
@@ -85,6 +116,8 @@ export const pluginsApi = {
       {},
     ),
   resetStores: () => modReq<{ ok: true; reset: true }>("POST", "/plugins/stores/reset", {}),
+  removeLeftover: (target: PluginLeftoverTarget) =>
+    modReq<{ ok: true; revoked_vault_items: number }>("POST", "/plugins/leftovers/remove", target),
   removeStore: (store: string) => modReq<{ ok: true }>("DELETE", `/plugins/stores/${e(store)}`),
   /** also the update: installs the latest compatible version (or a specific historical version) */
   install: (store: string, plugin: string, version?: string) =>

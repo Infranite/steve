@@ -63,7 +63,7 @@ export function Onboarding() {
         {rts.length > 0 && <List>{rts.map((r) => <Row key={r.id} ok={r.ok} name={r.name} data={{ "data-onboard-runtime": r.id }}
           sub={r.setup?.reason || r.setup?.error || r.error || r.setup?.help || r.install_hint || k("unavailable")} />)}</List>}
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Out to="#/devices" id="devices">{k("devices")}</Out>
+          <Out to="#/settings/mydevices" id="devices">{k("devices")}</Out>
           <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" onClick={skipOnboarding} data-onboard-skip>{k("skip")}</Button>
         </div>
       </div>
@@ -84,7 +84,7 @@ export function Onboarding() {
         {errors.model && <p role="alert" className="type-callout text-destructive" data-onboard-model-required>{errors.model}</p>}
         {rts.length > 0 && <List>{rts.map((r) => <Row key={r.id} ok={r.ok} name={r.name} data={{ "data-onboard-runtime": r.id }}
           sub={r.ok ? (r.models.length ? k("models", { count: r.models.length }) : r.note) : (r.setup?.reason || r.setup?.error || r.error || r.setup?.help || r.install_hint || k("unavailable"))} />)}</List>}
-        <Out to="#/devices" id="devices">{k("devices")}</Out>
+        <Out to="#/settings/mydevices" id="devices">{k("devices")}</Out>
       </div>,
     },
     { id: "project", title: k("project"), heading: k("projectHead"), description: k("projects", { space: ws?.name, count: projects.length }),

@@ -12,9 +12,11 @@ function Fixture() {
     window.addEventListener("hashchange", change)
     return () => window.removeEventListener("hashchange", change)
   }, [])
-  const [, route, id] = hash.split("/")
+  /* `#/settings/connections/accounts/<id>` or `#/settings/connections/<provider>`, as App.tsx passes them */
+  const parts = hash.replace(/^#\/?/, "").split("/")
+  const isAccount = parts[2] === "accounts"
   return <SidebarProvider><main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">
-    {route === "integrations" ? <IntegrationsRoute id={id} /> : <AccountsRoute route="accounts" id={id} />}
+    {isAccount ? <AccountsRoute route="accounts" id={parts[3]} /> : <IntegrationsRoute id={parts[2]} />}
   </main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)

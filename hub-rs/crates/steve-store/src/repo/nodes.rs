@@ -427,28 +427,41 @@ pub fn upgrade_phase(
     Ok(n == 1)
 }
 
+/// Whether an observed or recorded build `(version, commit)` matches a target build
+/// `(target_version, target_commit)`: same version and same commit. Upgrade records always carry the
+/// release commit of the Hub that started them (a development Hub starts none).
+pub fn upgrade_build_matches(
+    version: &str,
+    commit: &str,
+    target_version: &str,
+    target_commit: &str,
+) -> bool {
+    version == target_version && commit.trim() == target_commit.trim()
+}
+
 /// Reconciles the latest settled non-succeeded upgrade record for `node_id` when the Node actually
-/// reports running that target version (for example after a switch succeeded despite a prior Hub
-/// timeout or restart, or after an operator completed the switch to that exact version).
+/// reports running that target build (version and commit), for example after a switch succeeded despite a prior Hub timeout or restart,
+/// or after an operator completed the switch to that exact build.
 /// Returns the prior row when a stale record was corrected to `succeeded`.
 pub fn upgrade_reconcile_observed(
     tx: &mut W<'_>,
     node_id: &str,
     version: &str,
+    commit: &str,
     now: i64,
 ) -> Result<Option<UpgradeRow>> {
-    let Some(latest) = upgrade_latest_on(&tx.conn, node_id)? else {
+    let Some(latest) = upgrade_latest_on(tx.conn, node_id)? else {
         return Ok(None);
     };
     if !matches!(
         latest.phase.as_str(),
         "failed" | "rolled_back" | "abandoned" | "unknown"
-    ) || latest.version != version
+    ) || !upgrade_build_matches(version, commit, &latest.version, &latest.commit_sha)
     {
         return Ok(None);
     }
     let n = tx.conn.execute(
-        "UPDATE node_upgrades SET phase='succeeded', error=NULL, updated=?2 WHERE operation_id=?1",
+        "UPDATE node_upgrades SET phase='succeeded', error=NULL, updated=?2 WHERE operation_id=?1 AND phase IN ('failed','rolled_back','abandoned','unknown')",
         params![latest.operation_id, now],
     )?;
     if n == 1 {

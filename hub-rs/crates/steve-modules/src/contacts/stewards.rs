@@ -146,6 +146,15 @@ pub fn of_person(c: &mut impl Read, ws: &str, id: &str) -> ApiResult<Vec<Steward
     Ok(Stewards(c).of_person(ws, id)?)
 }
 
+fn steward_changed(ws: &str, object_type: &str, id: &str) -> steve_types::DomainEvent {
+    steve_types::PeopleEvent::Steward {
+        object_type: object_type.to_owned(),
+        id: id.to_owned(),
+        ws: ws.to_owned().into(),
+    }
+    .into()
+}
+
 /// Inserts or replaces the row with `s`'s key (keeping its `created` when it existed).
 pub fn put(tx: &mut W<'_>, s: &Steward) -> ApiResult<()> {
     Stewards(tx).put(s)?;
@@ -153,13 +162,42 @@ pub fn put(tx: &mut W<'_>, s: &Steward) -> ApiResult<()> {
         &s.workspace_id,
         &s.person_id,
     ));
+    tx.emit(steward_changed(
+        &s.workspace_id,
+        &s.object_type,
+        &s.object_id,
+    ));
     Ok(())
 }
 
 pub fn delete(tx: &mut W<'_>, ws: &str, k: &Key) -> ApiResult<bool> {
     let removed = Stewards(tx).delete(ws, k)?;
     tx.emit(crate::accounts::service::party_changed(ws, &k.person_id));
+    if removed {
+        tx.emit(steward_changed(ws, &k.object_type, &k.object_id));
+    }
     Ok(removed)
+}
+
+/// Removes every steward row naming `party` (either as steward or as `party` object) and emits
+/// deduplicated `steward` (and remaining `party`) invalidations for cleared objects.
+pub(super) fn forget_party(tx: &mut W<'_>, ws: &str, party: &str) -> ApiResult<Vec<Key>> {
+    let keys = Stewards(tx).forget_party(ws, party)?;
+    let mut objects = std::collections::BTreeSet::new();
+    let mut people = std::collections::BTreeSet::new();
+    for k in &keys {
+        objects.insert((k.object_type.as_str(), k.object_id.as_str()));
+        if k.person_id != party {
+            people.insert(k.person_id.as_str());
+        }
+    }
+    for (object_type, object_id) in objects {
+        tx.emit(steward_changed(ws, object_type, object_id));
+    }
+    for person_id in people {
+        tx.emit(crate::accounts::service::party_changed(ws, person_id));
+    }
+    Ok(keys)
 }
 
 /// Does the object have any steward row at all (confirmed or proposed)? Defaults only go to objects
@@ -1512,8 +1550,9 @@ pub fn merge_move(tx: &mut W<'_>, ws: &str, from: &str, into: &str) -> ApiResult
             mv.dropped.push(s);
         } else {
             Stewards(w).move_person(ws, &s.key(), into)?;
-            mv.moved.push(k);
+            mv.moved.push(k.clone());
         }
+        w.emit(steward_changed(ws, &k.object_type, &k.object_id));
     }
     for s in Stewards(w).of_object(ws, "party", from)? {
         let mut k = s.key();
@@ -1521,9 +1560,12 @@ pub fn merge_move(tx: &mut W<'_>, ws: &str, from: &str, into: &str) -> ApiResult
         if k.person_id == into || Stewards(w).get(ws, &k)?.is_some() {
             Stewards(w).delete(ws, &s.key())?;
             w.emit(crate::accounts::service::party_changed(ws, &s.person_id));
+            w.emit(steward_changed(ws, "party", from));
             mv.objects_dropped.push(s);
         } else {
             Stewards(w).move_object(ws, &s.key(), into)?;
+            w.emit(steward_changed(ws, "party", from));
+            w.emit(steward_changed(ws, "party", into));
             mv.objects.push(k);
         }
     }
@@ -1545,6 +1587,7 @@ pub fn split_back(
         dest.person_id = from.into();
         if Stewards(w).get(ws, &dest)?.is_none() {
             Stewards(w).move_person(ws, k, from)?;
+            w.emit(steward_changed(ws, &k.object_type, &k.object_id));
         }
     }
     for k in &mv.objects {
@@ -1552,12 +1595,15 @@ pub fn split_back(
         dest.object_id = from.into();
         if Stewards(w).get(ws, &dest)?.is_none() {
             Stewards(w).move_object(ws, k, from)?;
+            w.emit(steward_changed(ws, "party", into));
+            w.emit(steward_changed(ws, "party", from));
         }
     }
     for s in mv.dropped.iter().chain(mv.objects_dropped.iter()) {
         if Stewards(w).get(ws, &s.key())?.is_none() {
             Stewards(w).put(s)?;
             w.emit(crate::accounts::service::party_changed(ws, &s.person_id));
+            w.emit(steward_changed(ws, &s.object_type, &s.object_id));
         }
     }
     w.emit(crate::accounts::service::party_changed(ws, from));

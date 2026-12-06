@@ -6471,3 +6471,1574 @@ s.close()
         "conns.test must dial the Unix socket using persisted config+credential (before={dials_before_test}, after={dials_after_test})"
     );
 }
+
+#[tokio::test]
+async fn pre_v2_leftovers_detected_at_startup_isolated_never_started_and_owner_removable() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_keep = outside.path().join("keep.txt");
+    std::fs::write(&outside_keep, b"must survive symlink unlink").unwrap();
+
+    let valid_lib_dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    // Bootstrap one valid v2 install + one valid v2 instance (prefix-overlapping ID) so we verify
+    // leftover detection and removal never touch or misclassify current v2 entries or their Vault secrets.
+    let active_v2_inst_id = "inst_legacy_01_active";
+    let active_v2_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![
+                (
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new(active_v2_inst_id.to_string()),
+                ),
+                (
+                    "bot_secret".to_string(),
+                    Zeroizing::new("active-secret".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    {
+        let boot = Plugins::new(
+            &steve_home,
+            Some("off".into()),
+            store.clone(),
+            vault.clone(),
+        )
+        .unwrap();
+        let rec = boot
+            .add_store(&caller, valid_lib_dir.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        boot.install(&caller, &rec.id, "echo", None).await.unwrap();
+        let active_dir = steve_home
+            .join("plugins")
+            .join("instances")
+            .join(active_v2_inst_id);
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let active_inst = Instance {
+            id: active_v2_inst_id.into(),
+            store: rec.id.clone(),
+            plugin: "echo".into(),
+            ws: caller.ws.clone(),
+            me: caller.me.clone(),
+            socket: steve_home
+                .join("run")
+                .join("p-active.sock")
+                .display()
+                .to_string(),
+            config: BTreeMap::new(),
+            secret_item: active_v2_item_id.clone(),
+            connection: None,
+            created: now(),
+        };
+        write_json(&active_dir.join("instance.json"), &active_inst).unwrap();
+        boot.stop_all().await;
+    }
+
+    // Seed pre-v2 (0.23.0-shaped) install under a store slug NOT present in stores.json.
+    let legacy_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("legacy-lib")
+        .join("old-im");
+    std::fs::create_dir_all(legacy_install.join("0.1.0")).unwrap();
+    std::fs::write(legacy_install.join("0.1.0").join("old-im"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(
+        legacy_install.join("installed.json"),
+        serde_json::to_vec(&json!({
+            "plugin": { "id": "old-im", "name": "Old IM", "summary": "v1-sentinel-secret", "kind": "channel", "version": "0.1.0" },
+            "sha256": "deadbeef",
+            "installed": 1_700_000_000_000_u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed an install leftover missing installed.json under its own store dir (to verify empty parent pruning).
+    let missing_manifest_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("orphan-lib")
+        .join("bare-pkg");
+    std::fs::create_dir_all(missing_manifest_install.join("0.2.0")).unwrap();
+    std::fs::write(missing_manifest_install.join("0.2.0").join("bin"), b"old").unwrap();
+
+    // Seed an install leftover with a directory name rejected by v2 index::id_ok.
+    let invalid_id_install = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("legacy-lib")
+        .join("Bad.Name");
+    std::fs::create_dir_all(invalid_id_install.join("0.1.0")).unwrap();
+
+    // Seed an unreadable manifest sibling to prove per-entry error isolation.
+    #[cfg(unix)]
+    let locked_manifest_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .join("locked-im");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let manifest = locked_dir.join("installed.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        manifest
+    };
+
+    // Seed pre-v2 (0.23.0-shaped) instance with legacy config/token/data/log AND a structured Vault item.
+    let legacy_inst_id = "inst_legacy_01";
+    let legacy_inst_dir = steve_home
+        .join("plugins")
+        .join("instances")
+        .join(legacy_inst_id);
+    std::fs::create_dir_all(legacy_inst_dir.join("data")).unwrap();
+    std::fs::write(
+        legacy_inst_dir.join("instance.json"),
+        serde_json::to_vec(&json!({
+            "id": legacy_inst_id,
+            "store": "legacy-lib",
+            "plugin": "old-im",
+            "ws": "default",
+            "me": "usr_owner",
+            "port": 19001,
+            "connection": "con_old",
+            "created": 1_700_000_000_000_u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_inst_dir.join("config.json"),
+        b"{\"secret\":\"v1-disk-secret\"}",
+    )
+    .unwrap();
+    std::fs::write(legacy_inst_dir.join("token"), b"v1-bearer-token").unwrap();
+    std::fs::write(legacy_inst_dir.join("data").join("state.db"), b"old-data").unwrap();
+    std::fs::write(legacy_inst_dir.join("plugin.log"), b"old-log").unwrap();
+
+    let legacy_vault_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![
+                (
+                    VAULT_INSTANCE_MARKER_KEY.to_string(),
+                    Zeroizing::new(legacy_inst_id.to_string()),
+                ),
+                (
+                    "bot_secret".to_string(),
+                    Zeroizing::new("legacy-vault-secret".into()),
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Seed a second pre-v2 plaintext-only instance with zero Vault items.
+    let plain_inst_id = "inst_plain_02";
+    let plain_inst_dir = steve_home
+        .join("plugins")
+        .join("instances")
+        .join(plain_inst_id);
+    std::fs::create_dir_all(&plain_inst_dir).unwrap();
+    std::fs::write(plain_inst_dir.join("instance.json"), b"{not valid json").unwrap();
+    std::fs::write(plain_inst_dir.join("token"), b"plain-only-token").unwrap();
+
+    // Seed a symlink under instances/ pointing outside STEVE_HOME.
+    #[cfg(unix)]
+    let symlink_inst_path = {
+        let link = steve_home
+            .join("plugins")
+            .join("instances")
+            .join("inst_symlink");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        link
+    };
+
+    // Unrelated system Vault item sharing the same `plugin:` title prefix with no instance marker.
+    let unrelated_store_item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:old-im",
+            None,
+            vec![(
+                VAULT_STORE_TOKEN_KEY.to_string(),
+                Zeroizing::new("keep-me".into()),
+            )],
+        )
+        .unwrap();
+
+    // Simulate Hub startup AFTER upgrade: leftovers are detected immediately on `Plugins::new`.
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    let valid_store_id = p.stores().unwrap()[0].id.clone();
+
+    let startup = p.cached_leftovers();
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "legacy-lib/old-im"
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect v0.23 install: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "orphan-lib/bare-pkg"
+            && e.reason == LeftoverReason::MissingManifest),
+        "startup must detect install missing manifest: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Install
+            && e.key == "legacy-lib/Bad.Name"
+            && e.reason == LeftoverReason::InvalidId),
+        "startup must detect invalid-id install: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == legacy_inst_id
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect v0.23 instance: {startup:?}"
+    );
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == plain_inst_id
+            && e.reason == LeftoverReason::InvalidManifest),
+        "startup must detect corrupt instance: {startup:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        startup.iter().any(|e| e.kind == LeftoverKind::Instance
+            && e.key == "inst_symlink"
+            && e.reason == LeftoverReason::Unreadable),
+        "startup must classify symlink instance as unreadable without following it: {startup:?}"
+    );
+    #[cfg(unix)]
+    let locked_is_leftover = startup
+        .iter()
+        .find(|e| e.kind == LeftoverKind::Install && e.key == "legacy-lib/locked-im");
+    #[cfg(unix)]
+    assert!(
+        locked_is_leftover.is_some(),
+        "locked sibling install must be classified as leftover without breaking scan: {startup:?}"
+    );
+    assert!(
+        !startup
+            .iter()
+            .any(|e| e.key == format!("{valid_store_id}/echo")),
+        "valid v2 install must never be flagged as leftover: {startup:?}"
+    );
+    assert!(
+        !startup.iter().any(|e| e.key == active_v2_inst_id),
+        "valid v2 instance must never be flagged as leftover: {startup:?}"
+    );
+
+    // Reconcile must never start leftover instances.
+    p.reconcile(&modules).await;
+    assert!(matches!(p.status(legacy_inst_id), Status::Stopped));
+    assert!(matches!(p.status(plain_inst_id), Status::Stopped));
+
+    let app = api::routes(p.clone(), conns).with_state(modules);
+
+    async fn call_json(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    // `GET /plugins` lists leftovers alongside valid v2 stores, leaking zero host paths or v1 file contents.
+    let (status, view) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view_text = view.to_string();
+    assert!(!view_text.contains(steve_home.to_string_lossy().as_ref()));
+    assert!(!view_text.contains("v1-sentinel-secret"));
+    assert!(!view_text.contains("v1-disk-secret"));
+    assert!(!view_text.contains("v1-bearer-token"));
+    assert_eq!(view["leftovers"].as_array().unwrap().len(), startup.len());
+
+    // Even when `stores.json` itself is invalid, `GET /plugins` still surfaces leftovers for recovery.
+    let saved_stores = std::fs::read(p.stores_file()).unwrap();
+    write_private(&p.stores_file(), b"{broken stores").unwrap();
+    let (status, broken_view) = call_json(app.clone(), "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{broken_view}");
+    assert_eq!(broken_view["stores_error"]["code"], STORE_LIST_INVALID_CODE);
+    assert_eq!(
+        broken_view["leftovers"].as_array().unwrap().len(),
+        startup.len()
+    );
+    write_private(&p.stores_file(), &saved_stores).unwrap();
+
+    // Non-owner cannot remove leftovers.
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "member",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(legacy_inst_dir.exists());
+
+    // Path traversal / unsafe names are rejected with 400 Bad Request.
+    for bad in [
+        json!({ "kind": "instance", "id": "../escape" }),
+        json!({ "kind": "instance", "id": "a/b" }),
+        json!({ "kind": "instance", "id": ".hidden" }),
+        json!({ "kind": "instance", "id": "" }),
+        json!({ "kind": "install", "store": "..", "plugin": "old-im" }),
+        json!({ "kind": "install", "store": "legacy-lib", "plugin": "a\\b" }),
+    ] {
+        let (status, err) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "for {bad}: {err}");
+    }
+
+    // Valid v2 install and valid v2 instance must return 409 Conflict (cannot bypass normal uninstall).
+    let (status, err) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": valid_store_id, "plugin": "echo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert!(p.installed(&valid_store_id, "echo").is_some());
+
+    let (status, err) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": active_v2_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert!(p.instance(active_v2_inst_id).is_some());
+
+    // Vault revocation failure BEFORE directory deletion preserves the leftover on disk and writes no audit row.
+    let audit_before_fail = audit_entries(&store, "default").len();
+    let fail_res = p
+        .remove_leftover_with(
+            &caller,
+            LeftoverTarget::Instance {
+                id: legacy_inst_id.into(),
+            },
+            |_actor, _inst| async { Err(anyhow!("vault locked")) },
+        )
+        .await;
+    assert!(matches!(fail_res, Err(Refused::Rule(500, _))));
+    assert!(
+        legacy_inst_dir.exists(),
+        "leftover instance dir must remain on disk when Vault revocation fails"
+    );
+    assert_eq!(audit_entries(&store, "default").len(), audit_before_fail);
+
+    // Owner deletes the Vault-backed pre-v2 instance: directory gone, exact Vault item destroyed,
+    // prefix-overlapping active v2 Vault item + unrelated system item preserved, audit entry recorded.
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 1 }));
+    assert!(!legacy_inst_dir.exists());
+
+    let item_status = |id: &str| {
+        store
+            .read(|r| steve_store::vault_items::VaultItems(r).item(id))
+            .unwrap()
+            .unwrap()
+    };
+    let legacy_row = item_status(&legacy_vault_item_id);
+    assert_eq!(legacy_row.status, "deleted");
+    assert_eq!(legacy_row.dek_wrapped, None);
+    assert_eq!(
+        item_status(&active_v2_item_id).status,
+        "active",
+        "prefix-overlapping active v2 instance credential must not be deleted"
+    );
+    assert_eq!(
+        item_status(&unrelated_store_item_id).status,
+        "active",
+        "same-title system credential without matching instance marker must not be deleted"
+    );
+
+    // Repeating removal on already-deleted leftover returns 404.
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": legacy_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Owner deletes the plaintext-only pre-v2 instance (`revoked_vault_items: 0`).
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "instance", "id": plain_inst_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 0 }));
+    assert!(!plain_inst_dir.exists());
+
+    // Owner deletes the symlink instance without harming the external target directory.
+    #[cfg(unix)]
+    {
+        let (status, res) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(json!({ "kind": "instance", "id": "inst_symlink" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert!(std::fs::symlink_metadata(&symlink_inst_path).is_err());
+        assert_eq!(
+            std::fs::read(&outside_keep).unwrap(),
+            b"must survive symlink unlink"
+        );
+    }
+
+    // Owner deletes leftover installs; empty `orphan-lib` parent dir is pruned automatically while
+    // `legacy-lib` stays until its last child is removed.
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "orphan-lib", "plugin": "bare-pkg" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res, json!({ "ok": true, "revoked_vault_items": 0 }));
+    assert!(
+        !steve_home
+            .join("plugins")
+            .join("installed")
+            .join("orphan-lib")
+            .exists()
+    );
+
+    let (status, res) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "old-im" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(!legacy_install.exists());
+    assert!(
+        steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .exists()
+    );
+
+    let (status, _) = call_json(
+        app.clone(),
+        "POST",
+        "/plugins/leftovers/remove",
+        "owner",
+        Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "Bad.Name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    #[cfg(unix)]
+    {
+        let _ = &locked_manifest_path;
+        let (status, _) = call_json(
+            app.clone(),
+            "POST",
+            "/plugins/leftovers/remove",
+            "owner",
+            Some(json!({ "kind": "install", "store": "legacy-lib", "plugin": "locked-im" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        !steve_home
+            .join("plugins")
+            .join("installed")
+            .join("legacy-lib")
+            .exists()
+    );
+
+    // Verify typed audit log records were written for leftover removals.
+    let leftover_audits: Vec<_> = audit_entries(&store, "default")
+        .into_iter()
+        .filter(|e| e.action == "plugin.leftover.remove")
+        .collect();
+    assert_eq!(leftover_audits.len(), startup.len());
+    let inst_audit = leftover_audits
+        .iter()
+        .find(|e| e.target == legacy_inst_id)
+        .expect("audit entry for legacy instance");
+    let detail = &inst_audit.detail;
+    assert_eq!(detail["kind"], "instance");
+    assert_eq!(detail["key"], legacy_inst_id);
+    assert_eq!(detail["reason"], "invalid_manifest");
+    assert_eq!(detail["revoked_vault_items"], 1);
+
+    let install_audit = leftover_audits
+        .iter()
+        .find(|e| e.target == "legacy-lib/old-im")
+        .expect("audit entry for legacy install");
+    let install_detail = &install_audit.detail;
+    assert_eq!(install_detail["kind"], "install");
+    assert_eq!(install_detail["store"], "legacy-lib");
+    assert_eq!(install_detail["plugin"], "old-im");
+    assert_eq!(install_detail["revoked_vault_items"], 0);
+
+    // Final `GET /plugins` reports zero leftovers while valid v2 install & instance remain intact.
+    let (status, after) = call_json(app, "GET", "/plugins", "owner", None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["leftovers"].as_array().unwrap().len(), 0);
+    assert!(p.installed(&valid_store_id, "echo").is_some());
+    assert!(p.instance(active_v2_inst_id).is_some());
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn leftover_removal_guards_active_state_symlink_ancestors_and_fifo_manifest() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_keep = outside.path().join("keep.txt");
+    std::fs::write(&outside_keep, b"must survive").unwrap();
+
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+
+    // 1. Instance still tracked in `conn_secrets` (even if its `instance.json` is unreadable/missing)
+    //    must report `removable = false` and be rejected with 409 Conflict.
+    let tracked_id = "inst_tracked_secret";
+    let tracked_dir = p.instance_dir(tracked_id);
+    std::fs::create_dir_all(&tracked_dir).unwrap();
+    p.record_instance_secret(&Instance {
+        id: tracked_id.into(),
+        store: "s1".into(),
+        plugin: "p1".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        socket: String::new(),
+        config: BTreeMap::new(),
+        secret_item: "vi_dummy".into(),
+        connection: Some("con_live".into()),
+        created: now(),
+    });
+    assert!(
+        p.scan_leftovers()
+            .iter()
+            .any(|(e, _)| e.key == tracked_id && !e.removable),
+        "conn_secrets-tracked instance must report removable = false"
+    );
+    let err = p
+        .remove_leftover_with(
+            &caller,
+            LeftoverTarget::Instance {
+                id: tracked_id.into(),
+            },
+            |_, _| async { panic!("vault revocation must not run for active instance") },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Refused::Rule(409, _)),
+        "expected 409 for conn_secrets-tracked instance, got {err:?}"
+    );
+    assert!(tracked_dir.exists());
+    p.forget_instance_secret(tracked_id);
+
+    // 2. Install directory missing `installed.json` while a valid v2 instance still references
+    //    `(store, plugin)` must report `removable = false` and be rejected with 409 Conflict.
+    let ref_install_dir = p.plugin_dir("live-store", "live-plugin");
+    std::fs::create_dir_all(&ref_install_dir).unwrap();
+    let ref_inst_dir = p.instance_dir("inst_ref_v2");
+    std::fs::create_dir_all(&ref_inst_dir).unwrap();
+    write_json(
+        &ref_inst_dir.join("instance.json"),
+        &Instance {
+            id: "inst_ref_v2".into(),
+            store: "live-store".into(),
+            plugin: "live-plugin".into(),
+            ws: caller.ws.clone(),
+            me: caller.me.clone(),
+            socket: steve_home
+                .join("run")
+                .join("ref.sock")
+                .display()
+                .to_string(),
+            config: BTreeMap::new(),
+            secret_item: "vi_ref".into(),
+            connection: None,
+            created: now(),
+        },
+    )
+    .unwrap();
+    assert!(
+        p.scan_leftovers()
+            .iter()
+            .any(|(e, _)| e.key == "live-store/live-plugin" && !e.removable),
+        "v2-referenced install must report removable = false"
+    );
+    let err = p
+        .remove_leftover(
+            &caller,
+            LeftoverTarget::Install {
+                store: "live-store".into(),
+                plugin: "live-plugin".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Refused::Rule(409, _)),
+        "expected 409 for install still referenced by v2 instance, got {err:?}"
+    );
+    assert!(ref_install_dir.exists());
+
+    // 3. Ancestor `plugins/installed/<store>` symlink returns 400 without touching external dir.
+    #[cfg(unix)]
+    {
+        let installed_root = steve_home.join("plugins").join("installed");
+        std::fs::create_dir_all(&installed_root).unwrap();
+        let outside_plugin = outside.path().join("victim");
+        std::fs::create_dir_all(&outside_plugin).unwrap();
+        std::fs::write(outside_plugin.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(outside.path(), installed_root.join("sym-store")).unwrap();
+        let err = p
+            .remove_leftover(
+                &caller,
+                LeftoverTarget::Install {
+                    store: "sym-store".into(),
+                    plugin: "victim".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Refused::Rule(400, _)),
+            "expected 400 for symlinked store ancestor, got {err:?}"
+        );
+        assert!(outside_plugin.join("keep.txt").exists());
+    }
+
+    // 4. Swapping `plugins/instances` to a symlink across the Vault `.await` boundary must be
+    //    caught before `remove_leftover_path` executes (400 + external dir untouched).
+    #[cfg(unix)]
+    {
+        let swap_id = "inst_swap_race";
+        let real_instances = steve_home.join("plugins").join("instances");
+        let backup_instances = home.path().join("instances-moved");
+        std::fs::create_dir_all(real_instances.join(swap_id)).unwrap();
+        let outside_victim = outside.path().join(swap_id);
+        std::fs::create_dir_all(&outside_victim).unwrap();
+        std::fs::write(outside_victim.join("keep.txt"), b"must survive race").unwrap();
+
+        let real_for_cb = real_instances.clone();
+        let backup_for_cb = backup_instances.clone();
+        let outside_for_cb = outside.path().to_path_buf();
+        let err = p
+            .remove_leftover_with(
+                &caller,
+                LeftoverTarget::Instance { id: swap_id.into() },
+                move |_, _| async move {
+                    std::fs::rename(&real_for_cb, &backup_for_cb).unwrap();
+                    std::os::unix::fs::symlink(&outside_for_cb, &real_for_cb).unwrap();
+                    Ok(1)
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Refused::Rule(400, _)),
+            "expected 400 when instances dir becomes symlink during await, got {err:?}"
+        );
+        assert!(
+            outside_victim.join("keep.txt").exists(),
+            "external victim directory must not be deleted after symlink swap"
+        );
+        // Restore real instances dir for subsequent assertions.
+        std::fs::remove_file(&real_instances).unwrap();
+        std::fs::rename(&backup_instances, &real_instances).unwrap();
+    }
+
+    // 5. Parent `plugins/instances` itself being a symlink returns 400.
+    #[cfg(unix)]
+    {
+        let home2 = tempfile::tempdir().unwrap();
+        let sh2 = home2.path().join("steve");
+        std::fs::create_dir_all(sh2.join("plugins")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), sh2.join("plugins").join("instances")).unwrap();
+        let p2 = Plugins::new(&sh2, Some("off".into()), store.clone(), vault.clone()).unwrap();
+        let err = p2
+            .remove_leftover(
+                &caller,
+                LeftoverTarget::Instance {
+                    id: "victim".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Refused::Rule(400, _)),
+            "expected 400 for symlinked instances root, got {err:?}"
+        );
+        assert!(outside_keep.exists());
+        p2.stop_all().await;
+    }
+
+    // 6. FIFO manifest must never block `probe_v2_manifest` or leftover scanning.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fifo_dir = p.plugin_dir("fifo-store", "fifo-plugin");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join("installed.json");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let fifo_probe = fifo_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = probe_v2_manifest::<Installed>(&fifo_probe);
+            let _ = tx.send(res);
+        });
+        let probe_res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("probe_v2_manifest must not block on FIFO manifest");
+        handle.join().unwrap();
+        assert_eq!(probe_res, Err((LeftoverReason::Unreadable, None)));
+    }
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+fn start_dummy_runner(p: &Plugins, id: &str, role: run::Role, dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    p.0.runner.ensure(run::Spec {
+        id: id.to_owned(),
+        role,
+        plugin: "dummy".into(),
+        companion: (role == run::Role::Companion).then(|| "comp".into()),
+        dir: dir.to_path_buf(),
+        listen: Arc::new(|| Ok(String::new())),
+        args: vec!["-c".into(), "sleep 30".into()],
+        extra_env: Arc::new(|| Ok(Vec::new())),
+        exe: Box::new(|| Ok(PathBuf::from("/bin/sh"))),
+        secrets: Arc::new(|| {
+            Ok(run::PreparedSecrets {
+                config_json: Zeroizing::new(b"{}".to_vec()),
+                token: None,
+                companion_token: None,
+            })
+        }),
+        on_crash_alert: None,
+        on_stop: None,
+        owned_procs_dir: None,
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn leftover_removal_blocks_running_instance_and_companions_and_permission_denied_lifecycle() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+
+    // (a) Running instance (with chmod 000 manifest when non-root) -> removable: false & 409,
+    //     then removable: true & 200 after stopping.
+    let run_id = "inst_running_proc";
+    let run_dir = p.instance_dir(run_id);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let locked_manifest = run_dir.join("instance.json");
+    if !is_root {
+        std::fs::write(&locked_manifest, b"{}").unwrap();
+        std::fs::set_permissions(&locked_manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    start_dummy_runner(&p, run_id, run::Role::Plugin, &run_dir);
+    for _ in 0..50 {
+        if matches!(p.status(run_id), Status::Running { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(p.status(run_id), Status::Running { .. }));
+    assert!(
+        p.scan_leftovers()
+            .iter()
+            .any(|(e, _)| e.key == run_id && !e.removable),
+        "running instance must report removable = false"
+    );
+    let err = p
+        .remove_leftover(&caller, LeftoverTarget::Instance { id: run_id.into() })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(409, _)), "got {err:?}");
+    assert!(run_dir.exists());
+
+    p.0.runner.stop(run_id).await;
+    assert!(matches!(p.status(run_id), Status::Stopped));
+    if !is_root {
+        assert!(p.scan_leftovers().iter().any(|(e, k)| {
+            e.key == run_id
+                && e.reason == LeftoverReason::Unreadable
+                && e.removable
+                && *k == Some(std::io::ErrorKind::PermissionDenied)
+        }));
+    }
+    let removed = p
+        .remove_leftover(&caller, LeftoverTarget::Instance { id: run_id.into() })
+        .await
+        .unwrap();
+    assert_eq!(removed.revoked_vault_items, 0);
+    assert!(!run_dir.exists());
+
+    // (b) Running per-instance companion blocks instance leftover removal (409 -> stop -> 200).
+    let comp_inst_id = "inst_live_comp";
+    let comp_inst_dir = p.instance_dir(comp_inst_id);
+    std::fs::create_dir_all(&comp_inst_dir).unwrap();
+    let per_inst_runner = companion::instance_runner_id(comp_inst_id);
+    let per_inst_log_dir = home.path().join("per-inst-comp-dir");
+    start_dummy_runner(
+        &p,
+        &per_inst_runner,
+        run::Role::Companion,
+        &per_inst_log_dir,
+    );
+    for _ in 0..50 {
+        if matches!(p.status(&per_inst_runner), Status::Running { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(p.status(&per_inst_runner), Status::Running { .. }));
+    assert!(
+        p.scan_leftovers()
+            .iter()
+            .any(|(e, _)| e.key == comp_inst_id && !e.removable)
+    );
+    let err = p
+        .remove_leftover(
+            &caller,
+            LeftoverTarget::Instance {
+                id: comp_inst_id.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(409, _)), "got {err:?}");
+    p.0.runner.stop(&per_inst_runner).await;
+    p.remove_leftover(
+        &caller,
+        LeftoverTarget::Instance {
+            id: comp_inst_id.into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!comp_inst_dir.exists());
+
+    // (c) Running shared companion blocks install leftover removal (409 -> stop -> 200).
+    let comp_install_dir = p.plugin_dir("comp-store", "comp-plugin");
+    std::fs::create_dir_all(&comp_install_dir).unwrap();
+    let shared_runner = companion::shared_runner_id("comp-store", "comp-plugin");
+    let shared_log_dir = home.path().join("shared-comp-dir");
+    start_dummy_runner(&p, &shared_runner, run::Role::Companion, &shared_log_dir);
+    for _ in 0..50 {
+        if matches!(p.status(&shared_runner), Status::Running { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(p.status(&shared_runner), Status::Running { .. }));
+    assert!(
+        p.scan_leftovers()
+            .iter()
+            .any(|(e, _)| e.key == "comp-store/comp-plugin" && !e.removable)
+    );
+    let err = p
+        .remove_leftover(
+            &caller,
+            LeftoverTarget::Install {
+                store: "comp-store".into(),
+                plugin: "comp-plugin".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(409, _)), "got {err:?}");
+    p.0.runner.stop(&shared_runner).await;
+    p.remove_leftover(
+        &caller,
+        LeftoverTarget::Install {
+            store: "comp-store".into(),
+            plugin: "comp-plugin".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!comp_install_dir.exists());
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn leftover_transient_io_fails_closed_with_503_and_symlink_manifest_not_followed() {
+    // Deterministic classifications.
+    assert_eq!(
+        classify_manifest_io_error(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+        (LeftoverReason::MissingManifest, None)
+    );
+    assert_eq!(
+        classify_manifest_io_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        (
+            LeftoverReason::Unreadable,
+            Some(std::io::ErrorKind::PermissionDenied)
+        )
+    );
+    #[cfg(unix)]
+    for raw in [libc::ELOOP, libc::EISDIR, libc::ENXIO, libc::EOPNOTSUPP] {
+        assert_eq!(
+            classify_manifest_io_error(&std::io::Error::from_raw_os_error(raw)),
+            (LeftoverReason::Unreadable, None),
+            "errno {raw} must be deterministic Unreadable"
+        );
+    }
+
+    // Transient / non-deterministic errors must fail closed as TemporarilyUnreadable.
+    for kind in [
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::WouldBlock,
+        std::io::ErrorKind::OutOfMemory,
+        std::io::ErrorKind::ResourceBusy,
+        std::io::ErrorKind::TimedOut,
+    ] {
+        let (reason, recorded) = classify_manifest_io_error(&std::io::Error::from(kind));
+        assert_eq!(
+            reason,
+            LeftoverReason::TemporarilyUnreadable,
+            "kind {kind:?}"
+        );
+        assert_eq!(recorded, Some(kind));
+        assert!(!reason.is_removable());
+    }
+    #[cfg(unix)]
+    for raw in [libc::EMFILE, libc::ENFILE, libc::EIO, libc::EBUSY] {
+        let (reason, recorded) =
+            classify_manifest_io_error(&std::io::Error::from_raw_os_error(raw));
+        assert_eq!(
+            reason,
+            LeftoverReason::TemporarilyUnreadable,
+            "errno {raw} must fail closed"
+        );
+        assert!(recorded.is_some());
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store.clone(), vault).unwrap();
+
+    let inst_id = "inst_transient_io";
+    let inst_dir = p.instance_dir(inst_id);
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    let audits_before = audit_entries(&store, &caller.ws).len();
+
+    // `TemporarilyUnreadable` -> 503 Service Unavailable, no Vault call, dir kept, no audit.
+    let err = p
+        .remove_leftover_with_probe(
+            &caller,
+            LeftoverTarget::Instance { id: inst_id.into() },
+            |_| EntryProbe::Leftover {
+                entry: PluginLeftover {
+                    kind: LeftoverKind::Instance,
+                    key: inst_id.into(),
+                    store: None,
+                    plugin: None,
+                    id: Some(inst_id.into()),
+                    reason: LeftoverReason::TemporarilyUnreadable,
+                    removable: false,
+                },
+                io_kind: Some(std::io::ErrorKind::Interrupted),
+            },
+            |_, _| async { panic!("vault revocation must not run on transient I/O") },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+    assert!(inst_dir.exists());
+    assert_eq!(audit_entries(&store, &caller.ws).len(), audits_before);
+
+    // Defense in depth: even an `Unreadable` carrying a non-PermissionDenied `io_kind` returns 503.
+    let err = p
+        .remove_leftover_with_probe(
+            &caller,
+            LeftoverTarget::Instance { id: inst_id.into() },
+            |_| EntryProbe::Leftover {
+                entry: PluginLeftover {
+                    kind: LeftoverKind::Instance,
+                    key: inst_id.into(),
+                    store: None,
+                    plugin: None,
+                    id: Some(inst_id.into()),
+                    reason: LeftoverReason::Unreadable,
+                    removable: false,
+                },
+                io_kind: Some(std::io::ErrorKind::TimedOut),
+            },
+            |_, _| async { panic!("vault revocation must not run on transient I/O") },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+    assert!(inst_dir.exists());
+
+    // S4: Vault internal error details must never leak into the HTTP 500 error body.
+    let err = p
+        .remove_leftover_with(
+            &caller,
+            LeftoverTarget::Instance { id: inst_id.into() },
+            |_, _| async { Err(anyhow!("internal secret db path /var/private/vault.db")) },
+        )
+        .await
+        .unwrap_err();
+    match err {
+        Refused::Rule(500, msg) => {
+            assert!(!msg.contains("/var/private/vault.db"), "leaked path: {msg}");
+            assert!(!msg.contains("internal secret"), "leaked detail: {msg}");
+        }
+        other => panic!("expected sanitized 500, got {other:?}"),
+    }
+
+    // MF2: symlinked manifest pointing to a valid v2 `Instance` outside STEVE_HOME must be
+    // rejected via `O_NOFOLLOW` as deterministic `Unreadable`, never followed.
+    #[cfg(unix)]
+    {
+        let ext_manifest = outside.path().join("instance.json");
+        write_json(
+            &ext_manifest,
+            &Instance {
+                id: "inst_sym_man".into(),
+                store: "s".into(),
+                plugin: "p".into(),
+                ws: caller.ws.clone(),
+                me: caller.me.clone(),
+                socket: String::new(),
+                config: BTreeMap::new(),
+                secret_item: "vi_x".into(),
+                connection: None,
+                created: now(),
+            },
+        )
+        .unwrap();
+        let sym_dir = p.instance_dir("inst_sym_man");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let sym_manifest = sym_dir.join("instance.json");
+        std::os::unix::fs::symlink(&ext_manifest, &sym_manifest).unwrap();
+        assert_eq!(
+            probe_v2_manifest::<Instance>(&sym_manifest),
+            Err((LeftoverReason::Unreadable, None))
+        );
+
+        // Directory in place of `instance.json` is rejected via `fstat` `!is_file()`.
+        let dir_as_file = p.instance_dir("inst_dir_man").join("instance.json");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        assert_eq!(
+            probe_v2_manifest::<Instance>(&dir_as_file),
+            Err((LeftoverReason::Unreadable, None))
+        );
+    }
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn leftover_validation_bounds_non_utf8_and_exact_metrics() {
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+
+    // S5: segment length > 255 bytes, NUL, and control chars all rejected with 400.
+    let too_long = "a".repeat(MAX_LEFTOVER_SEGMENT_BYTES + 1);
+    for bad in [
+        too_long.as_str(),
+        "bad\0id",
+        "bad\x07id",
+        "bad\nid",
+        "bad\rid",
+    ] {
+        let err_inst = p
+            .remove_leftover(&caller, LeftoverTarget::Instance { id: bad.into() })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_inst, Refused::Rule(400, _)),
+            "instance {bad:?}: {err_inst:?}"
+        );
+        let err_store = p
+            .remove_leftover(
+                &caller,
+                LeftoverTarget::Install {
+                    store: bad.into(),
+                    plugin: "ok".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_store, Refused::Rule(400, _)),
+            "store {bad:?}: {err_store:?}"
+        );
+    }
+
+    // S5: non-UTF-8 directory name on Unix is skipped without disrupting sibling scanning
+    // (macOS APFS enforces valid UTF-8 and returns EILSEQ on mkdir; accept EILSEQ there).
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let instances_root = steve_home.join("plugins").join("instances");
+        std::fs::create_dir_all(&instances_root).unwrap();
+        let non_utf8 = instances_root.join(OsStr::from_bytes(b"legacy-\xff-dir"));
+        match std::fs::create_dir(&non_utf8) {
+            Ok(()) => {
+                std::fs::create_dir_all(p.instance_dir("inst_utf8_sibling")).unwrap();
+                let found = p.scan_leftovers();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].0.key, "inst_utf8_sibling");
+                std::fs::remove_dir(&non_utf8).unwrap();
+                std::fs::remove_dir(p.instance_dir("inst_utf8_sibling")).unwrap();
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => {}
+            Err(e) => panic!("unexpected error creating non-UTF-8 test dir: {e}"),
+        }
+    }
+
+    // S5: exact gauge and counter values on a local Prometheus recorder running real calls on a
+    // single-threaded Tokio runtime so thread-local recorder scope is never lost across awaits.
+    let metric_home = home.path().join("metric-steve");
+    let metric_store = store.clone();
+    let metric_vault = vault.clone();
+    let metric_caller = caller.clone();
+    let rendered = std::thread::spawn(move || {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let pm = Plugins::new(&metric_home, Some("off".into()), metric_store, metric_vault)
+                    .unwrap();
+                std::fs::create_dir_all(pm.plugin_dir("m-store", "m-pkg")).unwrap();
+                std::fs::create_dir_all(pm.instance_dir("m_inst")).unwrap();
+                let initial = pm.refresh_leftovers(false);
+                assert_eq!(initial.len(), 2);
+                handle.run_upkeep();
+                let before = handle.render();
+                assert!(
+                    before.lines().any(|l| l == "steve_plugin_leftovers 2"),
+                    "expected gauge 2:\n{before}"
+                );
+
+                // Trigger one error removal (Vault failure) -> counter result="error" = 1.
+                let _ = pm
+                    .remove_leftover_with(
+                        &metric_caller,
+                        LeftoverTarget::Instance {
+                            id: "m_inst".into(),
+                        },
+                        |_, _| async { Err(anyhow!("boom")) },
+                    )
+                    .await
+                    .unwrap_err();
+
+                // Remove both successfully -> gauge 0, ok counters = 1 each.
+                pm.remove_leftover(
+                    &metric_caller,
+                    LeftoverTarget::Instance {
+                        id: "m_inst".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                pm.remove_leftover(
+                    &metric_caller,
+                    LeftoverTarget::Install {
+                        store: "m-store".into(),
+                        plugin: "m-pkg".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                pm.stop_all().await;
+            });
+        });
+        handle.run_upkeep();
+        handle.render()
+    })
+    .join()
+    .unwrap();
+
+    assert!(
+        rendered.lines().any(|l| l == "steve_plugin_leftovers 0"),
+        "expected gauge 0:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|l| {
+            l == r#"steve_plugin_leftover_removals_total{kind="instance",result="error"} 1"#
+        }),
+        "expected instance error counter 1:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|l| {
+            l == r#"steve_plugin_leftover_removals_total{kind="instance",result="ok"} 1"#
+        }),
+        "expected instance ok counter 1:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|l| {
+            l == r#"steve_plugin_leftover_removals_total{kind="install",result="ok"} 1"#
+        }),
+        "expected install ok counter 1:\n{rendered}"
+    );
+
+    // S1: scan entry count is strictly bounded by `MAX_LEFTOVER_SCAN_ENTRIES`.
+    let cap_home = home.path().join("cap-steve");
+    let cap_p = Plugins::new(&cap_home, Some("off".into()), store, vault).unwrap();
+    let cap_instances = cap_home.join("plugins").join("instances");
+    std::fs::create_dir_all(&cap_instances).unwrap();
+    for i in 0..(MAX_LEFTOVER_SCAN_ENTRIES + 8) {
+        std::fs::create_dir(cap_instances.join(format!("inst_cap_{i:04}"))).unwrap();
+    }
+    let capped = cap_p.scan_leftovers();
+    assert_eq!(capped.len(), MAX_LEFTOVER_SCAN_ENTRIES);
+    cap_p.stop_all().await;
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn leftover_dir_lstat_permission_denied_returns_503_without_revoking_vault() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    vault.init(&caller.ws, &caller.me).unwrap();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store.clone(), vault).unwrap();
+
+    // Case 1: `plugins/instances` lacks search permission -> `lstat(instances/<id>)` fails with
+    // `PermissionDenied`. Must classify as `TemporarilyUnreadable` and refuse removal with 503
+    // before touching Vault, disk, or audits.
+    let inst_id = "inst_unsearchable";
+    let inst_dir = p.instance_dir(inst_id);
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    let instances_root = steve_home.join("plugins").join("instances");
+    let audits_before = audit_entries(&store, &caller.ws).len();
+
+    {
+        std::fs::set_permissions(&instances_root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(instances_root.clone(), 0o755);
+
+        let probe = p.classify_instance_entry(inst_id);
+        match probe {
+            EntryProbe::Leftover { entry, io_kind } => {
+                assert_eq!(entry.reason, LeftoverReason::TemporarilyUnreadable);
+                assert!(!entry.removable);
+                assert_eq!(io_kind, Some(std::io::ErrorKind::PermissionDenied));
+            }
+            _ => panic!("expected TemporarilyUnreadable leftover probe"),
+        }
+
+        let err = p
+            .remove_leftover_with(
+                &caller,
+                LeftoverTarget::Instance { id: inst_id.into() },
+                |_, _| async {
+                    panic!("vault revocation must not run when parent dir blocks lstat")
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+        assert_eq!(audit_entries(&store, &caller.ws).len(), audits_before);
+    }
+    assert!(inst_dir.exists());
+
+    // Case 2: `plugins/installed/<store>` lacks search permission -> `lstat(store/pkg)` fails with
+    // `PermissionDenied` -> `TemporarilyUnreadable` and 503.
+    let pkg_dir = p.plugin_dir("locked-store", "pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let store_root = steve_home
+        .join("plugins")
+        .join("installed")
+        .join("locked-store");
+
+    {
+        std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(store_root.clone(), 0o755);
+
+        let probe = p.classify_install_entry("locked-store", "pkg");
+        match probe {
+            EntryProbe::Leftover { entry, io_kind } => {
+                assert_eq!(entry.reason, LeftoverReason::TemporarilyUnreadable);
+                assert!(!entry.removable);
+                assert_eq!(io_kind, Some(std::io::ErrorKind::PermissionDenied));
+            }
+            _ => panic!("expected TemporarilyUnreadable leftover probe"),
+        }
+
+        let err = p
+            .remove_leftover(
+                &caller,
+                LeftoverTarget::Install {
+                    store: "locked-store".into(),
+                    plugin: "pkg".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Refused::Rule(503, _)), "got {err:?}");
+        assert_eq!(audit_entries(&store, &caller.ws).len(), audits_before);
+    }
+    assert!(pkg_dir.exists());
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn get_plugins_io_error_500_respects_accept_language_en() {
+    use axum::body::{Body as AxumBody, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    async fn locale_mw(
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let lang = req
+            .headers()
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok())
+            .map_or(steve_i18n::ZH_CN, steve_i18n::from_accept_language);
+        steve_i18n::scope(lang, next.run(req)).await
+    }
+
+    async fn call_list(app: axum::Router, accept_lang: Option<&str>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method("GET").uri("/plugins");
+        if let Some(lang) = accept_lang {
+            req = req.header(axum::http::header::ACCEPT_LANGUAGE, lang);
+        }
+        let mut req = req.body(AxumBody::empty()).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!("owner"));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&raw).unwrap();
+        (status, val)
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let steve_home = home.path().join("steve");
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+
+    // Replace `stores.json` with a directory so `std::fs::read` reliably fails with `EISDIR`
+    // (`StoresFileError::Io`) regardless of uid.
+    if p.stores_file().is_file() {
+        std::fs::remove_file(p.stores_file()).unwrap();
+    }
+    std::fs::create_dir_all(p.stores_file()).unwrap();
+
+    let app = api::routes(p.clone(), conns)
+        .with_state(modules)
+        .layer(axum::middleware::from_fn(locale_mw));
+
+    let (status_en, body_en) = call_list(app.clone(), Some("en")).await;
+    assert_eq!(status_en, StatusCode::INTERNAL_SERVER_ERROR, "{body_en}");
+    assert_eq!(
+        body_en["error"],
+        "Could not read the plugin library list; check Hub storage permissions"
+    );
+
+    let (status_zh, body_zh) = call_list(app, None).await;
+    assert_eq!(status_zh, StatusCode::INTERNAL_SERVER_ERROR, "{body_zh}");
+    assert_eq!(body_zh["error"], "无法读取插件库列表，请检查 Hub 存储权限");
+
+    p.stop_all().await;
+}

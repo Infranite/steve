@@ -169,7 +169,7 @@ async fn authorize_me(h: &H, app_con: &str) -> (String, String) {
     )
     .await;
     let acc = loc
-        .strip_prefix("/#/accounts/")
+        .strip_prefix("/#/settings/connections/accounts/")
         .unwrap_or_else(|| panic!("not a success: {loc}"))
         .to_string();
     let con = s(&inspect::connections::connection_id_by_account(h.env.store(), &acc).unwrap()[0]);
@@ -349,7 +349,10 @@ async fn a_contact_the_names_run_made_real_is_still_merged_but_not_one_you_confi
         json!({"app_connection": bot}),
     )
     .await;
-    assert!(loc.starts_with("/#/accounts?error="), "{loc}");
+    assert!(
+        loc.starts_with("/#/settings/connections/accounts?error="),
+        "{loc}"
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "active"
@@ -404,7 +407,10 @@ async fn the_generic_start_route_merges_too_but_never_a_confirmed_contact() {
         json!({"adapter": "feishu_user", "config": {"app_connection": bot}}),
     )
     .await;
-    assert_eq!(loc, format!("/#/accounts/{}", first.account_id));
+    assert_eq!(
+        loc,
+        format!("/#/settings/connections/accounts/{}", first.account_id)
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "merged"
@@ -428,7 +434,10 @@ async fn the_generic_start_route_merges_too_but_never_a_confirmed_contact() {
         json!({"app_connection": bot}),
     )
     .await;
-    assert!(loc.starts_with("/#/accounts?error="), "{loc}");
+    assert!(
+        loc.starts_with("/#/settings/connections/accounts?error="),
+        "{loc}"
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "active"
@@ -819,7 +828,7 @@ async fn dead_refresh_token_means_reauth_with_a_decision_and_reauthorizing_settl
         let (_, _, hd) = send(&h.cb, &caller(WS, ME), "GET", &p, None).await;
         hd[header::LOCATION].to_str().expect("loc").to_string()
     };
-    assert_eq!(loc, format!("/#/accounts/{acc}"));
+    assert_eq!(loc, format!("/#/settings/connections/accounts/{acc}"));
     assert_eq!(
         s(&inspect::connections::connection_status(h.env.store(), &ucon).unwrap()[0]),
         "ok"
@@ -864,6 +873,75 @@ async fn a_withdrawn_grant_fails_the_send_and_asks_for_reauth() {
         decision_of(&h, &ucon).map(|d| d[0].clone()),
         Some(json!("飞书需要重新授权"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn act_as_user_renders_structured_at_mentions_and_keeps_plain_without_at() {
+    let h = setup().await;
+    let bot = connect_bot(&h).await;
+    let (_, ucon) = authorize_me(&h, &bot).await;
+    let cx = user_cx(&h, &ucon);
+    let user: &dyn ActAsUser = h.user.as_ref();
+
+    let incoming = h
+        .user
+        .send_as_user(&cx, ids::GROUP_CHAT, &UserMessage::text("/a 看下"))
+        .await
+        .expect("seed target");
+    let to_reply = ActTarget::Reply {
+        to: MessageRef::platform(ids::GROUP_CHAT, &incoming.message_id),
+        in_thread: false,
+    };
+
+    let mut with_at = OutContent::text("[AI] 好的，我看一下");
+    with_at.at = vec![ids::ALICE.open_id.to_string()];
+    let sent_at_res = user
+        .send(&cx, &to_reply, &with_at, &SendKey("cm_at_1".into()))
+        .await
+        .expect("send reply with @");
+    let sent_at = h.fake.sent().pop().expect("sent reply");
+    assert_eq!(
+        sent_at.reply_to.as_deref(),
+        Some(incoming.message_id.as_str())
+    );
+    assert_eq!(
+        sent_at.text().as_deref(),
+        Some(
+            format!(
+                "<at user_id=\"{}\"></at> [AI] 好的，我看一下",
+                ids::ALICE.open_id
+            )
+            .as_str()
+        )
+    );
+    let stored_at_id = sent_at_res.ext_id.expect("at message id");
+    h.fake.world(|w| {
+        let m = w
+            .messages
+            .iter()
+            .find(|m| m.message_id == stored_at_id)
+            .expect("stored message with mention");
+        assert_eq!(m.mentions.len(), 1);
+        assert_eq!(m.mentions[0].id, ids::ALICE.open_id);
+        assert_eq!(m.mentions[0].key, "@_user_1");
+    });
+
+    let plain = OutContent::text("[AI] 不带 @");
+    let sent_plain_res = user
+        .send(&cx, &to_reply, &plain, &SendKey("cm_plain_1".into()))
+        .await
+        .expect("send plain reply");
+    let sent_plain = h.fake.sent().pop().expect("sent plain");
+    assert_eq!(sent_plain.text().as_deref(), Some("[AI] 不带 @"));
+    let stored_plain_id = sent_plain_res.ext_id.expect("plain message id");
+    h.fake.world(|w| {
+        let m = w
+            .messages
+            .iter()
+            .find(|m| m.message_id == stored_plain_id)
+            .expect("stored plain message");
+        assert!(m.mentions.is_empty());
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

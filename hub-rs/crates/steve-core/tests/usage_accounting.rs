@@ -35,7 +35,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
             WS,
         )
         .unwrap();
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("UTC")).unwrap();
     let item = s
         .items()
         .create(

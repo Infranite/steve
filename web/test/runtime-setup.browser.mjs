@@ -21,7 +21,7 @@ const runtime = (id, state, installed = [false, false], extra = {}) => ({
 const legacy = { id: "legacy", name: "Legacy ACP", ok: true, version: "", path: "", models: [], note: "No setup field", modes: ["ask", "full_access"] }
 const bot = (id, harness, perm_mode = "ask") => ({ id, name: id, role: "Fixture Bot", main: false, harness, model: null, rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode, avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["fixture"], memories: 0 })
 const device = { id: "hub", name: "Fixture Hub", roles: ["Hub"], node_id: "local", connected: true, can_configure: true, revision: 0, os: "fixture", version: "fixture", status: "active", max_sessions: 4, seen: 0, created: 0 }
-const workspace = { id: "fixture", name: "Fixture", description: "", item_prefix: "ST", sort: 0, created: 0 }
+const workspace = { id: "fixture", name: "Fixture", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
 const fits = async page => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no horizontal overflow")
 const panel = page => page.locator('[data-node-harnesses="local"]')
 const card = (page, id = "fixture-runtime") => page.locator(`[data-node-harness-id="${id}"]`)
@@ -103,10 +103,10 @@ async function fixture({ runtimes = [legacy, runtime("fixture-runtime", "not_ins
     else return route.fulfill({ status: 404, json: {} })
     return route.fulfill({ json: data })
   })
-  f.open = async (hash = "#/devices/nodes/local/harness") => {
+  f.open = async (hash = "#/settings/mydevices/nodes/local/harness") => {
     await page.goto(base + "/" + hash)
-    await page.locator(hash.startsWith("#/devices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
-    if (hash.startsWith("#/devices")) {
+    await page.locator(hash.startsWith("#/settings/mydevices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
+    if (hash.startsWith("#/settings/mydevices")) {
       await page.locator("[data-node-harness-id], [data-node-harness-empty], [data-harness-section-toggle]").first().waitFor()
     }
   }
@@ -229,7 +229,7 @@ try {
     assert.equal(await installs(page).count(), 0)
 
     await page.goto(base + "/#/bots/pi-bot")
-    await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+    await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
     await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
     await page.locator('[data-select="bot-harness"]').click()
     await page.getByRole("option", { name: /Legacy ACP/ }).click()
@@ -247,7 +247,7 @@ try {
     assert.equal(f.bots.find(b => b.id === "pi-bot").perm_mode, "full_access")
     assert.equal(f.bots.find(b => b.id === "pi-bot").model, "fixture-model")
 
-    await page.goto(base + "/#/devices/nodes/local/harness")
+    await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
     await card(page).locator('[data-harness-use="fixture-runtime"]').click()
     await page.locator("#new-goal").fill("Fixture conversation after runtime installation")
     assert.match(await page.locator('[data-select="new-bot"]').innerText(), /pi-bot/)
@@ -271,14 +271,14 @@ try {
   try {
     await g.open()
     await p.goto(base + "/#/bots/pi-bot")
-    await p.locator('[data-slot=tabs-trigger]:has-text("Settings")').click()
+    await p.locator('[data-slot=tabs-trigger]:has-text("Configuration")').click()
     await p.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
     await p.locator('[data-select="bot-harness"]').click()
     const option = p.getByRole("option", { name: /Pi \(API fixture\).*Not installed/ })
     assert.notEqual(await option.getAttribute("aria-disabled"), "true")
     await p.keyboard.press("Escape")
     await p.locator('[data-runtime-availability="fixture-runtime"] [data-runtime-setup-link]').click()
-    await p.waitForFunction(() => location.hash === "#/devices/nodes/local/harness")
+    await p.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/local/harness")
     await p.goto(base + "/#/settings/models")
     await p.locator("[data-models-advanced-toggle]").click()
     await p.locator('[data-purpose="chat"]').click()

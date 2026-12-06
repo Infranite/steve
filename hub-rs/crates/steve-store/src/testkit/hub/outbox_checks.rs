@@ -167,11 +167,32 @@ pub fn remove_notification_member(path: &Path, user: &str) -> Result<()> {
 }
 
 pub fn seed_orphan_draft(path: &Path) -> Result<()> {
-    super::api::writable(path)?.execute_batch("PRAGMA foreign_keys = OFF;
-         INSERT INTO chan_messages (id, workspace_id, space_id, direction, text, status, decision_id, created)
-         VALUES ('cm_d1', 'default', 'sp_x', 'out', '要我处理吗？', 'draft', 'dc_d1', 1);
-         INSERT INTO decisions (id, workspace_id, kind, subject_type, subject_id, question, options, status, requested_by, created)
-         VALUES ('dc_d1', 'default', 'approve', 'chan_message', 'cm_d1', '以机器人发到「群」', '[\"yes\",\"no\"]', 'open', 'steve', 1);")?;
+    let created = crate::now();
+    let wait = steve_types::WaitContract::bounded(
+        steve_types::WaitOwner::Owner,
+        created,
+        steve_types::WaitKind::ChannelDraft.default_limit_ms(),
+        steve_types::WaitTimeoutAction::Close,
+    )
+    .expect("ChannelDraft default wait limit produces a bounded WaitContract");
+    let conn = super::api::writable(path)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    conn.execute(
+        "INSERT INTO chan_messages (id, workspace_id, space_id, direction, text, status, decision_id, created)
+         VALUES ('cm_d1', 'default', 'sp_x', 'out', '要我处理吗？', 'draft', 'dc_d1', ?1)",
+        (created,),
+    )?;
+    conn.execute(
+        "INSERT INTO decisions (id, workspace_id, kind, subject_type, subject_id, question, options, status, requested_by, created, wait_owner, wait_started_at, wait_deadline, wait_on_timeout)
+         VALUES ('dc_d1', 'default', 'approve', 'chan_message', 'cm_d1', '以机器人发到「群」', '[\"yes\",\"no\"]', 'open', 'steve', ?1, ?2, ?3, ?4, ?5)",
+        (
+            created,
+            wait.owner.to_code(),
+            wait.started_at.0,
+            wait.deadline.0,
+            wait.on_timeout.as_str(),
+        ),
+    )?;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 /* 日历's words for days and times, in the page's language. A day is a "YYYY-MM-DD" of the reader's zone and is named as
  * written (formatted at noon UTC in UTC), so the browser's own zone never shifts it. */
 import { lang, t } from "@/i18n"
-import { dateForName } from "./model"
+import { ago } from "@/i18n/format"
+import { dateForName, dayIn, hmIn } from "./model"
 
 const cache = new Map<string, Intl.DateTimeFormat>()
 const fmt = (key: string, o: Intl.DateTimeFormatOptions) => {
@@ -31,4 +32,14 @@ export function untilText(start: number, end: number, now: number): string | nul
   if (min < 60) return t("calendar:time.inMin", { count: min })
   if (min < 24 * 60) return t("calendar:time.inHour", { count: Math.floor(min / 60) })
   return null
+}
+
+/** Last-sync timestamp formatted in the reader's time zone `tz` alongside relative age. */
+export function syncTimeLabel(ms: number, tz: string, now: number): string {
+  const day = dayIn(ms, tz)
+  const time = hmIn(ms, tz)
+  const rel = ago(ms, { now })
+  return day === dayIn(now, tz)
+    ? t("calendar:time.syncedToday", { time, ago: rel })
+    : t("calendar:time.syncedDay", { day: dayLabel(day), time, ago: rel })
 }

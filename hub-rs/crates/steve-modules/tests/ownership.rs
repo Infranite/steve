@@ -514,3 +514,113 @@ async fn low_confidence_steward_proposal_is_silent_and_high_confidence_applies_w
     records::undo(&t.modules, &me(), &cs_id).expect("undo");
     assert!(rows(&t).contains(&format!("bot steve {zhang} maintainer chat proposed")));
 }
+
+#[tokio::test]
+async fn steward_events_track_object_ownership_changes() {
+    let t = env();
+    let r = app(&t);
+    let alice = ok(&r, "POST", "/contacts", Some(json!({ "name": "Alice" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let has_steward = |evs: &[steve_types::BusEvent], kind: &str, obj_id: &str| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                    steve_types::PeopleEvent::Steward { object_type, id, ws }
+                )) if object_type == kind && id == obj_id && ws.as_str() == WS
+            )
+        })
+    };
+
+    t.take_events();
+    ok(
+        &r,
+        "PUT",
+        "/stewards/bot/steve",
+        Some(json!({ "person_id": alice })),
+    )
+    .await;
+    let put_evs = t.take_events();
+    assert!(
+        has_steward(&put_evs, "bot", "steve"),
+        "PUT steward must emit PeopleEvent::Steward, got {put_evs:?}"
+    );
+
+    ok(&r, "DELETE", "/stewards/bot/steve", None).await;
+    let del_evs = t.take_events();
+    assert!(
+        has_steward(&del_evs, "bot", "steve"),
+        "DELETE steward must emit PeopleEvent::Steward, got {del_evs:?}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_contact_emits_steward_events_for_cleared_objects() {
+    use steve_store::{Steward, Stewards};
+
+    let t = env();
+    let r = app(&t);
+    let alice = ok(&r, "POST", "/contacts", Some(json!({ "name": "Alice" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob = ok(&r, "POST", "/contacts", Some(json!({ "name": "Bob" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    t.store()
+        .write(|tx| {
+            Stewards(tx).put(&Steward::new(WS, "bot", "steve", &alice, "owner", "manual"))?;
+            Stewards(tx).put(&Steward::new(
+                WS,
+                "bot",
+                "steve",
+                &alice,
+                "maintainer",
+                "manual",
+            ))?;
+            Stewards(tx).put(&Steward::new(
+                WS, "device", "dev_1", &alice, "owner", "manual",
+            ))?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed stewards");
+
+    let steward_evs = |evs: Vec<steve_types::BusEvent>| -> Vec<(String, String)> {
+        evs.into_iter()
+            .filter_map(|e| match e {
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                    steve_types::PeopleEvent::Steward {
+                        object_type,
+                        id,
+                        ws,
+                    },
+                )) if ws.as_str() == WS => Some((object_type, id)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    t.take_events();
+    ok(&r, "DELETE", &format!("/contacts/{alice}"), None).await;
+    let alice_stewards = steward_evs(t.take_events());
+    assert_eq!(
+        alice_stewards,
+        vec![
+            ("bot".to_string(), "steve".to_string()),
+            ("device".to_string(), "dev_1".to_string()),
+        ],
+        "deleting a contact must emit deduplicated steward events once per cleared object, got {alice_stewards:?}"
+    );
+
+    t.take_events();
+    ok(&r, "DELETE", &format!("/contacts/{bob}"), None).await;
+    let bob_stewards = steward_evs(t.take_events());
+    assert!(
+        bob_stewards.is_empty(),
+        "deleting a contact with zero steward rows must emit 0 steward events, got {bob_stewards:?}"
+    );
+}

@@ -302,7 +302,8 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
     let c = Client::login(&hub).await;
     let hub_tz = steve_runtime::tz::Zone::system().name();
 
-    // Workspace settings no longer carry a separate `tz` key.
+    // Workspace settings no longer carry a separate `tz`, device-only `reduceMotion`, or
+    // stats-owned `stats.timezone`.
     let (_, schema) = c.call("GET", "/api/settings/schema", None, None).await;
     assert!(
         schema["general"]
@@ -312,11 +313,29 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
         "workspace settings must not expose tz: {schema}"
     );
     assert_eq!(
+        schema["look"],
+        json!([]),
+        "look schema must not expose reduceMotion: {schema}"
+    );
+    assert_eq!(
         c.call("PATCH", "/api/settings", Some(json!({ "tz": "UTC" })), None)
             .await
             .0,
         400
     );
+    for (key, val) in [
+        ("reduceMotion", "开"),
+        ("reduceMotion", "关"),
+        ("stats.timezone", "UTC"),
+    ] {
+        assert_eq!(
+            c.call("PATCH", "/api/settings", Some(json!({ key: val })), None)
+                .await
+                .0,
+            400,
+            "PATCH /api/settings must reject {key}={val}"
+        );
+    }
 
     // 1) New user (unset): resolves to Hub machine timezone, never hardcoded UTC.
     let (code, tz) = c.call("GET", "/api/me/timezone", None, None).await;
@@ -386,6 +405,47 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
     assert_eq!(reset["explicit"], json!(null));
     assert_eq!(reset["effective"], json!(hub_tz));
     assert_eq!(reset["source"], json!("hub"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_workspace_settings_lang_and_home_are_rejected_and_omitted() {
+    let hub = start().await;
+    let c = Client::login(&hub).await;
+
+    let (code, schema) = c.call("GET", "/api/settings/schema", None, None).await;
+    assert_eq!(code, 200, "{schema}");
+    let general = schema["general"].as_array().expect("general schema array");
+    let general_keys: Vec<&str> = general.iter().filter_map(|s| s["key"].as_str()).collect();
+    assert_eq!(general_keys, ["awayH"], "general schema keys: {schema}");
+
+    let (code, st) = c.call("GET", "/api/shell", None, None).await;
+    assert_eq!(code, 200, "{st}");
+    let settings = st["settings"].as_object().expect("shell settings");
+    assert_eq!(settings.get("awayH"), Some(&json!("4")));
+    assert!(!settings.contains_key("lang"));
+    assert!(!settings.contains_key("home"));
+
+    for bad in [json!({ "lang": "English" }), json!({ "home": "事项" })] {
+        let (code, body) = c
+            .call("PATCH", "/api/settings", Some(bad.clone()), None)
+            .await;
+        assert_eq!(code, 400, "retired setting {bad} must fail: {body}");
+    }
+
+    let (code, body) = c
+        .call(
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8" })),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+
+    let (_, st) = c.call("GET", "/api/shell", None, None).await;
+    assert_eq!(st["settings"]["awayH"], json!("8"));
+    assert!(st["settings"].get("lang").is_none());
+    assert!(st["settings"].get("home").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1250,15 +1310,15 @@ async fn connections_passkeys_and_github_are_mounted() {
     for (path, to) in [
         (
             "/auth/connect/callback?code=x&state=y",
-            "/#/accounts?error=",
+            "/#/settings/connections/accounts?error=",
         ),
         (
             "/api/github/app/manifest/callback?code=x&state=y",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
         (
             "/api/github/app/installed?installation_id=1",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
     ] {
         let r = get(path).await.expect("get");

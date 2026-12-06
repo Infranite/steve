@@ -6,8 +6,12 @@ import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/affect/switch-clean"
 import { Select } from "@/components/affect/select-clean"
 import { TimePicker } from "@/components/affect/time-picker-clean"
+import { BellRingIcon } from "lucide-react"
 import { TimezoneFollowInline } from "@/timezone"
-import { Loading, Notice, Panel, Row, Section } from "@/ui"
+import { Loading, Notice, Panel, Row, Section, Tile } from "@/ui"
+import { nativeBridge } from "@/hub"
+import { isMacNativeApp } from "@/native-shell"
+import { ScopeHint } from "@/settings-shell"
 
 /* Separate resources: an unavailable channel list must not hide the policy or prevent disabling consent.
  * A retry has a real pending state, and late responses cannot overwrite a later retry/unmounted scope. */
@@ -46,6 +50,20 @@ export function NotificationSettingsPane({ workspace }: { workspace: string }) {
         {targets.loading ? <p role="status">{t("manage:notify.routesLoading")}</p> : targets.error ? failed(targets.error, () => void targets.reload(), t("manage:notify.routesFailed")) : null}
       </div>
     </Section>
+    {isMacNativeApp(nativeBridge()) && (
+      <Panel data-mac-notify-note>
+        <Row
+          icon={<Tile I={BellRingIcon} />}
+          title={t("manage:notify.macRemindersTitle")}
+          sub={
+            <span className="flex flex-col gap-1">
+              <span>{t("manage:notify.macRemindersSub")}</span>
+              <ScopeHint kind="device">{t("manage:notify.macRemindersScope")}</ScopeHint>
+            </span>
+          }
+        />
+      </Panel>
+    )}
     <a href="#/feed?kind=completion" className="text-sm steve-link" data-notification-feed>{t("manage:notify.feedLink")}</a>
   </div>
 }

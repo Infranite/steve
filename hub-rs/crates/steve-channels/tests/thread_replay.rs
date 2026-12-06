@@ -55,14 +55,14 @@ struct FakeThread {
 }
 
 impl Thread for FakeThread {
-    fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(&self, ws: &str, turn: Turn) -> Result<conversations::SayReceipt, String> {
         let id = self
             .store
             .messages()
             .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
             .map_err(|e| e.to_string())?;
         self.turns.lock().unwrap().push((id.clone(), turn));
-        Ok(id)
+        Ok(conversations::SayReceipt::accepted(id))
     }
 }
 

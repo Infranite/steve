@@ -285,7 +285,7 @@ Besides a browser session, a client signs in with a user's name and one of that 
 - `POST /api/access/pairings` (authenticated) issues a 5-minute single-use `stp_...` pairing code and answers `{id, code, name, expires, links, …}`. `links` has one entry per address a device may reach the Hub by, the public one before those of the local network: `{url, kind: "public"|"lan", link}`. `link` is what the QR code holds: `<that address's web page>/#/pair?v=1&code=stp_...&name=...&pub=...&lan=...`, a page any browser opens. The apps read the same link, also as `steve://pair?` with the same query.
 - `GET /api/access/pairings/{id}` reports when a device claims it, and `POST /auth/pair {"code": "stp_...", "client": {...}}` exchanges that single-use code for a dedicated client credential without creating a reusable access token.
 
-**Devices → Clients** (`#/devices/clients`) shows this client, the other clients signed in to the Hub and the access tokens. A client not seen for 7 days is listed under "not used lately", and one (or a token) unused for 30 days is flagged. Signing a client out can revoke the token it signed in with too. The instance owner sees every member's clients there and can sign any of them out (`GET /api/access?all=1` lists them with the members' names under `users`; `DELETE /api/access/clients/{id}` accepts anyone's for the owner); anyone else sees and signs out only their own.
+**Settings → My devices** (`#/settings/mydevices`) shows this client, the other clients signed in to the Hub and the access tokens. A client not seen for 7 days is listed under "not used lately", and one (or a token) unused for 30 days is flagged. Signing a client out can revoke the token it signed in with too. The instance owner sees every member's clients there and can sign any of them out (`GET /api/access?all=1` lists them with the members' names under `users`; `DELETE /api/access/clients/{id}` accepts anyone's for the owner); anyone else sees and signs out only their own.
 
 The Hub records each client's kind and name, and the route it last came by. Routes are `loopback`, `lan`, `tailnet`, `proxy` or `public`, with `+tls` added when the request arrived over TLS. Forwarding headers are believed only from this machine or the local network. Failed sign-ins from another address are slowed down after ten tries in ten minutes.
 
@@ -731,7 +731,7 @@ The existing `UsageReport` contract is used throughout:
   heads. For the same epoch and model, `all` supplies each known field and `main`
   supplies missing fields; a main-only dollar quote is retained when `all` has no quote. A cost/context-only `all` report does not
   replace known tokens with zero. `reasoning` is already part of `output` and is not added again.
-- Live attempt usage is assigned to the attempt's start time and that day's workspace `stats.tz`.
+- Live attempt usage is assigned to the attempt's start time and that day's workspace `stats.timezone`.
   Finalization leaves that attribution in place. Turn durations and completion counters are still
   booked on the completion day. A time-zone rebuild recalculates both from their timestamps.
 - Cancellation or interruption closes the turn and retains its known usage. It does not mean the
@@ -1612,7 +1612,7 @@ Workspace owners can also opt in to **Delegated approval** (`GET/PUT /api/permis
 
 This changes only harness permission prompts. It does not grant Steve tool permissions, enable publishing, change Vault sensitivity, bypass design gates, or approve personal sends. Keep external service, Git host and financial credentials out of harness accounts and execution environments; no harness setting can enforce a boundary against ambient credentials you explicitly make available to it. Use Steve's scoped tools and credentials for external operations.
 
-For GitHub projects, an agent commits locally and uses `steve_github_open_pr` to request a managed push and PR rather than bypassing with shell `git push`, `gh pr create`, or `gh issue create`. Both personal and organization repositories accessible to a PAT (`affiliation=owner,collaborator,organization_member`) or GitHub App appear under `#/github` for linking; when a Git project is not bound yet, `steve_github_read` and `steve_github_open_pr` do not silently bind it on read paths—they surface a suggested `#/github/{repo_id}` link when an unbound workspace `gh_repos` row matches `origin`, or exact `#/github` diagnostics explaining what is missing or disabled until the owner confirms the binding. If an existing PR needs a branch update and there is no managed tool for it, the agent hands that step to the owner rather than using shell credentials.
+For GitHub projects, an agent commits locally and uses `steve_github_open_pr` to request a managed push and PR rather than bypassing with shell `git push`, `gh pr create`, or `gh issue create`. Both personal and organization repositories accessible to a PAT (`affiliation=owner,collaborator,organization_member`) or GitHub App appear under `#/settings/connections/github` for linking; when a Git project is not bound yet, `steve_github_read` and `steve_github_open_pr` do not silently bind it on read paths—they surface a suggested `#/settings/connections/github/{repo_id}` link when an unbound workspace `gh_repos` row matches `origin`, or exact `#/settings/connections/github` diagnostics explaining what is missing or disabled until the owner confirms the binding. If an existing PR needs a branch update and there is no managed tool for it, the agent hands that step to the owner rather than using shell credentials.
 
 ## Appearance and themes
 
@@ -1669,7 +1669,7 @@ appears among the choices of its kind; a stored choice whose theme is not regist
 
 ### Hub management and personal aliases
 
-Open **Devices → Hub** (`#/devices/hub`; the old `#/settings/hub` leads there) from the Hub
+Open **Settings → Devices** (`#/settings/devices`) from the Hub
 menu's **Devices & connections**, or from **Me → Devices & connections** on a phone. The page
 manages the connected Hub; switching connections is a separate action. Its shared name and
 purpose note are visible to signed-in workspace members, and only the instance owner
@@ -2027,7 +2027,7 @@ Steve supports connecting multiple GitHub Apps (both personal-account and organi
 
 ### Multiple GitHub Apps (personal and organization)
 
-- **Creating additional Apps**: On **GitHub** (`#/github`), **New App** starts a manifest flow (`POST /api/github/app/manifest` with optional `{owner}`) even when another GitHub App or PAT connection already exists. Omitting `owner` targets the user's personal GitHub App settings (`/settings/apps/new`) and names the App `Steve · <workspace>`; providing an organization login targets `/organizations/<org>/settings/apps/new` and names the App `Steve · <org>` (capped at GitHub's 34-character limit).
+- **Creating additional Apps**: On **GitHub** (`#/settings/connections/github`), **New App** starts a manifest flow (`POST /api/github/app/manifest` with optional `{owner}`) even when another GitHub App or PAT connection already exists. Omitting `owner` targets the user's personal GitHub App settings (`/settings/apps/new`) and names the App `Steve · <workspace>`; providing an organization login targets `/organizations/<org>/settings/apps/new` and names the App `Steve · <org>` (capped at GitHub's 34-character limit).
 - **Private personal vs. organization Apps**: Manifest creation registers private Apps (`"public": false`). A private personal-account App (`target_type: "User"`) can only be installed on that personal account and cannot access organization repositories; the **GitHub** page surfaces an inline footnote and hover hint with a direct **Create org App** entry when a private personal App is installed.
 - **Coexistence and suggestions**: `GET /api/github` returns per-App metadata (`app_id`, `slug`, `owner`, `html_url`, `private`, `installed`, `connection_id`, `installed_account`, `account_type`) and per-connection targets (`app_id`, `target`, `target_type`). `GET /api/github/available?connection=<id>` lists repositories visible to each connection independently, and repository link suggestions evaluate all non-revoked, non-paused connections while preferring active `github_app` connections over `github_pat`.
 

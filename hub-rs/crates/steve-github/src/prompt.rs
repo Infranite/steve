@@ -89,7 +89,7 @@ impl PromptContext for GhPromptContext {
                         sanitize_prompt_field(&repo.full_name, MAX_PROMPT_REPO_FULL_NAME_CHARS);
                     if !active_conn_ids.contains(&repo.connection_id) {
                         return Ok(Some(format!(
-                            "GitHub workflow for project '{}' ({}): the GitHub connection for linked repository {} (#/github/{}) has been revoked. Do not bypass this workflow by pushing branches or opening PRs via shell `git push` or `gh pr create`; ask the owner to reconnect GitHub in #/github and update the binding in #/github/{}.",
+                            "GitHub workflow for project '{}' ({}): the GitHub connection for linked repository {} (#/settings/connections/github/{}) has been revoked. Do not bypass this workflow by pushing branches or opening PRs via shell `git push` or `gh pr create`; ask the owner to reconnect GitHub in #/settings/connections/github and update the binding in #/settings/connections/github/{}.",
                             project_name, project_id, full_name, repo.id, repo.id
                         )));
                     }
@@ -104,13 +104,13 @@ impl PromptContext for GhPromptContext {
                         )));
                     }
                     return Ok(Some(format!(
-                        "GitHub workflow for project '{}' ({}): linked repository {} is currently disabled (#/github/{}). Do not bypass this by pushing branches or opening PRs via shell `git push` or `gh pr create`; report the disabled repository link or ask the owner to re-enable it in #/github/{}.",
+                        "GitHub workflow for project '{}' ({}): linked repository {} is currently disabled (#/settings/connections/github/{}). Do not bypass this by pushing branches or opening PRs via shell `git push` or `gh pr create`; report the disabled repository link or ask the owner to re-enable it in #/settings/connections/github/{}.",
                         project_name, project_id, full_name, repo.id, repo.id
                     )));
                 }
 
                 Ok(Some(format!(
-                    "GitHub workflow for Git project '{}' ({}): no repository is directly bound yet, though GitHub is configured in this workspace. Call `steve_github_read` (`action: \"status\"`) to inspect `#/github` binding suggestions or diagnostics, and have the owner confirm the repository binding in `#/github` before opening a PR; never bypass managed PR creation with shell `git push` or `gh pr create`.",
+                    "GitHub workflow for Git project '{}' ({}): no repository is directly bound yet, though GitHub is configured in this workspace. Call `steve_github_read` (`action: \"status\"`) to inspect `#/settings/connections/github` binding suggestions or diagnostics, and have the owner confirm the repository binding in `#/settings/connections/github` before opening a PR; never bypass managed PR creation with shell `git push` or `gh pr create`.",
                     project_name, project_id
                 )))
             })

@@ -92,6 +92,22 @@ pub fn price_history(path: &std::path::Path) -> Result<(i64, Vec<i64>)> {
     Ok((audits, versions))
 }
 
+pub fn timezone_history(path: &std::path::Path, ws: &str) -> Result<(i64, Vec<i64>)> {
+    let db = super::inspect_database(path)?;
+    let audits = db.query_row(
+        "SELECT COUNT(*) FROM audit WHERE workspace_id=?1 AND action='stats.timezone'",
+        [ws],
+        |r| r.get(0),
+    )?;
+    let mut q = db.prepare(
+        "SELECT version FROM revisions WHERE workspace_id=?1 AND object_type='stats_timezone' ORDER BY id",
+    )?;
+    let versions = q
+        .query_map([ws], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((audits, versions))
+}
+
 pub fn seed_catalog_usage(path: &std::path::Path, today: &str, yesterday: &str) -> Result<()> {
     super::api::writable(path)?.execute_batch(&format!("INSERT INTO stat_daily (workspace_id, day, source, purpose, harness, model, input, output, cache_read, cache_write, hit_base, calls, turns, turn_ms, tools, tool_kinds)
              VALUES ('default', '{yesterday}', 'agent', 'turn', 'codex', 'gpt-5', 1000000, 0, 0, 0, 0, 1, 1, 0, 0, '{{}}'),

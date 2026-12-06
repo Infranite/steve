@@ -43,9 +43,12 @@ pub fn list_visible(r: &mut impl Read, message: &str, mask: i64) -> Result<Vec<S
     let mut rows = Vec::new();
     r.db().query(
         "WITH scoped AS (
-           SELECT r.*, row_number() OVER (PARTITION BY r.connection_id, r.actor_account_id, r.emoji
+           SELECT r.*, m.created AS msg_created, row_number() OVER (PARTITION BY r.connection_id, r.actor_account_id, r.emoji
               ORDER BY (r.source_revision IS NOT NULL) DESC, r.source_revision DESC,
-                       r.action_at DESC, r.removed DESC, (r.origin <> 'manual') DESC) AS connection_rank
+                       (r.time_source = 'observed' AND r.removed = 0 AND r.action_at <= m.created) ASC,
+                       r.action_at DESC, r.removed DESC,
+                       CASE r.origin WHEN 'automated' THEN 2 WHEN 'manual' THEN 1 ELSE 0 END DESC,
+                       r.message_external_id DESC, r.message_source_id DESC) AS connection_rank
              FROM chan_message_reactions r
              JOIN chan_messages m ON m.id = r.message_id
              JOIN space_identities i ON i.space_id = m.space_id AND i.connection_id = r.connection_id
@@ -53,7 +56,10 @@ pub fn list_visible(r: &mut impl Read, message: &str, mask: i64) -> Result<Vec<S
               AND (?2 = -1 OR (i.ordinal IS NOT NULL AND ((1 << i.ordinal) & ?2) <> 0))),
          ranked AS (
            SELECT r.*, row_number() OVER (PARTITION BY r.actor_account_id, r.emoji
-              ORDER BY r.action_at DESC, r.removed DESC, (r.origin <> 'manual') DESC) AS rank
+              ORDER BY (r.time_source = 'observed' AND r.removed = 0 AND r.action_at <= r.msg_created) ASC,
+                       r.action_at DESC, r.removed DESC,
+                       CASE r.origin WHEN 'automated' THEN 2 WHEN 'manual' THEN 1 ELSE 0 END DESC,
+                       r.message_external_id DESC, r.message_source_id DESC) AS rank
              FROM scoped r WHERE r.connection_rank = 1)
          SELECT r.actor_account_id, a.party_id,
                 coalesce(nullif(a.display_name, ''), p.name, ''),
@@ -98,9 +104,12 @@ pub fn list_for_messages(
            SELECT value AS id FROM json_each(?1)
          ),
          scoped AS (
-           SELECT r.*, row_number() OVER (PARTITION BY r.message_id, r.connection_id, r.actor_account_id, r.emoji
+           SELECT r.*, m.created AS msg_created, row_number() OVER (PARTITION BY r.message_id, r.connection_id, r.actor_account_id, r.emoji
               ORDER BY (r.source_revision IS NOT NULL) DESC, r.source_revision DESC,
-                       r.action_at DESC, r.removed DESC, (r.origin <> 'manual') DESC) AS connection_rank
+                       (r.time_source = 'observed' AND r.removed = 0 AND r.action_at <= m.created) ASC,
+                       r.action_at DESC, r.removed DESC,
+                       CASE r.origin WHEN 'automated' THEN 2 WHEN 'manual' THEN 1 ELSE 0 END DESC,
+                       r.message_external_id DESC, r.message_source_id DESC) AS connection_rank
              FROM chan_message_reactions r
              JOIN target_ids t ON t.id = r.message_id
              JOIN chan_messages m ON m.id = r.message_id
@@ -108,7 +117,10 @@ pub fn list_for_messages(
             WHERE (?2 = -1 OR (i.ordinal IS NOT NULL AND ((1 << i.ordinal) & ?2) <> 0))),
          ranked AS (
            SELECT r.*, row_number() OVER (PARTITION BY r.message_id, r.actor_account_id, r.emoji
-              ORDER BY r.action_at DESC, r.removed DESC, (r.origin <> 'manual') DESC) AS rank
+              ORDER BY (r.time_source = 'observed' AND r.removed = 0 AND r.action_at <= r.msg_created) ASC,
+                       r.action_at DESC, r.removed DESC,
+                       CASE r.origin WHEN 'automated' THEN 2 WHEN 'manual' THEN 1 ELSE 0 END DESC,
+                       r.message_external_id DESC, r.message_source_id DESC) AS rank
              FROM scoped r WHERE r.connection_rank = 1)
          SELECT r.message_id, r.actor_account_id, a.party_id,
                 coalesce(nullif(a.display_name, ''), p.name, ''),

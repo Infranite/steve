@@ -12,18 +12,19 @@ const shots = process.env.STEVE_TEST_SHOTS; if (shots) mkdirSync(shots, { recurs
  * entries the Bot uses, 设置's permission choices (Agent / Permissions) saved
  * with the form, and 记忆 as the Memory Panel with add and forget/undo. */
 const bot = (id, name, extra = {}) => ({ id, name, role: name + '的职责', main: id === 'steve', harness: 'claude-code', model: null, reasoning_effort: null, rules: '', persona: '', proactive: 1, accept_mode: 'inherit', perm_mode: 'ask', avatar: { color: '#8b7cf6' }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ['default'], memories: 1, ...extra })
-let bots, teams, memories, patches, deletes, posts, hub
+let bots, teams, memories, patches, deletes, wsRemoves, botDeletes, posts, hub, owner, wsRole, meUserId
 const reset = () => {
-  bots = [bot('steve', 'Steve'), bot('dev', '开发'), bot('doc', '文档', { harness: 'codex', enabled: false })]
+  owner = true; wsRole = 'owner'; meUserId = 'usr_owner'
+  bots = [bot('steve', 'Steve', { owner: null, fallback_surfaces: [{ harness: 'codex', model: null, reasoning_effort: 'default' }] }), bot('dev', '开发', { owner: 'usr_owner' }), bot('doc', '文档', { owner: 'usr_owner', harness: 'codex', enabled: false })]
   teams = { default: 'daily', editable: true, teams: [
     { id: 'daily', name: '日常', members: [{ bot: 'dev', nodes: null }] },
     { id: 'delivery', name: '跨项目交付与质量检查协作 Team', members: [{ bot: 'dev', nodes: null }] },
   ] }
   memories = [{ id: 'm1', text: '周五下午不安排部署', source: '你加的', created: 0 }]
-  patches = []; deletes = []; posts = []
+  patches = []; deletes = []; wsRemoves = []; botDeletes = []; posts = []
   hub = capsHub({ mcp: [mcpServer('bmcp_1', 'github', 'stdio', { command: 'npx', args: ['-y', 'server-github'], bots: [{ id: 'dev', enabled: true }] })], skill: [], a2a: [] })
 }
-const state = () => ({ version: 'fixture', web_version: 'fixture', workspace: { id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }, workspaces: [{ id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0 }], items: [], decisions: [], recent: [], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
+const state = () => ({ version: 'fixture', web_version: 'fixture', owner, me: meUserId ? { user_id: meUserId, name: 'Test User', role: owner ? 'owner' : 'member' } : null, workspace: { id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0, role: wsRole }, workspaces: [{ id: 'default', name: '默认', description: '', item_prefix: 'ST', sort: 0, created: 0, role: wsRole }], items: [], decisions: [], recent: [], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, owner: b.owner ?? null, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, thread: [], settings: {}, sessions: [], devices: [],
   runtimes: [{ id: 'claude-code', name: 'Claude Code', ok: true, version: '', path: '', models: [], note: '', modes: ['plan', 'ask', 'accept_edits', 'auto', 'full_access'] }, { id: 'codex', name: 'Codex', ok: true, version: '', path: '', models: [], note: '' }] })
 const breakdown = { by: 'tool', rows: [
   { key: 'exec', label: 'exec', dim: 'kind', count: 40 }, { key: 'tool:Bash', label: 'Bash', dim: 'tool', count: 40 },
@@ -66,6 +67,12 @@ const run = async ({ width, height, scheme }) => {
       const id = p.split('/').pop(), b = route.request().postDataJSON(); patches.push({ id, ...b })
       const x = bots.find((y) => y.id === id)
       Object.assign(x, b.enabled !== undefined ? { enabled: b.enabled } : {}, b.perm_mode ? { perm_mode: b.perm_mode } : {}, b.accept_mode ? { accept_mode: b.accept_mode } : {}); data = x
+    } else if (/^\/api\/bots\/[^/]+\/workspace$/.test(p) && method === 'DELETE') {
+      const id = p.split('/').at(-2), body = route.request().postDataJSON()
+      wsRemoves.push({ id, ...body }); data = { moved: [], memories: [], removed_workspace: 'default' }
+    } else if (/^\/api\/bots\/[^/]+$/.test(p) && method === 'DELETE') {
+      const id = p.split('/').pop(), body = route.request().postDataJSON()
+      botDeletes.push({ id, ...body }); data = { moved: [], memories: [] }
     } else if (/^\/api\/bots\/[^/]+\/memories$/.test(p) && method === 'POST') { const b = route.request().postDataJSON(); posts.push(b.text); memories.push({ id: 'm' + (memories.length + 1), text: b.text, source: '你加的', created: 0 }); data = { ok: true } }
     else if (/^\/api\/bots\/[^/]+\/memories$/.test(p)) data = memories
     else if (/^\/api\/memories\//.test(p) && method === 'DELETE') { deletes.push(p.split('/').pop()); data = { ok: true } }
@@ -134,7 +141,7 @@ const run = async ({ width, height, scheme }) => {
   await page.waitForFunction(() => location.hash === '#/bots/dev')
 
   /* 能力: Steve · 内置 always, its tools folded inside with this Bot's calls; then the servers the Bot uses */
-  await page.locator('[data-slot=tabs-trigger]:has-text("能力")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("可用能力")').click()
   // The card renders before its separate capabilities request finishes; wait for the loaded inventory.
   await page.locator('[data-caps] [data-steve-server]').filter({ hasText: /6 个工具/ }).waitFor()
   assert.equal(statsBot, 'dev')
@@ -149,7 +156,7 @@ const run = async ({ width, height, scheme }) => {
   await fits(); await shot('caps')
 
   /* 设置: the permission mode and acceptance as one choice each, saved with the form */
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="permissions"]').click()
   const perm = page.locator('[data-choices="bot-perm"]')
   await perm.waitFor()
@@ -193,6 +200,87 @@ const run = async ({ width, height, scheme }) => {
   await membership('dev').getByText('Team 加载失败', { exact: true }).waitFor()
   assert.doesNotMatch(await membership('dev').innerText(), /未加入 Team/)
   await fits()
+
+  /* Non-admin sees main bot's model & fallback settings as read-only and saves other fields without model keys,
+   * while non-main bot model settings remain editable. */
+  teamFailure = false
+  owner = false
+  await page.goto(base + '/#/bots/steve')
+  await page.reload()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+  await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+  await page.locator('[data-steve-model-readonly]').waitFor()
+  await page.locator('[data-steve-model-link]').waitFor()
+  const ownerNote = page.locator('[data-main-model-owner-only]')
+  await ownerNote.waitFor()
+  assert.match(await ownerNote.innerText(), /仅实例管理员可修改主 Bot|仅实例管理员可修改它的模型/)
+  await page.locator('[data-bot-fallback-row="0"]').waitFor()
+  assert.equal(await page.locator('[data-select="bot-harness"]').count(), 0)
+  assert.equal(await page.locator('[data-model-picker="bot-model"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-effort"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-fallback-harness-0"]').count(), 0)
+  assert.equal(await page.locator('[data-model-picker="bot-fallback-model-0"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-fallback-effort-0"]').count(), 0)
+  assert.equal(await page.locator('[data-bot-fallback-add]').count(), 0)
+  assert.equal(await page.locator('[data-bot-fallback-remove="0"]').count(), 0)
+  assert.equal(await page.locator('[data-runtime-setup-link]').count(), 0)
+
+  await page.locator('[data-bot-settings-tabs] [data-seg="identity"]').click()
+  await page.locator('[data-bot-role]').fill('协作助手')
+  const beforeStevePatches = patches.length
+  await page.locator('[data-save-bot]').click()
+  await page.locator('[data-save-bot]').waitFor({ state: 'detached' })
+  assert.equal(patches.length, beforeStevePatches + 1)
+  const stevePatch = patches[patches.length - 1]
+  assert.equal(stevePatch.id, 'steve')
+  assert.equal(stevePatch.role, '协作助手')
+  for (const k of ['harness', 'model', 'reasoning_effort', 'fallback_surfaces']) {
+    assert.equal(k in stevePatch, false, `non-admin steve save must omit ${k}`)
+  }
+
+  await page.goto(base + '/#/bots/dev')
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+  await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+  await page.locator('[data-select="bot-harness"]').waitFor()
+  assert.equal(await page.locator('[data-main-model-owner-only]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-harness"]').isDisabled(), false)
+
+  /* A2: Workspace bot removal menu & dialog gates */
+  meUserId = 'usr_carol'; owner = false; wsRole = 'member'
+  bots[1].owner = 'usr_alice'; bots[1].workspaces = ['default', 'w2']
+  bots[2].owner = 'usr_carol'; bots[2].workspaces = ['default', 'w2']
+  await page.goto(base + '/#/bots'); await page.reload()
+  await page.locator('[data-bot-menu="dev"]').click()
+  const devOwnerOnly = page.locator('[data-del-bot-owner-only="dev"]')
+  await devOwnerOnly.waitFor()
+  assert.equal(await page.locator('[data-del-bot="dev"]').count(), 0)
+  assert.equal(await devOwnerOnly.getAttribute('aria-disabled'), 'true')
+  assert.match(await devOwnerOnly.innerText(), /工作空间主人/)
+  await page.keyboard.press('Escape')
+
+  await page.locator('[data-bot-menu="doc"]').click()
+  await page.locator('[data-del-bot="doc"]').click()
+  const dlg = page.getByRole('alertdialog')
+  await dlg.waitFor()
+  await dlg.locator('[data-del-memory-owner-only]').waitFor()
+  assert.match(await dlg.locator('[data-del-memory-owner-only]').innerText(), /工作空间主人/)
+  assert.equal(await dlg.locator('[data-seg="delete"]').count(), 0)
+  if (shots && width === 1440) await page.screenshot({ path: `${shots}/bots-a2-member-dialog-${width}-${scheme}.png`, fullPage: true })
+  await dlg.locator('[data-del-bot-confirm]').click()
+  for (let i = 0; i < 50 && wsRemoves.length < 1; i++) await page.waitForTimeout(100)
+  assert.deepEqual(wsRemoves.at(-1), { id: 'doc', to: 'steve', memory: 'export' })
+
+  meUserId = 'usr_ws_owner'; owner = false; wsRole = 'owner'
+  await page.reload()
+  await page.locator('[data-bot-menu="dev"]').click()
+  await page.locator('[data-del-bot="dev"]').click()
+  await dlg.waitFor()
+  assert.equal(await dlg.locator('[data-del-memory-owner-only]').count(), 0)
+  await dlg.locator('[data-seg="delete"]').click()
+  await dlg.locator('[data-del-bot-confirm]').click()
+  for (let i = 0; i < 50 && wsRemoves.length < 2; i++) await page.waitForTimeout(100)
+  assert.deepEqual(wsRemoves.at(-1), { id: 'dev', to: 'steve', memory: 'delete' })
+
   assert.deepEqual(errors, [])
   await page.close()
 }

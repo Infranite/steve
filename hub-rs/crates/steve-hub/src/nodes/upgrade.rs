@@ -384,16 +384,19 @@ impl Upgrades {
     }
 
     /// Corrects a stale settled failure/unknown upgrade record when the Node reports running that
-    /// exact target version.
+    /// exact target build (version and commit; version-only when the recorded commit is blank).
     async fn reconcile_observed(&self, node: &str, build: &BuildIdentity) {
-        let (store, node_id, version, at) = (
+        let (store, node_id, version, commit, at) = (
             self.store.clone(),
             node.to_string(),
             build.version.clone(),
+            build.commit.clone(),
             now(),
         );
         let reconciled = tokio::task::spawn_blocking(move || {
-            store.write(|tx| store_nodes::upgrade_reconcile_observed(tx, &node_id, &version, at))
+            store.write(|tx| {
+                store_nodes::upgrade_reconcile_observed(tx, &node_id, &version, &commit, at)
+            })
         })
         .await;
         match reconciled {
@@ -403,6 +406,7 @@ impl Upgrades {
                     op = prev.operation_id,
                     previous_phase = prev.phase,
                     version = build.version,
+                    commit = build.commit,
                     "reconciled stale node upgrade record from reported build"
                 );
             }
@@ -808,7 +812,7 @@ impl Upgrades {
         let bytes = upgrade_archive(
             build,
             local,
-            super::install::installer(&build.version, &build.target),
+            super::install::installer(&build.version, &build.commit, &build.target),
         )
         .await?;
         let sha = hex::encode(Sha256::digest(&bytes));
@@ -848,7 +852,14 @@ impl Upgrades {
             .look(&row.node_id)
             .await
             .and_then(|seen| seen.build)
-            .is_some_and(|b| b.version == row.version);
+            .is_some_and(|b| {
+                store_nodes::upgrade_build_matches(
+                    &b.version,
+                    &b.commit,
+                    &row.version,
+                    &row.commit_sha,
+                )
+            });
         let (phase, error) = match s {
             _ if observed => ("succeeded".to_string(), None),
             None => (
@@ -895,15 +906,17 @@ impl Upgrades {
         let rows = tokio::task::spawn_blocking(move || {
             store.read(|c| {
                 let default = store_nodes::upgrade_default(c)?;
-                store_nodes::list_live(c)?
-                    .into_iter()
-                    .filter(|n| !n.local && n.state == "active")
-                    .map(|n| {
-                        let latest = store_nodes::upgrade_latest(c, &n.node_id)?;
-                        let policy = n.upgrade_policy.clone().unwrap_or_else(|| default.clone());
-                        Ok((n, policy, latest))
-                    })
-                    .collect::<steve_store::Result<Vec<_>>>()
+                Ok::<_, steve_store::StoreError>(
+                    store_nodes::list_live(c)?
+                        .into_iter()
+                        .filter(|n| !n.local && n.state == "active")
+                        .map(|n| {
+                            let policy =
+                                n.upgrade_policy.clone().unwrap_or_else(|| default.clone());
+                            (n, policy)
+                        })
+                        .collect::<Vec<_>>(),
+                )
             })
         })
         .await
@@ -912,8 +925,8 @@ impl Upgrades {
         .unwrap_or_default();
         let tasks = rows
             .into_iter()
-            .filter(|(n, _, _)| self.fleet.linked(&n.node_id))
-            .map(|(n, policy, latest)| {
+            .filter(|(n, _)| self.fleet.linked(&n.node_id))
+            .map(|(n, policy)| {
                 let me = self.clone();
                 let hub = hub.clone();
                 async move {
@@ -921,8 +934,37 @@ impl Upgrades {
                     if policy != "auto" || !me.assess(seen.as_ref()).0 {
                         return;
                     }
+                    let (store, node_id) = (me.store.clone(), n.node_id.clone());
+                    let Ok(Ok(Some((current_policy, latest)))) =
+                        tokio::task::spawn_blocking(move || {
+                            store.read(|c| {
+                                let Some(node) = store_nodes::get(c, &node_id)? else {
+                                    return Ok::<_, steve_store::StoreError>(None);
+                                };
+                                if node.local || node.state != "active" {
+                                    return Ok(None);
+                                }
+                                let default = store_nodes::upgrade_default(c)?;
+                                let current_policy = node.upgrade_policy.unwrap_or(default);
+                                let latest = store_nodes::upgrade_latest(c, &node_id)?;
+                                Ok(Some((current_policy, latest)))
+                            })
+                        })
+                        .await
+                    else {
+                        return;
+                    };
+                    if current_policy != "auto" {
+                        return;
+                    }
                     if latest.as_ref().is_some_and(|l| {
-                        !UPGRADE_DONE.contains(&l.phase.as_str()) || l.version == hub.version
+                        !UPGRADE_DONE.contains(&l.phase.as_str())
+                            || store_nodes::upgrade_build_matches(
+                                &l.version,
+                                &l.commit_sha,
+                                &hub.version,
+                                &hub.commit,
+                            )
                     }) {
                         return;
                     }
@@ -2144,9 +2186,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn look_reconciles_stale_failed_upgrade_record_when_node_reports_target_version() {
+    async fn look_reconciles_stale_failed_upgrade_record_only_when_target_build_matches() {
         let f = fixture(true, Some(build("0.11.1", 'b')), 1000);
-        // Seed a stale failed 0.6.0 -> 0.9.0 record while the Node is actually running 0.9.0.
+        // Seed a stale failed 0.6.0 -> 0.9.0@a record.
         let stale_row = UpgradeRow {
             operation_id: "nup_stale_090".into(),
             node_id: "n_a".into(),
@@ -2168,13 +2210,39 @@ mod tests {
         f.store
             .write(|tx| store_nodes::upgrade_insert(tx, &stale_row))
             .unwrap();
-        f.fleet.node.set_build(Some(build("0.9.0", 'c')));
 
-        let seen = f.up.look("n_a").await.expect("probe succeeds");
+        // Same version with a DIFFERENT commit must NOT falsely reconcile to succeeded.
+        f.fleet.node.set_build(Some(build("0.9.0", 'c')));
+        let _ = f.up.look("n_a").await.expect("probe succeeds");
+        let latest = f
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.phase, "failed");
         assert_eq!(
-            seen.build.as_ref().map(|b| b.version.as_str()),
-            Some("0.9.0")
+            latest.error.as_deref(),
+            Some("the hub restarted during the upgrade")
         );
+
+        // Same version with a blank commit must NOT reconcile a committed target row (fail closed).
+        f.fleet.node.set_build(Some(BuildIdentity {
+            version: "0.9.0".into(),
+            commit: String::new(),
+            target: TARGET.into(),
+        }));
+        let _ = f.up.look("n_a").await.expect("probe succeeds");
+        let latest = f
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.phase, "failed");
+
+        // Reporting the exact target build (version + commit) reconciles to succeeded.
+        f.fleet.node.set_build(Some(build("0.9.0", 'a')));
+        let seen = f.up.look("n_a").await.expect("probe succeeds");
+        assert_eq!(seen.build, Some(build("0.9.0", 'a')));
         let latest = f
             .store
             .read(|c| store_nodes::upgrade_latest(c, "n_a"))
@@ -2442,5 +2510,440 @@ mod tests {
         let view_after_late_ok = up.view(&node_row, "manual", None);
         assert_eq!(view_after_late_ok["stale"], false);
         assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
+    }
+
+    #[tokio::test]
+    async fn auto_sweep_upgrades_same_version_new_commit_and_skips_failed_same_build() {
+        let seed_row =
+            |op: &str, ver: &str, commit: &str, from: &str, phase: &str, ts: i64| UpgradeRow {
+                operation_id: op.into(),
+                node_id: "n_a".into(),
+                version: ver.into(),
+                commit_sha: commit.into(),
+                target: TARGET.into(),
+                from_version: Some(from.into()),
+                artifact: format!("{ARTIFACT_PREFIX}{op}"),
+                file: String::new(),
+                sha256: String::new(),
+                size: 0,
+                requested_by: "hub".into(),
+                force: false,
+                phase: phase.into(),
+                error: (phase != "succeeded").then(|| "prior failure".into()),
+                created: ts,
+                updated: ts,
+            };
+
+        // 1. Same version + new commit after a prior succeeded upgrade to 0.25.0@a -> starts once.
+        let f = fixture(true, Some(build("0.25.0", 'b')), 1000);
+        f.node.set_build(Some(build("0.25.0", 'a')));
+        f.store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_prev_a",
+                        "0.25.0",
+                        &"a".repeat(40),
+                        "0.24.0",
+                        "succeeded",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f.up.sweep().await;
+        let latest = f
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(latest.operation_id, "nup_prev_a");
+        assert_eq!(latest.version, "0.25.0");
+        assert_eq!(latest.commit_sha, "b".repeat(40));
+        let done = ended(&f, &latest.operation_id).await;
+        assert_eq!(done.phase, "succeeded", "{:?}", done.error);
+        assert_eq!(done.from_version.as_deref(), Some("0.25.0"));
+        assert_eq!(f.up.seen("n_a").unwrap().build, Some(build("0.25.0", 'b')));
+        assert_eq!(f.node.staged_upgrades().len(), 1);
+        // Subsequent sweep does not re-run.
+        f.up.sweep().await;
+        assert_eq!(f.node.staged_upgrades().len(), 1);
+
+        // 2. Failed same-version build stays rolled_back (not falsely reconciled on old commit)
+        //    and is not retried automatically.
+        let f_fail = fixture(true, Some(build("0.25.0", 'c')), 1000);
+        f_fail.node.set_build(Some(build("0.25.0", 'b')));
+        f_fail
+            .node
+            .set_upgrade_outcome("rolled_back", Some("new commit did not link"));
+        f_fail
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_prev_b",
+                        "0.25.0",
+                        &"b".repeat(40),
+                        "0.25.0",
+                        "succeeded",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_fail.up.sweep().await;
+        let attempt = f_fail
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(attempt.operation_id, "nup_prev_b");
+        let failed = ended(&f_fail, &attempt.operation_id).await;
+        assert_eq!(failed.phase, "rolled_back");
+        assert_eq!(f_fail.node.staged_upgrades().len(), 1);
+        // Next sweep runs look() -> reconcile_observed() while Node is still on 0.25.0@b.
+        f_fail.up.sweep().await;
+        let after_retry_sweep = f_fail
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_retry_sweep.operation_id, attempt.operation_id);
+        assert_eq!(
+            after_retry_sweep.phase, "rolled_back",
+            "old commit of the same version must not reconcile a failed target build to succeeded"
+        );
+        assert_eq!(
+            f_fail.node.staged_upgrades().len(),
+            1,
+            "failed same-version build must not be retried automatically"
+        );
+
+        // 2b. A prior `failed` same-version attempt on @c blocks retrying @c,
+        //     but does NOT block upgrading to a newer same-version commit @d.
+        let f_after_fail_same = fixture(true, Some(build("0.25.0", 'c')), 1000);
+        f_after_fail_same.node.set_build(Some(build("0.25.0", 'b')));
+        f_after_fail_same
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_failed_c",
+                        "0.25.0",
+                        &"c".repeat(40),
+                        "0.25.0",
+                        "failed",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_after_fail_same.up.sweep().await;
+        assert!(f_after_fail_same.node.staged_upgrades().is_empty());
+
+        let f_after_fail_new = fixture(true, Some(build("0.25.0", 'd')), 1000);
+        f_after_fail_new.node.set_build(Some(build("0.25.0", 'b')));
+        f_after_fail_new
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_failed_c",
+                        "0.25.0",
+                        &"c".repeat(40),
+                        "0.25.0",
+                        "failed",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_after_fail_new.up.sweep().await;
+        let promoted = f_after_fail_new
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(promoted.operation_id, "nup_failed_c");
+        assert_eq!(promoted.commit_sha, "d".repeat(40));
+        assert_eq!(
+            ended(&f_after_fail_new, &promoted.operation_id).await.phase,
+            "succeeded"
+        );
+        assert_eq!(f_after_fail_new.node.staged_upgrades().len(), 1);
+
+        // 3. Different version -> unchanged auto-upgrade behavior.
+        let f_ver = fixture(true, Some(build("0.26.0", 'd')), 1000);
+        f_ver.node.set_build(Some(build("0.25.0", 'b')));
+        f_ver
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_prev_25",
+                        "0.25.0",
+                        &"b".repeat(40),
+                        "0.24.0",
+                        "succeeded",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        f_ver.up.sweep().await;
+        let next = f_ver
+            .store
+            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.version, "0.26.0");
+        assert_eq!(ended(&f_ver, &next.operation_id).await.phase, "succeeded");
+        assert_eq!(f_ver.node.staged_upgrades().len(), 1);
+
+        // 4. Dev builds without a commit retain today's behavior.
+        let dev_empty_commit = fixture(
+            true,
+            Some(BuildIdentity {
+                version: "0.25.0".into(),
+                commit: String::new(),
+                target: TARGET.into(),
+            }),
+            1000,
+        );
+        dev_empty_commit.node.set_build(Some(build("0.25.0", 'a')));
+        dev_empty_commit
+            .store
+            .write(|tx| {
+                store_nodes::set_upgrade_default(tx, "auto", 1)?;
+                store_nodes::upgrade_insert(
+                    tx,
+                    &seed_row(
+                        "nup_dev_25",
+                        "0.25.0",
+                        &"a".repeat(40),
+                        "0.24.0",
+                        "failed",
+                        10,
+                    ),
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        dev_empty_commit.up.sweep().await;
+        assert!(dev_empty_commit.node.staged_upgrades().is_empty());
+
+        let dev_none = fixture(true, None, 1000);
+        dev_none
+            .store
+            .write(|tx| store_nodes::set_upgrade_default(tx, "auto", 1))
+            .unwrap();
+        let seen_none = dev_none.up.look("n_a").await;
+        assert_eq!(
+            dev_none.up.assess(seen_none.as_ref()),
+            (false, "hub_dev_build")
+        );
+        dev_none.up.sweep().await;
+        assert!(dev_none.node.staged_upgrades().is_empty());
+    }
+
+    #[tokio::test]
+    async fn settle_same_version_upgrade_succeeds_only_after_node_reports_new_commit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedUpgradeDiscovery {
+            base: Arc<FakeNode>,
+            status: Mutex<NodeUpgradeState>,
+            status_calls: AtomicUsize,
+            abandoned: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for ScriptedUpgradeDiscovery {
+            async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+                self.base.history(page).await
+            }
+            async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+                self.base.import_history(c).await
+            }
+            async fn import_page(
+                &self,
+                import: OperationId,
+                page: PageRequest,
+            ) -> ApiResult<ImportedPage> {
+                self.base.import_page(import, page).await
+            }
+            async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+                self.base.locate(source).await
+            }
+            async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+                self.base.set_session_capacity(sessions).await
+            }
+            async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+                self.base.probe(fresh).await
+            }
+            async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+                self.base.probe_build().await
+            }
+            async fn upgrade_switch(&self, s: UpgradeSwitch) -> ApiResult<NodeUpgradeState> {
+                if s.abandon {
+                    self.abandoned.fetch_add(1, Ordering::SeqCst);
+                    let mut st = self.status.lock().unwrap();
+                    st.phase = "abandoned".into();
+                    return Ok(st.clone());
+                }
+                Ok(self.status.lock().unwrap().clone())
+            }
+            async fn upgrade_status(&self, _: OperationId) -> ApiResult<NodeUpgradeState> {
+                self.status_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.status.lock().unwrap().clone())
+            }
+        }
+
+        struct ScriptedFleet(Arc<ScriptedUpgradeDiscovery>);
+        impl Fleet for ScriptedFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.0.clone()
+            }
+            fn linked(&self, _: &str) -> bool {
+                true
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let make = |op: &str, node_build: BuildIdentity, target_commit: &str, init_phase: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+            store.ensure_workspace().unwrap();
+            steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+            let base = FakeNode::new("n_a");
+            base.set_upgradable(true);
+            base.set_build(Some(node_build));
+            let disc = Arc::new(ScriptedUpgradeDiscovery {
+                base: base.clone(),
+                status: Mutex::new(NodeUpgradeState {
+                    operation: OperationId::new(op).unwrap(),
+                    phase: init_phase.into(),
+                    version: "0.25.0".into(),
+                    previous: Some("0.25.0".into()),
+                    error: (init_phase == "rolled_back" || init_phase == "failed")
+                        .then(|| "switch failed".into()),
+                    updated: Timestamp(1),
+                }),
+                status_calls: AtomicUsize::new(0),
+                abandoned: AtomicUsize::new(0),
+            });
+            let row = UpgradeRow {
+                operation_id: op.into(),
+                node_id: "n_a".into(),
+                version: "0.25.0".into(),
+                commit_sha: target_commit.into(),
+                target: TARGET.into(),
+                from_version: Some("0.25.0".into()),
+                artifact: format!("{ARTIFACT_PREFIX}{op}"),
+                file: String::new(),
+                sha256: String::new(),
+                size: 0,
+                requested_by: "hub".into(),
+                force: false,
+                phase: "switching".into(),
+                error: None,
+                created: 1,
+                updated: 1,
+            };
+            store
+                .write(|tx| store_nodes::upgrade_insert(tx, &row))
+                .unwrap();
+            let timing = Timing {
+                poll: Duration::from_millis(15),
+                stage: Duration::from_secs(5),
+                drain: Duration::from_secs(1),
+                health: Duration::from_secs(1),
+                probe: BUILD_PROBE_TIMEOUT,
+            };
+            let up = Upgrades::with(
+                store.clone(),
+                dir.path().join("data"),
+                Arc::new(ScriptedFleet(disc.clone())),
+                timing,
+                Some(build("0.25.0", 'b')),
+                None,
+            );
+            (dir, store, base, disc, up, row)
+        };
+
+        // 1. Staged on Hub restart while Node still reports old commit -> abandoned/failed, not succeeded.
+        let (_d1, _s1, _b1, disc1, up1, row1) = make(
+            "nup_settle_staged",
+            build("0.25.0", 'a'),
+            &"b".repeat(40),
+            "staged",
+        );
+        up1.settle(row1).await;
+        let r1 = up1.row("nup_settle_staged").await.unwrap();
+        assert_eq!(r1.phase, "failed");
+        assert_eq!(disc1.abandoned.load(Ordering::SeqCst), 1);
+
+        // 2. Switching while Node still reports 0.25.0@a -> stays switching until Node switches to @b.
+        let (_d2, _s2, base2, disc2, up2, row2) = make(
+            "nup_settle_switch",
+            build("0.25.0", 'a'),
+            &"b".repeat(40),
+            "switching",
+        );
+        let up2_task = up2.clone();
+        let handle = tokio::spawn(async move { up2_task.settle(row2).await });
+        steve_runtime::testkit::eventually_sync("settle polls switching status", || {
+            disc2.status_calls.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+        assert_eq!(
+            up2.row("nup_settle_switch").await.unwrap().phase,
+            "switching",
+            "must not mark same-version upgrade succeeded while Node still runs old commit"
+        );
+        base2.set_build(Some(build("0.25.0", 'b')));
+        disc2.status.lock().unwrap().phase = "succeeded".into();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let r2 = up2.row("nup_settle_switch").await.unwrap();
+        assert_eq!(r2.phase, "succeeded");
+        assert_eq!(up2.seen("n_a").unwrap().build, Some(build("0.25.0", 'b')));
+
+        // 3. Node rolled back on old commit stays rolled_back; Node already on new commit settles succeeded.
+        let (_d3, _s3, _b3, _disc3, up3, row3) = make(
+            "nup_settle_rb",
+            build("0.25.0", 'a'),
+            &"b".repeat(40),
+            "rolled_back",
+        );
+        up3.settle(row3).await;
+        assert_eq!(up3.row("nup_settle_rb").await.unwrap().phase, "rolled_back");
+
+        let (_d4, _s4, _b4, _disc4, up4, row4) = make(
+            "nup_settle_obs",
+            build("0.25.0", 'b'),
+            &"b".repeat(40),
+            "failed",
+        );
+        up4.settle(row4).await;
+        assert_eq!(up4.row("nup_settle_obs").await.unwrap().phase, "succeeded");
     }
 }

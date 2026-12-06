@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -195,9 +195,10 @@ test("typed skip details render localized interception headlines without leaking
   assert.equal(skipConnectionHref(""), "#/channels")
 })
 
-test("canStopHandling allows stopping active channel work but excludes outbox-pending and main-thread turns", () => {
+test("canStopHandling allows stopping active channel work but excludes checking, outbox-pending and main-thread turns", () => {
   assert.equal(canStopHandling({ state: "working" }), true)
   assert.equal(canStopHandling({ state: "working", out_status: null, main_turn: null }), true)
+  assert.equal(canStopHandling({ state: "working", out_status: "checking" }), false)
   assert.equal(canStopHandling({ state: "working", out_status: "pending" }), false)
   assert.equal(canStopHandling({ state: "working", main_turn: "m_main_1" }), false)
   for (const state of ["answered", "drafted", "blocked", "unknown", "recalled", "local", "waiting", "item", "failed", "skipped", "decided", "recorded", "none"]) {
@@ -205,6 +206,26 @@ test("canStopHandling allows stopping active channel work but excludes outbox-pe
   }
   assert.equal(canStopHandling(null), false)
   assert.equal(canStopHandling(undefined), false)
+})
+
+test("structured checking and pending send_at drive status and undo countdown labels", () => {
+  const now = 1_700_000_000_000
+  assert.equal(pendingUndoSeconds(null, now), 0)
+  assert.equal(pendingUndoSeconds(undefined, now), 0)
+  assert.equal(pendingUndoSeconds(Number.NaN, now), 0)
+  assert.equal(pendingUndoSeconds(now, now), 0)
+  assert.equal(pendingUndoSeconds(now - 500, now), 0)
+  assert.equal(pendingUndoSeconds(now + 9_100, now), 10)
+  assert.equal(pendingUndoSeconds(now + 10 * UNDO_TICK_MS, now), 10)
+
+  assert.equal(pendingStatusLabel(now + 10 * UNDO_TICK_MS, now), "待发送 · 10 秒内可撤回")
+  assert.equal(pendingStatusLabel(now, now), "正在发出")
+  assert.equal(pendingStatusLabel(null, now), "正在发出")
+
+  assert.equal(workingHandlingLabel({ out_status: "checking" }, now), "检查中")
+  assert.equal(workingHandlingLabel({ out_status: "pending", out_send_at: now + 4_200 }, now), "待发送 · 5 秒内可撤回")
+  assert.equal(workingHandlingLabel({ out_status: "pending", out_send_at: null }, now), "正在发出")
+  assert.equal(workingHandlingLabel({ out_status: null }, now), "处理中")
 })
 
 test("system_notice renders as a centered system timeline entry and resets adjacent sender runs (B4)", () => {
@@ -281,4 +302,290 @@ test("conversationPreview shows real sender attribution for me, steve, group pee
     conversationPreview({ dm: false, name: "研发群", last_text: "   ", last_author: "me", last_sender_name: null }),
     { sender: null, text: "暂无消息摘要" },
   )
+})
+
+test("conversationPreview renders structured system notices and unsupported categories without English fallback prose", () => {
+  // 1. Legacy/stored untitled system UnsupportedBlock suppresses raw "[system] Feishu system message" and "系统消息" sender prefix
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "[system] Feishu system message",
+      last_preview: { kind: "unsupported", category: "system", platform_type: "system", title: null },
+      last_author: "other",
+      last_sender_name: "系统消息",
+    }),
+    { sender: null, text: "系统消息" },
+  )
+
+  // 2. Untitled SystemNotice falls back to localized label
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "[feishu_system_99] Feishu system notice (type 99)",
+      last_preview: { kind: "system_notice", text: null },
+      last_author: "other",
+      last_sender_name: null,
+    }),
+    { sender: null, text: "系统消息" },
+  )
+
+  // 3. Resolved SystemNotice preserves real text cleanly without sender prefix
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "平台群",
+      last_text: "Alice 邀请 Bob 加入群聊",
+      last_preview: { kind: "system_notice", text: "Alice 邀请 Bob 加入群聊" },
+      last_author: "other",
+      last_sender_name: null,
+    }),
+    { sender: null, text: "Alice 邀请 Bob 加入群聊" },
+  )
+
+  // 4. Peer financial unsupported block without title shows localized label and keeps sender name
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "研发群",
+      last_text: "[hongbao] Feishu hongbao message",
+      last_preview: { kind: "unsupported", category: "financial", platform_type: "hongbao", title: null },
+      last_author: "other",
+      last_sender_name: "李雷",
+    }),
+    { sender: "李雷", text: "红包或转账" },
+  )
+
+  // 5. Unsupported block with a real title shows the title cleanly (without `[platform_type]` prefix)
+  assert.deepEqual(
+    conversationPreview({
+      dm: false,
+      name: "研发群",
+      last_text: "[custom_vote] Team Lunch Poll: 3 options",
+      last_preview: { kind: "unsupported", category: "app_object", platform_type: "custom_vote", title: "Team Lunch Poll" },
+      last_author: "other",
+      last_sender_name: "李雷",
+    }),
+    { sender: "李雷", text: "Team Lunch Poll" },
+  )
+
+  assert.equal(unsupportedCategoryLabel("system"), "系统消息")
+  assert.equal(unsupportedCategoryLabel("card"), "卡片消息")
+  assert.equal(unsupportedCategoryLabel("app_object"), "应用消息")
+  assert.equal(unsupportedCategoryLabel("media"), "媒体消息")
+  assert.equal(unsupportedCategoryLabel("financial"), "红包或转账")
+  assert.equal(unsupportedCategoryLabel("other"), "暂不支持的消息")
+})
+
+test("isSystemNoticeRecord and imTimeline render only system_notice rows as notices without sender headers", () => {
+  const notice = im("sys_1", DAY + 10_000, "系统消息", { kind: "system_notice", text: "Alice 邀请 Bob 加入群聊" })
+  assert.equal(isSystemNoticeRecord(notice), true)
+
+  // A message whose only content is an untitled system block is still a message: plugins send notices as system_notice.
+  const message = im("sys_msg", DAY + 20_000, "系统消息", {
+    kind: "message",
+    content_v2: {
+      blocks: [{ type: "unsupported", unsupported: { platform_type: "system", category: "system", summary: "Feishu system message" } }],
+      plain_fallback: "[system] Feishu system message",
+      provenance: { fidelity: { kind: "summary_only" } },
+    },
+  })
+  assert.equal(isSystemNoticeRecord(message), false)
+  assert.equal(isSystemNoticeRecord({ kind: "custom_event" }), false)
+
+  // Timeline renders the notice as `{ k: "system" }` and resets run grouping afterwards
+  const items = imTimeline([
+    im("m1", DAY + 1_000, "ann"),
+    notice,
+    im("m2", DAY + 20_000, "ann"),
+  ], ME)
+  assert.deepEqual(
+    items.map((x) => (x.k === "msg" ? `${x.r.id}:${x.head ? "head" : "-"}` : x.k === "system" ? `system:${x.r.id}` : x.k)),
+    ["day", "m1:head", "system:sys_1", "m2:head"],
+  )
+})
+
+test("deriveOlderPagingState drains local pages before remote and stays backwards-compatible", () => {
+  // Legacy payload omitting remote_* / history_end never shows spurious remote/end markers.
+  assert.deepEqual(deriveOlderPagingState({ has_more: false, next: null }), {
+    next: null,
+    remoteMore: false,
+    remoteNext: null,
+    historyEnd: false,
+    remoteStatus: undefined,
+  })
+  // When local records remain, local `next` takes precedence even if remote_more were true.
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: true,
+      next: { before: 100, before_id: "cm_10" },
+      remote_more: true,
+      remote_next: { before_ms: 90, page_token: null },
+      history_end: false,
+      remote_status: "idle",
+    }),
+    {
+      next: { before: 100, before_id: "cm_10" },
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: false,
+      remoteStatus: "idle",
+    },
+  )
+  // Remote tail exposes structured cursor, and exhausted sets historyEnd=true.
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: false,
+      next: null,
+      remote_more: true,
+      remote_next: { before_ms: 500, page_token: "tok_2" },
+      history_end: false,
+      remote_status: "fetched",
+    }),
+    {
+      next: null,
+      remoteMore: true,
+      remoteNext: { before_ms: 500, page_token: "tok_2" },
+      historyEnd: false,
+      remoteStatus: "fetched",
+    },
+  )
+  assert.deepEqual(
+    deriveOlderPagingState({
+      has_more: false,
+      next: null,
+      remote_more: false,
+      remote_next: null,
+      history_end: true,
+      remote_status: "exhausted",
+    }),
+    {
+      next: null,
+      remoteMore: false,
+      remoteNext: null,
+      historyEnd: true,
+      remoteStatus: "exhausted",
+    },
+  )
+})
+
+test("mergeOlderRecords and mergeLiveRecordReload preserve older pages and cap memory", () => {
+  const mk = (id, created, text = "hi") => im(id, DAY + created, "ann", { text })
+  const older = mergeOlderRecords([mk("m3", 30), mk("m4", 40)], [mk("m1", 10), mk("m3", 30, "dup"), mk("m2", 20)])
+  assert.equal(older.addedCount, 2)
+  assert.deepEqual(older.records.map((r) => r.id), ["m1", "m2", "m3", "m4"])
+
+  // Live reload delivers newest slice [m3_updated, m4, m5] while preserving older [m1, m2] and historyEnd.
+  const prevState = {
+    records: older.records,
+    next: null,
+    remoteMore: false,
+    remoteNext: null,
+    historyEnd: true,
+    remoteStatus: "exhausted",
+  }
+  const afterLive = mergeLiveRecordReload(prevState, {
+    records: [mk("m3", 30, "updated"), mk("m4", 40), mk("m5", 50)],
+    has_more: true,
+    next: { before: DAY + 30, before_id: "m3" },
+  })
+  assert.deepEqual(afterLive.records.map((r) => r.id), ["m1", "m2", "m3", "m4", "m5"])
+  assert.equal(afterLive.records[2].text, "updated")
+  assert.equal(afterLive.historyEnd, true, "live reload must preserve previously loaded older-history end state")
+  assert.equal(afterLive.next, null)
+
+  // Trimming at bottom (keepOldest=false) resets `next` safely to the oldest kept record instead of claiming historyEnd.
+  const trimmed = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20), mk("m3", 30)] },
+    { records: [mk("m3", 30), mk("m4", 40)], has_more: true, next: { before: DAY + 30, before_id: "m3" } },
+    3,
+    false,
+  )
+  assert.deepEqual(trimmed.records.map((r) => r.id), ["m2", "m3", "m4"])
+  assert.equal(trimmed.historyEnd, false)
+  assert.deepEqual(trimmed.next, { before: DAY + 20, before_id: "m2" })
+  assert.equal(trimmed.newer, null)
+
+  // Trimming while reading older (keepOldest=true) preserves the visible top window and exposes `newer` (OP-3).
+  const trimmedReadingOlder = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20), mk("m3", 30)] },
+    { records: [mk("m3", 30), mk("m4", 40)], has_more: true, next: { before: DAY + 30, before_id: "m3" } },
+    3,
+    true,
+  )
+  assert.deepEqual(trimmedReadingOlder.records.map((r) => r.id), ["m1", "m2", "m3"])
+  assert.equal(trimmedReadingOlder.historyEnd, true)
+  assert.deepEqual(trimmedReadingOlder.newer, { after: DAY + 30, after_id: "m3" })
+
+  // Non-overlapping live reload never stitches a silent gap (OP-4).
+  const gapAtBottom = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20)] },
+    { records: [mk("m5", 50), mk("m6", 60)], has_more: true, next: { before: DAY + 50, before_id: "m5" } },
+    10,
+    false,
+  )
+  assert.deepEqual(gapAtBottom.records.map((r) => r.id), ["m5", "m6"])
+  assert.equal(gapAtBottom.historyEnd, false)
+  assert.deepEqual(gapAtBottom.next, { before: DAY + 50, before_id: "m5" })
+  assert.equal(gapAtBottom.newer, null)
+
+  const gapReadingOlder = mergeLiveRecordReload(
+    { ...prevState, records: [mk("m1", 10), mk("m2", 20)] },
+    { records: [mk("m5", 50), mk("m6", 60)], has_more: true, next: { before: DAY + 50, before_id: "m5" } },
+    10,
+    true,
+  )
+  assert.deepEqual(gapReadingOlder.records.map((r) => r.id), ["m1", "m2"])
+  assert.equal(gapReadingOlder.historyEnd, true)
+  assert.deepEqual(gapReadingOlder.newer, { after: DAY + 20, after_id: "m2" })
+
+  // mergeOlderRecords trims newest tail on cap and exposes trimmedNewer; mergeNewerRecords trims oldest head (OP-3).
+  const olderCapped = mergeOlderRecords([mk("m3", 30), mk("m4", 40)], [mk("m1", 10), mk("m2", 20)], 3)
+  assert.deepEqual(olderCapped.records.map((r) => r.id), ["m1", "m2", "m3"])
+  assert.deepEqual(olderCapped.trimmedNewer, { after: DAY + 30, after_id: "m3" })
+
+  const newerCapped = mergeNewerRecords([mk("m1", 10), mk("m2", 20)], [mk("m3", 30), mk("m4", 40)], 3)
+  assert.deepEqual(newerCapped.records.map((r) => r.id), ["m2", "m3", "m4"])
+  assert.deepEqual(newerCapped.trimmedOlder, { before: DAY + 20, before_id: "m2" })
+})
+
+test("shouldAutoLoadOlder gates scroll auto-paging cleanly", () => {
+  const base = {
+    scrollTop: RECORD_SCROLL_TOP_LOAD_PX,
+    scrollHeight: 2000,
+    clientHeight: 800,
+    stuckAtBottom: false,
+    scrolledUp: true,
+    hasNext: false,
+    hasRemote: true,
+    loadingOlder: false,
+    olderError: "",
+    emptyAutoAttempts: 0,
+  }
+  assert.equal(shouldAutoLoadOlder(base), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrolledUp: false }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollTop: RECORD_SCROLL_TOP_LOAD_PX + 1 }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, stuckAtBottom: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollHeight: 800, clientHeight: 800 }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, loadingOlder: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, olderError: "failed" }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, emptyAutoAttempts: RECORD_REMOTE_AUTO_EMPTY_MAX }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: RECORD_REMOTE_AUTO_EMPTY_MAX }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: true, emptyAutoAttempts: 0 }), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, hasNext: false, hasRemote: false }), false)
+})
+
+test("shouldStayPinnedBottom unpins upward scroll before async scroll event without unpinning content shrink", () => {
+  const base = { stuck: true, scrollTop: 1250, lastTop: 1250, scrollHeight: 1754, clientHeight: 504, stickPx: 80 }
+  assert.equal(shouldStayPinnedBottom(base), true)
+  assert.equal(shouldStayPinnedBottom({ ...base, stuck: false }), false)
+  // User jumped/scrolled to top before browser dispatched async `scroll` event -> unpin immediately
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 0 }), false)
+  // Content grew while pinned at bottom -> stay pinned so observer keeps bottom in view
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollHeight: 1900 }), true)
+  // Content shrank causing browser to clamp scrollTop downward while still at bottom (dist < stickPx) -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 696, scrollHeight: 1200 }), true)
+  // Sub-pixel jitter within 1px -> stay pinned
+  assert.equal(shouldStayPinnedBottom({ ...base, scrollTop: 1249.5, scrollHeight: 1900 }), true)
 })

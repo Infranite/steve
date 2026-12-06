@@ -59,7 +59,7 @@ function Drill({ d }: { d: ItemDetail }) {
           <div className="pb-2"><Table label={t("stats:drill.byModel")} min={640} head={<tr><th className={th}>{t("stats:col.model")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.input")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.output")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.cacheRead")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.cacheWrite")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.hitRate")}</th><th className={cn(th, "pl-4 text-right")}><span className="inline-flex items-center gap-1">{t("stats:col.cost")}<Est /></span></th></tr>}>
             {d.by_model.map((m) => (
               <tr key={m.model} data-model={m.model}><td className="py-2.5">{m.label}</td><td className={num}>{fmtUsage(m,"input")}</td><td className={num}>{fmtUsage(m,"output")}</td><td className={num}>{fmtUsage(m,"cache_read")}</td><td className={num}>{fmtUsage(m,"cache_write")}</td><td className={num}>{fmtPct(m.hit_rate)}</td>
-                <td className={num}>{m.total ? (m.unpriced_tokens ? <a href="#/settings/stats" className="steve-link">{t("stats:word.unpriced")}</a> : fmtUsd(m.est)) : m.reported ? <span title={t("stats:word.adapterQuoteLowerBound")}>≥{fmtUsd(m.reported)}</span> : "—"}</td></tr>
+                <td className={num}>{m.total ? (m.unpriced_tokens ? <a href="#/settings/models" className="steve-link">{t("stats:word.unpriced")}</a> : fmtUsd(m.est)) : m.reported ? <span title={t("stats:word.adapterQuoteLowerBound")}>≥{fmtUsd(m.reported)}</span> : "—"}</td></tr>
             ))}
           </Table></div>
         </Panel>

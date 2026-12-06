@@ -202,11 +202,38 @@ pub struct Busy {
     pub end_ms: i64,
 }
 
+/// Bounded error category exposed by `/api/calendar/sources` without string parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceErrorKind {
+    MissingPermission,
+    Auth,
+    Unsupported,
+    Invalid,
+    Transient,
+}
+
+/// Structured last-sync failure for one calendar source connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSyncError {
+    pub kind: SourceErrorKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
     /// The source has no such method (a feature it did not declare).
     #[error("这个日历来源不支持这个操作")]
     Unsupported,
+    /// Upstream refused the operation because a required permission/scope is missing.
+    #[error("{message}")]
+    MissingPermission {
+        scope: Option<String>,
+        message: String,
+    },
     /// The credential was refused: the connection needs a new authorization.
     #[error("{0}")]
     Auth(String),
@@ -218,11 +245,33 @@ pub enum SourceError {
     Invalid(String),
 }
 
+impl SourceError {
+    pub fn kind(&self) -> SourceErrorKind {
+        match self {
+            Self::MissingPermission { .. } => SourceErrorKind::MissingPermission,
+            Self::Auth(_) => SourceErrorKind::Auth,
+            Self::Unsupported => SourceErrorKind::Unsupported,
+            Self::Invalid(_) => SourceErrorKind::Invalid,
+            Self::Transient(_) => SourceErrorKind::Transient,
+        }
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        match self {
+            Self::MissingPermission { scope, .. } => scope.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// A calendar source for the connections of one adapter.
 #[async_trait]
 pub trait CalendarSource: Send + Sync {
     /// The `connections.adapter` it serves.
     fn adapter(&self) -> &str;
+    /// Features known locally from static adapter capabilities or stored connection config.
+    /// Must never perform network I/O or open a remote session; used for paused connections.
+    fn cached_features(&self, cx: &ConnCx) -> Option<Features>;
     /// The features of this connection's calendar side; `None`: the connection is no calendar source
     /// (a connector without the profile).
     async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError>;
@@ -268,6 +317,8 @@ pub trait CalendarSource: Send + Sync {
 #[async_trait]
 pub trait ProfileCall: Send + Sync {
     fn adapter(&self) -> &str;
+    /// Stored `calendar.v1` features read locally without network I/O.
+    fn cached_declared(&self, cx: &ConnCx) -> Option<Features>;
     /// The `features` of the connection's `calendar.v1` declaration; `None` when it has none.
     async fn declared(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError>;
     async fn call(&self, cx: &ConnCx, method: &str, args: Value) -> Result<Value, SourceError>;
@@ -291,6 +342,9 @@ fn bounded<T>(xs: Vec<T>, max: usize, what: &str) -> Result<Vec<T>, SourceError>
 impl<P: ProfileCall> CalendarSource for JsonSource<P> {
     fn adapter(&self) -> &str {
         self.0.adapter()
+    }
+    fn cached_features(&self, cx: &ConnCx) -> Option<Features> {
+        self.0.cached_declared(cx)
     }
     async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
         self.0.declared(cx).await

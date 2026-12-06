@@ -1,4 +1,4 @@
-/* Devices · a Node (#/devices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
+/* Devices · a Node (#/settings/mydevices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
  * - Overview: can this Node take work right now? Needs-your-attention pinned at top, live snapshot, 4 module gateways.
  * - Harness: per-Node probes, local runtime setup/install, and CLI/ACP updates.
  * - Work & Resources: active/waiting sessions, token & network & disk usage, 24h charts, dispatch rules.
@@ -24,6 +24,7 @@ import { SetSelect } from "@/settings-controls"
 import { st, toast, refresh, useStore, deviceWorkEvidence } from "@/store"
 import { api, type AddHarnessModes, type AddHarnessProperties } from "@/api"
 import { go, Page, Empty, Loading } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
 import { OwnerChip } from "@/people/owner-chip"
 import { useT } from "@/i18n"
 import { date, longDur } from "@/i18n/format"
@@ -48,17 +49,24 @@ import { NodeHarnesses } from "@/devices-harnesses"
 import { NodeActionControls, useNodeActions, type NodeActions } from "@/devices-node-actions"
 import { cn } from "cn"
 
-const BACK = "#/devices/nodes"
+const BACK = "#/settings/mydevices"
 
-export function NodePage({ id, tab = "overview" }: { id: string; tab?: NodeTab }) {
+export function NodePage({ id, tab = "overview", embedded = false }: { id: string; tab?: NodeTab; embedded?: boolean }) {
   const t = useT(), { views, nodesRead, devicesError } = useDevices()
   const v = findNode(views, id)
-  const back: [string, string] = [BACK, t("devices:node.back")]
-  if (!v) return <Page title={t("devices:title")} back={back}>{nodesRead || devicesError ? <Empty title={t("devices:node.notFound")} /> : <Loading />}</Page>
-  return <NodeDetail key={v.id} v={v} tab={tab} />
+  const back: [string, string] = embedded
+    ? ["#/settings/mydevices", t("core:settingsEntry.myDevices")]
+    : [BACK, t("devices:node.back")]
+  if (!v) {
+    const inner = nodesRead || devicesError ? <Empty title={t("devices:node.notFound")} /> : <Loading />
+    return embedded
+      ? <SettingsFrame title={t("core:settingsEntry.myDevices")} back={back} wide paneId="mydevices">{inner}</SettingsFrame>
+      : <Page title={t("devices:title")} back={back}>{inner}</Page>
+  }
+  return <NodeDetail key={v.id} v={v} tab={tab} embedded={embedded} />
 }
 
-function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
+function NodeDetail({ v, tab, embedded }: { v: NodeView; tab: NodeTab; embedded: boolean }) {
   const t = useT(), { hubVersion, harnesses, harnessesError, reloadNodes } = useDevices()
   const { value: vit } = useNodeVitals(v.id)
   useStore()
@@ -109,36 +117,46 @@ function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
     [v, actionItems, activeSessions, harnessReadyCount],
   )
 
-  const switchTab = (next: NodeTab) => go(nodeHref(v.id, next))
+  const back: [string, string] = embedded
+    ? ["#/settings/mydevices", t("core:settingsEntry.myDevices")]
+    : [BACK, t("devices:node.back")]
+  const switchTab = (next: NodeTab) => {
+    if (embedded) {
+      const base = `#/settings/mydevices/nodes/${encodeURIComponent(v.id)}`
+      go(next === "overview" ? base : `${base}/${next}`)
+      return
+    }
+    go(nodeHref(v.id, next))
+  }
   const revoke = async () => {
     setBusy(true)
-    try { await api.revokeNode(v.id); toast(t("devices:node.revoked", { name: v.name })); reloadNodes(); go(BACK) } catch (e) { toast((e as Error).message) } finally { setBusy(false); setRevoking(false) }
+    try { await api.revokeNode(v.id); toast(t("devices:node.revoked", { name: v.name })); reloadNodes(); go(back[0]) } catch (e) { toast((e as Error).message) } finally { setBusy(false); setRevoking(false) }
   }
 
-  return (
-    <div className="device-page">
-      <Page max={1040} back={[BACK, t("devices:node.back")]} toolbarTop
-        title={<span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1">{name}{v.local && <Chip>{t("devices:map.builtIn")}</Chip>}<StatusBadge status={status} /></span>}
-        sub={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5" data-node-sub>{[via, facts].filter(Boolean).map((p, i, all) => <span key={i} className="inline-flex items-center gap-2"><span>{p}</span>{i < all.length - 1 && <span className="text-tertiary" aria-hidden>·</span>}</span>)}</span>}
-        toolbar={(w.editable || actions.pairable) && <>
-          {w.editable && v.state !== "pending" && (
-            <Button size="sm" variant="outline" disabled={w.busy} onClick={() => void w.setReceive(v.paused)} data-node-pause={v.paused ? "paused" : "active"}>
-              {w.busy ? <Spinner className="size-3.5" /> : v.paused ? <PlayIcon /> : <PauseIcon />}
-              {t(v.paused ? "devices:node.resume" : "devices:node.pause")}
-            </Button>
-          )}
-          {actions.pairable && (
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" aria-label={t("devices:node.more")} data-node-more />}><MoreHorizontalIcon /></DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onClick={() => setRenaming(true)} data-node-rename>{t("devices:node.rename")}</DropdownMenuItem>
-                <DropdownMenuItem variant="destructive" onClick={() => setRevoking(true)} data-node-revoke>{t("devices:node.revoke")}</DropdownMenuItem>
-                <DropdownMenuItem variant="destructive" onClick={() => setRemoving(true)} data-node-remove>{t("devices:remove.action")}</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-        </>}>
-        <div data-node-detail={v.id} data-node-page={v.id} data-node-active-tab={tab}>
+  const titleNode = <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1">{name}{v.local && <Chip>{t("devices:map.builtIn")}</Chip>}<StatusBadge status={status} /></span>
+  const subNode = <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5" data-node-sub>{[via, facts].filter(Boolean).map((p, i, all) => <span key={i} className="inline-flex items-center gap-2"><span>{p}</span>{i < all.length - 1 && <span className="text-tertiary" aria-hidden>·</span>}</span>)}</span>
+  const toolbarNode = (w.editable || actions.pairable) ? <>
+    {w.editable && v.state !== "pending" && (
+      <Button size="sm" variant="outline" disabled={w.busy} onClick={() => void w.setReceive(v.paused)} data-node-pause={v.paused ? "paused" : "active"}>
+        {w.busy ? <Spinner className="size-3.5" /> : v.paused ? <PlayIcon /> : <PauseIcon />}
+        {t(v.paused ? "devices:node.resume" : "devices:node.pause")}
+      </Button>
+    )}
+    {actions.pairable && (
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" aria-label={t("devices:node.more")} data-node-more />}><MoreHorizontalIcon /></DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem onClick={() => setRenaming(true)} data-node-rename>{t("devices:node.rename")}</DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" onClick={() => setRevoking(true)} data-node-revoke>{t("devices:node.revoke")}</DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" onClick={() => setRemoving(true)} data-node-remove>{t("devices:remove.action")}</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    )}
+  </> : undefined
+
+  const body = (
+    <>
+      <div data-node-detail={v.id} data-node-page={v.id} data-node-active-tab={tab}>
           <SegmentedControl
             kind="tabs"
             variant="tray"
@@ -192,7 +210,20 @@ function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
             </DialogContent>
           </Dialog>
         )}
-      </Page>
+    </>
+  )
+
+  return (
+    <div className="device-page h-full">
+      {embedded ? (
+        <SettingsFrame back={back} title={titleNode} sub={subNode} toolbar={toolbarNode} wide paneId="mydevices">
+          {body}
+        </SettingsFrame>
+      ) : (
+        <Page max={1040} back={back} toolbarTop title={titleNode} sub={subNode} toolbar={toolbarNode}>
+          {body}
+        </Page>
+      )}
     </div>
   )
 }

@@ -2,6 +2,7 @@
 export const REASONS = {
   "calendar.free_busy_only": { code: "invalid", params: [] },
   "calendar.not_ics": { code: "invalid", params: [] },
+  "calendar.paused": { code: "conflict", params: [] },
   "calendar.subscribed": { code: "conflict", params: [] },
   "config.bot_foreign_workspaces": { code: "forbidden", params: [] },
   "config.bot_heir_outside_workspace": { code: "invalid", params: [] },

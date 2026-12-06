@@ -1,4 +1,4 @@
-// Browser smoke for #/github multi-App creation, coexistence, personal-App install notice, and repo linking.
+// Browser smoke for #/settings/connections/github multi-App creation, coexistence, personal-App install notice, and repo linking.
 // Runs against synthetic API fixtures only (no external network).
 import assert from "node:assert/strict"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -44,7 +44,7 @@ const orgConn = {
 
 const errors = []
 
-async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/github" }) {
+async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/settings/connections/github" }) {
   const manifestCalls = []
   const linkCalls = []
   let current = structuredClone(overview)
@@ -156,7 +156,7 @@ try {
   {
     const { page } = await open({
       overview: { apps: [personalApp, orgAppPending], connections: [personalConn], repos: [], suggestions: [] },
-      hash: "/#/github?app=created",
+      hash: "/#/settings/connections/github?app=created",
     })
     await page.locator("[data-gh-created]").waitFor()
     const personalInstallText = await page.locator('[data-gh-app="steve-personal"] [data-gh-install]').innerText()
@@ -187,17 +187,17 @@ try {
     await dlg.waitFor()
     await dlg.locator('[data-gh-avail="alice-dev/personal-notes"]').click()
     await dlg.locator("[data-gh-add-go]").click()
-    await page.waitForFunction(() => location.hash.startsWith("#/github/ghr_7001"))
+    await page.waitForFunction(() => location.hash.startsWith("#/settings/connections/github/ghr_7001"))
 
     // Back to overview and link org repo via connection switcher
-    await page.goto(base + "/#/github")
+    await page.goto(base + "/#/settings/connections/github")
     await page.locator("[data-gh-add]").click()
     await dlg.waitFor()
     await dlg.locator('[data-select="gh-conn"]').click()
     await page.getByRole("option", { name: "acme-org", exact: false }).click()
     await dlg.locator('[data-gh-avail="acme-org/core-app"]').click()
     await dlg.locator("[data-gh-add-go]").click()
-    await page.waitForFunction(() => location.hash.startsWith("#/github/ghr_7002"))
+    await page.waitForFunction(() => location.hash.startsWith("#/settings/connections/github/ghr_7002"))
     assert.deepEqual(linkCalls.map((c) => [c.connection_id, c.gh_id]), [
       ["con_personal", 7001],
       ["con_org", 7002],

@@ -24,7 +24,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sortTags, type Rel } from "@/store"
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
-import { RunningNowPill } from "@/running-pill"
+import { nativeBridge } from "@/hub"
+import { isMacNativeApp } from "@/native-shell"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import { getRouteHash, go, replaceRoute, setRouteNotifier, subscribeRoute } from "@/route"
 
@@ -431,18 +433,30 @@ export function Disclosure({ label, children, open, onOpenChange, defaultOpen, c
 export const PANEL_W = "w-[320px]"
 /** Allocate the final docked width once, then reveal only the panel. Animating width makes the neighbouring
  * conversation rewrap and run its ResizeObserver/scroll anchoring on every animation frame. */
-export function SidePanel({ open, children, className, test }: { open: boolean; children: ReactNode; className?: string; test: Record<string, string> }) {
+export function SidePanel({ open, children, className, widthClass = PANEL_W, fallbackFocusSelector, test }: { open: boolean; children: ReactNode; className?: string; widthClass?: string; fallbackFocusSelector?: string; test: Record<string, string> }) {
   const [mounted, setMounted] = useState(open)
   const body = useRef<HTMLElement>(null), opener = useRef<HTMLElement | null>(null), focused = useRef(false)
   // Capture before a child such as history's search field takes focus in its mount effect.
   useLayoutEffect(() => {
-    if (open) { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; focused.current = false }
+    if (open) {
+      const active = document.activeElement
+      opener.current = active instanceof HTMLElement && active !== document.body ? active : null
+      focused.current = false
+    }
   }, [open])
   useEffect(() => {
     if (open) { setMounted(true); return }
     // Inert may already have blurred a keyboard user to body. Restore only their opener, not focus
     // elsewhere (including the other panel's toggle during a mutual switch).
-    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) opener.current?.focus({ preventScroll: true })
+    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) {
+      const target =
+        opener.current && opener.current !== document.body && opener.current.isConnected
+          ? opener.current
+          : fallbackFocusSelector
+            ? document.querySelector<HTMLElement>(fallbackFocusSelector)
+            : null
+      target?.focus({ preventScroll: true })
+    }
     let live = true
     // Includes reduced motion, a canceled animation (e.g. a mutual panel switch), and no animation at all.
     // An old exit must not unmount a panel that was reopened in the meantime.
@@ -454,8 +468,8 @@ export function SidePanel({ open, children, className, test }: { open: boolean; 
   }, [open])
   if (!open && !mounted) return null
   return (
-    <div className={cn("flex shrink-0 justify-end overflow-hidden", PANEL_W)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
-      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", PANEL_W, className)} {...(open ? test : {})}>{children}</aside>
+    <div className={cn("flex shrink-0 justify-end overflow-hidden", widthClass)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
+      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", widthClass, className)} {...(open ? test : {})}>{children}</aside>
     </div>
   )
 }
@@ -499,9 +513,6 @@ export function Page({ title, sub, back, actions, toolbar, toolbarTop = false, c
         ) : <MineButton className="-ml-0.5" />}
         {bar ?? (!back && <span className={cn("min-w-0 truncate type-headline transition-opacity duration-180", scrolled || noTitle ? "opacity-100" : "opacity-0")}>{title}</span>)}
         <span className="flex-1" />
-        {/* on a phone the sidebar is away: the running-status pill sits in a top-level page's header instead (a page
-          * with a way back is one thing already open, and its bar keeps to that) */}
-        {!back && <span className="md:hidden"><RunningNowPill className="steve-rn-head" align="end" quiet /></span>}
         <div className="flex shrink-0 items-center gap-1.5">{actions}</div>
       </header>
       <PageScroll scrollRef={scrollRef ?? own} onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 36)} virtual={virtual}>
@@ -583,14 +594,46 @@ let sheet: SheetState = null
 export const openSheet = (kind: string, payload?: any) => { sheet = { kind, payload }; emit() }
 export const closeSheet = () => { sheet = null; emit() }
 export const getSheet = () => sheet
+const SETTINGS_CHORD_WINDOW_MS = 800
+
 export function useCommandShortcut(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
+    let gAt = 0
     const keydown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return
-      event.preventDefault()
-      if (getSheet()?.kind === "command") closeSheet()
-      else openSheet("command")
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
+      const key = event.key.toLowerCase()
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
+        gAt = 0
+        if (key === "k") {
+          event.preventDefault()
+          if (getSheet()?.kind === "command") closeSheet()
+          else openSheet("command")
+          return
+        }
+        if (key === "," && !isMacNativeApp(nativeBridge()) && !isEditableKeyboardTarget(event.target)) {
+          event.preventDefault()
+          if (getSheet()) closeSheet()
+          go("#/settings")
+        }
+        return
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || getSheet() || isEditableKeyboardTarget(event.target)) {
+        gAt = 0
+        return
+      }
+      const now = Date.now()
+      if (key === "g") {
+        gAt = now
+        return
+      }
+      if (key === "s" && gAt && now - gAt <= SETTINGS_CHORD_WINDOW_MS) {
+        gAt = 0
+        event.preventDefault()
+        go("#/settings")
+        return
+      }
+      gAt = 0
     }
     window.addEventListener("keydown", keydown)
     return () => window.removeEventListener("keydown", keydown)
@@ -600,12 +643,18 @@ export function useCommandShortcut(enabled: boolean) {
 export function ItemRef({ id }: { id: string }) {
   const i = getItem(id)
   if (!i) return null
+  const bot = botName(i.b)
+  const progress = i.progress.trim()
   return (
     <UIItem variant="outline" size="sm" render={<button type="button" onClick={() => go("#/items/" + id)} />} data-item-ref={id} className="mt-3 w-full max-w-md rounded-xl border-transparent bg-card text-left shadow-[var(--lift)] hover:bg-card hover:shadow-[var(--lift-hover)] anim-in">
       <ItemMedia variant="icon" className="rounded-lg bg-muted text-muted-foreground"><ListTodoIcon className="size-4" strokeWidth={1.5} /></ItemMedia>
       <ItemContent className="min-w-0 gap-0.5">
         <ItemTitle className="w-full min-w-0 type-body"><span className="min-w-0 truncate">{i.t}</span></ItemTitle>
-        <ItemDescription className="truncate type-footnote"><span className="font-mono tabular-nums">{i.id}</span> · {botName(i.b)} · {i.progress}</ItemDescription>
+        <ItemDescription className="truncate type-footnote">
+          <span className="font-mono tabular-nums">{i.id}</span>
+          {bot ? ` · ${bot}` : ""}
+          {progress ? ` · ${progress}` : ""}
+        </ItemDescription>
       </ItemContent>
       <ItemActions><Status s={itemDisplayStatus(i)} /></ItemActions>
     </UIItem>

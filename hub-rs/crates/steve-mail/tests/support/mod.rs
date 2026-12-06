@@ -98,6 +98,7 @@ impl steve_modules::outbound::OutboundCheck for PassingCheck {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: (!cx.skip_model).then(|| "fixture-reviewer".into()),
+            skipped: None,
         }
     }
 }

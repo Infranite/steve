@@ -234,6 +234,14 @@ export default {
     edited: "Edited",
     forwarded: "Forwarded messages ({{count}})",
     unsupported: "Unsupported message type ({{type}})",
+    unsupportedCategory: {
+      system: "System message",
+      card: "Card message",
+      app_object: "App message",
+      media: "Media message",
+      financial: "Red packet or transfer",
+      other: "Unsupported message",
+    },
     stopLive: "Stop",
     placeholders: {
       image: "image",
@@ -573,5 +581,9 @@ export default {
     historyBackfillHint: "Read back after the connection was interrupted: only recorded, Steve did not act on it",
     madeItem: "Created item {{id}}",
     approve: "Review in conversation",
+  },
+  reactions: {
+    nameSeparator: ", ",
+    andMore: "{{names}} and {{count}} more",
   },
 }

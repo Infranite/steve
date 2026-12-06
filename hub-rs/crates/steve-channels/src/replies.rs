@@ -418,22 +418,55 @@ impl Replies {
         };
         ch.store()
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
-        let ta_started = ch.bind_channel_task_for_item(&ws, plan, &item, None).await;
-        if let Some(crate::thread_append::ThreadAppendOutcome::Sent {
-            first_message_id, ..
-        }) = ta_started
-        {
-            return Ok(Some(Acted {
-                label: format!("已转事项 {item}，已在话题内确认开始处理"),
-                decision_id: None,
-                out_message_id: first_message_id,
-                item_id: Some(item),
-                composer_skip: None,
-                skip_detail: None,
-                steps: None,
-            }));
+        let sender_is_bot = ch
+            .store()
+            .read(|r| {
+                crate::membership::is_bot_sender(
+                    r,
+                    plan.sender_account_id.as_deref(),
+                    plan.sender_party_id.as_deref(),
+                )
+            })
+            .unwrap_or(false);
+        // Proposed items (`ItemMode::Propose`), no-ack item conversions (`!acknowledge`), and
+        // bot-authored messages (e.g. G0 `decide::bot_notice`) are never bound to channel task
+        // reporting (`ThreadAppend` / `LiveTurn`). Policy: proposed items are also NOT
+        // auto-bound later when approved—human approvals surface completion via
+        // `Outbox::on_item_finished`, while bot-requester items stay silent for their whole life.
+        let should_ack = acknowledge && !sender_is_bot;
+        let should_bind = should_ack && mode == ItemMode::Start;
+        if should_bind {
+            let ta_started = ch.bind_channel_task_for_item(&ws, plan, &item, None).await;
+            if let Some(crate::thread_append::ThreadAppendOutcome::Sent {
+                first_message_id, ..
+            }) = ta_started
+            {
+                return Ok(Some(Acted {
+                    label: format!("已转事项 {item}，已在话题内确认开始处理"),
+                    decision_id: None,
+                    out_message_id: first_message_id,
+                    item_id: Some(item),
+                    composer_skip: None,
+                    skip_detail: None,
+                    steps: None,
+                }));
+            }
+        } else {
+            let skip_reason = if sender_is_bot {
+                "bot_requester"
+            } else if !acknowledge {
+                "no_ack"
+            } else {
+                "propose"
+            };
+            metrics::counter!(
+                "steve_channel_task_bind_total",
+                "outcome" => "skipped",
+                "reason" => skip_reason
+            )
+            .increment(1);
         }
-        if !acknowledge {
+        if !should_ack {
             return Ok(Some(acted(
                 &Delivered::skipped(crate::skip::SkipDetail::simple(
                     crate::skip::SkipReason::HandoffAckSuppressed,
@@ -811,8 +844,14 @@ fn prepare_item_request(
         let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
         let from_owner = sender_is_owner(r, &ws, plan.sender_party_id.as_deref())?;
         let goal = item_goal(&plan.text, &context, from_owner);
-        let proposal_draft =
-            (mode == ItemMode::Propose).then(|| item_goal_display(&plan.text, &context));
+        let proposal_draft = (mode == ItemMode::Propose).then(|| {
+            plan.proposal_draft
+                .clone()
+                .unwrap_or_else(|| item_goal_display(&plan.text, &context))
+        });
+        let proposal_prompt = (mode == ItemMode::Propose)
+            .then(|| plan.proposal_prompt.as_deref().cloned())
+            .flatten();
         let space_name = spaces::display_title(r, &space)?;
         let title = {
             let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -833,7 +872,7 @@ fn prepare_item_request(
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, LINK_SOURCE.into()),
             propose: mode == ItemMode::Propose,
-            proposal_prompt: None,
+            proposal_prompt,
             proposal_draft,
             accept_auto: false,
             run_id: String::new(),

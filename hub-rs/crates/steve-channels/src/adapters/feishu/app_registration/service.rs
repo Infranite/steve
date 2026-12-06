@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use steve_modules::accounts::connections::Connections;
+use steve_modules::accounts::connections::{BindExistingError, Connections, SecretError};
 use steve_modules::vault::{VaultError, VaultResult};
 use steve_modules::{ApiError, Caller, Modules};
 use steve_store::feishu_registration::{self as repo, Registration as Row};
@@ -18,8 +18,9 @@ use steve_store::{R, W, uid};
 pub use steve_store::feishu_registration::state;
 use zeroize::Zeroizing;
 
-use super::super::auth::{APP_ADAPTER, APP_SECRET};
-use super::super::client::guard_url;
+use super::super::auth::{APP_ADAPTER, APP_SECRET, MintError};
+use super::super::client::{self, NetworkKind, guard_url, scrub_detail};
+use super::super::verify::{AppVerifyError, verify_app_with_timeout};
 use super::protocol::{
     ARCHETYPE, Bases, Brand, MAX_INTERVAL_S, PATH, Poll, Secret, classify, parse_begin,
 };
@@ -40,10 +41,61 @@ pub enum Kind {
     Expired,
     Network,
     Provider,
-    VerifyFailed,
+    VerifyTokenRejected,
+    VerifyTokenNetwork,
+    VerifyBotUnavailable,
+    VerifyNotSelfBuilt,
+    VerifyBrandMismatch,
+    VerifyNetwork,
+    VerifyTimeout,
+    VerifyRateLimited,
+    VerifyUpsertRejected,
+    VerifyMissingCredentials,
+    VerifyVaultUnavailable,
     Conflict,
     MemberGone,
     CredentialsLost,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ErrorMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feishu_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene_type: Option<i64>,
+}
+
+impl ErrorMeta {
+    fn is_empty(self) -> bool {
+        self.feishu_code.is_none() && self.scene_type.is_none()
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredError {
+    text: String,
+    #[serde(flatten)]
+    meta: ErrorMeta,
+}
+
+fn encode_error(kind: Kind, meta: ErrorMeta) -> String {
+    let text = kind.text_with(meta);
+    if meta.is_empty() {
+        text
+    } else {
+        serde_json::to_string(&StoredError { text, meta }).unwrap_or_else(|_| kind.text().into())
+    }
+}
+
+fn decode_error(raw: Option<&str>) -> (Option<String>, ErrorMeta) {
+    let Some(s) = raw else {
+        return (None, ErrorMeta::default());
+    };
+    if let Ok(parsed) = serde_json::from_str::<StoredError>(s) {
+        return (Some(parsed.text), parsed.meta);
+    }
+    (Some(s.to_string()), ErrorMeta::default())
 }
 
 impl Kind {
@@ -53,12 +105,23 @@ impl Kind {
             Self::Expired => "expired",
             Self::Network => "network",
             Self::Provider => "provider",
-            Self::VerifyFailed => "verify_failed",
+            Self::VerifyTokenRejected => "verify_token_rejected",
+            Self::VerifyTokenNetwork => "verify_token_network",
+            Self::VerifyBotUnavailable => "verify_bot_unavailable",
+            Self::VerifyNotSelfBuilt => "verify_not_self_built",
+            Self::VerifyBrandMismatch => "verify_brand_mismatch",
+            Self::VerifyNetwork => "verify_network",
+            Self::VerifyTimeout => "verify_timeout",
+            Self::VerifyRateLimited => "verify_rate_limited",
+            Self::VerifyUpsertRejected => "verify_upsert_rejected",
+            Self::VerifyMissingCredentials => "verify_missing_credentials",
+            Self::VerifyVaultUnavailable => "verify_vault_unavailable",
             Self::Conflict => "conflict",
             Self::MemberGone => "member_gone",
             Self::CredentialsLost => "credentials_lost",
         }
     }
+
     /// The kind of a stored `error_kind` code.
     pub fn from_code(code: &str) -> Option<Self> {
         [
@@ -66,7 +129,17 @@ impl Kind {
             Self::Expired,
             Self::Network,
             Self::Provider,
-            Self::VerifyFailed,
+            Self::VerifyTokenRejected,
+            Self::VerifyTokenNetwork,
+            Self::VerifyBotUnavailable,
+            Self::VerifyNotSelfBuilt,
+            Self::VerifyBrandMismatch,
+            Self::VerifyNetwork,
+            Self::VerifyTimeout,
+            Self::VerifyRateLimited,
+            Self::VerifyUpsertRejected,
+            Self::VerifyMissingCredentials,
+            Self::VerifyVaultUnavailable,
             Self::Conflict,
             Self::MemberGone,
             Self::CredentialsLost,
@@ -82,10 +155,80 @@ impl Kind {
             Self::Expired => steve_i18n::t!("channels.registration.expired"),
             Self::Network => steve_i18n::t!("channels.registration.network"),
             Self::Provider => steve_i18n::t!("channels.registration.provider"),
-            Self::VerifyFailed => steve_i18n::t!("channels.registration.verify_failed"),
+            Self::VerifyTokenRejected => {
+                steve_i18n::t!("channels.registration.verify_token_rejected")
+            }
+            Self::VerifyTokenNetwork => {
+                steve_i18n::t!("channels.registration.verify_token_network")
+            }
+            Self::VerifyBotUnavailable => {
+                steve_i18n::t!("channels.registration.verify_bot_unavailable")
+            }
+            Self::VerifyNotSelfBuilt => {
+                steve_i18n::t!("channels.registration.verify_not_self_built")
+            }
+            Self::VerifyBrandMismatch => {
+                steve_i18n::t!("channels.registration.verify_brand_mismatch")
+            }
+            Self::VerifyNetwork => steve_i18n::t!("channels.registration.verify_network"),
+            Self::VerifyTimeout => steve_i18n::t!("channels.registration.verify_timeout"),
+            Self::VerifyRateLimited => {
+                steve_i18n::t!("channels.registration.verify_rate_limited")
+            }
+            Self::VerifyUpsertRejected => {
+                steve_i18n::t!("channels.registration.verify_upsert_rejected")
+            }
+            Self::VerifyMissingCredentials => {
+                steve_i18n::t!("channels.registration.verify_missing_credentials")
+            }
+            Self::VerifyVaultUnavailable => {
+                steve_i18n::t!("channels.registration.verify_vault_unavailable")
+            }
             Self::Conflict => steve_i18n::t!("channels.registration.conflict"),
             Self::MemberGone => steve_i18n::t!("channels.registration.member_gone"),
             Self::CredentialsLost => steve_i18n::t!("channels.registration.credentials_lost"),
+        }
+    }
+
+    pub(crate) fn message_with(self, meta: ErrorMeta) -> String {
+        match (self, meta.feishu_code, meta.scene_type) {
+            (Self::VerifyTokenRejected, Some(code), _) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_token_rejected_code",
+                    code = code
+                )
+            }
+            (Self::VerifyBotUnavailable, Some(code), _) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_bot_unavailable_code",
+                    code = code
+                )
+            }
+            (Self::VerifyNotSelfBuilt, _, Some(scene_type)) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_not_self_built_scene",
+                    scene_type = scene_type
+                )
+            }
+            (Self::VerifyNotSelfBuilt, Some(code), None) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_not_self_built_code",
+                    code = code
+                )
+            }
+            (Self::VerifyBrandMismatch, Some(code), _) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_brand_mismatch_code",
+                    code = code
+                )
+            }
+            (Self::VerifyRateLimited, Some(code), _) => {
+                steve_i18n::t!(
+                    "channels.registration.verify_rate_limited_code",
+                    code = code
+                )
+            }
+            _ => self.message(),
         }
     }
 
@@ -96,12 +239,74 @@ impl Kind {
             Self::Expired => "确认码已经过期，请重新开始",
             Self::Network => "暂时连不上飞书，稍后再试",
             Self::Provider => "飞书没有完成这次创建，请重新开始",
-            Self::VerifyFailed => "应用已经创建，但 Steve 用它连飞书没有成功；凭据已保存，可以重试",
+            Self::VerifyTokenRejected => {
+                "平台拒绝了这组应用凭据（可能是刚创建尚未生效、被停用或密钥不匹配），请稍等片刻再重试连接检查"
+            }
+            Self::VerifyTokenNetwork => {
+                "换取应用访问令牌时连不上平台或服务端暂不可用，请稍后重试连接检查"
+            }
+            Self::VerifyBotUnavailable => {
+                "这个应用的机器人能力还不能用：请到开发者后台开启机器人能力并发布一个版本，再回来重试连接检查"
+            }
+            Self::VerifyNotSelfBuilt => {
+                "这个应用不是企业自建应用，Steve 只支持企业自建应用：请在开发者后台创建企业自建应用后再接入"
+            }
+            Self::VerifyBrandMismatch => {
+                "飞书和 Lark 版本与当前应用不匹配：请核对应用所在的平台并重新发起连接"
+            }
+            Self::VerifyNetwork => "验证机器人连接时网络不通，请稍后点击“重试连接检查”",
+            Self::VerifyTimeout => "连接平台检查机器人时超时，请确认网络畅通后重试连接检查",
+            Self::VerifyRateLimited => "平台请求过于频繁被暂时限制，请稍等片刻再点击“重试连接检查”",
+            Self::VerifyUpsertRejected => {
+                "应用凭据已保存，但未能绑定到当前工作空间的连接规则；请检查已有连接或账号归属后重试"
+            }
+            Self::VerifyMissingCredentials => {
+                "本地保存的应用凭据不完整，请取消本次连接后重新开始，或在开发者后台查看凭据并用“使用已有应用”接入"
+            }
+            Self::VerifyVaultUnavailable => {
+                "本机保险箱暂时不可用，暂时无法读取已保存的应用凭据（凭据仍保留在本地，请勿取消）；请解锁保险箱、恢复密钥、允许钥匙串访问或等待密钥轮换完成后点击“重试连接检查”"
+            }
             Self::Conflict => "这个应用已经接入了，没有替换已有的连接",
             Self::MemberGone => "发起人已经不在这个工作空间，没有接入",
             Self::CredentialsLost => {
-                "飞书那边可能已经创建了应用，但 Steve 没有收到凭据；请在开发者后台重置 App Secret 后用“关联已有应用”接入"
+                "飞书那边可能已经创建了应用，但 Steve 没有收到凭据；请在开发者后台重置 App Secret 后用“使用已有应用”接入"
             }
+        }
+    }
+
+    pub(crate) fn text_with(self, meta: ErrorMeta) -> String {
+        match (self, meta.feishu_code, meta.scene_type) {
+            (Self::VerifyTokenRejected, Some(code), _) => {
+                format!(
+                    "平台拒绝了这组应用凭据（返回码 {code}，可能是刚创建尚未生效、被停用或密钥不匹配），请稍等片刻再重试连接检查"
+                )
+            }
+            (Self::VerifyBotUnavailable, Some(code), _) => {
+                format!(
+                    "这个应用的机器人能力还不能用（返回码 {code}）：请到开发者后台开启机器人能力并发布一个版本，再回来重试连接检查"
+                )
+            }
+            (Self::VerifyNotSelfBuilt, _, Some(scene_type)) => {
+                format!(
+                    "这个应用不是企业自建应用（应用类型编号 {scene_type}），Steve 只支持企业自建应用：请在开发者后台创建企业自建应用后再接入"
+                )
+            }
+            (Self::VerifyNotSelfBuilt, Some(code), None) => {
+                format!(
+                    "这个应用不是企业自建应用（返回码 {code}），Steve 只支持企业自建应用：请在开发者后台创建企业自建应用后再接入"
+                )
+            }
+            (Self::VerifyBrandMismatch, Some(code), _) => {
+                format!(
+                    "飞书和 Lark 版本与当前应用不匹配（返回码 {code}）：请核对应用所在的平台并重新发起连接"
+                )
+            }
+            (Self::VerifyRateLimited, Some(code), _) => {
+                format!(
+                    "平台请求过于频繁被暂时限制（返回码 {code}），请稍等片刻再点击“重试连接检查”"
+                )
+            }
+            _ => self.text().to_string(),
         }
     }
 }
@@ -146,12 +351,19 @@ impl RegistrationView for Row {
         put("connection_id", &self.connection_id);
         put("account_id", &self.account_id);
         // the stored text is zh-CN: an answer words a known kind in the request's language
+        let (raw_text, meta) = decode_error(self.error.as_deref());
         let error = match self.error_kind.as_deref().and_then(Kind::from_code) {
-            Some(k) if self.error.is_some() => Some(k.message()),
-            _ => self.error.clone(),
+            Some(k) if raw_text.is_some() => Some(k.message_with(meta)),
+            _ => raw_text,
         };
         put("error", &error);
         put("error_kind", &self.error_kind);
+        if let Some(code) = meta.feishu_code {
+            o.insert("feishu_code".into(), json!(code));
+        }
+        if let Some(scene) = meta.scene_type {
+            o.insert("scene_type".into(), json!(scene));
+        }
         v
     }
 }
@@ -173,6 +385,8 @@ pub struct Registrations {
     bases: Arc<Bases>,
     /// One second in the Hub; tests shorten it (intervals are counted in it).
     tick: Duration,
+    /// Per-HTTP-call timeout when verifying a saved credential (tests shorten it).
+    verify_timeout: Duration,
     tasks: Arc<Mutex<TaskMarks>>,
     /// One begin at a time per person and workspace (held across the provider call, not a DB lock).
     begins: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -218,6 +432,7 @@ impl Registrations {
             conns,
             bases: Arc::new(bases),
             tick: Duration::from_secs(1),
+            verify_timeout: client::TIMEOUT,
             tasks: Arc::new(Mutex::new(TaskMarks::default())),
             begins: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -226,6 +441,12 @@ impl Registrations {
     /// The unit of `interval` (tests).
     pub fn with_tick(mut self, tick: Duration) -> Self {
         self.tick = tick;
+        self
+    }
+
+    /// Timeout per verification HTTP request (tests).
+    pub fn with_verify_timeout(mut self, timeout: Duration) -> Self {
+        self.verify_timeout = timeout;
         self
     }
 
@@ -486,7 +707,7 @@ impl Registrations {
                         n += 1;
                     }
                 }
-                _ if r.error.is_none() => {
+                _ if r.error.is_none() && r.error_kind.is_none() => {
                     self.spawn_verify(r.id.clone());
                     n += 1;
                 }
@@ -500,7 +721,9 @@ impl Registrations {
     fn ensure_running(&self, r: &Row) {
         match r.state.as_str() {
             state::PENDING => self.spawn_poll(r.id.clone(), false),
-            state::SAVED if r.error.is_none() => self.spawn_verify(r.id.clone()),
+            state::SAVED if r.error.is_none() && r.error_kind.is_none() => {
+                self.spawn_verify(r.id.clone())
+            }
             // verifying with no check running (it died): check again
             state::VERIFYING if !self.is_running("verify", &r.id) => {
                 let now = self.now();
@@ -549,7 +772,7 @@ impl Registrations {
             if let Err(e) = self.verify(&id).await {
                 // an internal failure mid-check: back to a retryable saved credential, never stuck
                 tracing::error!(registration = %id, "feishu app registration check stopped: {e}");
-                if let Err(e) = self.back_to_saved(&id, Kind::Network) {
+                if let Err(e) = self.back_to_saved(&id, Kind::Network, ErrorMeta::default()) {
                     tracing::error!(registration = %id, "feishu app registration: could not reset: {e}");
                 }
             }
@@ -730,11 +953,50 @@ impl Registrations {
         let member =
             self.read(|c| steve_store::settings::user_is_member(c, &r.ws, &r.initiator))?;
         if !member {
-            return self.back_to_saved(id, Kind::MemberGone);
+            return self.record_verify_failure(
+                &r,
+                VerifyFailure {
+                    stage: "member",
+                    kind: Kind::MemberGone,
+                    meta: ErrorMeta::default(),
+                    log_detail: "initiating user is no longer a workspace member".into(),
+                },
+                &[],
+            );
         }
-        let (Some(item), Some(app_id)) = (r.vault_item.clone(), r.client_id.clone()) else {
-            return self.back_to_saved(id, Kind::VerifyFailed);
+        let (Some(item), Some(app_id)) = (
+            r.vault_item.clone().filter(|s| !s.trim().is_empty()),
+            r.client_id.clone().filter(|s| !s.trim().is_empty()),
+        ) else {
+            return self.record_verify_failure(
+                &r,
+                VerifyFailure {
+                    stage: "credential",
+                    kind: Kind::VerifyMissingCredentials,
+                    meta: ErrorMeta::default(),
+                    log_detail: format!(
+                        "missing registration credential fields (has_vault_item={}, has_client_id={})",
+                        r.vault_item.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        r.client_id.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    ),
+                },
+                &[],
+            );
         };
+        let Some(polled_brand) = Brand::parse(&r.brand) else {
+            return self.record_verify_failure(
+                &r,
+                VerifyFailure {
+                    stage: "config",
+                    kind: Kind::VerifyBrandMismatch,
+                    meta: ErrorMeta::default(),
+                    log_detail: format!("unrecognized registration brand: {}", r.brand),
+                },
+                &[],
+            );
+        };
+        let brand_mismatch =
+            !r.switched && Brand::parse(&r.brand_requested).is_some_and(|req| req != polled_brand);
         let mut config = json!({"app_id": app_id, "domain": r.brand});
         if let Some(b) = &self.bases.api_base {
             config["api_base"] = json!(b);
@@ -743,6 +1005,9 @@ impl Registrations {
         let (ws, initiator) = (r.ws.clone(), r.initiator.clone());
         let gone = Arc::new(Mutex::new(false));
         let gone_in = gone.clone();
+        let timeout = self.verify_timeout;
+        let known_secrets = Arc::new(Mutex::new(Vec::<Zeroizing<String>>::new()));
+        let known_for_verify = known_secrets.clone();
         let res = self
             .conns
             .bind_existing(
@@ -752,6 +1017,9 @@ impl Registrations {
                 config,
                 Vec::new(),
                 None,
+                move |cx| async move {
+                    verify_app_with_timeout(&cx, timeout, Some(known_for_verify)).await
+                },
                 move |w, done| {
                     if !steve_store::settings::user_is_member(w, &ws, &initiator)? {
                         *lock(&gone_in) = true;
@@ -775,27 +1043,290 @@ impl Registrations {
                 tracing::info!(registration = %id, connection = %d.connection_id, "feishu app registration succeeded");
                 Ok(())
             }
-            Err(_) if *lock(&gone) => self.back_to_saved(id, Kind::MemberGone),
-            Err(e) => {
-                let kind = match &e {
-                    VaultError::Api(ApiError::Conflict(_)) => Kind::Conflict,
-                    VaultError::Api(ApiError::Rule(_)) => Kind::VerifyFailed,
-                    _ => Kind::Network,
-                };
-                tracing::info!(registration = %id, kind = kind.code(), "feishu app registration: binding did not go through");
-                self.back_to_saved(id, kind)
+            Err(BindExistingError::Guard(_)) if *lock(&gone) => self.record_verify_failure(
+                &r,
+                VerifyFailure {
+                    stage: "guard",
+                    kind: Kind::MemberGone,
+                    meta: ErrorMeta::default(),
+                    log_detail: "initiating user left workspace before connection commit".into(),
+                },
+                &[],
+            ),
+            Err(BindExistingError::Guard(_)) => {
+                tracing::info!(
+                    registration = %id,
+                    "feishu app registration: binding rolled back (registration cancelled)"
+                );
+                Ok(())
+            }
+            Err(BindExistingError::Verify(e)) => {
+                let failure = classify_verify_error(e, brand_mismatch);
+                let known = lock(&known_secrets).clone();
+                self.record_verify_failure(&r, failure, &known)
+            }
+            Err(BindExistingError::Upsert(e)) => {
+                let known = lock(&known_secrets).clone();
+                self.record_verify_failure(&r, classify_vault_error("upsert", e), &known)
+            }
+            Err(BindExistingError::Setup(e)) => {
+                let known = lock(&known_secrets).clone();
+                self.record_verify_failure(&r, classify_vault_error("setup", e), &known)
             }
         }
     }
 
+    fn record_verify_failure(
+        &self,
+        r: &Row,
+        failure: VerifyFailure,
+        known_secrets: &[Zeroizing<String>],
+    ) -> VaultResult<()> {
+        let recorded = self.back_to_saved(&r.id, failure.kind, failure.meta)?;
+        if recorded {
+            let secret_refs: Vec<&str> = known_secrets.iter().map(|s| s.as_str()).collect();
+            let scrubbed_detail = scrub_detail(&failure.log_detail, &secret_refs);
+            tracing::warn!(
+                registration = %r.id,
+                brand = %r.brand,
+                brand_requested = %r.brand_requested,
+                stage = failure.stage,
+                error_kind = failure.kind.code(),
+                feishu_code = failure.meta.feishu_code,
+                scene_type = failure.meta.scene_type,
+                detail = %scrubbed_detail,
+                "feishu app registration: verification failed (credential kept)"
+            );
+        } else {
+            tracing::debug!(
+                registration = %r.id,
+                stage = failure.stage,
+                error_kind = failure.kind.code(),
+                "feishu app registration: verification failure discarded (registration no longer verifying)"
+            );
+        }
+        Ok(())
+    }
+
     /// A check that did not bind: back to `credentials_saved` with the reason (if still verifying;
-    /// a cancel committed first stays cancelled).
-    fn back_to_saved(&self, id: &str, kind: Kind) -> VaultResult<()> {
+    /// a cancel committed first stays cancelled). Returns `true` when this call wrote the failure.
+    fn back_to_saved(&self, id: &str, kind: Kind, meta: ErrorMeta) -> VaultResult<bool> {
         let now = self.now();
+        let stored_error = encode_error(kind, meta);
         self.write(|tx| {
-            repo::verification_failed(tx, id, (kind.text(), kind.code()), now)?;
-            Ok(())
+            Ok(repo::verification_failed(
+                tx,
+                id,
+                (&stored_error, kind.code()),
+                now,
+            )?)
         })
+    }
+}
+
+struct VerifyFailure {
+    stage: &'static str,
+    kind: Kind,
+    meta: ErrorMeta,
+    log_detail: String,
+}
+
+fn classify_verify_error(err: AppVerifyError, brand_mismatch: bool) -> VerifyFailure {
+    match err {
+        AppVerifyError::MissingAppId => VerifyFailure {
+            stage: "credential",
+            kind: Kind::VerifyMissingCredentials,
+            meta: ErrorMeta::default(),
+            log_detail: err.to_string(),
+        },
+        AppVerifyError::Secret(s) => classify_secret_error(s),
+        AppVerifyError::Mint(m) => {
+            let log_detail = m.log_detail();
+            match m {
+                MintError::CredentialsRejected { code, .. } => VerifyFailure {
+                    stage: "token",
+                    kind: if brand_mismatch {
+                        Kind::VerifyBrandMismatch
+                    } else {
+                        Kind::VerifyTokenRejected
+                    },
+                    meta: ErrorMeta {
+                        feishu_code: Some(code),
+                        scene_type: None,
+                    },
+                    log_detail,
+                },
+                MintError::Rejected { code, .. } => VerifyFailure {
+                    stage: "token",
+                    kind: Kind::VerifyTokenRejected,
+                    meta: ErrorMeta {
+                        feishu_code: Some(code),
+                        scene_type: None,
+                    },
+                    log_detail,
+                },
+                MintError::Unauthorized { .. } => VerifyFailure {
+                    stage: "token",
+                    kind: Kind::VerifyTokenRejected,
+                    meta: ErrorMeta::default(),
+                    log_detail,
+                },
+                MintError::RateLimited { code, .. } => VerifyFailure {
+                    stage: "token",
+                    kind: Kind::VerifyRateLimited,
+                    meta: ErrorMeta {
+                        feishu_code: code,
+                        scene_type: None,
+                    },
+                    log_detail,
+                },
+                MintError::Network(NetworkKind::Timeout) => VerifyFailure {
+                    stage: "token",
+                    kind: Kind::VerifyTimeout,
+                    meta: ErrorMeta::default(),
+                    log_detail,
+                },
+                MintError::Network(_)
+                | MintError::Server { .. }
+                | MintError::Decode { .. }
+                | MintError::MissingToken
+                | MintError::HostForbidden(_) => VerifyFailure {
+                    stage: "token",
+                    kind: Kind::VerifyTokenNetwork,
+                    meta: ErrorMeta::default(),
+                    log_detail,
+                },
+            }
+        }
+        AppVerifyError::TokenRejected { code, detail } => VerifyFailure {
+            stage: "bot_info",
+            kind: Kind::VerifyTokenRejected,
+            meta: ErrorMeta {
+                feishu_code: code,
+                scene_type: None,
+            },
+            log_detail: detail,
+        },
+        AppVerifyError::BotUnavailable { code, detail, .. } => VerifyFailure {
+            stage: "bot_info",
+            kind: Kind::VerifyBotUnavailable,
+            meta: ErrorMeta {
+                feishu_code: code,
+                scene_type: None,
+            },
+            log_detail: detail,
+        },
+        AppVerifyError::NotSelfBuilt {
+            scene_type,
+            feishu_code,
+            detail,
+        } => VerifyFailure {
+            stage: "app_info",
+            kind: Kind::VerifyNotSelfBuilt,
+            meta: ErrorMeta {
+                feishu_code,
+                scene_type,
+            },
+            log_detail: detail,
+        },
+        AppVerifyError::RateLimited {
+            stage,
+            code,
+            detail,
+        } => VerifyFailure {
+            stage: stage.as_str(),
+            kind: Kind::VerifyRateLimited,
+            meta: ErrorMeta {
+                feishu_code: code,
+                scene_type: None,
+            },
+            log_detail: detail,
+        },
+        AppVerifyError::Timeout { stage, detail } => VerifyFailure {
+            stage: stage.as_str(),
+            kind: Kind::VerifyTimeout,
+            meta: ErrorMeta::default(),
+            log_detail: detail,
+        },
+        AppVerifyError::Network { stage, detail, .. } => VerifyFailure {
+            stage: stage.as_str(),
+            kind: Kind::VerifyNetwork,
+            meta: ErrorMeta::default(),
+            log_detail: detail,
+        },
+    }
+}
+
+fn classify_secret_error(err: SecretError) -> VerifyFailure {
+    let log_detail = err.to_string();
+    let kind = match err {
+        SecretError::NoCredential | SecretError::MissingItem | SecretError::MissingField(_) => {
+            Kind::VerifyMissingCredentials
+        }
+        SecretError::Vault(v) => match v {
+            VaultError::Locked
+            | VaultError::Denied
+            | VaultError::KeyMissing
+            | VaultError::Rotating
+            | VaultError::NotInitialized
+            | VaultError::AlreadyInitialized
+            | VaultError::KeyExists
+            | VaultError::BadRecoveryCode
+            | VaultError::StaleLogin
+            | VaultError::NoExecutionNode => Kind::VerifyVaultUnavailable,
+            VaultError::TimedOut => Kind::VerifyTimeout,
+            VaultError::Api(api) => match api {
+                ApiError::Conflict(_) => Kind::Conflict,
+                ApiError::NotFound(_) => Kind::VerifyMissingCredentials,
+                ApiError::Rule(_)
+                | ApiError::Invalid(_)
+                | ApiError::Forbidden(_)
+                | ApiError::Unauthenticated
+                | ApiError::Typed(_) => Kind::VerifyUpsertRejected,
+                ApiError::Internal(_) => Kind::VerifyVaultUnavailable,
+                ApiError::Gateway(_) => Kind::VerifyNetwork,
+            },
+        },
+    };
+    VerifyFailure {
+        stage: "credential",
+        kind,
+        meta: ErrorMeta::default(),
+        log_detail,
+    }
+}
+
+fn classify_vault_error(stage: &'static str, err: VaultError) -> VerifyFailure {
+    let log_detail = err.to_string();
+    let kind = match err {
+        VaultError::Locked
+        | VaultError::Denied
+        | VaultError::KeyMissing
+        | VaultError::Rotating
+        | VaultError::NotInitialized
+        | VaultError::AlreadyInitialized
+        | VaultError::KeyExists
+        | VaultError::BadRecoveryCode
+        | VaultError::StaleLogin
+        | VaultError::NoExecutionNode => Kind::VerifyVaultUnavailable,
+        VaultError::TimedOut => Kind::VerifyTimeout,
+        VaultError::Api(api) => match api {
+            ApiError::Conflict(_) => Kind::Conflict,
+            ApiError::Rule(_)
+            | ApiError::Invalid(_)
+            | ApiError::Forbidden(_)
+            | ApiError::NotFound(_)
+            | ApiError::Unauthenticated
+            | ApiError::Typed(_)
+            | ApiError::Internal(_)
+            | ApiError::Gateway(_) => Kind::VerifyUpsertRejected,
+        },
+    };
+    VerifyFailure {
+        stage,
+        kind,
+        meta: ErrorMeta::default(),
+        log_detail,
     }
 }
 
@@ -841,7 +1372,7 @@ mod tests {
                 return false;
             };
             row.state == state::SAVED
-                && row.error_kind.as_deref() == Some(Kind::VerifyFailed.code())
+                && row.error_kind.as_deref() == Some(Kind::VerifyBotUnavailable.code())
                 && !regs.has_background_task(&id)
         })
         .await;
@@ -879,5 +1410,173 @@ mod tests {
             steve_store::feishu_registration::fixtures::connections(env.store(), None).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn temporary_vault_states_and_vault_errors_avoid_missing_credentials() {
+        let secret_cases: Vec<(SecretError, Kind)> = vec![
+            (SecretError::NoCredential, Kind::VerifyMissingCredentials),
+            (SecretError::MissingItem, Kind::VerifyMissingCredentials),
+            (
+                SecretError::MissingField("app_secret".into()),
+                Kind::VerifyMissingCredentials,
+            ),
+            (
+                SecretError::Vault(VaultError::Locked),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::Denied),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::KeyMissing),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::Rotating),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::NotInitialized),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::AlreadyInitialized),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::KeyExists),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::BadRecoveryCode),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::StaleLogin),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::NoExecutionNode),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::TimedOut),
+                Kind::VerifyTimeout,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Conflict("dup".into()))),
+                Kind::Conflict,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::NotFound("item".into()))),
+                Kind::VerifyMissingCredentials,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Rule("r".into()))),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Invalid(vec!["f".into()]))),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Forbidden("no".into()))),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Unauthenticated)),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Typed(steve_types::Error::new(
+                    steve_types::Code::Invalid,
+                    "typed",
+                )))),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Internal("db".into()))),
+                Kind::VerifyVaultUnavailable,
+            ),
+            (
+                SecretError::Vault(VaultError::Api(ApiError::Gateway(
+                    steve_modules::gateway::GatewayError::NeedsTools,
+                ))),
+                Kind::VerifyNetwork,
+            ),
+        ];
+        for (err, expected) in secret_cases {
+            let f = classify_secret_error(err);
+            assert_eq!(
+                f.kind, expected,
+                "unexpected secret classification: {:?}",
+                f.kind
+            );
+        }
+
+        let vault_cases: Vec<(VaultError, Kind)> = vec![
+            (VaultError::Locked, Kind::VerifyVaultUnavailable),
+            (VaultError::Denied, Kind::VerifyVaultUnavailable),
+            (VaultError::KeyMissing, Kind::VerifyVaultUnavailable),
+            (VaultError::Rotating, Kind::VerifyVaultUnavailable),
+            (VaultError::NotInitialized, Kind::VerifyVaultUnavailable),
+            (VaultError::AlreadyInitialized, Kind::VerifyVaultUnavailable),
+            (VaultError::KeyExists, Kind::VerifyVaultUnavailable),
+            (VaultError::BadRecoveryCode, Kind::VerifyVaultUnavailable),
+            (VaultError::StaleLogin, Kind::VerifyVaultUnavailable),
+            (VaultError::NoExecutionNode, Kind::VerifyVaultUnavailable),
+            (VaultError::TimedOut, Kind::VerifyTimeout),
+            (
+                VaultError::Api(ApiError::Conflict("dup".into())),
+                Kind::Conflict,
+            ),
+            (
+                VaultError::Api(ApiError::Rule("r".into())),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Invalid(vec!["f".into()])),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Forbidden("no".into())),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::NotFound("x".into())),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Unauthenticated),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Typed(steve_types::Error::new(
+                    steve_types::Code::Invalid,
+                    "typed",
+                ))),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Internal("db".into())),
+                Kind::VerifyUpsertRejected,
+            ),
+            (
+                VaultError::Api(ApiError::Gateway(
+                    steve_modules::gateway::GatewayError::NeedsTools,
+                )),
+                Kind::VerifyUpsertRejected,
+            ),
+        ];
+        for (err, expected) in vault_cases {
+            let f = classify_vault_error("upsert", err);
+            assert_eq!(
+                f.kind, expected,
+                "unexpected vault classification: {:?}",
+                f.kind
+            );
+        }
     }
 }

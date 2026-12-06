@@ -1430,3 +1430,359 @@ async fn empty_supersession_takes_no_write_lock_and_union_closes_both_link_kinds
     assert_eq!(status(&h, &draft_reply_to), "discarded");
     assert_eq!(status(&h, &draft_source_only), "discarded");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_owner_reactions_suppress_and_supersede_across_source_ids_and_dual_conn_spaces() {
+    use steve_channel_api::{
+        ActorOrigin, EmojiRef, EventId, InboundEnvelope, InboundEvent, MessageContent,
+        MessageCreatedEvent, MessageLocator, PrincipalRef, ReactionChangedEvent, ReactionOp,
+        TimestampMs,
+    };
+    use steve_channels::fake::v2::{CapabilityProfile, DEFAULT_GROUP_SPACE, FakeChannelDriver};
+    use steve_channels::inbound_v2;
+    use steve_channels::v2_session;
+
+    let h = setup().await;
+    let own_driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let own_bound = v2_session::register_v2_driver(
+        &h.ch,
+        WS,
+        &h.me,
+        own_driver,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("bind own driver");
+    let bot_driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let bot_bound = v2_session::register_v2_driver(
+        &h.ch,
+        WS,
+        &h.oncall,
+        bot_driver,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("bind bot driver");
+
+    let env_wrap = |id: &str, ts: i64, payload: InboundEvent| InboundEnvelope {
+        event_id: EventId::new(id),
+        cursor: None,
+        occurred_at: TimestampMs::new(ts),
+        time_precision_ms: 1,
+        received_at: TimestampMs::new(ts),
+        payload,
+    };
+
+    // 1. Mode::Own single-connection: source_id-only message (`platform_id: None`) mentioning you
+    //    drafts + opens a decision card; `SelfManual` 👌 reaction (even with unlinked external
+    //    actor id) canonicalizes to `h.my_account`, marks owner handled, and supersedes BOTH.
+    let now = h.ch.now();
+    let loc1 = MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450235637");
+    let out1 = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_own_msg_1",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc1.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("71002", "Colleague"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("@Owner 我的甚至还没有看到发货呢！"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: true,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("own msg 1");
+    let steve_channels::inbound_v2::InboundV2Outcome::StoredMessage {
+        space_id: _sp_own,
+        message_id: mid_own,
+        ..
+    } = out1
+    else {
+        panic!("expected StoredMessage");
+    };
+    settled_v2_checks(&h).await;
+    let (draft1, dec1) = inspect::messages::message_id(h.env.store())
+        .expect("list message ids")
+        .into_iter()
+        .filter_map(|r| r[0].as_str().map(str::to_owned))
+        .find_map(|id| {
+            let row = inspect::messages::message_status_decision_id_by_id(h.env.store(), &id)
+                .expect("query status/decision")
+                .into_iter()
+                .next()?;
+            (row[0].as_str() == Some("draft"))
+                .then(|| row[1].as_str().map(|d| (id, d.to_owned())))
+                .flatten()
+        })
+        .expect("draft and open decision created before reaction");
+
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_own_ok_rx",
+            now + 5_000,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc1,
+                actor: PrincipalRef::human("71001_unlinked", "OwnerNick"),
+                actor_origin: ActorOrigin::SelfManual,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("own 👌 reaction");
+
+    assert_eq!(status(&h, &draft1), "discarded");
+    let (dec_status, dec_res) = decision(&h, &dec1);
+    assert_eq!(
+        (dec_status.as_str(), dec_res["superseded"].as_str()),
+        ("expired", Some(BY_REACTED))
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_channels::incoming_reactions::owner_reacted(r, WS, &mid_own))
+            .expect("owner_reacted")
+            .is_some()
+    );
+
+    // 1b. Backfill `MessageCreated` arriving WITH `reactions` (`includes_self = true`) suppresses
+    //     drafting BEFORE responder opens a draft!
+    let drafts_before_hist = drafts(&h);
+    let out_hist = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_own_msg_with_hist_ok",
+            now + 1_800_000,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450235699"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("71002", "Colleague"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("@Owner 这一条我已经点过 OK 了"),
+                created_at: TimestampMs::new(now + 1_800_000),
+                edited_at: None,
+                mentions_self: true,
+                is_backfill: false,
+                reactions: vec![steve_channel_api::MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: Vec::new(),
+                    reactor_profiles: Vec::new(),
+                    includes_self: true,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("msg with history reaction");
+    let steve_channels::inbound_v2::InboundV2Outcome::StoredMessage {
+        message_id: mid_hist,
+        ..
+    } = out_hist
+    else {
+        panic!("expected StoredMessage");
+    };
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_channels::incoming_reactions::owner_reacted(r, WS, &mid_hist))
+            .expect("owner_reacted hist check")
+            .is_some(),
+        "includes_self=true reaction on MessageCreatedEvent must mark owner_reacted"
+    );
+    settled_v2_checks(&h).await;
+    let drafts_after_hist = drafts(&h);
+    assert_eq!(
+        drafts_after_hist, drafts_before_hist,
+        "owner's reaction included in MessageCreatedEvent.reactions must suppress drafting immediately"
+    );
+
+    // 2. Dual-connection space: Bot owns `spaces.connection_id`, personal `Mode::Own` connection
+    //    is in `space_identities`. `presence::mine` must include the personal account via
+    //    `space_identities`, and `ActorOrigin::Unknown` self-reaction must canonicalize and supersede.
+    let shared_space_ext = "oc_dual_conn_group";
+    let t2 = now + 1_920_000;
+    let bot_msg = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bot_bound,
+        env_wrap(
+            "ev_dual_bot_msg",
+            t2,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(shared_space_ext, "7715418368450235999"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("71003", "Alice"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("ping in shared group"),
+                created_at: TimestampMs::new(t2),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("bot msg");
+    let steve_channels::inbound_v2::InboundV2Outcome::StoredMessage {
+        space_id: shared_sp,
+        message_id: shared_mid,
+        ..
+    } = bot_msg
+    else {
+        panic!("expected StoredMessage");
+    };
+    let loc_shared = MessageLocator::from_source(shared_space_ext, "7715418368450235999");
+    let own_seen = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_dual_own_msg",
+            t2,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_shared.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("71003", "Alice"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("ping in shared group"),
+                created_at: TimestampMs::new(t2),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: Vec::new(),
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("own duplicate attach");
+    assert!(matches!(
+        own_seen,
+        steve_channels::inbound_v2::InboundV2Outcome::StoredMessage { .. }
+    ));
+    let mine_accounts = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_message_repo::presence::accounts(r, WS, &shared_sp))
+        .expect("mine accounts");
+    assert!(
+        mine_accounts.contains(&h.my_account),
+        "presence::MINE must include space_identities mode=self account: {mine_accounts:?}"
+    );
+
+    // Seed an outgoing `as_user=1` reaction row for 👀 -> must NOT count as manual handling when cold `Unknown` echo arrives.
+    h.env
+        .store()
+        .write(|w| -> steve_store::Result<()> {
+            steve_store::channel_message_repo::reactions::acknowledge(
+                w,
+                WS,
+                &shared_mid,
+                t2 + 100,
+            )?;
+            steve_store::channel_message_repo::reactions::save_result(
+                w,
+                &shared_mid,
+                steve_store::channel_message_repo::reactions::Change {
+                    id: Some("rx_out_1"),
+                    emoji: Some("👀"),
+                    as_user: true,
+                    error: None,
+                },
+                Some("ack"),
+                t2 + 101,
+            )?;
+            Ok(())
+        })
+        .expect("seed outgoing as_user reaction");
+    let self_id = steve_channels::fake::v2::DEFAULT_OWNER_ID;
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_dual_unknown_echo",
+            t2 + 1_000,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc_shared.clone(),
+                actor: PrincipalRef::human(self_id, "Owner"),
+                actor_origin: ActorOrigin::Unknown,
+                emoji: EmojiRef::unicode("👀"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("unknown outgoing echo");
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_channels::incoming_reactions::owner_reacted(r, WS, &shared_mid))
+            .expect("owner_reacted check")
+            .is_none(),
+        "outgoing as_user reaction echo must never qualify as owner-handled"
+    );
+
+    // Cold `Unknown` self reaction with 👌 (NOT outgoing) DOES count as owner-handled across dual-conn space!
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &own_bound,
+        env_wrap(
+            "ev_dual_unknown_ok",
+            t2 + 2_000,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc_shared,
+                actor: PrincipalRef::human(self_id, "Owner"),
+                actor_origin: ActorOrigin::Unknown,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("unknown self ok");
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_channels::incoming_reactions::owner_reacted(r, WS, &shared_mid))
+            .expect("owner_reacted check")
+            .is_some(),
+        "cold fallback self 👌 reaction on shared space must count as owner-handled"
+    );
+}
+
+async fn settled_v2_checks(h: &H) {
+    checked(h).await;
+}

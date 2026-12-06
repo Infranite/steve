@@ -337,7 +337,7 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
     if (u.origin !== base) return route.abort()
     if (p === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "0.14.1", api: 2, login: { token: false, oidc: false } } })
     if (!p.startsWith("/api/")) return route.continue()
-    if (p === "/api/shell") return route.fulfill({ json: { version: "0.14.1", web_version: "0.14.1", owner: true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices, runtimes } })
+    if (p === "/api/shell") return route.fulfill({ json: { version: "0.14.1", web_version: "0.14.1", owner: state.owner ?? true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices, runtimes } })
     if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [...state.items.values()], session: state.sessions, decision: state.decisions }, { rev: state.rev }) })
     if (p === "/api/views") {
       const kind = u.searchParams.get("kind")
@@ -419,6 +419,43 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
       }
       state.rev += 1
       return route.fulfill({ json: { ok: true }, headers: { "x-steve-rev": String(state.rev) } })
+    }
+
+    const itemHandoffMatch = /^\/api\/items\/([^/]+)\/handoff$/.exec(p)
+    const sessionHandoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p)
+    if ((itemHandoffMatch || sessionHandoffMatch) && req.method() === "POST") {
+      const targetId = decodeURIComponent((itemHandoffMatch ?? sessionHandoffMatch)[1])
+      const kind = itemHandoffMatch ? "handoff" : "session_handoff"
+      const body = req.postDataJSON()
+      calls.push({ kind, id: targetId, body })
+      const parentItemId = itemHandoffMatch
+        ? targetId
+        : (state.sessions.find((s) => s.id === targetId)?.item_id ?? "ST-42")
+      const nextId = `ses_handoff_${calls.length}`
+      const nextBot = body.bot ?? state.items.get(parentItemId)?.bot_id ?? "steve"
+      const nextHarness = body.harness ?? bots.find((b) => b.id === nextBot)?.harness ?? "claude-code"
+      state.sessions.push(
+        sessionView({
+          id: nextId,
+          ws: "default",
+          item_id: parentItemId,
+          no: state.sessions.filter((s) => s.item_id === parentItemId).length + 1,
+          bot_id: nextBot,
+          title: "交接新会话",
+          harness: nextHarness,
+          model: body.model ?? null,
+          device_id: "hub",
+          node_id: "local",
+          status: "running",
+          readonly: false,
+          cwd: "/workspace/acme-export",
+          source: "Steve",
+          created: Date.now(),
+          updated: Date.now(),
+        }),
+      )
+      state.rev += 1
+      return route.fulfill({ json: { session: nextId }, headers: { "x-steve-rev": String(state.rev) } })
     }
 
     const wfMatch = /^\/api\/items\/([^/]+)\/workflow$/.exec(p)
@@ -1268,6 +1305,81 @@ try {
     await noOverflow(page, "session desktop dark")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/session-desktop-dark.png` }) }
     await page.close()
+  }
+
+  /* ── 2b. Handoff make_bot_default: only instance admin can update main Bot (steve) defaults ── */
+  {
+    // 1) Non-admin on main Bot item ST-WF: checkbox locked with explanation, submit omits make_bot_default
+    const nonAdminState = buildState(), nonAdminCalls = []
+    nonAdminState.owner = false
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10000)
+    page.on("pageerror", (e) => { console.error("pageerror:", e); errors.push(`handoff-non-admin: ${e.message}`) })
+    await mountRoute(page, nonAdminState, nonAdminCalls, "light")
+
+    await page.goto(`${base}/#/items/ST-WF`)
+    await page.locator('[data-item-more]').waitFor()
+    await page.locator('[data-item-more]').click()
+    await page.locator('[data-item-handoff]').click()
+    await page.locator('[data-mode="harness"]').waitFor()
+    await page.locator('[data-mode="harness"]').click()
+
+    const defaultRow = page.locator('[data-handoff-make-default]')
+    await defaultRow.waitFor()
+    assert.equal(await defaultRow.getAttribute('data-locked'), 'true', 'non-admin main Bot handoff default checkbox must be locked')
+    const defaultCheckbox = defaultRow.locator('input[type="checkbox"]')
+    assert.equal(await defaultCheckbox.isDisabled(), true, 'non-admin main Bot handoff default checkbox must be disabled')
+    assert.equal(await defaultCheckbox.isChecked(), false)
+    const ownerOnlyNote = page.locator('[data-handoff-make-default-note="owner-only"]')
+    await ownerOnlyNote.waitFor()
+    assert.match(await ownerOnlyNote.innerText(), /仅实例管理员/)
+    await defaultRow.click({ force: true })
+    assert.equal(await defaultCheckbox.isChecked(), false, 'locked checkbox must stay unchecked when clicked')
+    if (shots) { await settle(page); await page.screenshot({ path: `${shots}/handoff-steve-non-admin.png` }) }
+
+    await page.locator('[data-testid="handoff-go"]').click()
+    await defaultRow.waitFor({ state: 'detached' })
+    const wfHandoffCall = nonAdminCalls.find((c) => c.kind === 'handoff' && c.id === 'ST-WF')
+    assert.ok(wfHandoffCall, 'non-admin item handoff must still succeed')
+    assert.equal(wfHandoffCall.body.make_bot_default, undefined, 'non-admin handoff payload must omit make_bot_default')
+
+    // 2) Non-admin on non-main Bot item ST-42 (dev): checkbox remains enabled
+    await page.goto(`${base}/#/items/ST-42`)
+    await page.locator('[data-item-more]').waitFor()
+    await page.locator('[data-item-more]').click()
+    await page.locator('[data-item-handoff]').click()
+    await page.locator('[data-mode="harness"]').waitFor()
+    await page.locator('[data-mode="harness"]').click()
+    const devRow = page.locator('[data-handoff-make-default]')
+    await devRow.waitFor()
+    assert.equal(await devRow.getAttribute('data-locked'), null, 'non-admin non-main Bot handoff default checkbox must stay unlocked')
+    assert.equal(await devRow.locator('input[type="checkbox"]').isDisabled(), false, 'non-admin non-main Bot handoff default checkbox must be enabled')
+    assert.equal(await page.locator('[data-handoff-make-default-note="owner-only"]').count(), 0)
+    await page.close()
+
+    // 3) Instance admin on main Bot item ST-WF: checkbox remains enabled
+    const adminState = buildState(), adminCalls = []
+    adminState.owner = true
+    const adminPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" })
+    adminPage.setDefaultTimeout(10000)
+    adminPage.on("pageerror", (e) => { console.error("pageerror:", e); errors.push(`handoff-admin: ${e.message}`) })
+    await mountRoute(adminPage, adminState, adminCalls, "light")
+
+    await adminPage.goto(`${base}/#/items/ST-WF`)
+    await adminPage.locator('[data-item-more]').waitFor()
+    await adminPage.locator('[data-item-more]').click()
+    await adminPage.locator('[data-item-handoff]').click()
+    await adminPage.locator('[data-mode="harness"]').waitFor()
+    await adminPage.locator('[data-mode="harness"]').click()
+    const adminRow = adminPage.locator('[data-handoff-make-default]')
+    await adminRow.waitFor()
+    assert.equal(await adminRow.getAttribute('data-locked'), null, 'admin main Bot handoff default checkbox must stay unlocked')
+    const adminCheckbox = adminRow.locator('input[type="checkbox"]')
+    assert.equal(await adminCheckbox.isDisabled(), false, 'admin main Bot handoff default checkbox must be enabled')
+    assert.equal(await adminPage.locator('[data-handoff-make-default-note="owner-only"]').count(), 0)
+    await adminCheckbox.check()
+    assert.equal(await adminCheckbox.isChecked(), true)
+    await adminPage.close()
   }
 
   /* ── 3. Mobile 390px Light & Dark: Top Chips, 5-Tab Bar, Properties Bottom Sheet, Action Confirmations, Single-Mascot Session ── */

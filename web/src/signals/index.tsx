@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ArrowRightIcon, ChevronRightIcon, FileIcon, ListTreeIcon, RadioIcon, WorkflowIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Page, Group, Segmented, Chips, StatusDot, Empty, go, SearchField, ConnectPrompt } from "@/ui"
+import { Group, Segmented, Chips, StatusDot, Empty, go, SearchField, ConnectPrompt } from "@/ui"
 import { cn } from "@/lib/utils"
 import { st, tm, toast, botName, useShellStore } from "@/store"
 import { flowApi, errText, sourceLabel, SOURCE_LABEL, type Signal, type SignalDetail } from "@/api/flow"
@@ -37,14 +37,15 @@ type Range = "today" | "7d"
 let mode: Mode = "outcome", range: Range = "today", query = ""
 const openGroups = new Set<string>(DEFAULT_OPEN_GROUPS)
 
-/** `#/signals?e=<id>`: the signal to open and scroll to */
+/** `#/auto/signals?e=<id>`: the signal to open and scroll to */
 const focusOf = () => new URLSearchParams(location.hash.split("?")[1] ?? "").get("e")
-/** `#/signals?g=<group>`: an outcome group to expand and scroll to */
+/** `#/auto/signals?g=<group>`: an outcome group to expand and scroll to */
 const focusGroupOf = (): SignalGroupKey | null => {
   const g = new URLSearchParams(location.hash.split("?")[1] ?? "").get("g")
   return isSignalGroupKey(g) ? g : null
 }
 
+/** The Signals tab of Automation (`#/auto/signals`). */
 export function SignalsView() {
   useShellStore()
   const t = useT(), [, force] = useState(0), r = () => force((x) => x + 1)
@@ -97,7 +98,7 @@ export function SignalsView() {
     setRow(signalRowKey(s)); r()
     setTimeout(() => document.querySelector(`[data-sig-id="${CSS.escape(focus)}"]`)?.scrollIntoView({ block: "center" }), 250)
   }, [focus, L.data])
-  /* open the linked outcome group (`#/signals?g=blocked` / `?g=failed`) */
+  /* open the linked outcome group (`#/auto/signals?g=blocked` / `?g=failed`) */
   const doneGroup = useRef<string | null>(null)
   useEffect(() => {
     if (!focusGroup || !L.data || doneGroup.current === focusGroup) return
@@ -108,20 +109,21 @@ export function SignalsView() {
     setTimeout(() => document.querySelector(`[data-sig-group="${CSS.escape(focusGroup)}"]`)?.scrollIntoView({ block: "start" }), 200)
   }, [focusGroup, L.data])
 
-  if (L.error && !L.data) return <Failed title={t("misc:signals.title")} msg={errText(L.error)} retry={() => void L.reload()} />
+  if (L.error && !L.data) return <Failed title="" msg={errText(L.error)} retry={() => void L.reload()} />
   /* nothing has ever been connected and nothing came in: no filters to show, only the way to start */
   const hasAny = (stats?.total ?? 0) > 0 || (L.data?.items.length ?? 0) > 0
   const bare = !connected && L.data && !hasAny && !query
-  return (
-    <Page title={t("misc:signals.title")} sub={t("misc:signals.sub")} max={760}
-      toolbar={bare ? undefined : <Segmented value={mode} onChange={(v) => { mode = v; r() }} options={[["outcome", t("misc:signals.byOutcome")], ["source", t("misc:signals.bySource")]] as const} />}>
-      {!bare && <div className="mb-6 flex flex-wrap items-center gap-2">
+  const modeSeg = <Segmented size="sm" label={t("misc:signals.title")} value={mode} onChange={(v) => { mode = v; r() }} options={[["outcome", t("misc:signals.byOutcome")], ["source", t("misc:signals.bySource")]] as const} />
+  const body = (
+    <>
+      {!bare && <div className="mb-6 flex flex-wrap items-center gap-2" data-auto-signals>
         <SearchField className="basis-full sm:basis-0 sm:flex-1" aria-label={t("misc:signals.search")} placeholder={t("misc:signals.searchPlaceholder")} value={q} onChange={(e) => setQ(e.target.value)} data-sig-search />
         {/* Chips shows its values, so they are the labels here and map back to the range */}
         <Chips value={rangeLabel(range)} onChange={(v) => { range = v === rangeLabel("today") ? "today" : "7d"; r() }} options={[rangeLabel("today"), rangeLabel("7d")]} />
+        {modeSeg}
       </div>}
       {bare ? <ConnectPrompt icon={<RadioIcon />} title={t("misc:signals.empty.connectTitle")} sub={t("misc:signals.empty.connectSub")} data-sig-connect
-          action={<><Button size="sm" onClick={() => go("#/accounts")}>{t("misc:signals.empty.connect")}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/auto/rules")}>{t("misc:signals.empty.toAuto")}</Button></>} />
+          action={<><Button size="sm" onClick={() => go("#/settings/connections/accounts")}>{t("misc:signals.empty.connect")}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/auto/rules")}>{t("misc:signals.empty.toAuto")}</Button></>} />
         : L.data && !hasAny && <Empty title={query ? t("misc:signals.empty.noMatch") : range === "today" ? t("misc:signals.empty.today") : t("misc:signals.empty.week")}
           sub={query ? undefined : range === "today" ? t("misc:signals.empty.todaySub") : undefined}
           action={!query && range === "today" ? <Button variant="outline" onClick={() => { range = "7d"; r() }} data-sig-week>{t("misc:signals.empty.seeWeek")}</Button> : undefined} />}
@@ -146,8 +148,9 @@ export function SignalsView() {
           />
         ))}
       </div>
-    </Page>
+    </>
   )
+  return <div>{body}</div>
 }
 
 function SignalGroupSection({

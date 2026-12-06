@@ -177,15 +177,16 @@ const ACTIVE_KIND = {
   steve: "steve",
   other: "other",
 } as const
-const PHASE_STAGE: Record<string, ThreadResearchStage> = {
-  route: "triage",
-  triage: "triage",
-  research: "preparing",
-  answer: "submitted",
-  supplement: "calling_tool",
-  config: "calling_tool",
-  item: "calling_tool",
-}
+const PHASE_KEY = {
+  start: "start",
+  route: "route",
+  triage: "route",
+  research: "research",
+  answer: "answer",
+  supplement: "supplement",
+  config: "config",
+  item: "item",
+} as const
 function LiveStepsView({ l, mid, t0, thinkingStartedAt, thinkingAt, thinkingStage, thought, reply, phase, rawPhase, memory, action }: {
   l: ReturnType<typeof useChatLive<import("@/thread/chat-progress").LiveRun | null>>
   mid?: string; t0?: number; thinkingStartedAt?: number; thinkingAt?: number; thinkingStage?: ThreadResearchStage
@@ -203,12 +204,17 @@ function LiveStepsView({ l, mid, t0, thinkingStartedAt, thinkingAt, thinkingStag
   }, [l, thought, reply, t0, t])
   const kind = down ? undefined : l?.now?.kind
   const actionKind = kind && Object.hasOwn(ACTIVE_KIND, kind) ? ACTIVE_KIND[kind as keyof typeof ACTIVE_KIND] : undefined
-  const stage = l?.stage ?? thinkingStage ?? (rawPhase && Object.hasOwn(PHASE_STAGE, rawPhase) ? PHASE_STAGE[rawPhase] : undefined)
+  const phaseKey = rawPhase && Object.hasOwn(PHASE_KEY, rawPhase)
+    ? PHASE_KEY[rawPhase as keyof typeof PHASE_KEY]
+    : undefined
   const label = down ? t("thread:progress.unavailable")
     : reply ? t("pages:chat.doing.reply")
     : actionKind ? t(`thread:progress.action.${actionKind}`)
-    : stage ? t(`thread:progress.stage.${stage}`)
-    : t("thread:thinking.working")
+    : l?.stage ? t(`thread:progress.stage.${l.stage}`)
+    : thinkingStage === "thinking" || thinkingStage === "writing" ? t(`thread:progress.stage.${thinkingStage}`)
+    : phaseKey ? t(`shell:chat.phase.${phaseKey}`)
+    : thinkingStage ? t(`thread:progress.stage.${thinkingStage}`)
+    : t("shell:chat.phase.start")
   const process = useProcess(memory, l ? "run:" + l.run : mid && t0 != null ? draftKeyOf(mid, t0) : "starting")
   const totalStartedAt = !down ? (l?.startedAt ?? thinkingStartedAt ?? t0) : undefined
   const lastActivity = !down ? maxDefined(l?.at, thinkingAt) : undefined
@@ -305,8 +311,35 @@ export function toggleRail() {
   if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; localStorage.setItem(RAIL, railOpen ? "1" : "0") } else sheetOpen = !sheetOpen
   bump()
 }
+export function openRail() {
+  if (wide()) {
+    historyOpen = false
+    railOpen = true
+    try {
+      localStorage.setItem(RAIL, "1")
+    } catch {
+      /* ignore storage errors */
+    }
+  } else sheetOpen = true
+  bump()
+}
 export function setHistory(open: boolean) { historyOpen = open; if (open && !wide()) sheetOpen = false; bump() }
+export function openNoticeSheet() {
+  sheetOpen = true
+  bump()
+  setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50)
+}
 export function showNotices() { if (wide()) { historyOpen = false; if (!railOpen) toggleRail(); else bump() } else { sheetOpen = true; bump() } setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50) }
+export function ChatRailSheet() {
+  useRail()
+  const t = useT()
+  const head = <PanelHead title={t("shell:chat.items")} closeLabel={t("shell:chat.hideRail")} onClose={() => { sheetOpen = false; bump() }} closeTest="data-rail-close" data-rail-head />
+  return (
+    <Sheet open={sheetOpen} onOpenChange={(o) => { sheetOpen = o; bump() }}>
+      <SheetContent side="right" showCloseButton={false} className="w-[88vw] max-w-[360px]! gap-0 overflow-hidden p-0" data-rail="sheet"><SheetTitle className="sr-only">{t("shell:chat.railTitle")}</SheetTitle>{head}<div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 pb-8 pt-4"><RailBody /></div></SheetContent>
+    </Sheet>
+  )
+}
 
 /* the same notice again (a disk that keeps filling, the same release failing): one line, the latest, with the others under it */
 const family = (n: RNotice) => n.kind + ":" + n.text.split(/[\d(:,\uFF08\uFF1A\uFF0C]/)[0].trim()

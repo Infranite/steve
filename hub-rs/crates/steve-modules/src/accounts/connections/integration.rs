@@ -344,6 +344,9 @@ pub struct ConnectionInfo {
     pub capabilities: Vec<CapState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<OwnerRef>,
+    /// Structured platform tenant or installation target owned by this connection itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<LinkedSummary>,
     /// A warning `verify` left (Feishu: no refresh token).
@@ -577,6 +580,8 @@ pub fn cap_state(
 #[derive(Default)]
 struct ConnFacts {
     owner: Option<OwnerRef>,
+    tenant_is_personal: bool,
+    tenant_name: Option<String>,
     spaces: u64,
     cal_total: u64,
     cal_enabled: u64,
@@ -601,6 +606,30 @@ fn plugin_id_of(config: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+}
+
+fn config_tenant_name(config: &Value) -> Option<String> {
+    config
+        .get("tenant_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !crate::accounts::looks_like_handle(s))
+        .map(String::from)
+}
+
+fn resolve_tenant_name(
+    facts: &ConnFacts,
+    provider_tenant: Option<String>,
+    config: &Value,
+) -> Option<String> {
+    if facts.tenant_is_personal {
+        return None;
+    }
+    facts
+        .tenant_name
+        .clone()
+        .or(provider_tenant)
+        .or_else(|| config_tenant_name(config))
 }
 
 fn has_live_area(caps: &[CapState], area: &str) -> bool {
@@ -660,7 +689,7 @@ fn build_linked(conn_id: &str, caps: &[CapState], facts: &ConnFacts) -> Vec<Link
             count: facts.repo_total,
             active: Some(facts.repo_enabled),
             errors: None,
-            href: "#/github".into(),
+            href: "#/settings/connections/github".into(),
         });
     }
     if has_live_area(caps, "mail") || facts.mail_folders > 0 {
@@ -729,6 +758,8 @@ impl Connections {
                 party_ids.dedup();
 
                 let parties = steve_store::parties::names_and_users(c, &party_ids)?;
+                let tenants_by_conn =
+                    steve_store::connections::v2::tenant_facts_for_connections(c, &ws, &conn_ids)?;
                 let spaces_by_conn =
                     steve_store::channel_spaces::active_counts_for_connections(c, &ws, &conn_ids)?;
                 let cals_by_conn = steve_store::calendar::CalendarRepo::new(c)
@@ -752,10 +783,13 @@ impl Connections {
                     });
                     let cal = cals_by_conn.get(conn_id).copied().unwrap_or_default();
                     let repo = repos_by_conn.get(conn_id).copied().unwrap_or_default();
+                    let tenant = tenants_by_conn.get(conn_id);
                     out.insert(
                         conn_id.clone(),
                         ConnFacts {
                             owner,
+                            tenant_is_personal: tenant.is_some_and(|t| t.is_personal()),
+                            tenant_name: tenant.and_then(|t| t.name.clone()),
                             spaces: spaces_by_conn.get(conn_id).copied().unwrap_or(0),
                             cal_total: cal.total,
                             cal_enabled: cal.enabled,
@@ -919,6 +953,7 @@ impl Connections {
             available_caps: available,
             capabilities,
             owner: facts.owner.clone(),
+            tenant_name: resolve_tenant_name(facts, p.integration_tenant(&r.config), &r.config),
             linked,
             warning: r
                 .config
@@ -971,6 +1006,7 @@ fn uninstalled(
         available_caps: Vec::new(),
         capabilities: Vec::new(),
         owner: facts.owner.clone(),
+        tenant_name: resolve_tenant_name(facts, None, &r.config),
         linked,
         warning: None,
         detail: None,

@@ -45,7 +45,7 @@ function ConnectionCard({ w, act, busy, head, foot }: P) {
   /* the reauth answer carries the account; its page continues with the browser flow */
   const reauth = async () => {
     setGoing(true)
-    try { const d = await api.decide(w.decision, "reauth"); await refresh(); const acc = (d as any)?.result?.account_id; if (acc) location.hash = `#/accounts/${acc}/reauth`; else toast(tr("vault:decision.disconnected")) }
+    try { const d = await api.decide(w.decision, "reauth"); await refresh(); const acc = (d as any)?.result?.account_id; if (acc) location.hash = `#/settings/connections/accounts/${acc}/reauth`; else toast(tr("vault:decision.disconnected")) }
     catch (e) { report(e) } finally { setGoing(false) }
   }
   return <>

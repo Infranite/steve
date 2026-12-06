@@ -332,11 +332,22 @@ pub fn collect_v2_attachments(blocks: &[steve_channel_api::ContentBlock]) -> Vec
                         })
                         .collect();
                     if !link_items.is_empty() {
-                        out.push(json!({
+                        let mut card_obj = json!({
                             "type": "card",
                             "title": card.header.as_ref().map(|h| h.title.as_str()),
                             "blocks": [{"t": "buttons", "items": link_items}],
-                        }));
+                        });
+                        if let Some(tone) = card.header.as_ref().map(|h| h.tone) {
+                            let tone_str = match tone {
+                                steve_channel_api::CardTone::Neutral => "neutral",
+                                steve_channel_api::CardTone::Info => "info",
+                                steve_channel_api::CardTone::Success => "success",
+                                steve_channel_api::CardTone::Warn => "warn",
+                                steve_channel_api::CardTone::Danger => "danger",
+                            };
+                            card_obj["tone"] = Value::String(tone_str.into());
+                        }
+                        out.push(card_obj);
                     }
                 }
                 steve_channel_api::ContentBlock::ForwardedBundle { bundle } => {

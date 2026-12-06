@@ -846,7 +846,7 @@ pub(crate) fn health(window: health::HealthWindow) -> Option<health::Health> {
 
 /// The pages a web report may name (a bounded label covering every nav destination plus detail
 /// views); anything else is `other`.
-pub(crate) const WEB_PAGES: [&str; 28] = [
+pub(crate) const WEB_PAGES: [&str; 21] = [
     "chat",
     "inbox",
     "items",
@@ -859,21 +859,14 @@ pub(crate) const WEB_PAGES: [&str; 28] = [
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "session",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
     "other",
 ];
 
@@ -895,20 +888,13 @@ pub(crate) const WEB_NAV_ITEMS: &[&str] = &[
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
 ];
 
 /// What a web client measured on `page` since its last report (`POST /api/system/web-perf`): its
@@ -1342,14 +1328,9 @@ impl hyper::body::Body for CountedBody {
 /// The header with the newest bus revision a request committed that can change a view.
 pub const REV_HEADER: &str = "x-steve-rev";
 
-/// Outermost request observation, including CORS/maintenance/auth short responses. Latency
-/// ends at response headers; body bytes count exact sizes without wrapping and stream chunks
-/// without losing trailers or errors.
-pub async fn http(request: Request, next: Next) -> Response {
-    let route = request.extensions().get::<MatchedPath>().cloned();
-    // `mcp_gate` intercepts `/mcp*` ahead of axum's Router, so `MatchedPath` is absent there.
-    let is_mcp = route.is_none() && request.uri().path().starts_with("/mcp");
-    let method = match request.method().as_str() {
+/// Bounded HTTP method label shared across metrics and maintenance gate diagnostics.
+pub(crate) fn method_label(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
         "GET" => "GET",
         "POST" => "POST",
         "PUT" => "PUT",
@@ -1358,7 +1339,41 @@ pub async fn http(request: Request, next: Next) -> Response {
         "HEAD" => "HEAD",
         "OPTIONS" => "OPTIONS",
         _ => "OTHER",
+    }
+}
+
+/// Bounded route template from `MatchedPath`, falling back to `"/mcp"` for the pre-router MCP
+/// gate or `"unmatched"`. `MatchedPath` never contains entity IDs.
+pub(crate) fn route_template_of<'a>(matched: Option<&'a MatchedPath>, uri_path: &str) -> &'a str {
+    matched.map(MatchedPath::as_str).unwrap_or_else(|| {
+        if uri_path.starts_with("/mcp") {
+            "/mcp"
+        } else {
+            "unmatched"
+        }
+    })
+}
+
+/// Convenience wrapper for middleware reading the route template directly from a `Request`.
+pub(crate) fn request_route_template(request: &Request) -> &str {
+    route_template_of(
+        request.extensions().get::<MatchedPath>(),
+        request.uri().path(),
+    )
+}
+
+/// Outermost request observation, including CORS/maintenance/auth short responses. Latency
+/// ends at response headers; body bytes count exact sizes without wrapping and stream chunks
+/// without losing trailers or errors.
+pub async fn http(request: Request, next: Next) -> Response {
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    // `mcp_gate` intercepts `/mcp*` ahead of axum's Router, so `MatchedPath` is absent there.
+    let mcp_path = if route.is_none() && request.uri().path().starts_with("/mcp") {
+        "/mcp"
+    } else {
+        ""
     };
+    let method = method_label(request.method());
     let start = Instant::now();
     let calls = steve_store::instrumentation::RequestCalls::default();
     let mut response = calls.scope(next.run(request)).await;
@@ -1369,10 +1384,7 @@ pub async fn http(request: Request, next: Next) -> Response {
             .headers_mut()
             .insert(REV_HEADER, axum::http::HeaderValue::from(calls.rev()));
     }
-    let route = route
-        .as_ref()
-        .map(MatchedPath::as_str)
-        .unwrap_or(if is_mcp { "/mcp" } else { "unmatched" });
+    let route = route_template_of(route.as_ref(), mcp_path);
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1923,6 +1935,10 @@ mod tests {
             .auth_sessions()
             .create(&owner, "fixture-session", 60_000)
             .unwrap();
+        let initial_seen = store
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
+            .unwrap();
+        assert!(initial_seen > 0);
         let cfg = crate::config::Config::from_vars(|key| match key {
             "STEVE_HOME" | "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
             "STEVE_PORT" => Some("18710".into()),
@@ -1984,17 +2000,23 @@ mod tests {
                     let bytes = response.into_body().collect().await.unwrap().to_bytes();
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                        serde_json::json!({"seen":1})
+                        serde_json::json!({"seen": initial_seen})
                     );
                 }
             })
         });
         assert_eq!(
             store
-                .settings()
-                .get::<u64>(steve_store::WS, "notifySeen", 0)
+                .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
                 .unwrap(),
-            1
+            initial_seen
+        );
+        assert!(
+            !store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("notifySeen")
         );
         let text = handle.render();
         assert!(

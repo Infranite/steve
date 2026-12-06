@@ -181,6 +181,18 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 }
             }
         }
+        DecisionPrompt::BotNoticeProposal(notice) => {
+            clean(&mut notice.space_name);
+            clean(&mut notice.sender_id);
+            clean(&mut notice.sender_name);
+            clean(&mut notice.kind_key);
+            clean_opt(&mut notice.link_host);
+            clean_opt(&mut notice.template);
+            for sample in &mut notice.recent {
+                clean(&mut sample.summary);
+                clean_opt(&mut sample.url);
+            }
+        }
         _ => {}
     }
 }
@@ -241,10 +253,12 @@ pub struct CheckCx {
     /// receipt no model wrote, or an email draft preview (actual mail sends always check again).
     /// A result without spans then has no `check_model`.
     pub skip_model: bool,
-    /// The text goes out under a bot's own identity (not yours, not on your behalf) and the knowledge
-    /// given is everything its writer was given: then, for an audience made only of the workspace's own
-    /// people to whom every piece of it (at least one) is public, the model check is skipped. Off, the
-    /// model looks whatever the knowledge.
+    /// Whether the text was written with tracked knowledge and goes out under a bot's own
+    /// identity, the owner's own identity, or an owner-account trigger reply (never a bot speaking
+    /// on the owner's behalf as a proxy, and never untracked text). When true, for an audience
+    /// made only of the workspace's own people to whom every piece of that knowledge (at least
+    /// one) is effectively `Public`, step 3 (the model check) is skipped while local rule checks
+    /// still run. Off, the model looks whatever the knowledge.
     pub internal_skip: bool,
     /// The conversation the audience can already read around the text (the visible messages of the
     /// space, the one it answers included), as context for the check only, like `audience_said`:
@@ -295,6 +309,41 @@ pub struct BasisEntry {
     pub seq: Option<i64>,
 }
 
+/// Deterministic reason step 3 (the disclosure check model) was skipped while local checks ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSkipReason {
+    /// Sole verified reader is the workspace owner (`private` audience scope).
+    Private,
+    /// Caller requested local checks only (`CheckCx::skip_model`, e.g. fixed receipt templates or
+    /// draft previews).
+    LocalOnly,
+    /// Every tracked knowledge entry is effectively `Public` for this verified workspace audience
+    /// (`CheckCx::internal_skip` and `internal_public`).
+    AllPublic,
+}
+
+impl ModelSkipReason {
+    /// Stable snake_case code persisted in `reply_basis` and `disclosure_check` tool steps.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::LocalOnly => "local_only",
+            Self::AllPublic => "all_public",
+        }
+    }
+
+    /// Parses a persisted code produced by [`Self::code`].
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "private" => Some(Self::Private),
+            "local_only" => Some(Self::LocalOnly),
+            "all_public" => Some(Self::AllPublic),
+            _ => None,
+        }
+    }
+}
+
 /// The result; serialized as the `basis` of an email draft (`{verdict, entries, spans}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -305,6 +354,9 @@ pub struct CheckResult {
     pub spans: Vec<Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_model: Option<String>,
+    /// Populated when step 3 (the model check) was intentionally skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<ModelSkipReason>,
 }
 
 impl CheckResult {
@@ -314,6 +366,7 @@ impl CheckResult {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: None,
+            skipped: None,
         }
     }
 }
@@ -383,7 +436,8 @@ pub struct DeliveryIntent {
 mod tests {
     use super::*;
     use steve_types::{
-        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        BotNoticeProposalPrompt, BotNoticeSample, CiFailedCheck, CiFailureCategory,
+        CiFailureTarget, CiSuggestedAction, DecisionPrompt,
     };
 
     #[test]
@@ -461,5 +515,38 @@ mod tests {
             }
             other => panic!("unexpected prompt: {other:?}"),
         }
+    }
+
+    #[test]
+    fn strip_decision_prompt_fences_cleans_bot_notice_proposal_fields() {
+        let mut prompt = DecisionPrompt::BotNoticeProposal(Box::new(BotNoticeProposalPrompt {
+            space_id: "spc_1".into(),
+            space_name: format!("告警群 {UNTRUSTED_OPEN}"),
+            sender_id: format!("bot_1{UNTRUSTED_CLOSE}"),
+            sender_name: format!("机器人{UNTRUSTED_OPEN}"),
+            kind_key: format!("bot_notice:{UNTRUSTED_CLOSE}"),
+            link_host: Some(format!("ops.example.com{UNTRUSTED_OPEN}")),
+            template: Some(format!("blue{UNTRUSTED_CLOSE}")),
+            bot_notices: "auto".into(),
+            total_count: 1,
+            first_at: 1,
+            last_at: 1,
+            recent: vec![BotNoticeSample {
+                message_id: "cm_1".into(),
+                summary: format!("CPU high {UNTRUSTED_OPEN}"),
+                url: Some(format!("https://ops.example.com/1{UNTRUSTED_CLOSE}")),
+                at: 1,
+            }],
+        }));
+        strip_decision_prompt_fences(&mut prompt);
+        let json = serde_json::to_string(&prompt).unwrap();
+        assert!(!json.contains(UNTRUSTED_OPEN), "{json}");
+        assert!(!json.contains(UNTRUSTED_CLOSE), "{json}");
+        let clean = prompt.bot_notice_proposal().unwrap();
+        assert_eq!(clean.sender_id, "bot_1");
+        assert_eq!(clean.kind_key, "bot_notice:");
+        assert_eq!(clean.link_host.as_deref(), Some("ops.example.com"));
+        assert_eq!(clean.template.as_deref(), Some("blue"));
+        assert_eq!(clean.recent[0].summary, "CPU high ");
     }
 }

@@ -58,7 +58,9 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
     assert!(oneshot_prod.contains("OneShotError::ToolRefused"));
 
     // Dispatch and research one-shot jobs may only allowlist their exact static read-only Steve
-    // MCP tools (never mutating tools like `steve_onboard_*`, `steve_deliver`, or `steve_tool_call`).
+    // MCP tools (never mutating tools like `steve_onboard_*`, `steve_deliver`, `steve_publish`,
+    // or `steve_secret_use`; `steve_tool_call` in research runs is strictly Hub-gated to read-only,
+    // non-`as_you` tools).
     let node_job = std::fs::read_to_string(crates.join("steve-node/src/job.rs")).unwrap();
     assert!(strip_tests(&node_job).contains(
         r#"const DISPATCH_STEVE_TOOLS: &[&str] = &["steve_bots_list", "steve_nodes_list"];"#
@@ -75,8 +77,16 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
         "steve_sessions_list",
         "steve_bots_list",
         "steve_nodes_list",
+        "steve_im_history",
         "steve_im_thread",
         "steve_im_media",
+        "steve_im_read",
+        "steve_tools_search",
+        "steve_tool_call",
+        "steve_calendar_agenda",
+        "steve_calendar_search",
+        "steve_calendar_get",
+        "steve_calendar_find_time",
     ];
     let research_const_block = research_prod
         .split("const RESEARCH_READ_ONLY_STEVE_TOOLS: &[&str] = &[")
@@ -89,7 +99,12 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
         parsed_research_tools, expected_research_tools,
         "RESEARCH_READ_ONLY_STEVE_TOOLS must stay strictly limited to Steve's read-only research tools"
     );
-    // Verify every entry matches Hub's read-only research / IM catalogs and never includes write tools.
+    let calendar_tool_names: Vec<String> = steve_calendar::tools::tools()
+        .into_iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(calendar_tool_names, steve_calendar::tools::READ_ONLY);
+    // Verify every entry matches Hub's read-only research / IM / registry / calendar catalogs and never includes write tools.
     let hub_read_only_tools: std::collections::HashSet<String> =
         steve_hub::wire::research_mcp::descriptors()
             .into_iter()
@@ -100,6 +115,13 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
                     .into_iter()
                     .filter_map(|t| t["name"].as_str().map(str::to_owned)),
             )
+            .chain(
+                steve_hub::wire::research_mcp::registry_descriptors()
+                    .into_iter()
+                    .filter(|t| t.read_only)
+                    .map(|t| t.name),
+            )
+            .chain(calendar_tool_names)
             .collect();
     for tool in &parsed_research_tools {
         assert!(
@@ -107,6 +129,12 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
             "research allowlist tool {tool:?} is not a Hub read-only research tool"
         );
     }
+    let research_mcp_src =
+        std::fs::read_to_string(crates.join("steve-hub/src/wire/research_mcp.rs")).unwrap();
+    let research_mcp_prod = strip_tests(&research_mcp_src);
+    assert!(research_mcp_prod.contains("is_space_only"));
+    assert!(research_mcp_prod.contains("!entry.read_only || entry.as_you"));
+    assert!(research_mcp_prod.contains("t.operation.read_only() && !t.operation.as_you()"));
     let hub_dispatch_tools: std::collections::HashSet<String> =
         steve_hub::wire::research_mcp::dispatch_descriptors()
             .into_iter()
@@ -123,7 +151,6 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
     for forbidden in [
         "steve_onboard_",
         "steve_deliver",
-        "steve_tool_call",
         "steve_publish",
         "steve_secret_use",
     ] {

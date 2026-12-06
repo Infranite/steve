@@ -58,4 +58,7 @@ fn r3e_independent_rows_can_be_deferred_from_multiple_threads() {
     for n in 0..8 {
         assert_eq!(rows.not_before(&n.to_string()), Some(n + 1));
     }
+    assert!(rows.remove("3"));
+    assert!(!rows.remove("3"));
+    assert_eq!(rows.not_before("3"), None);
 }

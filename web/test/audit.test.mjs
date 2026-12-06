@@ -151,3 +151,23 @@ test("project node binding audit actions render localized titles in zh-CN and en
     }
   }
 })
+
+test("handoff default audit actions render localized titles in zh-CN and en", async () => {
+  const i18n = await import("../src/i18n/index.ts")
+  const w = { names: { steve: "Steve" }, purposes: {}, workspaceId: "default" }
+  const cases = [
+    ["bot.handoff_default", "交接并更新 Bot 默认执行面「Steve」", "Bot default surface updated on handoff: Steve"],
+    ["bot.handoff_default_skipped", "交接时跳过更新 Bot 默认执行面「Steve」", "Bot default surface update skipped on handoff: Steve"],
+  ]
+  for (const [action, zhTitle, enTitle] of cases) {
+    const e = { id: 3, ts: 0, actor: "usr_1", action, target: "steve", detail: { item: "ST-1", session: "ses_1" } }
+    assert.equal(m.auditTitle(e, w), zhTitle)
+    assert.ok(!m.auditTitle(e, w).includes("bot."), `bare action code leaked for ${action}`)
+    await i18n.default.changeLanguage("en")
+    try {
+      assert.equal(m.auditTitle(e, w), enTitle)
+    } finally {
+      await i18n.default.changeLanguage("zh-CN")
+    }
+  }
+})

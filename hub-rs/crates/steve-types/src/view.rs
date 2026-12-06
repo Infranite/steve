@@ -462,7 +462,6 @@ pub struct CiFailedCheck {
 pub enum CiFailureCategory {
     CodeFailure,
     Infrastructure,
-    Timeout,
     #[default]
     Unknown,
 }
@@ -573,15 +572,190 @@ pub enum DecisionPrompt {
     /// Deterministic Hub health watch alert (`subject_type = "health_alert"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),
+    /// Bot DM notice proposal (single or folded structural repeat).
+    /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
+    BotNoticeProposal(Box<BotNoticeProposalPrompt>),
+}
+
+/// Rolling folding window (24 hours) for repeated structural bot DM notice proposals.
+pub const BOT_NOTICE_FOLD_WINDOW_MS: i64 = 24 * 3_600_000;
+
+/// Maximum number of recent bot notice samples retained directly on a folded proposal card.
+pub const BOT_NOTICE_RECENT_MAX: usize = 5;
+
+/// One recent structural bot DM notice folded into a [`BotNoticeProposalPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BotNoticeSample {
+    pub message_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub url: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub at: i64,
+}
+
+/// Structured machine-authored payload for `DecisionPrompt::BotNoticeProposal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BotNoticeProposalPrompt {
+    pub space_id: String,
+    pub space_name: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub kind_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub link_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub template: Option<String>,
+    pub bot_notices: String,
+    pub total_count: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub first_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub last_at: i64,
+    #[serde(default)]
+    pub recent: Vec<BotNoticeSample>,
+}
+
+impl BotNoticeProposalPrompt {
+    /// Decision options rendered on this bot DM proposal card.
+    pub fn decision_options(&self) -> Vec<String> {
+        if self.bot_notices == "auto" {
+            vec![
+                "yes".into(),
+                "no".into(),
+                "set_record".into(),
+                "set_item".into(),
+            ]
+        } else {
+            vec!["yes".into(), "no".into(), "set_record".into()]
+        }
+    }
+
+    /// Merges an incoming same-kind bot DM notice into `self`, keeping `recent` newest-first up to
+    /// `max_recent` and remaining idempotent if every incoming sample `message_id` is already
+    /// present in `self.recent`.
+    pub fn merge_incoming(&self, incoming: &Self, max_recent: usize) -> Self {
+        let mut out = self.clone();
+        out.space_name = incoming.space_name.clone();
+        if !incoming.sender_name.is_empty() {
+            out.sender_name = incoming.sender_name.clone();
+        }
+        out.bot_notices = incoming.bot_notices.clone();
+        if out.link_host.is_none() {
+            out.link_host = incoming.link_host.clone();
+        }
+        if out.template.is_none() {
+            out.template = incoming.template.clone();
+        }
+        if !incoming.recent.is_empty() {
+            let new_samples: Vec<BotNoticeSample> = incoming
+                .recent
+                .iter()
+                .filter(|s| !self.recent.iter().any(|e| e.message_id == s.message_id))
+                .cloned()
+                .collect();
+            if new_samples.is_empty() {
+                return out;
+            }
+            let delta = if new_samples.len() == incoming.recent.len() {
+                incoming.total_count.max(new_samples.len() as u32)
+            } else {
+                new_samples.len() as u32
+            };
+            out.total_count = self.total_count.saturating_add(delta);
+            let mut combined = new_samples;
+            combined.extend(self.recent.iter().cloned());
+            combined.sort_by_key(|a| std::cmp::Reverse(a.at));
+            combined.truncate(max_recent.max(1));
+            out.recent = combined;
+        } else {
+            out.total_count = self.total_count.saturating_add(incoming.total_count.max(1));
+        }
+        out.first_at = self.first_at.min(incoming.first_at);
+        out.last_at = self.last_at.max(incoming.last_at);
+        out
+    }
+
+    /// Deterministic human- and agent-readable summary derived strictly from structured fields.
+    pub fn render_draft(&self) -> String {
+        let who = if !self.space_name.is_empty() {
+            self.space_name.as_str()
+        } else if !self.sender_name.is_empty() {
+            self.sender_name.as_str()
+        } else {
+            self.space_id.as_str()
+        };
+        let mut out = if self.total_count <= 1 {
+            format!("来自 {who} 的机器人通知")
+        } else {
+            format!("来自 {who} 的同类机器人通知（共 {} 条）", self.total_count)
+        };
+        if let Some(ref host) = self.link_host {
+            out.push_str(&format!("\n链接域名：{host}"));
+        }
+        for sample in &self.recent {
+            let line = sample.summary.trim();
+            match (&sample.url, line.is_empty()) {
+                (Some(url), false) => out.push_str(&format!("\n- {line} ({url})")),
+                (Some(url), true) => out.push_str(&format!("\n- {url}")),
+                (None, false) => out.push_str(&format!("\n- {line}")),
+                (None, true) => {}
+            }
+        }
+        if (self.total_count as usize) > self.recent.len() {
+            out.push_str(&format!(
+                "\n\n仅展示最近 {} 条，共 {} 条。",
+                self.recent.len(),
+                self.total_count
+            ));
+        }
+        out
+    }
+}
+
+/// Structured deduplication identity for a CI failure proposal:
+/// `(repo, head_sha, sorted normalized failed job names)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CiFailureIdentity {
+    pub repo: String,
+    pub head_sha: String,
+    pub failed_jobs: Vec<String>,
+}
+
+impl CiFailureIdentity {
+    /// Deterministic, collision-free serialized key for `(repo, head_sha, failed_jobs)`.
+    /// Canonical JSON tuple encoding avoids delimiter ambiguity across arbitrary job names.
+    pub fn to_key(&self) -> String {
+        let encoded = serde_json::to_string(&(&self.repo, &self.head_sha, &self.failed_jobs))
+            .unwrap_or_else(|_| "[]".to_owned());
+        format!("ci_failure:{encoded}")
+    }
 }
 
 impl DecisionPrompt {
-    /// Canonical deduplication key for a CI failure proposal: `(repo, PR/branch, head_sha)`.
-    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+    /// Returns the inner payload when this prompt is a [`DecisionPrompt::BotNoticeProposal`].
+    pub fn bot_notice_proposal(&self) -> Option<&BotNoticeProposalPrompt> {
+        match self {
+            Self::BotNoticeProposal(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
+    /// for a [`DecisionPrompt::CiFailureProposal`].
+    ///
+    /// Returns `None` when `repo` or the normalized failed job list is empty so proposals without
+    /// concrete failed jobs never collide under an empty identity.
+    pub fn ci_failure_identity(&self) -> Option<CiFailureIdentity> {
         let Self::CiFailureProposal {
             repo,
-            target,
             head_sha,
+            failed,
             ..
         } = self
         else {
@@ -594,22 +768,34 @@ impl DecisionPrompt {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "no_sha".to_owned());
-        let key = match target {
-            CiFailureTarget::PullRequest { number, .. } => {
-                format!("ci_failure:{repo_norm}:pr:{number}:{sha_norm}")
-            }
-            CiFailureTarget::Branch { name } => {
-                format!("ci_failure:{repo_norm}:branch:{}:{sha_norm}", name.trim())
-            }
-        };
-        Some(key)
+        let failed_jobs: Vec<String> = failed
+            .iter()
+            .map(|c| c.name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if repo_norm.is_empty() || failed_jobs.is_empty() {
+            return None;
+        }
+        Some(CiFailureIdentity {
+            repo: repo_norm,
+            head_sha: sha_norm,
+            failed_jobs,
+        })
     }
 
-    /// Deterministically merges a later CI failure update for the same `(repo, target, head_sha)`
-    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or keys differ.
+    /// Canonical serialized deduplication key for a CI failure proposal:
+    /// `(repo, head_sha, sorted failed job names)`.
+    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+        self.ci_failure_identity().map(|id| id.to_key())
+    }
+
+    /// Deterministically merges a later CI failure update with the same [`CiFailureIdentity`]
+    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or identities differ.
     pub fn merge_ci_failure(&self, incoming: &Self) -> Option<Self> {
-        let key = self.ci_failure_dedupe_key()?;
-        if incoming.ci_failure_dedupe_key().as_deref() != Some(key.as_str()) {
+        let identity = self.ci_failure_identity()?;
+        if incoming.ci_failure_identity().as_ref() != Some(&identity) {
             return None;
         }
         let (
@@ -678,9 +864,8 @@ impl DecisionPrompt {
         }
         let cat_rank = |c: CiFailureCategory| match c {
             CiFailureCategory::Infrastructure => 0u8,
-            CiFailureCategory::Timeout => 1,
-            CiFailureCategory::Unknown => 2,
-            CiFailureCategory::CodeFailure => 3,
+            CiFailureCategory::Unknown => 1,
+            CiFailureCategory::CodeFailure => 2,
         };
         let act_rank = |a: CiSuggestedAction| match a {
             CiSuggestedAction::RerunFailedJobs => 0u8,
@@ -926,4 +1111,125 @@ pub struct PageOf<V> {
     pub rev: Rev,
     pub views: Vec<V>,
     pub next: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proposal(
+        repo: &str,
+        head_sha: Option<&str>,
+        names: &[&str],
+        target: CiFailureTarget,
+    ) -> DecisionPrompt {
+        DecisionPrompt::CiFailureProposal {
+            repo: repo.into(),
+            target,
+            head_sha: head_sha.map(str::to_owned),
+            url: None,
+            failed: names
+                .iter()
+                .map(|name| CiFailedCheck {
+                    name: (*name).into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                })
+                .collect(),
+            category: CiFailureCategory::CodeFailure,
+            suggested_action: CiSuggestedAction::FixCode,
+            configured_goal: None,
+        }
+    }
+
+    #[test]
+    fn ci_failure_identity_normalizes_order_case_and_separates_distinct_job_sets() {
+        let p1 = proposal(
+            "Infranite/Steve",
+            Some("DEADbeef1234"),
+            &["CI gate", "rust-test (macos-15, 1/1)"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        let p2 = proposal(
+            "infranite/steve",
+            Some("deadbeef1234"),
+            &[
+                "rust-test (macos-15, 1/1)",
+                "ci gate",
+                "rust-test (macos-15, 1/1)",
+            ],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(p1.ci_failure_identity(), p2.ci_failure_identity());
+        assert_eq!(p1.ci_failure_dedupe_key(), p2.ci_failure_dedupe_key());
+        assert!(p1.merge_ci_failure(&p2).is_some());
+
+        let p3 = proposal(
+            "Infranite/Steve",
+            Some("DEADbeef1234"),
+            &["CI gate", "web"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_ne!(p1.ci_failure_identity(), p3.ci_failure_identity());
+        assert_ne!(p1.ci_failure_dedupe_key(), p3.ci_failure_dedupe_key());
+        assert!(p1.merge_ci_failure(&p3).is_none());
+
+        // Delimiter collision guard: `["a:b", "c"]` vs `["a", "b:c"]` must stay distinct.
+        let d1 = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["a:b", "c"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        let d2 = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["a", "b:c"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_ne!(d1.ci_failure_identity(), d2.ci_failure_identity());
+        assert_ne!(d1.ci_failure_dedupe_key(), d2.ci_failure_dedupe_key());
+
+        let empty_jobs = proposal(
+            "acme/repo",
+            Some("abc"),
+            &[],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(empty_jobs.ci_failure_identity(), None);
+        assert_eq!(empty_jobs.ci_failure_dedupe_key(), None);
+        assert_eq!(empty_jobs.merge_ci_failure(&p1), None);
+
+        let blank_jobs = proposal(
+            "acme/repo",
+            Some("abc"),
+            &["  ", ""],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(blank_jobs.ci_failure_identity(), None);
+
+        let blank_repo = proposal(
+            "   ",
+            Some("abc"),
+            &["build"],
+            CiFailureTarget::Branch {
+                name: "main".into(),
+            },
+        );
+        assert_eq!(blank_repo.ci_failure_identity(), None);
+    }
 }

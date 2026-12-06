@@ -264,8 +264,11 @@ impl CalendarSource for IcsSource {
     fn adapter(&self) -> &str {
         Self::ID
     }
-    async fn features(&self, _cx: &ConnCx) -> Result<Option<Features>, SourceError> {
-        Ok(Some(Features::of(&[feature::INSTANCES, feature::ICAL_UID])))
+    fn cached_features(&self, _cx: &ConnCx) -> Option<Features> {
+        Some(Features::of(&[feature::INSTANCES, feature::ICAL_UID]))
+    }
+    async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
+        Ok(self.cached_features(cx))
     }
     async fn calendars(&self, cx: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
         let Some(cal) = self.read(cx).await? else {
@@ -574,12 +577,15 @@ impl CalendarSource for DemoSource {
     fn adapter(&self) -> &str {
         Self::ID
     }
-    async fn features(&self, _cx: &ConnCx) -> Result<Option<Features>, SourceError> {
-        Ok(Some(Features::of(&[
+    fn cached_features(&self, _cx: &ConnCx) -> Option<Features> {
+        Some(Features::of(&[
             feature::INSTANCES,
             feature::ICAL_UID,
             feature::FREEBUSY,
-        ])))
+        ]))
+    }
+    async fn features(&self, cx: &ConnCx) -> Result<Option<Features>, SourceError> {
+        Ok(self.cached_features(cx))
     }
     async fn calendars(&self, cx: &ConnCx) -> Result<Vec<RemoteCalendar>, SourceError> {
         let tz = Some(Self::tz(cx).name().to_string());

@@ -22,7 +22,7 @@ async fn describe_in_english() {
     let k = Kit::new();
     let (title, _, now) = en(|| {
         k.core
-            .describe(WS, &target("settings", Some("items")))
+            .describe(WS, &target("settings", Some("items")), None)
             .unwrap()
     })
     .await;
@@ -40,12 +40,17 @@ async fn describe_in_english() {
         ]
         .map(|(a, b)| (a.to_string(), b.to_string()))
     );
-    let e = en(|| k.core.describe(WS, &target("nope", None)).unwrap_err()).await;
+    let e = en(|| {
+        k.core
+            .describe(WS, &target("nope", None), None)
+            .unwrap_err()
+    })
+    .await;
     assert_eq!(e.to_string(), "No such setting");
     // the same in zh-CN, as before
     let (title, _, now) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert_eq!(title, "设置 · 事项与验收");
     assert_eq!(
@@ -68,7 +73,7 @@ async fn describe_in_english() {
     k.db().settings_set(WS, &overrides, "me").unwrap();
     let (_, _, en_over) = en(|| {
         k.core
-            .describe(WS, &target("settings", Some("items")))
+            .describe(WS, &target("settings", Some("items")), None)
             .unwrap()
     })
     .await;
@@ -76,10 +81,56 @@ async fn describe_in_english() {
     assert!(en_over.contains(&("Quota recovery wait threshold".into(), "Don't wait".into())));
     let (_, _, zh_over) = k
         .core
-        .describe(WS, &target("settings", Some("items")))
+        .describe(WS, &target("settings", Some("items")), None)
         .unwrap();
     assert!(zh_over.contains(&("额度不足自动交接".into(), "关".into())));
     assert!(zh_over.contains(&("额度恢复等待阈值".into(), "不等待".into())));
+
+    // Feishu auto-fetch quiet hours live under myconn and link to #/settings/myconn; notify is removed.
+    let (myconn_en_title, myconn_en_href, myconn_en_now) = en(|| {
+        k.core
+            .describe(WS, &target("settings", Some("myconn")), None)
+            .unwrap()
+    })
+    .await;
+    assert_eq!(myconn_en_title, "Settings · My connections");
+    assert_eq!(myconn_en_href, "#/settings/myconn");
+    assert_eq!(
+        myconn_en_now,
+        [(
+            "Quiet hours for Feishu auto-fetch".to_string(),
+            "23:00 – 08:00".to_string()
+        )]
+    );
+    let (myconn_zh_title, myconn_zh_href, myconn_zh_now) = k
+        .core
+        .describe(WS, &target("settings", Some("myconn")), None)
+        .unwrap();
+    assert_eq!(myconn_zh_title, "设置 · 我的连接");
+    assert_eq!(myconn_zh_href, "#/settings/myconn");
+    assert_eq!(
+        myconn_zh_now,
+        [(
+            "飞书自动拉取的安静时段".to_string(),
+            "23:00 – 08:00".to_string()
+        )]
+    );
+    assert_eq!(
+        en(|| k
+            .core
+            .describe(WS, &target("settings", Some("notify")), None)
+            .unwrap_err())
+        .await
+        .to_string(),
+        "No such settings category"
+    );
+    assert_eq!(
+        k.core
+            .describe(WS, &target("settings", Some("notify")), None)
+            .unwrap_err()
+            .to_string(),
+        "没有这类设置"
+    );
 }
 
 #[tokio::test]
