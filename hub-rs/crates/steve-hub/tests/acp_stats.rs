@@ -223,18 +223,20 @@ async fn turns_and_tokens_land_in_the_stats_tables() {
     .await;
     let turns = fixtures::acp_turns(&e.db, &sid).unwrap();
     assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(turns.iter().all(|t| {
+        t.item_id.is_some()
+            && t.user_seq.is_some()
+            && t.attempt == 0
+            && t.ended()
+            && t.stop_reason.as_deref() == Some("end_turn")
+    }));
     assert!(
-        turns
-            .iter()
-            .all(|t| t.0.is_some() && t.1.is_some() && t.2 == 0 && t.3 == "end_turn")
-    );
-    assert!(
-        turns[1].1 > turns[0].1,
+        turns[1].user_seq > turns[0].user_seq,
         "each turn points at its own user event"
     );
-    assert_eq!(turns[0].4, 1);
+    assert_eq!(turns[0].tools, 1);
     // the Node names the tool kind by its category
-    assert_eq!(turns[0].5, r#"{"exec":1,"tool:Bash":1}"#);
+    assert_eq!(turns[0].tool_kinds, r#"{"exec":1,"tool:Bash":1}"#);
     let rows = fixtures::acp_usage(&e.db, &sid).unwrap();
     // Billing tokens and context-meter dollars keep their independent epoch attribution. The
     // context counter is rebased from process .5 -> .8 to attempt increments .5 and .3.
