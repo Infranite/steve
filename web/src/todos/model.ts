@@ -25,8 +25,28 @@ export const handClientId = (x: Pick<Todo, "id" | "updated">) => `todo-hand:${x.
 export type Goal = Todo & { children: Todo[]; items: string[] }
 
 const pad = (n: number) => String(n).padStart(2, "0")
-/** the local day of a moment, "YYYY-MM-DD" */
-export const dayOf = (ms: number | Date) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+function zonedYmdHm(ms: number | Date, tz: string): { day: string; hm: string } {
+  const d = ms instanceof Date ? ms : new Date(ms)
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d)
+  const get = (k: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === k)?.value ?? "00"
+  const hh = Number(get("hour")) % 24
+  return { day: `${get("year")}-${get("month")}-${get("day")}`, hm: `${pad(hh)}:${get("minute")}` }
+}
+/** the local day of a moment (in `tz` when supplied), "YYYY-MM-DD" */
+export const dayOf = (ms: number | Date, tz?: string | null) => {
+  const zone = tz?.trim()
+  if (zone) return zonedYmdHm(ms, zone).day
+  const d = ms instanceof Date ? ms : new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
 /** a local day as the Date of its midnight */
 export const dateOf = (day: string) => { const [y, m, d] = day.split("-").map(Number); return new Date(y, m - 1, d) }
 /** the local day `n` days after `day` */
@@ -34,10 +54,12 @@ export const addDays = (day: string, n: number) => { const d = dateOf(day); d.se
 /** the last day (Sunday) of the week `day` is in; weeks start on Monday */
 export const weekEnd = (day: string) => addDays(day, (7 - dateOf(day).getDay()) % 7)
 
-/** the local day a todo is due on, if it has a deadline */
-export const dueDay = (t: Pick<Todo, "due" | "due_date">) => t.due_date ?? (t.due != null ? dayOf(t.due) : null)
+/** the local day a todo is due on (in `tz` when supplied), if it has a deadline */
+export const dueDay = (t: Pick<Todo, "due" | "due_date">, tz?: string | null) =>
+  t.due_date ?? (t.due != null ? dayOf(t.due, tz) : null)
 /** past its deadline: a day-only one once that day is over, one with a time once the time has passed */
-export const isOverdue = (t: Pick<Todo, "due" | "due_date">, now: number) => t.due_date != null ? t.due_date < dayOf(now) : t.due != null && t.due < now
+export const isOverdue = (t: Pick<Todo, "due" | "due_date">, now: number, tz?: string | null) =>
+  t.due_date != null ? t.due_date < dayOf(now, tz) : t.due != null && t.due < now
 /** put off until later: snoozed to a moment not reached yet */
 export const isSnoozed = (t: Pick<Todo, "snooze_until">, now: number) => t.snooze_until != null && t.snooze_until > now
 
@@ -92,12 +114,17 @@ export const dueCount = (todos: Todo[], now: number) =>
 
 /** a deadline in words, as parts the page translates: the day relative to today, and the time when it has one */
 export type DueWhen = { rel: "today" | "tomorrow" | "yesterday" | "week" | "date"; day: string; time: string | null; overdue: boolean }
-export function dueWhen(t: Pick<Todo, "due" | "due_date">, now: number): DueWhen | null {
-  const day = dueDay(t)
+export function dueWhen(t: Pick<Todo, "due" | "due_date">, now: number, tz?: string | null): DueWhen | null {
+  const day = dueDay(t, tz)
   if (day == null) return null
-  const today = dayOf(now), d = new Date(t.due ?? 0)
+  const today = dayOf(now, tz), zone = tz?.trim()
   const rel = day === today ? "today" : day === addDays(today, 1) ? "tomorrow" : day === addDays(today, -1) ? "yesterday" : day > today && day <= weekEnd(today) ? "week" : "date"
-  return { rel, day, time: t.due_date == null && t.due != null ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : null, overdue: isOverdue(t, now) }
+  let time: string | null = null
+  if (t.due_date == null && t.due != null) {
+    if (zone) time = zonedYmdHm(t.due, zone).hm
+    else { const d = new Date(t.due); time = `${pad(d.getHours())}:${pad(d.getMinutes())}` }
+  }
+  return { rel, day, time, overdue: isOverdue(t, now, tz) }
 }
 
 /** the open todos with a deadline in the next `days` days (overdue ones too), by deadline: what the calendar page lists

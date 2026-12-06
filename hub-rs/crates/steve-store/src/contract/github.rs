@@ -6,11 +6,10 @@ use crate::contract::Json;
 use crate::{Read, Result, W};
 use serde_json::Value;
 
+mod analysis;
 mod repo;
+pub use analysis::*;
 pub use repo::*;
-
-/// Structured link predicate (`links.predicate`) marking an item as a GitHub analysis report.
-pub const ANALYSIS_RESULT_PREDICATE: &str = "github_analysis";
 
 /// SQL `EXISTS` predicate matching `items` rows (aliased as `item_alias`) that carry a
 /// structured `github_analysis` report link in the same workspace.
