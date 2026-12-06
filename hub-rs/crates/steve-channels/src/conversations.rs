@@ -4553,7 +4553,10 @@ pub(crate) fn out_state(
         status = "blocked".into();
     }
     let open = decision
-        .filter(|d| d.status == steve_types::DecisionStatus::Open)
+        .filter(|d| {
+            d.status == steve_types::DecisionStatus::Open
+                && d.kind == steve_store::base::DecisionKind::Approve.code()
+        })
         .map(|d| d.id);
     Ok(Some(match (status.as_str(), open) {
         ("draft", Some(d)) => (status, Some(d)),

@@ -29,3 +29,13 @@ export const isPeopleDecision = (w: { type: string; subject: string }) => w.subj
 const MODULE_SUBJECTS = ["secret_use", "connection", "space"] as const
 export type ModuleCardSubject = typeof MODULE_SUBJECTS[number]
 export const isModuleCard = (subject: string): subject is ModuleCardSubject => (MODULE_SUBJECTS as readonly string[]).includes(subject)
+
+/** Returns true iff a settled/dismissed decision exposes an active undo contract from the Hub. */
+export function canUndoDecisionAnswer(
+  d: { undo?: { operation?: string } | null },
+  settledView?: { undo_until?: number | null } | null,
+  now = Date.now(),
+): boolean {
+  if (settledView) return (settledView.undo_until ?? 0) > now
+  return d.undo != null
+}

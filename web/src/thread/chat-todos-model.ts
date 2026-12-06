@@ -15,6 +15,11 @@ export const FILTER_STORAGE_PREFIX = "steve-chat-todo-filter:"
 export const ONE_MINUTE_MS = 60_000
 export const ONE_HOUR_MS = 60 * 60_000
 
+/** Option id identifying uncertain-outcome `chan_message` fail decisions (`outbound.rs::UNKNOWN_OPTIONS`). */
+const CHAN_UNKNOWN_SEND_OPTION = "sent"
+/** Option id identifying uncertain-outcome `mail_draft` fail decisions (`steve-mail/src/send.rs::UNKNOWN_OPTIONS`). */
+const MAIL_UNKNOWN_SEND_OPTION = "confirmed_not_sent"
+
 export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
 export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal"
 export type ProjectFilter =
@@ -138,6 +143,8 @@ export type BuildChatTodosLabels = {
   formatDecisionQuestion?: (d: DecisionView) => string
   cleanPermissionQuestion?: (text: string) => string
   draftReady?: string
+  sendFailed?: string
+  sendUnknown?: string
   stepText?: (done: number, total: number) => string
   itemStateText?: (kind: StateKind) => string
   runningStateText?: string
@@ -428,12 +435,20 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const session = d.session_id ? sessionById.get(d.session_id) : undefined
     const question = cleanQ(formatQ(d))
     const title = linked?.t || session?.title || question || labels.orphanTitle || d.id
-    const hasDraft = Boolean(
-      d.draft?.trim() && (d.subject_type === "chan_message" || d.subject_type === "mail_draft"),
+    const isMessageSubject = d.subject_type === "chan_message" || d.subject_type === "mail_draft"
+    const isDraftApproval = isMessageSubject && d.kind === "approve" && Boolean(d.draft?.trim())
+    const isSendFailure = isMessageSubject && d.kind === "fail"
+    const isSendUnknown = isSendFailure && (
+      (d.subject_type === "chan_message" && d.options.includes(CHAN_UNKNOWN_SEND_OPTION)) ||
+      (d.subject_type === "mail_draft" && d.options.includes(MAIL_UNKNOWN_SEND_OPTION))
     )
-    const note = hasDraft
+    const note = isDraftApproval
       ? (labels.draftReady ?? "Draft ready")
-      : (question && question !== title ? question : "")
+      : isSendUnknown
+        ? (labels.sendUnknown ?? "May have been sent, checking")
+        : isSendFailure
+          ? (labels.sendFailed ?? "Not sent")
+          : (question && question !== title ? question : "")
     const proj = projectInfo(linked?.project ?? (session ? matchSessionProject(session.cwd, projects) : null))
     const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
     const harness = visibleHarness(
