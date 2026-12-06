@@ -282,6 +282,8 @@ export function ChatTodosPane({
           formatDecisionQuestion: (d) => decisionText(d.question),
           cleanPermissionQuestion: permissionQuestion,
           draftReady: t("pages:chatTodos.draftReady"),
+          sendFailed: t("thread:chanOut.failed"),
+          sendUnknown: t("thread:chanOut.unknown"),
           stepText: (done, total) => t("pages:chatTodos.planStep", { done, total }),
           itemStateText: (kind) => t(`views:itemState.${kind}`),
           runningStateText: t("views:itemState.working"),

@@ -20,12 +20,14 @@ pub const REASONS: &[ReasonSet] = &[VaultReason::SET];
 pub enum VaultEvent {
     #[serde(rename = "vault")]
     Vault { id: VaultItemId, ws: WorkspaceId },
+    #[serde(rename = "vault_config")]
+    VaultConfig { id: VaultItemId, ws: WorkspaceId },
 }
 
 impl Scoped for VaultEvent {
     fn scope(&self) -> Scope {
         match self {
-            Self::Vault { ws, .. } => Scope::Ws(ws.clone()),
+            Self::Vault { ws, .. } | Self::VaultConfig { ws, .. } => Scope::Ws(ws.clone()),
         }
     }
 }
@@ -35,6 +37,7 @@ impl VaultEvent {
     pub fn wire_type(&self) -> &'static str {
         match self {
             Self::Vault { .. } => "vault",
+            Self::VaultConfig { .. } => "vault_config",
         }
     }
 }
@@ -42,7 +45,7 @@ impl VaultEvent {
 impl VaultEvent {
     pub fn entity_id(&self) -> Option<&str> {
         match self {
-            Self::Vault { id, .. } => Some(id.as_str()),
+            Self::Vault { id, .. } | Self::VaultConfig { id, .. } => Some(id.as_str()),
         }
     }
 }

@@ -216,6 +216,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                 },
                 true,
                 None,
+                steve_types::SpaceEventKind::Data,
                 now,
             )
             .expect("sync url-only");
@@ -242,6 +243,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                 },
                 false,
                 None,
+                steve_types::SpaceEventKind::Data,
                 now,
             )
             .expect("sync proxied");
@@ -268,6 +270,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                 },
                 true,
                 None,
+                steve_types::SpaceEventKind::Data,
                 now + 1,
             )
             .expect("sync partial");
@@ -296,6 +299,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                 },
                 true,
                 None,
+                steve_types::SpaceEventKind::Data,
                 now,
             )
             .expect("sync dm");
@@ -416,6 +420,7 @@ async fn group_and_dm_avatars_persist_expose_and_proxy_safely() {
                 &proxied_space,
                 Some("a.c.oc_group_proxy.c3Zn"),
                 None,
+                steve_types::SpaceEventKind::Config,
                 now + 5,
             )
         })
@@ -1458,6 +1463,7 @@ async fn group_avatar_backfill_persists_on_inbound_backfill_and_on_demand_open()
                         bot_member_count: Some(0),
                         verified_conn: Some(&h.con),
                     },
+                    steve_types::SpaceEventKind::Data,
                     now,
                 )?;
                 Ok::<_, steve_modules::ApiError>(sp.id)
@@ -1698,7 +1704,7 @@ async fn group_avatar_backfill_persists_on_inbound_backfill_and_on_demand_open()
     let fresh_events = h.env.take_events();
     assert!(fresh_events.iter().any(|ev| matches!(
         ev,
-        BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { id, ws }))
+        BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { id, ws, .. }))
             if id.as_str() == fresh_sp && ws.as_str() == WS
     )));
     assert_eq!(
@@ -1825,6 +1831,7 @@ async fn named_group_avatar_backfill_is_non_blocking_bounded_and_preserves_membe
                             bot_member_count: Some(0),
                             verified_conn: members_complete.then_some(h.con.as_str()),
                         },
+                        steve_types::SpaceEventKind::Data,
                         ts,
                     )?;
                     Ok::<_, steve_modules::ApiError>(sp.id)

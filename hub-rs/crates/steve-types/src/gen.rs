@@ -217,6 +217,7 @@ fn bindings_match() {
         devices::NodePolicyState,
         devices::CreateNodePolicyRequest,
         ChannelsEvent,
+        SpaceEventKind,
         PeopleEvent,
         AvatarRef,
         MemberIdentity,

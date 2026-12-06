@@ -319,6 +319,7 @@ pub(crate) fn finalize_v2_membership_meta(
             bot_member_count: None,
             verified_conn: None,
         },
+        steve_types::SpaceEventKind::Data,
         fin.now,
     )?)
 }
@@ -347,7 +348,7 @@ fn finish_member_delta_in_write(
         None => false,
     };
     if !emitted {
-        registration::emit(w, &cx.ws, space_id);
+        registration::emit(w, &cx.ws, space_id, steve_types::SpaceEventKind::Data);
     }
     // Invalidate inside the same `store.write` transaction as member row mutations
     // (lock order: `store.write -> MemberSyncState`) so an in-flight sync sees
@@ -774,6 +775,7 @@ impl Channels {
                             w.emit(steve_types::ChannelsEvent::Space {
                                 id: s.id.clone().into(),
                                 ws: cx.ws.as_str().into(),
+                                kind: steve_types::SpaceEventKind::Config,
                             });
                         }
                         // nothing left to set up there: an open “新群” card goes away
@@ -784,7 +786,7 @@ impl Channels {
                             if archived { "disbanded" } else { "left" },
                         )?;
                     } else {
-                        registration::emit(w, &cx.ws, &s.id);
+                        registration::emit(w, &cx.ws, &s.id, steve_types::SpaceEventKind::Config);
                     }
                     Ok(SpaceChange::of(
                         &steve_store::channel_spaces::rows::get(w, &s.id)?
@@ -1032,7 +1034,7 @@ impl Channels {
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let verified_conn = (!is_v2 && verified_base).then_some(cx.conn.as_str());
                     apply_info(w, &s.id, &info, verified_conn, cx.now)?;
-                    registration::emit(w, &cx.ws, &s.id);
+                    registration::emit(w, &cx.ws, &s.id, steve_types::SpaceEventKind::Config);
                     Ok(SpaceChange::of(&reload(w, &s.id)?))
                 })
                 .map(Some)
@@ -1106,7 +1108,7 @@ impl Channels {
         // New bot groups default to silent record (`muted = true`, `configured = false`) and never
         // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
         // the space page.
-        registration::emit(w, ws, &space.id);
+        registration::emit(w, ws, &space.id, steve_types::SpaceEventKind::Config);
         Ok(SpaceChange {
             created,
             decision_id: None,
@@ -1323,6 +1325,11 @@ fn reconcile_v2_member_snapshot(
         .then_some(conn);
     let renamed = !effective_meta.name.trim().is_empty()
         && registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
+    let sync_kind = if renamed {
+        steve_types::SpaceEventKind::Config
+    } else {
+        steve_types::SpaceEventKind::Data
+    };
     let meta_emitted = crate::avatars::sync_space_v2_metadata(
         w,
         ws,
@@ -1330,10 +1337,11 @@ fn reconcile_v2_member_snapshot(
         &effective_meta,
         members_complete,
         verified_conn,
+        sync_kind,
         now,
     )?;
     if (renamed || members_changed) && !meta_emitted {
-        registration::emit(w, ws, &space.id);
+        registration::emit(w, ws, &space.id, sync_kind);
     }
     metrics::counter!(
         "steve_channel_v2_member_sync_total",

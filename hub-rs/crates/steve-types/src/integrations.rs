@@ -20,15 +20,21 @@ pub struct OptionalModules {
 pub enum IntegrationsEvent {
     #[serde(rename = "gh")]
     Gh { id: String, ws: WorkspaceId },
+    #[serde(rename = "gh_config")]
+    GhConfig { id: String, ws: WorkspaceId },
     #[serde(rename = "mail")]
     Mail { id: MailThreadId, ws: WorkspaceId },
+    #[serde(rename = "mail_config")]
+    MailConfig { id: ConnectionId, ws: WorkspaceId },
 }
 
 impl Scoped for IntegrationsEvent {
     fn scope(&self) -> Scope {
         match self {
-            Self::Gh { ws, .. } => Scope::Ws(ws.clone()),
-            Self::Mail { ws, .. } => Scope::Ws(ws.clone()),
+            Self::Gh { ws, .. }
+            | Self::GhConfig { ws, .. }
+            | Self::Mail { ws, .. }
+            | Self::MailConfig { ws, .. } => Scope::Ws(ws.clone()),
         }
     }
 }
@@ -38,7 +44,9 @@ impl IntegrationsEvent {
     pub fn wire_type(&self) -> &'static str {
         match self {
             Self::Gh { .. } => "gh",
+            Self::GhConfig { .. } => "gh_config",
             Self::Mail { .. } => "mail",
+            Self::MailConfig { .. } => "mail_config",
         }
     }
 }
@@ -46,8 +54,9 @@ impl IntegrationsEvent {
 impl IntegrationsEvent {
     pub fn entity_id(&self) -> Option<&str> {
         match self {
-            Self::Gh { id, .. } => Some(id.as_str()),
+            Self::Gh { id, .. } | Self::GhConfig { id, .. } => Some(id.as_str()),
             Self::Mail { id, .. } => Some(id.as_str()),
+            Self::MailConfig { id, .. } => Some(id.as_str()),
         }
     }
 }

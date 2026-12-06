@@ -111,7 +111,7 @@ function VaultView() {
     if (!status.initialized) return { status, items: [] as RItem[], uses: null as RUse[] | null }
     const [items, uses] = await Promise.all([vaultApi.items(), vaultApi.uses({ limit: 6 })])
     return { status, items, uses }
-  }, { events: ["vault"] })
+  }, { events: ["vault_config"] })
   if (L.loading) return <Page title={t("vault:title")} back={back()}><Loading /></Page>
   if (L.error || !L.data) return <Page title={t("vault:title")} back={back()}><Empty title={L.error?.message ?? ""} /></Page>
   const { status, items, uses } = L.data
@@ -154,7 +154,7 @@ export function VaultUnifiedPane() {
     if (!status.initialized) return { status, items: [] as RItem[], uses: null as RUse[] | null }
     const [items, uses] = await Promise.all([vaultApi.items(), vaultApi.uses({ limit: 6 })])
     return { status, items, uses }
-  }, { events: ["vault"] })
+  }, { events: ["vault_config"] })
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   const { status, items, uses } = L.data
@@ -216,7 +216,10 @@ function VaultItemView({ id, embedded = false }: { id: string; embedded?: boolea
   const L = useHubQuery(["vault", "item", id], async () => {
     const [item, uses] = await Promise.all([vaultApi.item(id), vaultApi.uses({ item: id, limit: 50 })])
     return { item, uses }
-  }, { events: ["vault"] })
+  }, {
+    events: ["vault_config"],
+    filter: (e) => e.type === "vault_config" && e.id === id,
+  })
   const [del, setDel] = useState(false), [edit, setEdit] = useState<RField | null>(null), [, act] = useBusy()
   const reload = L.reload
   const used = useCallback(() => void reload(), [reload])

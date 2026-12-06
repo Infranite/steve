@@ -4,8 +4,9 @@ import type { MessageContent } from "@/gen/channel-v2/MessageContent"
 /** Channel accounts, spaces, personas and message controls. */
 import { modReq, qs, type Proposal } from "@/api"
 import { accountsApi, type RAccount, type RConnection, type RDevice, type RDeviceStatus } from "@/api/accounts"
-import { integrationsApi, providerByAdapter } from "@/api/integrations"
+import { integrationsApi, providerByAdapter, type Integrations } from "@/api/integrations"
 import { lazy } from "@/api/accounts"
+import { fetchSharedPersonas, invalidatePersonas } from "@/data/personas"
 import { t } from "@/i18n"
 
 const e = encodeURIComponent
@@ -158,8 +159,14 @@ async function compose(c: RConnection, spec: SpecAccount, ps: Persona[], spaces:
 
 export const channelsApi = {
   /** every channel account with its spaces */
-  accounts: async (): Promise<ChannelAccount[]> => {
-    const [conns, { accounts }, spaces, ps, pv] = await Promise.all([accountsApi.connections(), get<{ accounts: SpecAccount[] }>("/channels"), channelsApi.spaces(), channelsApi.personas(), providers()])
+  accounts: async (ig?: Integrations): Promise<ChannelAccount[]> => {
+    const [conns, { accounts }, spaces, ps, pv] = await Promise.all([
+      accountsApi.connections(),
+      get<{ accounts: SpecAccount[] }>("/channels"),
+      channelsApi.spaces(),
+      fetchSharedPersonas(() => channelsApi.personas()),
+      ig ? Promise.resolve(providerByAdapter(ig)) : providers(),
+    ])
     const specs = new Map(accounts.map((a) => [a.connection_id, a]))
     return Promise.all(conns.flatMap((c) => {
       const spec = specs.get(c.id)
@@ -167,16 +174,28 @@ export const channelsApi = {
     }))
   },
   /** one account by its connection or account id (the accounts page links with the account id) */
-  account: async (id: string): Promise<ChannelAccount | null> => {
-    const [conns, ps, pv] = await Promise.all([accountsApi.connections(), channelsApi.personas(), providers()])
+  account: async (id: string, ig?: Integrations): Promise<ChannelAccount | null> => {
+    const [conns, ps, pv] = await Promise.all([
+      accountsApi.connections(),
+      fetchSharedPersonas(() => channelsApi.personas()),
+      ig ? Promise.resolve(providerByAdapter(ig)) : providers(),
+    ])
     const c = conns.find((x) => x.id === id || x.account_id === id)
     if (!c) return null
     const [spec, spaces] = await Promise.all([get<SpecAccount>("/channels/" + e(c.id)), channelsApi.spaces({ connection: c.id })])
     return compose(c, spec, ps, spaces, pv)
   },
-  patchAccount: (connection: string, b: { duty?: string; rules?: Rule[]; trigger?: Partial<Trigger>; persona_id?: string; send_delay_s?: number | null; ai_mark?: boolean }) => patch<SpecAccount>("/channels/" + e(connection), b),
+  patchAccount: async (connection: string, b: { duty?: string; rules?: Rule[]; trigger?: Partial<Trigger>; persona_id?: string; send_delay_s?: number | null; ai_mark?: boolean }) => {
+    const r = await patch<SpecAccount>("/channels/" + e(connection), b)
+    invalidatePersonas()
+    return r
+  },
   /** Connect the Feishu bot and bind its default persona. */
-  connectBot: (fields: Record<string, string>, persona_id?: string) => post<{ connection_id: string; account_id: string; permissions: PermissionCheck[] | null }>("/channels", { adapter: FEISHU_APP, fields, persona_id }),
+  connectBot: async (fields: Record<string, string>, persona_id?: string) => {
+    const r = await post<{ connection_id: string; account_id: string; permissions: PermissionCheck[] | null }>("/channels", { adapter: FEISHU_APP, fields, persona_id })
+    invalidatePersonas()
+    return r
+  },
   /** “授权你本人”: the browser flow on the bot's app (merges a contact the bot already made for you into “我”) */
   userOAuth: (app_connection: string, scopes?: string[]) => post<{ url: string }>("/channels/feishu/user/oauth/start", scopes?.length ? { app_connection, scopes } : { app_connection }),
   userDevice: (app_connection: string, scopes?: string[], reauth_of?: string) => post<RDevice>("/channels/feishu/device/start", { app_connection, ...(scopes?.length ? { scopes } : {}), ...(reauth_of ? { reauth_of } : {}) }),
@@ -191,16 +210,40 @@ export const channelsApi = {
 
   spaces: (p: { connection?: string; q?: string } = {}) => get<Space[]>("/spaces" + qs(p)),
   space: (id: string) => get<SpaceDetail>("/spaces/" + e(id)),
-  patchSpace: (id: string, b: SpacePatch) => patch<Space>("/spaces/" + e(id), b),
+  patchSpace: async (id: string, b: SpacePatch) => {
+    const r = await patch<Space>("/spaces/" + e(id), b)
+    invalidatePersonas()
+    return r
+  },
   messages: (id: string, before?: number, limit = 30) => get<ChanMessage[]>(`/spaces/${e(id)}/messages` + qs({ before, limit })),
-  toFlow: (id: string) => post<Space>(`/spaces/${e(id)}/rules/to-flow`),
-  backToRules: (id: string) => del<Space>(`/spaces/${e(id)}/flow`),
+  toFlow: async (id: string) => {
+    const r = await post<Space>(`/spaces/${e(id)}/rules/to-flow`)
+    invalidatePersonas()
+    return r
+  },
+  backToRules: async (id: string) => {
+    const r = await del<Space>(`/spaces/${e(id)}/flow`)
+    invalidatePersonas()
+    return r
+  },
 
   personas: () => get<Persona[]>("/personas"),
   persona: (id: string) => get<Persona>("/personas/" + e(id)),
-  newPersona: (b: PersonaInput & { name: string; bot_id: string }) => post<Persona>("/personas", b),
-  patchPersona: (id: string, b: PersonaInput) => patch<Persona>("/personas/" + e(id), b),
-  deletePersona: (id: string) => del<{ ok: true; moved: { accounts: number; spaces: number } }>("/personas/" + e(id)),
+  newPersona: async (b: PersonaInput & { name: string; bot_id: string }) => {
+    const r = await post<Persona>("/personas", b)
+    invalidatePersonas()
+    return r
+  },
+  patchPersona: async (id: string, b: PersonaInput) => {
+    const r = await patch<Persona>("/personas/" + e(id), b)
+    invalidatePersonas()
+    return r
+  },
+  deletePersona: async (id: string) => {
+    const r = await del<{ ok: true; moved: { accounts: number; spaces: number } }>("/personas/" + e(id))
+    invalidatePersonas()
+    return r
+  },
 }
 
 /* ───────── wording the Hub leaves to the web ───────── */

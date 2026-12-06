@@ -237,6 +237,7 @@ export type { SignalStats } from "./SignalStats";
 export type { Snapshot } from "./Snapshot";
 export type { SnapshotId } from "./SnapshotId";
 export type { SnapshotViews } from "./SnapshotViews";
+export type { SpaceEventKind } from "./SpaceEventKind";
 export type { SpaceId } from "./SpaceId";
 export type { StallBlocker } from "./StallBlocker";
 export type { StallBlockerKind } from "./StallBlockerKind";

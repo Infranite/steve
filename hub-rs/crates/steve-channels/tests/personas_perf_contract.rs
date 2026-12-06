@@ -25,8 +25,8 @@ use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::base::Viewer;
 use steve_store::testkit::channels::seed::personas_perf::{
-    BotEdgeCase, ScaledWorkspaceOpts, seed_bot_edge_workspace, seed_parity_workspace,
-    seed_scaled_workspace,
+    BotEdgeCase, ScaledWorkspaceOpts, seed_bot_edge_workspace, seed_owner_call_attrs,
+    seed_parity_workspace, seed_scaled_workspace,
 };
 use steve_store::testkit::count_read_queries;
 use steve_store::{BusEvent, NoPublisher, Store};
@@ -73,6 +73,21 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
         with_bots: true,
     });
 
+    let many = open_scaled(ScaledWorkspaceOpts {
+        account_count: 1_200,
+        active_spaces: 40,
+        inactive_spaces: 20,
+        extra_personas: 0,
+        with_bots: true,
+    });
+    let many_inactive = open_scaled(ScaledWorkspaceOpts {
+        account_count: 50,
+        active_spaces: 10,
+        inactive_spaces: 200,
+        extra_personas: 0,
+        with_bots: true,
+    });
+
     let (small_out, small_counts) = count_read_queries(|| {
         small
             .store
@@ -85,11 +100,36 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
             .read(|r| personas::list_out(r, &large.viewer))
             .expect("large list_out")
     });
+    let (many_out, many_counts) = count_read_queries(|| {
+        many.store
+            .read(|r| personas::list_out(r, &many.viewer))
+            .expect("many spaces list_out")
+    });
+    let (many_inactive_out, many_inactive_counts) = count_read_queries(|| {
+        many_inactive
+            .store
+            .read(|r| personas::list_out(r, &many_inactive.viewer))
+            .expect("many inactive spaces list_out")
+    });
     assert_eq!(small_out.len(), 3);
     assert_eq!(large_out.len(), 3);
+    assert_eq!(many_out.len(), 3);
+    assert_eq!(many_inactive_out.len(), 3);
     assert_eq!(
         small_counts.statements, large_counts.statements,
         "list_out statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_counts:?}, large={large_counts:?})"
+    );
+    assert_eq!(
+        small_counts.statements, many_counts.statements,
+        "list_out statement count must stay O(1) w.r.t. active/inactive space count (small={small_counts:?}, many={many_counts:?})"
+    );
+    assert_eq!(
+        small_counts.statements, many_inactive_counts.statements,
+        "list_out statement count must stay O(1) w.r.t. inactive spaces (small={small_counts:?}, many_inactive={many_inactive_counts:?})"
+    );
+    assert_eq!(
+        small_counts.rows, many_inactive_counts.rows,
+        "list_out must filter out inactive spaces in SQL so rows stay equal as inactive spaces scale (small={small_counts:?}, many_inactive={many_inactive_counts:?})"
     );
     assert!(
         large_counts.rows <= small_counts.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
@@ -113,13 +153,89 @@ fn personas_list_out_and_used_by_stay_constant_query_count_and_bound_rows() {
             .read(|r| bindings::used_by(r, &large.viewer, &p_row))
             .expect("large used_by")
     });
+    let (_, many_single) = count_read_queries(|| {
+        many.store
+            .read(|r| bindings::used_by(r, &many.viewer, &p_row))
+            .expect("many spaces used_by")
+    });
+    let (_, many_inactive_single) = count_read_queries(|| {
+        many_inactive
+            .store
+            .read(|r| bindings::used_by(r, &many_inactive.viewer, &p_row))
+            .expect("many inactive spaces used_by")
+    });
     assert_eq!(
         small_single.statements, large_single.statements,
         "used_by statement count must stay O(1) w.r.t. account count at fixed active space count (small={small_single:?}, large={large_single:?})"
     );
+    assert_eq!(
+        small_single.statements, many_single.statements,
+        "used_by statement count must stay O(1) w.r.t. active/inactive space count (small={small_single:?}, many={many_single:?})"
+    );
+    assert_eq!(
+        small_single.statements, many_inactive_single.statements,
+        "used_by statement count must stay O(1) w.r.t. inactive spaces (small={small_single:?}, many_inactive={many_inactive_single:?})"
+    );
+    assert_eq!(
+        small_single.rows, many_inactive_single.rows,
+        "used_by must filter out inactive spaces in SQL so rows stay equal as inactive spaces scale (small={small_single:?}, many_inactive={many_inactive_single:?})"
+    );
     assert!(
         large_single.rows <= small_single.rows + MAX_ACCOUNT_SCALE_ROW_DRIFT,
         "used_by rows visited must not scan 1,200 accounts (small={small_single:?}, large={large_single:?})"
+    );
+}
+
+#[test]
+fn personas_list_out_loads_owner_profile_once_and_preserves_call_ext_scope() {
+    let one_ws = open_scaled(ScaledWorkspaceOpts {
+        account_count: 20,
+        active_spaces: 4,
+        inactive_spaces: 0,
+        extra_personas: 0,
+        with_bots: true,
+    });
+    let six_ws = open_scaled(ScaledWorkspaceOpts {
+        account_count: 20,
+        active_spaces: 4,
+        inactive_spaces: 0,
+        extra_personas: 5,
+        with_bots: true,
+    });
+    for w in [&one_ws, &six_ws] {
+        seed_owner_call_attrs(&w.store).expect("owner call attrs");
+    }
+
+    let (one_res, one_counts) = count_read_queries(|| {
+        one_ws
+            .store
+            .read(|r| personas::list_out(r, &one_ws.viewer))
+            .expect("3 personas")
+    });
+    let (six_res, six_counts) = count_read_queries(|| {
+        six_ws
+            .store
+            .read(|r| personas::list_out(r, &six_ws.viewer))
+            .expect("8 personas")
+    });
+    assert_eq!(one_res.len(), 3);
+    assert_eq!(six_res.len(), 8);
+    assert_eq!(
+        one_counts.statements, six_counts.statements,
+        "list_out must execute the same number of SQL queries regardless of persona count (3 vs 8): one={one_counts:?}, six={six_counts:?}"
+    );
+
+    let steve = six_res.iter().find(|p| p.id == "per_default").unwrap();
+    let oncall = six_res.iter().find(|p| p.id == "per_oncall").unwrap();
+    assert!(
+        steve.intro_preview.contains("归 Base Owner 管理"),
+        "expected Base Owner in {}",
+        steve.intro_preview
+    );
+    assert!(
+        oncall.intro_preview.contains("归 Oncall Boss 管理"),
+        "expected per-persona call_ext_scope override Oncall Boss in {}",
+        oncall.intro_preview
     );
 }
 
@@ -384,15 +500,15 @@ async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
         .build();
     let (con, _) = FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("conn");
 
-    let count_space_events = |evs: Vec<BusEvent>| -> usize {
+    let space_event_kinds = |evs: Vec<BusEvent>| -> Vec<steve_types::SpaceEventKind> {
         evs.into_iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
-                )
+            .filter_map(|e| match e {
+                BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { kind, .. })) => {
+                    Some(kind)
+                }
+                _ => None,
             })
-            .count()
+            .collect()
     };
 
     let meta_named = |name: &str| SpaceMetadata {
@@ -468,15 +584,15 @@ async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
         .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
         .await
         .unwrap();
-    assert!(count_space_events(env.take_events()) >= 1);
+    assert!(!space_event_kinds(env.take_events()).is_empty());
 
-    // 1. Rename only (same roster, same counts/boundary, different space name): MUST emit 1 Space event.
+    // 1. Rename only (same roster, same counts/boundary, different space name): MUST emit 1 Config Space event.
     driver.upsert_space(meta_named("After"), initial_members.clone(), true);
     let _ = ch
         .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
         .await
         .unwrap();
-    let rename_spaces = count_space_events(env.take_events());
+    let rename_kinds = space_event_kinds(env.take_events());
     let persisted_name = env
         .store()
         .read(|r| steve_store::channel_spaces::rows::list(r, WS, None, None))
@@ -486,8 +602,9 @@ async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
         .map(|s| s.name);
     assert_eq!(persisted_name.as_deref(), Some("After"));
     assert_eq!(
-        rename_spaces, 1,
-        "rename-only member sync must emit 1 Space event, got {rename_spaces}"
+        rename_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "rename-only member sync must emit 1 Config Space event, got {rename_kinds:?}"
     );
 
     // Unchanged repeat emits 0 Space events.
@@ -495,18 +612,19 @@ async fn v2_member_sync_emits_space_on_rename_only_and_member_swap() {
         .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
         .await
         .unwrap();
-    assert_eq!(count_space_events(env.take_events()), 0);
+    assert!(space_event_kinds(env.take_events()).is_empty());
 
-    // 2. Member swap (same count/boundary/name "After", different member): MUST emit 1 Space event.
+    // 2. Member swap (same count/boundary/name "After", different member): MUST emit 1 Data Space event.
     driver.upsert_space(meta_named("After"), swapped_members, true);
     let _ = ch
         .sync_space_members_v2(WS, &con, DEFAULT_GROUP_SPACE)
         .await
         .unwrap();
-    let swap_spaces = count_space_events(env.take_events());
+    let swap_kinds = space_event_kinds(env.take_events());
     assert_eq!(
-        swap_spaces, 1,
-        "member-swap sync with identical counts and name must emit 1 Space event, got {swap_spaces}"
+        swap_kinds,
+        vec![steve_types::SpaceEventKind::Data],
+        "member-swap sync with identical counts and name must emit 1 Data Space event, got {swap_kinds:?}"
     );
 }
 
@@ -539,15 +657,15 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         .build();
     let (con, _) = FakeChannel::seed_connection(env.store(), &caller(WS, ME), None).expect("conn");
 
-    let count_space_events = |evs: Vec<BusEvent>| -> usize {
+    let space_event_kinds = |evs: Vec<BusEvent>| -> Vec<steve_types::SpaceEventKind> {
         evs.into_iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
-                )
+            .filter_map(|e| match e {
+                BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { kind, .. })) => {
+                    Some(kind)
+                }
+                _ => None,
             })
-            .count()
+            .collect()
     };
 
     let meta_with = |name: &str, boundary: ExternalBoundary| SpaceMetadata {
@@ -649,14 +767,14 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
     .await;
     let _ = env.take_events();
 
-    // a. MetadataChanged renaming "Before" -> "After" without member listing must emit 1 Space.
+    // a. MetadataChanged renaming "Before" -> "After" without member listing must emit 1 Config Space.
     send_update(
         SpaceChangeKind::MetadataChanged,
         Some(meta_with("After", ExternalBoundary::Unknown)),
         &mut seq,
     )
     .await;
-    let rename_events = count_space_events(env.take_events());
+    let rename_kinds = space_event_kinds(env.take_events());
     let row_after = env
         .store()
         .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
@@ -664,8 +782,9 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         .expect("space row");
     assert_eq!(row_after.name, "After");
     assert_eq!(
-        rename_events, 1,
-        "MetadataChanged rename without member listing must emit 1 Space event, got {rename_events}"
+        rename_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "MetadataChanged rename without member listing must emit 1 Config Space event, got {rename_kinds:?}"
     );
 
     // b. Identical MetadataChanged push with new event_id must emit 0 Space events.
@@ -675,13 +794,12 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         &mut seq,
     )
     .await;
-    assert_eq!(
-        count_space_events(env.take_events()),
-        0,
+    assert!(
+        space_event_kinds(env.take_events()).is_empty(),
         "unchanged MetadataChanged repeat must emit 0 Space events"
     );
 
-    // c. Unarchived with identical metadata must restore active status and emit 1 Space event.
+    // c. Unarchived with identical metadata must restore active status and emit 1 Config Space event.
     env.store()
         .write(|w| {
             steve_store::channel_spaces::registration::set_state(
@@ -699,7 +817,7 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         &mut seq,
     )
     .await;
-    let unarchive_events = count_space_events(env.take_events());
+    let unarchive_kinds = space_event_kinds(env.take_events());
     let row_unarchived = env
         .store()
         .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
@@ -707,8 +825,9 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         .expect("space row");
     assert_eq!(row_unarchived.status, "active");
     assert_eq!(
-        unarchive_events, 1,
-        "Unarchived with identical metadata must emit 1 Space event, got {unarchive_events}"
+        unarchive_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "Unarchived with identical metadata must emit 1 Config Space event, got {unarchive_kinds:?}"
     );
 
     // d. Repeated Unarchived on an already-active space with identical metadata must emit 0 Space events.
@@ -718,13 +837,12 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         &mut seq,
     )
     .await;
-    assert_eq!(
-        count_space_events(env.take_events()),
-        0,
+    assert!(
+        space_event_kinds(env.take_events()).is_empty(),
         "unchanged Unarchived repeat must emit 0 Space events"
     );
 
-    // e. Unarchived with metadata: None restores active status and emits 1 Space event; repeat emits 0.
+    // e. Unarchived with metadata: None restores active status and emits 1 Config Space event; repeat emits 0.
     env.store()
         .write(|w| {
             steve_store::channel_spaces::registration::set_state(
@@ -737,7 +855,7 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         .unwrap();
     let _ = env.take_events();
     send_update(SpaceChangeKind::Unarchived, None, &mut seq).await;
-    let none_unarchive_events = count_space_events(env.take_events());
+    let none_unarchive_kinds = space_event_kinds(env.take_events());
     let row_none_unarchived = env
         .store()
         .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
@@ -745,27 +863,54 @@ async fn v2_space_updated_emits_space_on_rename_and_unarchive_without_member_lis
         .expect("space row");
     assert_eq!(row_none_unarchived.status, "active");
     assert_eq!(
-        none_unarchive_events, 1,
-        "Unarchived without metadata must emit 1 Space event, got {none_unarchive_events}"
+        none_unarchive_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "Unarchived without metadata must emit 1 Config Space event, got {none_unarchive_kinds:?}"
     );
     send_update(SpaceChangeKind::Unarchived, None, &mut seq).await;
-    assert_eq!(
-        count_space_events(env.take_events()),
-        0,
+    assert!(
+        space_event_kinds(env.take_events()).is_empty(),
         "repeated Unarchived without metadata on active space must emit 0 Space events"
     );
 
-    // f. MetadataChanged changing both name and external_boundary must emit at most 1 Space event.
+    // f. MetadataChanged changing both name and external_boundary must emit at most 1 Config Space event.
     send_update(
         SpaceChangeKind::MetadataChanged,
         Some(meta_with("Final", ExternalBoundary::HasExternal)),
         &mut seq,
     )
     .await;
-    let combined_events = count_space_events(env.take_events());
+    let combined_kinds = space_event_kinds(env.take_events());
     assert_eq!(
-        combined_events, 1,
-        "MetadataChanged updating both name and v2 metadata must emit 1 Space event, got {combined_events}"
+        combined_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "MetadataChanged updating both name and v2 metadata must emit 1 Config Space event, got {combined_kinds:?}"
+    );
+
+    // g. AvatarChanged without rename emits Data; Renamed emits Config.
+    let mut avatar_only = meta_with("Final", ExternalBoundary::HasExternal);
+    avatar_only.avatar_asset_id = Some("a.ext.group.01".into());
+    send_update(SpaceChangeKind::AvatarChanged, Some(avatar_only), &mut seq).await;
+    let avatar_kinds = space_event_kinds(env.take_events());
+    assert_eq!(
+        avatar_kinds,
+        vec![steve_types::SpaceEventKind::Data],
+        "avatar-only AvatarChanged must emit Data Space event, got {avatar_kinds:?}"
+    );
+
+    let mut renamed_with_avatar = meta_with("Final Renamed", ExternalBoundary::HasExternal);
+    renamed_with_avatar.avatar_asset_id = Some("a.ext.group.02".into());
+    send_update(
+        SpaceChangeKind::Renamed,
+        Some(renamed_with_avatar),
+        &mut seq,
+    )
+    .await;
+    let renamed_kinds = space_event_kinds(env.take_events());
+    assert_eq!(
+        renamed_kinds,
+        vec![steve_types::SpaceEventKind::Config],
+        "Renamed must emit Config Space event, got {renamed_kinds:?}"
     );
 }
 

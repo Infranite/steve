@@ -897,6 +897,8 @@ try {
       await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
       await page.keyboard.press("Enter")
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-chat-right-pr="art_pr_218"]').waitFor()
+      await page.locator('[data-chat-right-branch]').waitFor()
       await page.waitForFunction((expected) => (document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") ?? "0") === String(expected), M4_ACTION_COUNT)
 
       await check("M1 no fake CI badge & M6 flat outputs", async () => {

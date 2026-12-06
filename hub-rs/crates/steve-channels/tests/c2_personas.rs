@@ -367,7 +367,8 @@ async fn deleting_a_persona_moves_accounts_to_default_and_spaces_to_following() 
             ws: {
                 let value: String = WS.into();
                 steve_types::WorkspaceId::from(value)
-            }
+            },
+            kind: steve_types::SpaceEventKind::Config,
         })
     )));
 

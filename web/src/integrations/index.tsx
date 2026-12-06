@@ -1010,7 +1010,7 @@ function ProviderView({
   const insts = installationsOf(x, p.id)
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
-    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
+    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts(x) : Promise.resolve([])),
     { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null

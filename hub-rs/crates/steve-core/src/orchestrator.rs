@@ -366,6 +366,7 @@ pub(crate) fn apply_bot_notices_pref_in(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space_id.into(),
         ws: ws.into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(())
 }
@@ -736,6 +737,8 @@ impl Core {
                 steve_i18n::t!("core.decision.handled"),
             ));
         }
+        let is_channel_fail = d.subject_type == steve_store::views::ABOUT_CHAT_MESSAGE
+            && d.kind == steve_store::base::DecisionKind::Fail.code();
         if let Some(m) = self.modules()
             && m.registry.handles_decision(&d.subject_type)
         {
@@ -749,6 +752,16 @@ impl Core {
                         && d.kind == "approve" =>
                 {
                     return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
+                }
+                DecisionCommand::Dismiss
+                    if is_channel_fail
+                        && d.options.iter().any(|o| o == "discard")
+                        && self.is_active_channel_fail_decision(&d)? =>
+                {
+                    let resolved = decisions::resolve(m, caller, id, revision, "discard", "")?;
+                    metrics::counter!("steve_channel_fail_dismiss_total", "path" => "discard")
+                        .increment(1);
+                    return Ok(resolved);
                 }
                 DecisionCommand::Dismiss | DecisionCommand::Undo => {}
             }
@@ -781,9 +794,33 @@ impl Core {
                     id, revision, &choice, &text, &caller.me, None, gather_git,
                 )
             }
-            DecisionCommand::Dismiss => self.tx().dismiss_decision_at(id, revision, &caller.me),
+            DecisionCommand::Dismiss => {
+                let dismissed = self.tx().dismiss_decision_at(id, revision, &caller.me)?;
+                if is_channel_fail {
+                    metrics::counter!(
+                        "steve_channel_fail_dismiss_total",
+                        "path" => "stale_dismiss"
+                    )
+                    .increment(1);
+                }
+                Ok(dismissed)
+            }
             DecisionCommand::Undo => self.tx().undo_decision_at(id, revision, &caller.me),
         }
+    }
+
+    /// True iff `d` is still the linked open fail decision for an active `failed`/`unknown`
+    /// outbound `chan_messages` row (never true once `sent`, `pending`, `discarded`, or superseded).
+    fn is_active_channel_fail_decision(&self, d: &Decision) -> Result<bool> {
+        let row = self
+            .store()
+            .store()
+            .read(|r| steve_store::channel_message_repo::outbound::send_row(r, &d.subject_id))?;
+        Ok(row.is_some_and(|row| {
+            row.ws == d.workspace_id
+                && row.decision_id.as_deref() == Some(d.id.as_str())
+                && matches!(row.status.as_str(), "failed" | "unknown")
+        }))
     }
 
     /// Settles an open owner decision on behalf of「替我审批」using the dedicated system actor,

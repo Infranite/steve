@@ -72,7 +72,7 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             PeopleEvent::AccountConfig { .. } | PeopleEvent::Steward { .. } => Dirty::None,
         },
         DomainEvent::Vault(e) => match e {
-            VaultEvent::Vault { .. } => Dirty::None,
+            VaultEvent::Vault { .. } | VaultEvent::VaultConfig { .. } => Dirty::None,
         },
         DomainEvent::Automation(e) => match e {
             AutomationEvent::Signal { .. }
@@ -91,7 +91,10 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             KnowledgeEvent::Kb { .. } => Dirty::None,
         },
         DomainEvent::Integrations(e) => match e {
-            IntegrationsEvent::Gh { .. } | IntegrationsEvent::Mail { .. } => Dirty::None,
+            IntegrationsEvent::Gh { .. }
+            | IntegrationsEvent::GhConfig { .. }
+            | IntegrationsEvent::Mail { .. }
+            | IntegrationsEvent::MailConfig { .. } => Dirty::None,
         },
     }
 }

@@ -833,10 +833,11 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
       {outStatusText(label, out.error)}
     </span>
   )
-  if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>
-  const discard = async () => { if (await discardOut(decision)) setClosed(true) }
+  const activeDecision = closed && out.status === "draft" ? undefined : decision
+  if (!activeDecision) return <div className="px-1">{note}</div>
+  const discard = async () => { if (await discardOut(activeDecision)) setClosed(true) }
   return (
-    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={decision}>
+    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={activeDecision}>
       {note}
       {shown === "draft" && <Button size="xs" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void discard()} data-chan-out-discard>{t("thread:chanOut.discard")}</Button>}
       <Button size="xs" variant="outline" disabled={busy} onClick={() => go("#/inbox")} data-chan-out-review>{t("thread:record.open")}</Button>

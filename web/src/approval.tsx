@@ -11,6 +11,7 @@ import { Select } from "@/components/affect/select-clean"
 import { Switch } from "@/components/affect/switch-clean"
 import { HarnessMark } from "@/components/harness-mark"
 import { qc, scopeKey } from "@/data/sync"
+import { useHubQuery } from "@/data/use-hub-query"
 import type {
   ApprovalMode,
   DelegatedApprovalCategories,
@@ -81,20 +82,21 @@ function HarnessMatrix({ harnesses }: { harnesses: PermissionHarnessSupport[] })
 export function PermissionPolicyPanel() {
   const t = useT()
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const key = ["detail", scopeKey(), "permission-policy"]
-  const policy = useQuery({
-    queryKey: key,
-    queryFn: ({ signal }) => approvalApi.getPolicy(signal),
-  }, qc)
-  useHubEvents(["approval_policy"], () => void policy.refetch())
+  const policy = useHubQuery(
+    ["permission-policy"],
+    () => approvalApi.getPolicy(),
+    { events: ["approval_policy"] },
+  )
   const update = useMutation({
     mutationFn: ({ mode, revision, confirmed }: { mode: ApprovalMode; revision: number; confirmed?: boolean }) =>
       approvalApi.setPolicy(mode, revision, confirmed),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      policy.set(value)
     },
-    onError: (error) => { toast(error.message); void policy.refetch() },
+    onError: (error) => {
+      toast(error.message)
+      void policy.reload()
+    },
   }, qc)
   if (!policy.data) return null
   const data = policy.data
@@ -191,14 +193,22 @@ const OUTCOME_TONE: Record<DelegatedApprovalOutcome, BadgeTone> = {
   error: "danger",
 }
 
+// Coalesces rapid `delegated_approval_policy` updates so toggling settings does not hammer GET /delegated.
+// Uses 400ms (vs useHubQuery's 150ms default) so multi-click bursts across category checkboxes and
+// confidence sliders settle into one trailing GET without noticeable UI lag.
+const DELEGATED_POLICY_DEBOUNCE_MS = 400
+
 function DelegatedApprovalPanel() {
   const t = useT()
-  const key = ["detail", scopeKey(), "delegated-approval"]
-  const delegated = useQuery({
-    queryKey: key,
-    queryFn: ({ signal }) => approvalApi.getDelegated(signal),
-  }, qc)
-  useHubEvents(["delegated_approval_policy", "decision"], () => void delegated.refetch(), 400)
+  const delegated = useHubQuery(
+    ["permission-policy", "delegated"],
+    () => approvalApi.getDelegated(),
+    {
+      events: ["delegated_approval_policy"],
+      debounceMs: DELEGATED_POLICY_DEBOUNCE_MS,
+      refetchOnVisible: true,
+    },
+  )
 
   const save = useMutation({
     mutationFn: (body: {
@@ -208,24 +218,22 @@ function DelegatedApprovalPanel() {
       categories: DelegatedApprovalCategories
     }) => approvalApi.setDelegated(body),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      delegated.set(value)
     },
     onError: (err) => {
       toast(err.message)
-      void delegated.refetch()
+      void delegated.reload()
     },
   }, qc)
 
   const resetBreaker = useMutation({
     mutationFn: () => approvalApi.resetDelegatedBreaker(),
     onSuccess: (value) => {
-      qc.setQueryData(key, value)
-      void qc.invalidateQueries({ queryKey: key })
+      delegated.set(value)
     },
     onError: (err) => {
       toast(err.message)
-      void delegated.refetch()
+      void delegated.reload()
     },
   }, qc)
 

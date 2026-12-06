@@ -280,7 +280,7 @@ async fn create_masks_secrets_everywhere() {
     let ev = e.env.take_events();
     assert_eq!(
         serde_json::to_value(&ev).unwrap(),
-        json!([{"type": "vault", "id": id, "ws": WS}])
+        json!([{"type": "vault_config", "id": id, "ws": WS}])
     );
 }
 
@@ -971,10 +971,25 @@ async fn connection_credentials_in_the_system_vault() {
     assert_eq!(n, 2, "per actor");
     // an hour after the last failure, a new row
     fixtures::age_uses(e.env.store(), &id, 7_200_000).unwrap();
+    e.env.take_events();
     assert!(
         e.vault
             .with_credential(WS, &id, "con_1", "x", |_| ())
             .is_err()
+    );
+    let cred_evs = e.env.take_events();
+    assert!(
+        cred_evs.iter().any(|ev| {
+            let v = serde_json::to_value(ev).unwrap();
+            v["type"] == "vault" && v["id"] == id
+        }),
+        "with_credential runtime log must stay data-plane \"vault\", got {cred_evs:?}"
+    );
+    assert!(
+        !cred_evs
+            .iter()
+            .any(|ev| serde_json::to_value(ev).unwrap()["type"] == "vault_config"),
+        "with_credential must not emit vault_config"
     );
     let n: i64 =
         fixtures::item_use_count(e.env.store(), &id, None, "failed", Some("con_1")).unwrap();
