@@ -133,17 +133,23 @@ try {
     await page.close()
   }
 
-  /* A5: Non-ws-owner member sees `awayH` current value + "工作空间主人可改" with no clickable control. */
+  /* A5 + B2: Non-ws-owner member sees interactive `awayH` combobox with personal-per-workspace ScopeHint and can update it. */
   {
     const { page, calls } = await open("general", { width: 1440, role: "member" })
-    const awayNote = page.locator("[data-away-owner-only]")
-    await awayNote.waitFor()
-    const awayText = await awayNote.innerText()
-    assert.match(awayText, /4 小时/)
-    assert.match(awayText, /工作空间主人可改/)
-    assert.equal(await page.locator('[data-select="away"]').count(), 0)
+    assert.equal(await page.locator("[data-away-owner-only]").count(), 0)
+    const awaySelect = page.locator('[data-select="away"]')
+    await awaySelect.waitFor()
+    assert.equal(await awaySelect.getAttribute("role"), "combobox")
+    assert.equal(await awaySelect.isDisabled(), false)
+    assert.match(await page.locator('[data-scope-hint="user"]').innerText(), /只影响你，按工作空间保存/)
     assert.equal(await page.locator('[data-select="home"]').count(), 0)
-    assert.equal(calls.filter((c) => c.method === "PATCH" && c.path === "/api/settings").length, 0)
+    await awaySelect.click()
+    await page.getByRole("option", { name: "8 小时" }).click()
+    await page.waitForTimeout(100)
+    assert.deepEqual(
+      calls.filter((c) => c.method === "PATCH" && c.path === "/api/settings").map((c) => c.body),
+      [{ awayH: "8" }],
+    )
     if (shots) await page.screenshot({ path: `${shots}/settings-general-member-1440.png`, fullPage: true, animations: "disabled" })
     await page.close()
   }
