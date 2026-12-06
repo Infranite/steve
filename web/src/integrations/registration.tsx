@@ -7,7 +7,7 @@ import { vaultApi } from "@/api/vault"
 import { go } from "@/ui"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
-import { officialConfirmationUrl, registrationLabel, registrationPending, remainingSeconds } from "./registration-state"
+import { officialConfirmationUrl, registrationGuidance, registrationLabel, registrationPending, remainingSeconds } from "./registration-state"
 
 const errorText = (e: unknown) => e instanceof Error ? e.message : tr("integrations:reg.connectFailed")
 
@@ -53,7 +53,7 @@ export function FeishuRegistrationPanel() {
     timer = setTimeout(tick, interval)
     const clock = setInterval(() => setNow(Date.now()), 1000)
     return () => { stop = true; clearTimeout(timer); clearInterval(clock) }
-  }, [r?.id, r?.state, r?.error, r?.interval, pending])
+  }, [r?.id, r?.state, r?.error, r?.error_kind, r?.interval, pending])
 
   const act = async (fn: () => Promise<FeishuRegistration>) => {
     if (busy) return
@@ -67,6 +67,7 @@ export function FeishuRegistrationPanel() {
   }
   const url = officialConfirmationUrl(r?.verification_uri_complete)
   const left = remainingSeconds(r?.expires_at ?? 0, now)
+  const guidance = r ? registrationGuidance(r) : null
   const startAllowed = vaultReady !== false && !loading && !busy && !error && !pending && r?.state !== "credentials_saved"
   const terminal = r && !pending && r.state !== "credentials_saved" && r.state !== "succeeded"
   return <div className="flex flex-col gap-3 rounded-xl bg-card p-5 shadow-[var(--lift)]" data-app-registration>
@@ -83,8 +84,12 @@ export function FeishuRegistrationPanel() {
         <p className="type-footnote text-muted-foreground">{left ? t("integrations:reg.linkLeft", { left: t("common:dur.minSec", { m: Math.floor(left / 60), s: left % 60 }) }) : t("integrations:reg.linkChecking")}</p>
       </>}
       {r.app_may_exist && r.state !== "cancelled" && <p className="type-footnote text-muted-foreground">{t("integrations:reg.mayExist")}</p>}
-      {r.error && <p role="alert" className="break-words type-callout text-destructive">{r.error}</p>}
-      {r.state === "credentials_saved" && r.error && <Button variant="outline" disabled={busy} onClick={() => void act(() => channelsApi.registrationRetry(r.id))}>{t("integrations:reg.retryCheck")}</Button>}
+      {guidance && <>
+        <p role="alert" className="break-words type-callout text-destructive" data-registration-error-kind={r.error_kind}>{guidance.summary}</p>
+        {guidance.hint && <p className="break-words type-footnote text-muted-foreground" data-registration-error-hint>{guidance.hint}</p>}
+        {guidance.codeNote && <p className="type-footnote text-muted-foreground tabular-nums" data-registration-error-code>{guidance.codeNote}</p>}
+      </>}
+      {r.state === "credentials_saved" && Boolean(guidance) && <Button variant="outline" disabled={busy} onClick={() => void act(() => channelsApi.registrationRetry(r.id))}>{t("integrations:reg.retryCheck")}</Button>}
       {r.state === "succeeded" && <>
         <p className="type-callout text-muted-foreground">{t("integrations:reg.done")}</p>
         {r.connection_id && <Button onClick={() => go("#/channels/acc/" + r.connection_id)}>{t("integrations:reg.viewConnection")}</Button>}
