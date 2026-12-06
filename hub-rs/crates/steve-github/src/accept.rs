@@ -1230,12 +1230,10 @@ impl GitHub {
             .map_err(ApiError::from)?;
             Ok::<_, ApiError>(())
         }) {
-            Ok(()) => crate::ci_triage::record_notice_metric(
-                crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
-                "emitted",
-                "none",
-                1,
-            ),
+            Ok(()) => crate::ci_triage::NoticeMetric::emitted(
+                crate::ci_triage::GithubNoticeCode::CiRerunDone,
+            )
+            .record(),
             Err(err) => {
                 tracing::warn!(
                     workspace_id = %ws,
@@ -1243,12 +1241,10 @@ impl GitHub {
                     error = %err,
                     "failed to record github ci rerun audit and notice"
                 );
-                crate::ci_triage::record_notice_metric(
-                    crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
-                    "write_failed",
-                    "storage_error",
-                    1,
-                );
+                crate::ci_triage::NoticeMetric::write_failed(
+                    crate::ci_triage::GithubNoticeCode::CiRerunDone,
+                )
+                .record();
             }
         }
         Ran::Done(

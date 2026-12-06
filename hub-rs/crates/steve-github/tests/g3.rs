@@ -1368,7 +1368,6 @@ async fn undelivered_pr_comment_records_typed_item_notice_without_main_thread_po
         h.fake.emit("issue_comment", &c).await.expect("emit").status,
         202
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
     h.gh.settle().await;
 
     // Delivering the same comment twice must remain deduplicated by `gh_signal`.
@@ -1380,7 +1379,6 @@ async fn undelivered_pr_comment_records_typed_item_notice_without_main_thread_po
             .status,
         202
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
     h.gh.settle().await;
 
     let steve_main: Vec<_> = h

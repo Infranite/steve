@@ -186,7 +186,8 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
          INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, poll_state, created, updated) VALUES
            ('ghr_1', 'ws1', 'conn_1', 101, 'org', 'one', 'org/one', 'main', 0, '{\"pulls_etag\":\"e1\",\"pr_ci_notices\":{\"ghp_1\":{\"sha\":\"abc\"}}}', 1, 1),
            ('ghr_2', 'ws1', 'conn_1', 102, 'org', 'two', 'org/two', 'main', 0, '{\"pr_ci_notices\":null,\"keep\":1}', 1, 1),
-           ('ghr_3', 'ws1', 'conn_1', 103, 'org', 'three', 'org/three', 'main', 0, '{\"pulls_etag\":\"e2\"}', 1, 1);",
+           ('ghr_3', 'ws1', 'conn_1', 103, 'org', 'three', 'org/three', 'main', 0, '{\"pulls_etag\":\"e2\"}', 1, 1),
+           ('ghr_bad_json', 'ws1', 'conn_1', 104, 'org', 'bad', 'org/bad', 'main', 0, 'not-json', 1, 1);",
     )
     .unwrap();
 
@@ -288,6 +289,7 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
     assert_eq!(ps1, serde_json::json!({"pulls_etag": "e1"}));
     assert_eq!(ps2, serde_json::json!({"keep": 1}));
     assert_eq!(ps3, serde_json::json!({"pulls_etag": "e2"}));
+    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
 
     // Executing migration 173 a second time must be idempotent and leave identical rows.
     c.execute_batch(db::MIGRATIONS[idx]).unwrap();
@@ -305,6 +307,7 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
         serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_3")).unwrap(),
         ps3
     );
+    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
     assert_eq!(
         count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
         0

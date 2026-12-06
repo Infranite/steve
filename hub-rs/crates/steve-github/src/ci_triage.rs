@@ -59,100 +59,183 @@ pub const MAX_EMITTED_CI_FAILURES: usize = 128;
 /// Metric recording typed GitHub thread notice lifecycle events.
 pub const GITHUB_NOTICES_METRIC: &str = "steve_github_notices_total";
 
+/// Bounded `code` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeCode {
+    CiConsecutiveInfraAlert,
+    CiRerunDone,
+    PrCommentNotDelivered,
+}
+
+impl GithubNoticeCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CiConsecutiveInfraAlert => "github.ci.consecutive_infra_alert",
+            Self::CiRerunDone => "github.ci.rerun_done",
+            Self::PrCommentNotDelivered => "github.pr.comment_not_delivered",
+        }
+    }
+}
+
+/// Bounded `action` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeAction {
+    Emitted,
+    Closed,
+    WriteFailed,
+}
+
+impl GithubNoticeAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Emitted => "emitted",
+            Self::Closed => "closed",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+}
+
+/// Bounded `closed_by` reasons when closing `github.ci.consecutive_infra_alert` notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfraNoticeCloseReason {
+    Recovered,
+    Reset,
+    RepoDisabled,
+    RepoUnlinked,
+}
+
+impl InfraNoticeCloseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => "recovered",
+            Self::Reset => "reset",
+            Self::RepoDisabled => "repo_disabled",
+            Self::RepoUnlinked => "repo_unlinked",
+        }
+    }
+}
+
+/// Bounded `reason` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeReason {
+    None,
+    Recovered,
+    Reset,
+    RepoDisabled,
+    RepoUnlinked,
+    StorageError,
+}
+
+impl GithubNoticeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recovered => "recovered",
+            Self::Reset => "reset",
+            Self::RepoDisabled => "repo_disabled",
+            Self::RepoUnlinked => "repo_unlinked",
+            Self::StorageError => "storage_error",
+        }
+    }
+}
+
+impl From<InfraNoticeCloseReason> for GithubNoticeReason {
+    fn from(reason: InfraNoticeCloseReason) -> Self {
+        match reason {
+            InfraNoticeCloseReason::Recovered => Self::Recovered,
+            InfraNoticeCloseReason::Reset => Self::Reset,
+            InfraNoticeCloseReason::RepoDisabled => Self::RepoDisabled,
+            InfraNoticeCloseReason::RepoUnlinked => Self::RepoUnlinked,
+        }
+    }
+}
+
+/// Deferred typed notice metric entry recorded only after its store transaction commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeMetric {
+    pub code: GithubNoticeCode,
+    pub action: GithubNoticeAction,
+    pub reason: GithubNoticeReason,
+    pub count: u64,
+}
+
+impl NoticeMetric {
+    pub const fn emitted(code: GithubNoticeCode) -> Self {
+        Self {
+            code,
+            action: GithubNoticeAction::Emitted,
+            reason: GithubNoticeReason::None,
+            count: 1,
+        }
+    }
+
+    pub fn closed_infra(reason: InfraNoticeCloseReason, count: u64) -> Self {
+        Self {
+            code: GithubNoticeCode::CiConsecutiveInfraAlert,
+            action: GithubNoticeAction::Closed,
+            reason: reason.into(),
+            count,
+        }
+    }
+
+    pub const fn write_failed(code: GithubNoticeCode) -> Self {
+        Self {
+            code,
+            action: GithubNoticeAction::WriteFailed,
+            reason: GithubNoticeReason::StorageError,
+            count: 1,
+        }
+    }
+
+    /// Emits this metric sample when `count > 0`.
+    pub fn record(self) {
+        record_notice_metric(self.code, self.action, self.reason, self.count);
+    }
+}
+
 /// Typed notice code emitted when default-branch CI hits consecutive infrastructure failures.
-pub const CI_INFRA_STREAK_NOTICE_CODE: &str = "github.ci.consecutive_infra_alert";
+pub const CI_INFRA_STREAK_NOTICE_CODE: &str = GithubNoticeCode::CiConsecutiveInfraAlert.as_str();
 /// Typed notice code emitted when a manual CI rerun action is dispatched.
-pub const CI_RERUN_DONE_NOTICE_CODE: &str = "github.ci.rerun_done";
+pub const CI_RERUN_DONE_NOTICE_CODE: &str = GithubNoticeCode::CiRerunDone.as_str();
 /// Typed notice code emitted when an automatic PR review/CI comment could not be delivered.
-pub const PR_COMMENT_NOT_DELIVERED_NOTICE_CODE: &str = "github.pr.comment_not_delivered";
+pub const PR_COMMENT_NOT_DELIVERED_NOTICE_CODE: &str =
+    GithubNoticeCode::PrCommentNotDelivered.as_str();
 
 /// Records typed GitHub thread-notice lifecycle telemetry at the module boundary.
 pub fn record_notice_metric(
-    code: &'static str,
-    action: &'static str,
-    reason: &'static str,
+    code: GithubNoticeCode,
+    action: GithubNoticeAction,
+    reason: GithubNoticeReason,
     count: u64,
 ) {
     if count > 0 {
         metrics::counter!(
             GITHUB_NOTICES_METRIC,
-            "code" => code,
-            "action" => action,
-            "reason" => reason
+            "code" => code.as_str(),
+            "action" => action.as_str(),
+            "reason" => reason.as_str()
         )
         .increment(count);
     }
 }
 
-/// Causal key scoping an open default-branch consecutive infrastructure failure notice to
-/// `(repo_id, branch)`, so recovery or branch pass auto-closes it cleanly.
-pub fn default_branch_infra_streak_causal_key(repo_id: &str, branch: &str) -> String {
-    format!("ci_infra_streak:{repo_id}:{branch}")
+/// Causal key scoping an open default-branch consecutive infrastructure failure notice to `repo_id`,
+/// so recovery, code failure, disable, or unlink auto-closes it via exact key lookup.
+pub fn default_branch_infra_streak_causal_key(repo_id: &str) -> String {
+    format!("ci_infra_streak:{repo_id}")
 }
 
-/// Causal key prefix matching all branch-scoped consecutive-infra notices for `repo_id`.
-/// Keeps the trailing `:` so `ghr_1:` never matches `ghr_10:main`.
-pub fn default_branch_infra_streak_causal_key_prefix(repo_id: &str) -> String {
-    format!("ci_infra_streak:{repo_id}:")
-}
-
-/// Closes open consecutive-infra notices for `(repo_id, branch)` and records closed metrics.
-pub fn close_branch_infra_streak_notices(
-    tx: &mut W<'_>,
-    ws: &str,
-    repo_id: &str,
-    branch: &str,
-    reason: &'static str,
-    now: i64,
-) -> StoreResult<u64> {
-    let causal_key = default_branch_infra_streak_causal_key(repo_id, branch);
-    let closed =
-        steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason, now)?;
-    record_notice_metric(CI_INFRA_STREAK_NOTICE_CODE, "closed", reason, closed);
-    Ok(closed)
-}
-
-/// Closes all open consecutive-infra notices for `repo_id` across every branch.
+/// Closes open consecutive-infra notices for `repo_id` inside an active write transaction and
+/// returns the count closed so callers record [`NoticeMetric`] strictly after commit.
 pub fn close_repo_infra_streak_notices(
     tx: &mut W<'_>,
     ws: &str,
     repo_id: &str,
-    reason: &'static str,
+    reason: InfraNoticeCloseReason,
     now: i64,
 ) -> StoreResult<u64> {
-    let prefix = default_branch_infra_streak_causal_key_prefix(repo_id);
-    let closed = steve_store::thread::close_open_notices_by_causal_key_prefix(
-        tx, ws, &prefix, None, reason, now,
-    )?;
-    record_notice_metric(CI_INFRA_STREAK_NOTICE_CODE, "closed", reason, closed);
-    Ok(closed)
-}
-
-/// Closes open consecutive-infra notices for `repo_id` whose branch is no longer `current_branch`.
-pub fn close_stale_branch_infra_streak_notices(
-    tx: &mut W<'_>,
-    ws: &str,
-    repo_id: &str,
-    current_branch: &str,
-    now: i64,
-) -> StoreResult<u64> {
-    let prefix = default_branch_infra_streak_causal_key_prefix(repo_id);
-    let current_key = default_branch_infra_streak_causal_key(repo_id, current_branch);
-    let closed = steve_store::thread::close_open_notices_by_causal_key_prefix(
-        tx,
-        ws,
-        &prefix,
-        Some(&current_key),
-        "branch_changed",
-        now,
-    )?;
-    record_notice_metric(
-        CI_INFRA_STREAK_NOTICE_CODE,
-        "closed",
-        "branch_changed",
-        closed,
-    );
-    Ok(closed)
+    let causal_key = default_branch_infra_streak_causal_key(repo_id);
+    steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason.as_str(), now)
 }
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
@@ -1506,6 +1589,12 @@ pub fn record_default_branch_infra_streak(
     });
     let alert = (next_count >= CONSECUTIVE_INFRA_ALERT_THRESHOLD).then_some(next_count);
     (true, alert)
+}
+
+/// Resets `gh_repos.poll_state["default_branch_infra_streak"]` counter to 0 (e.g. when a repo is
+/// disabled or loses installation access) so re-enabling requires a fresh consecutive streak.
+pub fn clear_default_branch_infra_streak(poll_state: &mut Value, branch: &str) -> bool {
+    record_default_branch_infra_streak(poll_state, branch, "", false, true).0
 }
 
 /// Deterministic `github.check_failed` signal `external_id` for a pull request head commit.

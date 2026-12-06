@@ -108,6 +108,8 @@ pub(crate) struct Effects {
     pub(crate) triage_metrics: Vec<(&'static str, &'static str, &'static str)>,
     /// PR owner CI-failure chat notice outcomes recorded after commit.
     pub(crate) notice_metrics: Vec<&'static str>,
+    /// Typed GitHub thread-notice lifecycle metrics recorded after commit.
+    pub(crate) github_notice_metrics: Vec<crate::ci_triage::NoticeMetric>,
 }
 
 /// Structured GitHub check conclusion values (REST API `2022-11-28`).
@@ -630,7 +632,7 @@ impl GitHub {
         let now = self.now();
         let flow = self.flow();
         let mut retries = 0usize;
-        let (out, staged, check_metrics, triage_metrics, notice_metrics) = loop {
+        let (out, staged, check_metrics, triage_metrics, notice_metrics, github_notice_metrics) = loop {
             let res = self.store().write(|tx| {
                 // Re-read under the writer lock: a settings change while fetching must win.
                 let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
@@ -639,6 +641,7 @@ impl GitHub {
                     return Ok((
                         Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
                         None,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -654,6 +657,7 @@ impl GitHub {
                     return Ok((
                         Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
                         staged,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -677,6 +681,7 @@ impl GitHub {
                     fx.check_metrics,
                     fx.triage_metrics,
                     fx.notice_metrics,
+                    fx.github_notice_metrics,
                 ))
             });
             match res {
@@ -716,6 +721,9 @@ impl GitHub {
         }
         for outcome in notice_metrics {
             record_ci_owner_notice(outcome);
+        }
+        for metric in github_notice_metrics {
+            metric.record();
         }
         if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
             commit.dispatch(flow, &ws);
@@ -795,6 +803,7 @@ impl GitHub {
         let now = self.now();
         let res = self.store().write(|tx| {
             let mut fx = Effects::default();
+            let mut closed_notices = 0u64;
             for c in conns {
                 for mut r in steve_store::github::repos_of_connection(tx, c)? {
                     if target.as_ref().is_some_and(|t| !t.contains(&r.gh_id)) {
@@ -815,15 +824,19 @@ impl GitHub {
                     } else {
                         r.enabled = false;
                         r.poll_state["lost_access"] = json!(true);
+                        crate::ci_triage::clear_default_branch_infra_streak(
+                            &mut r.poll_state,
+                            &r.default_branch,
+                        );
                     }
                     r.updated = now;
                     steve_store::github::update_repo(tx, &r)?;
                     if !enable {
-                        crate::ci_triage::close_repo_infra_streak_notices(
+                        closed_notices += crate::ci_triage::close_repo_infra_streak_notices(
                             tx,
                             ws,
                             &r.id,
-                            "repo_disabled",
+                            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
                             now,
                         )?;
                     }
@@ -832,10 +845,15 @@ impl GitHub {
             }
             let first = conns.first().map(String::as_str).unwrap_or_default();
             crate::after::emit(tx, ws, first, &mut fx)?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>(closed_notices)
         });
         match res {
-            Ok(()) => {
+            Ok(closed_notices) => {
+                crate::ci_triage::NoticeMetric::closed_infra(
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    closed_notices,
+                )
+                .record();
                 if event == "installation" {
                     for c in conns {
                         if let Ok(cx) = self.connections().cx(ws, c) {
@@ -2583,16 +2601,17 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiFailureOwner, SignalCheckOutcome,
-            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
+            CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiFailureOwner, GithubNoticeCode,
+            InfraNoticeCloseReason, NoticeMetric, SignalCheckOutcome, build_ci_failure_prompt,
+            cached_default_branch_head, ci_failure_external_id_for_branch,
             ci_failure_external_id_for_pr, classify_ci_failure,
-            classify_owned_pr_ci_notice_suppression, close_branch_infra_streak_notices,
-            close_stale_branch_infra_streak_notices, default_branch_infra_streak_causal_key,
-            effective_required_checks, evaluate_checks_for_signal,
-            evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
-            is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
-            record_default_branch_infra_streak, record_emitted_ci_failure, record_notice_metric,
-            resolve_pr_owner, store_required_checks, update_default_branch_head,
+            classify_owned_pr_ci_notice_suppression, close_repo_infra_streak_notices,
+            default_branch_infra_streak_causal_key, effective_required_checks,
+            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
+            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
+            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
+            store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2613,13 +2632,6 @@ impl GitHub {
         {
             poll_state_dirty = true;
         }
-        close_stale_branch_infra_streak_notices(
-            tx,
-            &repo.workspace_id,
-            &repo.id,
-            &repo.default_branch,
-            now,
-        )?;
         let mut repo_view = repo.clone();
         repo_view.poll_state = poll_state.clone();
 
@@ -2936,14 +2948,19 @@ impl GitHub {
                         true,
                     );
                     poll_state_dirty |= dirty;
-                    close_branch_infra_streak_notices(
+                    let closed = close_repo_infra_streak_notices(
                         tx,
                         &repo.workspace_id,
                         &repo.id,
-                        b,
-                        "recovered",
+                        InfraNoticeCloseReason::Recovered,
                         now,
                     )?;
+                    if closed > 0 {
+                        fx.github_notice_metrics.push(NoticeMetric::closed_infra(
+                            InfraNoticeCloseReason::Recovered,
+                            closed,
+                        ));
+                    }
                     fx.check_metrics.push(("branch", "passed"));
                     fx.signals.push(SignalEvent {
                         type_key: "github.check_passed".into(),
@@ -3062,7 +3079,7 @@ impl GitHub {
                                                 "reasons": reasons_text,
                                             });
                                             let causal_key =
-                                                default_branch_infra_streak_causal_key(&repo.id, b);
+                                                default_branch_infra_streak_causal_key(&repo.id);
                                             steve_store::thread::post_notice_with_causal_key(
                                                 tx,
                                                 &repo.workspace_id,
@@ -3076,12 +3093,9 @@ impl GitHub {
                                                 false,
                                                 now,
                                             )?;
-                                            record_notice_metric(
-                                                CI_INFRA_STREAK_NOTICE_CODE,
-                                                "emitted",
-                                                "none",
-                                                1,
-                                            );
+                                            fx.github_notice_metrics.push(NoticeMetric::emitted(
+                                                GithubNoticeCode::CiConsecutiveInfraAlert,
+                                            ));
                                         }
                                         open_or_merge_ci_rerun_decision(
                                             tx, repo, &prompt, &payload, &fail_key,
@@ -3096,14 +3110,21 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
-                                        close_branch_infra_streak_notices(
+                                        let closed = close_repo_infra_streak_notices(
                                             tx,
                                             &repo.workspace_id,
                                             &repo.id,
-                                            b,
-                                            "reset",
+                                            InfraNoticeCloseReason::Reset,
                                             now,
                                         )?;
+                                        if closed > 0 {
+                                            fx.github_notice_metrics.push(
+                                                NoticeMetric::closed_infra(
+                                                    InfraNoticeCloseReason::Reset,
+                                                    closed,
+                                                ),
+                                            );
+                                        }
                                         if merge_open_ci_item_proposal(
                                             tx,
                                             &repo.workspace_id,

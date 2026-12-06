@@ -102,8 +102,7 @@ async fn setup() -> H {
     );
     vault.init(WS, ME).expect("vault init");
     let cfg = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
-    let mut b = Connections::builder(env.modules.clone(), vault.clone(), cfg)
-        .usage(Arc::new(steve_github::usage::GitHubUsage));
+    let mut b = Connections::builder(env.modules.clone(), vault.clone(), cfg);
     for p in steve_github::providers() {
         b = b.provider(p);
     }
@@ -444,7 +443,7 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
         "consecutive infra alert must not post an untyped message into main thread: {:?}",
         steve_main_messages(h.env.store())
     );
-    let expected_key = ci_triage::default_branch_infra_streak_causal_key(&h.repo, "main");
+    let expected_key = ci_triage::default_branch_infra_streak_causal_key(&h.repo);
     let notices = all_notices(h.env.store());
     let infra_notice = notices
         .iter()
@@ -3621,115 +3620,10 @@ async fn emit_two_infra_failures(h: &H, branch: &str, sha_a: &str, sha_b: &str) 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn b46_infra_streak_closes_on_branch_rename_and_preserves_other_repos() {
-    let h = setup().await;
-    emit_two_infra_failures(
-        &h,
-        "main",
-        "aaaa111111111111111111111111111111111111",
-        "aaaa222222222222222222222222222222222222",
-    )
-    .await;
-
-    let old_key = ci_triage::default_branch_infra_streak_causal_key(&h.repo, "main");
-    let sibling_key = format!("ci_infra_streak:{}0:main", h.repo);
-    let sibling = h
-        .env
-        .store()
-        .write(|tx| {
-            steve_store::thread::post_notice_with_causal_key(
-                tx,
-                WS,
-                "system",
-                "warn",
-                "sibling repo infra alert",
-                Some(ci_triage::CI_INFRA_STREAK_NOTICE_CODE),
-                None,
-                None,
-                Some(&sibling_key),
-                false,
-                1,
-            )
-        })
-        .expect("insert sibling notice");
-
-    let old_notice = all_notices(h.env.store())
-        .into_iter()
-        .find(|n| n.causal_key.as_deref() == Some(old_key.as_str()) && n.closed_at.is_none())
-        .expect("open infra notice on main");
-
-    h.env
-        .store()
-        .write(|tx| {
-            let mut r = steve_store::github::repo_get(tx, &h.repo)?.expect("repo");
-            r.default_branch = "trunk".into();
-            steve_store::github::update_repo(tx, &r)
-        })
-        .expect("rename default_branch to trunk");
-
-    let sha3 = "aaaa333333333333333333333333333333333333";
-    h.fake.with(|w| {
-        if let Some(r) = w.repos.get_mut(REPO) {
-            r.branches.insert("trunk".into(), sha3.into());
-        }
-    });
-    h.fake.set_check(REPO, sha3, "build", Some("success"));
-    let ok_payload = json!({
-        "action": "completed",
-        "check_suite": {
-            "id": 9101,
-            "head_branch": "trunk",
-            "head_sha": sha3,
-            "status": "completed",
-            "conclusion": "success",
-            "pull_requests": []
-        },
-        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
-        "installation": {"id": defaults::INSTALLATION_ID}
-    });
-    let res = h.fake.emit("check_suite", &ok_payload).await.expect("emit");
-    assert_eq!(res.status, 202);
-    settle_all(&h).await;
-
-    let notices = all_notices(h.env.store());
-    let closed_old = notices
-        .iter()
-        .find(|n| n.id == old_notice.id)
-        .expect("old main notice still present");
-    assert!(closed_old.closed_at.is_some());
-    assert_eq!(closed_old.closed_by.as_deref(), Some("branch_changed"));
-
-    let sibling_after = notices
-        .iter()
-        .find(|n| n.id == sibling.id)
-        .expect("sibling notice present");
-    assert!(
-        sibling_after.closed_at.is_none(),
-        "closing stale branches for `{}` must not touch `{sibling_key}`",
-        h.repo
-    );
-
-    emit_two_infra_failures(
-        &h,
-        "trunk",
-        "aaaa444444444444444444444444444444444444",
-        "aaaa555555555555555555555555555555555555",
-    )
-    .await;
-    let trunk_key = ci_triage::default_branch_infra_streak_causal_key(&h.repo, "trunk");
-    assert!(
-        all_notices(h.env.store())
-            .into_iter()
-            .any(|n| n.causal_key.as_deref() == Some(trunk_key.as_str()) && n.closed_at.is_none()),
-        "new default branch trunk must open its own infra notice"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn b46_infra_streak_closes_on_repo_disable_and_unlink() {
     let h = setup().await;
     let me = caller(WS, ME);
-    let key = ci_triage::default_branch_infra_streak_causal_key(&h.repo, "main");
+    let key = ci_triage::default_branch_infra_streak_causal_key(&h.repo);
 
     emit_two_infra_failures(
         &h,
@@ -3769,13 +3663,49 @@ async fn b46_infra_streak_closes_on_repo_disable_and_unlink() {
     .await;
     assert_eq!(s, 200, "{v}");
 
-    emit_two_infra_failures(
-        &h,
-        "main",
-        "bbbb333333333333333333333333333333333333",
-        "bbbb444444444444444444444444444444444444",
-    )
-    .await;
+    // Disabling must clear the consecutive-failure streak counter so a single post-enable infra
+    // failure does not alert immediately; a second consecutive failure re-opens the alert.
+    let sha_single = "bbbb333333333333333333333333333333333333";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_single.into());
+        }
+    });
+    let job_single = h.fake.set_check(REPO, sha_single, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        job_single,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Failed to download action: HTTP status 503"
+        })],
+    );
+    emit_suite_completed(&h, sha_single, "main").await;
+    assert!(
+        all_notices(h.env.store())
+            .into_iter()
+            .all(|n| n.causal_key.as_deref() != Some(key.as_str()) || n.closed_at.is_some()),
+        "single infra failure after re-enabling must not trigger consecutive infra alert"
+    );
+
+    let sha_second = "bbbb444444444444444444444444444444444444";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_second.into());
+        }
+    });
+    let job_second = h.fake.set_check(REPO, sha_second, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        job_second,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Failed to download action: HTTP status 503"
+        })],
+    );
+    emit_suite_completed(&h, sha_second, "main").await;
     let second = all_notices(h.env.store())
         .into_iter()
         .find(|n| n.causal_key.as_deref() == Some(key.as_str()) && n.closed_at.is_none())
@@ -3803,74 +3733,5 @@ async fn b46_infra_streak_closes_on_repo_disable_and_unlink() {
             .read(|r| steve_store::github::repo_get(r, &h.repo))
             .expect("read repo")
             .is_none()
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn b46_infra_streak_closes_and_cleans_up_on_connection_disconnect() {
-    let h = setup().await;
-    let me = caller(WS, ME);
-    let connection_id = h
-        .env
-        .store()
-        .read(|r| steve_store::github::repo_get(r, &h.repo))
-        .expect("read repo")
-        .expect("linked repo")
-        .connection_id;
-
-    emit_two_infra_failures(
-        &h,
-        "main",
-        "cccc111111111111111111111111111111111111",
-        "cccc222222222222222222222222222222222222",
-    )
-    .await;
-    let key = ci_triage::default_branch_infra_streak_causal_key(&h.repo, "main");
-    let notice = all_notices(h.env.store())
-        .into_iter()
-        .find(|n| n.causal_key.as_deref() == Some(key.as_str()) && n.closed_at.is_none())
-        .expect("open notice before disconnect");
-
-    let (s, usage) = call(
-        &h.api,
-        Some(&me),
-        "GET",
-        &format!("/connections/{connection_id}/usage"),
-        None,
-    )
-    .await;
-    assert_eq!(s, 200, "{usage}");
-    assert_eq!(
-        usage["sources"],
-        json!([{"id": h.repo, "name": REPO}]),
-        "connection usage must surface linked GitHub repos in sources"
-    );
-
-    let (s, disc) = call(
-        &h.api,
-        Some(&me),
-        "DELETE",
-        &format!("/connections/{connection_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(s, 200, "{disc}");
-
-    let after_disconnect = all_notices(h.env.store())
-        .into_iter()
-        .find(|n| n.id == notice.id)
-        .expect("disconnected notice row");
-    assert!(after_disconnect.closed_at.is_some());
-    assert_eq!(
-        after_disconnect.closed_by.as_deref(),
-        Some("connection_disconnected")
-    );
-    assert!(
-        h.env
-            .store()
-            .read(|r| steve_store::github::repo_get(r, &h.repo))
-            .expect("read repo after disconnect")
-            .is_none(),
-        "disconnecting a GitHub connection must unlink its gh_repos rows without FK failure"
     );
 }

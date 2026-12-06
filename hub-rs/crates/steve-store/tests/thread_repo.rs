@@ -1530,7 +1530,7 @@ fn main_thread_steve_messages_require_non_empty_meta_or_item_and_commit_reply_po
 }
 
 #[test]
-fn patch_meta_and_text_meta_enforce_guard_record_metrics_and_prefix_close_is_exact() {
+fn patch_meta_and_text_meta_enforce_guard_and_record_metrics() {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
@@ -1677,54 +1677,4 @@ fn patch_meta_and_text_meta_enforce_guard_record_metrics_and_prefix_close_is_exa
         Some(&6)
     );
     drop(map);
-
-    // `close_open_notices_by_causal_key_prefix` must respect `except_key` and not treat `_` as wildcard.
-    s.write(|w| {
-        for (ck, txt) in [
-            ("ci_infra_streak:ghr_1:old", "old branch"),
-            ("ci_infra_streak:ghr_1:new", "new branch"),
-            ("ci_infra_streak:ghrX1:main", "wildcard trap"),
-        ] {
-            thread::post_notice_with_causal_key(
-                w,
-                WS,
-                "system",
-                "warn",
-                txt,
-                Some("github.ci.consecutive_infra_alert"),
-                None,
-                None,
-                Some(ck),
-                false,
-                100,
-            )?;
-        }
-        let closed = thread::close_open_notices_by_causal_key_prefix(
-            w,
-            WS,
-            "ci_infra_streak:ghr_1:",
-            Some("ci_infra_streak:ghr_1:new"),
-            "branch_changed",
-            200,
-        )?;
-        assert_eq!(closed, 1);
-        Ok::<_, StoreError>(())
-    })
-    .unwrap();
-    let notices = s.read(|r| thread::list_notices(r, WS, 20)).unwrap();
-    let old_n = notices
-        .iter()
-        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghr_1:old"))
-        .unwrap();
-    let new_n = notices
-        .iter()
-        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghr_1:new"))
-        .unwrap();
-    let wild_n = notices
-        .iter()
-        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghrX1:main"))
-        .unwrap();
-    assert_eq!(old_n.closed_by.as_deref(), Some("branch_changed"));
-    assert!(new_n.closed_at.is_none());
-    assert!(wild_n.closed_at.is_none());
 }

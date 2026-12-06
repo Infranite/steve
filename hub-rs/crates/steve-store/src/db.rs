@@ -358,7 +358,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/171.sql"),
     // 172: per-member away summary threshold (`awayH`) and notification read cursor (`notifySeen`).
     include_str!("../migrations/172.sql"),
-    // 173: remove untyped Steve main-thread notices and obsolete `gh_notice` dedupe links.
+    // 173: remove unreferenced empty-object (`{}`) Steve main-thread notices, obsolete `gh_notice` dedupe links, and stale `gh_repos.poll_state.pr_ci_notices` keys.
     include_str!("../migrations/173.sql"),
 ];
 

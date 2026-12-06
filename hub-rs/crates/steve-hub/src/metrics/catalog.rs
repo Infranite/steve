@@ -840,7 +840,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_github_notices_total",
         Count,
-        "Typed GitHub thread notice lifecycle events. Labels: code (github.ci.consecutive_infra_alert, github.ci.rerun_done, github.pr.comment_not_delivered), action (emitted, closed, write_failed), reason (none, recovered, reset, branch_changed, repo_disabled, repo_unlinked, connection_disconnected, storage_error).",
+        "Typed GitHub thread notice lifecycle events. Labels: code (github.ci.consecutive_infra_alert, github.ci.rerun_done, github.pr.comment_not_delivered), action (emitted, closed, write_failed), reason (none, recovered, reset, repo_disabled, repo_unlinked, storage_error).",
     ),
     MetricSpec::counter(
         "steve_github_pr_link_total",

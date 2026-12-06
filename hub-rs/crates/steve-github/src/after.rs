@@ -182,23 +182,19 @@ impl GitHub {
         }) {
             Ok(()) => {
                 if had_undelivered {
-                    crate::ci_triage::record_notice_metric(
-                        crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
-                        "emitted",
-                        "none",
-                        1,
-                    );
+                    crate::ci_triage::NoticeMetric::emitted(
+                        crate::ci_triage::GithubNoticeCode::PrCommentNotDelivered,
+                    )
+                    .record();
                 }
                 Ok(())
             }
             Err(e) => {
                 if had_undelivered {
-                    crate::ci_triage::record_notice_metric(
-                        crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
-                        "write_failed",
-                        "storage_error",
-                        1,
-                    );
+                    crate::ci_triage::NoticeMetric::write_failed(
+                        crate::ci_triage::GithubNoticeCode::PrCommentNotDelivered,
+                    )
+                    .record();
                 }
                 Err(e.to_string())
             }

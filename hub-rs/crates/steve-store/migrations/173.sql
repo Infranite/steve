@@ -1,22 +1,30 @@
--- 173: remove unreferenced empty-object Steve main-thread GitHub notices, obsolete gh_notice dedupe
--- links, and stale gh_repos.poll_state.pr_ci_notices entries.
+-- 173: remove unreferenced empty-object ('{}') Steve main-thread notices, obsolete gh_notice
+-- dedupe links, and stale gh_repos.poll_state.pr_ci_notices entries.
 --
--- Scope rationale: `post_steve_message(ws, text, json!({}))` persisted `meta = '{}'` (because
--- `truthy(&json!({})) == true`), and its only `{}` callers across the entire codebase history were
--- in steve-github (introduced in 21f2d0838, 94a6ebdd3, f27720504). Rows with `meta IS NULL`,
--- empty string, or JSON `null` are deliberately preserved because TypeScript and early Rust
--- builds through 2026-11-04 (d2070a4a1) stored legitimate Steve replies (stop acknowledgements,
--- /digest answers, error replies, early chat answers) with `meta = NULL` before `thread_reply_*`
--- existed (migration 130).
+-- Scope rationale:
+--   1. Insert path: `post_steve_message(ws, text, json!({}))` persisted `meta = '{}'` (because
+--      `truthy(&json!({})) == true`), and its only `{}` callers across the entire codebase history
+--      were in steve-github (introduced in 21f2d0838, 94a6ebdd3, f27720504).
+--   2. Patch path: starting 2026-11-04, `steve-core::thread::flowback::release_host` could rewrite
+--      pre-11-04 `meta = NULL` reply hosts without cards into `'{}'` (`with_meta`). Those patched
+--      rows stay preserved whenever still referenced by `thread_dispatch_refs` or
+--      `thread_reply_receipts`; only unreferenced ones whose item was later deleted are purged here
+--      (accepted as legacy-data cleanup).
+-- Rows still carrying `meta IS NULL`, empty string, or JSON `null` are deliberately preserved
+-- because TypeScript and early Rust builds through 2026-11-04 (d2070a4a1) stored legitimate Steve
+-- replies (stop acknowledgements, /digest answers, error replies, early chat answers) with
+-- `meta = NULL` before `thread_reply_*` existed (migration 130).
 
 DELETE FROM messages
  WHERE space = 'steve'
    AND author = 'steve'
    AND item_id IS NULL
-   AND meta IS NOT NULL
-   AND json_valid(meta)
-   AND json_type(meta) = 'object'
-   AND NOT EXISTS (SELECT 1 FROM json_each(messages.meta))
+   AND CASE
+         WHEN meta IS NOT NULL AND json_valid(meta) THEN
+           json_type(meta) = 'object'
+           AND NOT EXISTS (SELECT 1 FROM json_each(messages.meta))
+         ELSE 0
+       END
    AND NOT EXISTS (
      SELECT 1 FROM thread_reply_commits c
       WHERE c.message_id = messages.id
@@ -108,5 +116,8 @@ DELETE FROM links
 
 UPDATE gh_repos
    SET poll_state = json_remove(poll_state, '$.pr_ci_notices')
- WHERE json_valid(poll_state)
-   AND json_type(poll_state, '$.pr_ci_notices') IS NOT NULL;
+ WHERE CASE
+         WHEN poll_state IS NOT NULL AND json_valid(poll_state) THEN
+           json_type(poll_state, '$.pr_ci_notices') IS NOT NULL
+         ELSE 0
+       END;
