@@ -396,6 +396,7 @@ export default {
     effortInherit: "保持当前思考强度",
     makeBotDefault: "以后 {{bot}} 都默认用这个执行面",
     makeBotDefaultDesc: "同步修改该 Bot 的默认执行器与模型（可从提示中一键撤销）",
+    makeBotDefaultOwnerOnly: "仅实例管理员可以修改 {{bot}} 的默认模型与执行面设置（你仍可仅为本次事项交接）",
   },
   graph: {
     title: "关系图",

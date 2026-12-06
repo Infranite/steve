@@ -126,6 +126,9 @@ struct Inner {
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     locks: Locks,
+    /// Tier C switch: allow cross-source read-only tools + connectors for owner `/a` turns in
+    /// external or unverified-boundary spaces (default true).
+    allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool,
     handoffs: Handoffs,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
     media: BTreeMap<String, Arc<dyn MediaFetch>>,
@@ -157,6 +160,8 @@ struct Inner {
     older_pager: crate::history_paging::OlderHistoryPager,
     /// Wake handle for the durable proactive notification outbox worker.
     proactive_wake: Arc<tokio::sync::Notify>,
+    /// Wake hooks registered by active outboxes so restored readiness clears Retry/Defer fences.
+    outbox_wakes: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
     knowledge: std::sync::OnceLock<Arc<dyn steve_knowledge::port::KnowledgeStore>>,
 }
@@ -330,6 +335,7 @@ impl ChannelsBuilder {
             reactor: self.reactor,
             thread: self.thread,
             locks: Locks::default(),
+            allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool::new(true),
             handoffs: Handoffs::default(),
             profiles: self.profiles,
             media: self.media,
@@ -349,6 +355,7 @@ impl ChannelsBuilder {
             history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
             older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
+            outbox_wakes: Mutex::new(Vec::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
     }
@@ -381,6 +388,22 @@ impl Channels {
             syntaxes: Vec::new(),
             burst_settle: std::time::Duration::ZERO,
         }
+    }
+
+    /// Configures whether Tier C cross-source read-only tools are enabled for owner `/a` turns
+    /// in external or unverified-boundary spaces (default `true`).
+    pub fn set_allow_external_command_cross_source_tools(&self, enabled: bool) {
+        self.0
+            .allow_external_command_cross_source_tools
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether Tier C cross-source read-only tools are enabled for owner `/a` turns in
+    /// external or unverified-boundary spaces.
+    pub fn allow_external_command_cross_source_tools(&self) -> bool {
+        self.0
+            .allow_external_command_cross_source_tools
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn burst_gate(&self) -> &crate::burst::BurstGate {
@@ -481,6 +504,42 @@ impl Channels {
     /// Wakes the durable proactive notification outbox worker immediately after admission.
     pub fn proactive_wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.0.proactive_wake)
+    }
+
+    /// Registers an active outbox wake hook invoked when a connection recovers to `AuthState::Ready`.
+    pub(crate) fn register_outbox_wake(&self, wake: Weak<dyn Fn() + Send + Sync>) {
+        let mut wakes = self
+            .0
+            .outbox_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wakes.retain(|w| w.strong_count() > 0);
+        if !wakes.iter().any(|existing| Weak::ptr_eq(existing, &wake)) {
+            wakes.push(wake);
+        }
+    }
+
+    /// Clears deferred retry fences and wakes active outboxes after connection readiness recovers.
+    pub(crate) fn wake_outbox_deferred(&self) {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut wakes = self
+                .0
+                .outbox_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = Vec::with_capacity(wakes.len());
+            wakes.retain(|w| match w.upgrade() {
+                Some(cb) => {
+                    active.push(cb);
+                    true
+                }
+                None => false,
+            });
+            active
+        };
+        for cb in live {
+            cb();
+        }
     }
 
     pub fn downgrade(&self) -> WeakChannels {

@@ -25,6 +25,7 @@ pub enum PluginAuditAction {
     Upgrade,
     Rollback,
     Uninstall,
+    LeftoverRemove,
     InstanceStart,
     InstanceStop,
     InstanceCrash,
@@ -46,6 +47,7 @@ impl PluginAuditAction {
             Self::Upgrade => "plugin.upgrade",
             Self::Rollback => "plugin.rollback",
             Self::Uninstall => "plugin.uninstall",
+            Self::LeftoverRemove => "plugin.leftover.remove",
             Self::InstanceStart => "plugin.instance.start",
             Self::InstanceStop => "plugin.instance.stop",
             Self::InstanceCrash => "plugin.instance.crash",
@@ -92,6 +94,20 @@ pub struct StoreRefreshDetail {
 #[derive(Debug, Clone, Serialize)]
 pub struct StoreResetDetail {
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftoverRemoveDetail {
+    pub kind: super::LeftoverKind,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub reason: super::LeftoverReason,
+    pub revoked_vault_items: usize,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -206,6 +222,7 @@ pub enum PluginAuditEvent {
     Upgrade(UpgradeDetail),
     Rollback(RollbackDetail),
     Uninstall(UninstallDetail),
+    LeftoverRemove(LeftoverRemoveDetail),
     InstanceStart(InstanceStartDetail),
     InstanceStop(InstanceStopDetail),
     InstanceCrash(InstanceCrashDetail),
@@ -225,6 +242,7 @@ impl PluginAuditEvent {
             Self::Upgrade(_) => PluginAuditAction::Upgrade,
             Self::Rollback(_) => PluginAuditAction::Rollback,
             Self::Uninstall(_) => PluginAuditAction::Uninstall,
+            Self::LeftoverRemove(_) => PluginAuditAction::LeftoverRemove,
             Self::InstanceStart(_) => PluginAuditAction::InstanceStart,
             Self::InstanceStop(_) => PluginAuditAction::InstanceStop,
             Self::InstanceCrash(_) => PluginAuditAction::InstanceCrash,
@@ -244,6 +262,7 @@ impl PluginAuditEvent {
             Self::Upgrade(d) => format!("{}/{}", d.store, d.plugin),
             Self::Rollback(d) => format!("{}/{}", d.store, d.plugin),
             Self::Uninstall(d) => format!("{}/{}", d.store, d.plugin),
+            Self::LeftoverRemove(d) => d.key.clone(),
             Self::InstanceStart(d) => d.instance.clone(),
             Self::InstanceStop(d) => d.instance.clone(),
             Self::InstanceCrash(d) => d.instance.clone(),
@@ -263,6 +282,7 @@ impl PluginAuditEvent {
             Self::Upgrade(d) => serde_json::to_value(d),
             Self::Rollback(d) => serde_json::to_value(d),
             Self::Uninstall(d) => serde_json::to_value(d),
+            Self::LeftoverRemove(d) => serde_json::to_value(d),
             Self::InstanceStart(d) => serde_json::to_value(d),
             Self::InstanceStop(d) => serde_json::to_value(d),
             Self::InstanceCrash(d) => serde_json::to_value(d),

@@ -408,6 +408,47 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retired_workspace_settings_lang_and_home_are_rejected_and_omitted() {
+    let hub = start().await;
+    let c = Client::login(&hub).await;
+
+    let (code, schema) = c.call("GET", "/api/settings/schema", None, None).await;
+    assert_eq!(code, 200, "{schema}");
+    let general = schema["general"].as_array().expect("general schema array");
+    let general_keys: Vec<&str> = general.iter().filter_map(|s| s["key"].as_str()).collect();
+    assert_eq!(general_keys, ["awayH"], "general schema keys: {schema}");
+
+    let (code, st) = c.call("GET", "/api/shell", None, None).await;
+    assert_eq!(code, 200, "{st}");
+    let settings = st["settings"].as_object().expect("shell settings");
+    assert_eq!(settings.get("awayH"), Some(&json!("4")));
+    assert!(!settings.contains_key("lang"));
+    assert!(!settings.contains_key("home"));
+
+    for bad in [json!({ "lang": "English" }), json!({ "home": "事项" })] {
+        let (code, body) = c
+            .call("PATCH", "/api/settings", Some(bad.clone()), None)
+            .await;
+        assert_eq!(code, 400, "retired setting {bad} must fail: {body}");
+    }
+
+    let (code, body) = c
+        .call(
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8" })),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+
+    let (_, st) = c.call("GET", "/api/shell", None, None).await;
+    assert_eq!(st["settings"]["awayH"], json!("8"));
+    assert!(st["settings"].get("lang").is_none());
+    assert!(st["settings"].get("home").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn model_settings() {
     let hub = start().await;
     let c = Client::login(&hub).await;

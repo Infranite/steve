@@ -326,6 +326,8 @@ pub struct Env<'a> {
     pub vars: &'a super::Vars,
     /// The OpenViking server knowledge is stored in (`None`: the Hub's own index only).
     pub openviking: Option<steve_knowledge::openviking::OpenVikingConfig>,
+    /// Tier C switch: allow cross-source read-only tools for owner `/a` turns in external/unknown spaces.
+    pub allow_external_command_cross_source_tools: bool,
     /// The extensions whose adapters, routes and jobs are registered.
     pub assembly: &'a crate::extension::Assembly,
     /// The router, when the local Node is on: knowledge folders and stdio MCP servers run on it.

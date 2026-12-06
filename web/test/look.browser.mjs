@@ -12,7 +12,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
 const errors = []
-const state = (settings) => ({ workspace: { id: "ws_1", name: "Steve", item_prefix: "ST" }, workspaces: [{ id: "ws_1", name: "Steve", item_prefix: "ST" }], items: [], bots: [], allBots: [], projects: [], sessions: [], decisions: [], recent: [], thread: [], tags: [], tagUses: {}, settings, devices: [], runtimes: [], owner: true })
+const state = (settings, wsRole = "owner", owner = true) => ({ workspace: { id: "ws_1", name: "Steve", item_prefix: "ST", role: wsRole }, workspaces: [{ id: "ws_1", name: "Steve", item_prefix: "ST", role: wsRole }], items: [], bots: [], allBots: [], projects: [], sessions: [], decisions: [], recent: [], thread: [], tags: [], tagUses: {}, settings, devices: [], runtimes: [], owner })
 const px = (page, sel, prop = "fontSize") => page.locator(sel).first().evaluate((el, p) => getComputedStyle(el)[p], prop)
 const html = (page) => page.evaluate(() => document.documentElement.className)
 const checked = (page, kind, id) => page.locator(`[data-type-size="${kind}"] [data-seg="${id}"]`).evaluate((el) => el.getAttribute("aria-checked") ?? el.getAttribute("aria-selected"))
@@ -165,6 +165,32 @@ try {
     assert.equal(await page.locator('[data-switch="reduce-motion"]').isChecked(), true)
     assert.equal(await page.evaluate(() => localStorage.getItem("steve-look")), null)
     assert.equal(await page.evaluate(async () => (await import("/src/lib/motion.ts")).reducedMotion()), true)
+    await ctx.close()
+  }
+
+  /* B3: reduceMotion is device-local, so a non-ws-owner member can toggle it and edit device font sizes locally with zero PATCH /api/settings. */
+  {
+    const hub = { reduceMotion: "关", onboard: "1" }, saved = []
+    const ctx = await browser.newContext({ locale: "zh-CN", reducedMotion: "no-preference", colorScheme: "light", viewport: { width: 1440, height: 900 } })
+    await ctx.addInitScript(() => { localStorage.setItem("steve-lang", "zh-CN"); localStorage.setItem("steve-onboarded", "1") })
+    await ctx.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const r = route.request(), path = new URL(r.url()).pathname
+      if (path === "/api/shell") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(state(hub, "member", true)) })
+      if (path === "/api/settings" && r.method() === "PATCH") { saved.push(r.postDataJSON()); return route.fulfill({ status: 403, contentType: "application/json", body: "{}" }) }
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    })
+    const page = await ctx.newPage()
+    page.on("pageerror", (e) => errors.push(`member: ${e.message}`))
+    await page.goto(base + "/test/fixtures/look.html#/settings/look")
+    assert.equal(await page.locator("[data-reduce-motion-owner-only]").count(), 0)
+    await page.locator('[data-switch="reduce-motion"]').waitFor()
+    await page.locator('[data-switch="reduce-motion"]').click()
+    await page.waitForFunction(() => document.documentElement.classList.contains("reduce-motion"))
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: true })
+    await page.locator('[data-type-size="body"] [data-seg="xl"]').click()
+    await page.waitForFunction(() => document.documentElement.dataset.typeSizeBody === "xl")
+    assert.equal(saved.length, 0)
+    if (shots) await page.screenshot({ path: `${shots}/look-member-1440-light.png`, fullPage: true, animations: "disabled" })
     await ctx.close()
   }
   assert.deepEqual(errors, [])
