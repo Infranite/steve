@@ -20,6 +20,7 @@ import {
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react"
+import { analysisReportLabelKey } from "@/analysis-report"
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
@@ -376,8 +377,11 @@ export function ChatTodosPane({
 
   const renderRow = (row: ChatTodoRow, variant: "default" | "folded" | "done" = "default") => {
     const selected = activeSelected === row.key
+    const report = row.analysisReport
     const timeText = formatTime(row.time, now)
-    const rowLabel = [row.title, row.projectName ?? row.sourceLabel, timeText].filter(Boolean).join(" · ")
+    const doneNote =
+      variant === "done" && report ? t(analysisReportLabelKey(report)) : row.note
+    const rowLabel = [row.title, row.projectName ?? row.sourceLabel, doneNote, timeText].filter(Boolean).join(" · ")
     return (
       <div
         key={row.key}
@@ -389,11 +393,16 @@ export function ChatTodosPane({
         data-chat-todo-group={row.group}
         data-chat-todo-project-id={row.projectId ?? ""}
         data-chat-todo-folded={variant === "folded" ? "true" : undefined}
+        data-analysis-report-state={variant === "done" ? report?.state : undefined}
         data-selected={selected ? "true" : undefined}
       >
         {variant === "done" ? (
           <span className="flex h-5 items-center justify-center" aria-hidden>
-            <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
+            {report && report.state !== "done" ? (
+              <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} />
+            ) : (
+              <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
+            )}
           </span>
         ) : row.group === "todo" && row.todo ? (
           <button
@@ -455,10 +464,10 @@ export function ChatTodosPane({
         <span aria-hidden />
         <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
           <SourceBadge row={row} />
-          {row.note && (
+          {doneNote && (
             <>
               <span className="shrink-0 text-tertiary/70">·</span>
-              <span className="min-w-0 truncate">{row.note}</span>
+              <span className="min-w-0 truncate">{doneNote}</span>
             </>
           )}
         </span>

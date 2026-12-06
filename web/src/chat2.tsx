@@ -9,7 +9,8 @@ import { useWorkSummary } from "@/running-pill"
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { itemDisplayStatus } from "@/store"
 import { cn } from "cn"
-import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
+import { analysisReportShortKey } from "@/analysis-report"
+import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, FileTextIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { type TrailItem } from "@/components/work-trail"
 import { SILENCE_HINT_THRESHOLD_S, recoveredCalls } from "@/thread/chat-progress"
@@ -403,7 +404,7 @@ function deliveredVersion(): number {
     && items.length === deliveredCache.items.length
     && items.every((x, i) => {
       const p = deliveredCache!.items[i]
-      return x.id === p.id && x.t === p.t && x.up === p.up
+      return x.id === p.id && x.t === p.t && x.up === p.up && x.analysisReport?.state === p.analysisReport?.state
     })
   const seq = same ? deliveredCache!.seq : (deliveredCache?.seq ?? 0) + 1
   deliveredCache = { ver, seq, items }
@@ -417,7 +418,21 @@ function RecentDeliveries() {
   const items = deliveredCache?.items ?? deliveredItems()
   if (!items.length) return null
   return <section data-rail-done><SectionLabel>{t("shell:chat.recentDone")}</SectionLabel>
-    {items.map((i) => <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}><CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} /><ItemNo id={i.id} /><span className="min-w-0 flex-1 truncate type-callout">{i.t}</span><span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span></Line>)}
+    {items.map((i) => {
+      const report = i.analysisReport
+      const isPostedReport = report?.state === "done"
+      return (
+        <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}>
+          {report && !isPostedReport
+            ? <FileTextIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+            : <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} />}
+          <ItemNo id={i.id} />
+          <span className="min-w-0 flex-1 truncate type-callout">{i.t}</span>
+          {report && <span className="shrink-0 type-footnote text-muted-foreground" data-analysis-report-state={report.state}>{t(analysisReportShortKey(report.state))}</span>}
+          <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
+        </Line>
+      )
+    })}
   </section>
 }
 

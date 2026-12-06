@@ -22,6 +22,7 @@ import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { analysisReportDotStatus, analysisReportLabelKey, analysisReportShortKey } from "@/analysis-report"
 import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sortTags, type Rel } from "@/store"
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { nativeBridge } from "@/hub"
@@ -641,6 +642,7 @@ export function useCommandShortcut(enabled: boolean) {
 }
 
 export function ItemRef({ id }: { id: string }) {
+  const t = useT()
   const i = getItem(id)
   if (!i) return null
   const bot = botName(i.b)
@@ -656,7 +658,20 @@ export function ItemRef({ id }: { id: string }) {
           {progress ? ` · ${progress}` : ""}
         </ItemDescription>
       </ItemContent>
-      <ItemActions><Status s={itemDisplayStatus(i)} /></ItemActions>
+      <ItemActions>
+        {i.analysisReport ? (
+          <span
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote text-muted-foreground"
+            data-analysis-report-status={i.analysisReport.state}
+            title={t(analysisReportLabelKey(i.analysisReport))}
+          >
+            <StatusDot s={analysisReportDotStatus(i.analysisReport.state)} />
+            {t(analysisReportShortKey(i.analysisReport.state))}
+          </span>
+        ) : (
+          <Status s={itemDisplayStatus(i)} />
+        )}
+      </ItemActions>
     </UIItem>
   )
 }

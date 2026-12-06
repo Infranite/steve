@@ -21,9 +21,12 @@ import {
   type ReactNode,
 } from "react"
 import { cn } from "cn"
+import { analysisReportLabelKey, analysisReportShortKey } from "@/analysis-report"
 import { calendarApi } from "@/api/calendar"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
+import { Popover } from "@/components/affect/popover-clean"
 import { HarnessMark } from "@/components/harness-mark"
+import { AnalysisReportActions, AnalysisReportBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -75,6 +78,8 @@ import type { ChatTodoRow } from "./chat-todos-model"
 import {
   ACTION_ROW_GAP_PX,
   ACTION_ROW_HEIGHT_PX,
+  DONE_MARKER_EVENT_CLEARANCE_MIN,
+  DONE_MARKER_HEIGHT_PX,
   INITIAL_EAGER_DIFF_FILES,
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
@@ -637,8 +642,13 @@ function ItemOverviewView({
                 {item.t}
               </h2>
             </div>
-            <Status s={itemDisplayStatus(item)} />
+            {!item.analysisReport && <Status s={itemDisplayStatus(item)} />}
           </div>
+          {item.analysisReport && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <AnalysisReportBadge report={item.analysisReport} pill />
+            </div>
+          )}
           {metaParts.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
               {metaParts.map((part, idx) => (
@@ -651,6 +661,9 @@ function ItemOverviewView({
                 </span>
               ))}
             </div>
+          )}
+          {item.analysisReport && (
+            <AnalysisReportActions itemId={item.id} report={item.analysisReport} compact />
           )}
           {decisionQuestion && (
             <div className="mt-1 border-l-2 border-attention bg-attention/8 px-2.5 py-1.5 type-footnote text-foreground">
@@ -1299,7 +1312,12 @@ function TodayRightView({
   const [agenda, setAgenda] = useState<Agenda | null>(null)
   const [calError, setCalError] = useState<string | null>(null)
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
+  const [openClusterKey, setOpenClusterKey] = useState<string | null>(null)
   const nowTz = agenda?.range?.tz || userTz || browserTz()
+
+  useEffect(() => {
+    if (!open) setOpenClusterKey(null)
+  }, [open, wsId])
 
   const preModel = useMemo(
     () =>
@@ -1374,8 +1392,8 @@ function TodayRightView({
           {t("pages:chatRight.today.meetingCount", {
             count: preModel.timedEvents.length + preModel.allDayEvents.length,
           })}
-          {preModel.doneMarkers.length > 0 &&
-            ` · ${t("pages:chatRight.today.doneCount", { count: preModel.doneMarkers.length })}`}
+          {preModel.totalDoneCount > 0 &&
+            ` · ${t("pages:chatRight.today.doneCount", { count: preModel.totalDoneCount })}`}
         </span>
       </PanelHead>
 
@@ -1480,8 +1498,8 @@ function TodayRightView({
                   const leftPct = (ev.col / ev.cols) * 100
                   const hasDoneNear = preModel.doneMarkers.some(
                     (m) =>
-                      m.slotMinutes >= ev.topMin - 12 &&
-                      m.slotMinutes <= ev.bottomMin + 6,
+                      m.slotMinutes >= ev.topMin - DONE_MARKER_EVENT_CLEARANCE_MIN &&
+                      m.slotMinutes <= ev.bottomMin + DONE_MARKER_EVENT_CLEARANCE_MIN,
                   )
                   const effectiveWidthPct = hasDoneNear ? Math.min(widthPct, 62) : widthPct
                   const compactInline = heightPx < 36
@@ -1546,61 +1564,168 @@ function TodayRightView({
                   )
                 })}
 
-                {/* Steve completed markers at completion timestamps */}
+                {/* Steve completed & report markers without vertical or horizontal overlap */}
                 {preModel.doneMarkers.map((m) => {
-                  const topPx = (m.slotMinutes - startMin) * pxPerMin
                   const hasEventNear = preModel.timedEvents.some(
                     (ev) =>
-                      m.slotMinutes >= ev.topMin - 12 &&
-                      m.slotMinutes <= ev.bottomMin + 6,
+                      m.slotMinutes >= ev.topMin - DONE_MARKER_EVENT_CLEARANCE_MIN &&
+                      m.slotMinutes <= ev.bottomMin + DONE_MARKER_EVENT_CLEARANCE_MIN,
                   )
-                  return (
-                    <button
-                      key={m.key}
-                      type="button"
-                      onClick={() => onSelectRow(m.row)}
-                      data-chat-right-done-marker={m.key}
-                      className={cn(
-                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-md border border-border/55 bg-sidebar/95 px-2 py-0.5 type-label text-foreground transition-colors hover:border-success/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        hasEventNear
-                          ? cn("right-0 max-w-[180px]", m.lane === 1 && "right-16")
-                          : "inset-x-0 justify-between",
-                      )}
-                      style={{ top: `${topPx}px` }}
-                      title={`${m.hm} ${m.title}`}
-                    >
-                      {hasEventNear ? (
-                        <>
-                          <CircleCheckIcon
-                            className="size-3 shrink-0 text-success"
-                            strokeWidth={2}
-                            aria-hidden
-                          />
-                          <span className="shrink-0 font-mono tabular-nums text-success">
-                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
-                          </span>
-                          <span className="min-w-0 truncate text-muted-foreground">
-                            {m.title}
-                          </span>
-                        </>
-                      ) : (
-                        <>
+                  const horizontalClass = hasEventNear ? "left-[calc(62%+2px)] right-0" : "inset-x-0"
+
+                  if (m.entries.length === 1) {
+                    const entry = m.entries[0]
+                    const report = entry.row.analysisReport
+                    const isPostedReport = report?.state === "done"
+                    const statusShort = report
+                      ? `${entry.hm} ${t(analysisReportShortKey(report.state))}`
+                      : t("pages:chatRight.today.doneAt", { time: entry.hm })
+                    const hoverTitle = report
+                      ? `${entry.hm} ${entry.title} · ${t(analysisReportLabelKey(report))}`
+                      : `${entry.hm} ${entry.title}`
+                    return (
+                      <div
+                        key={m.key}
+                        className={cn("absolute z-10", horizontalClass)}
+                        style={{ top: `${m.topPx}px`, height: `${DONE_MARKER_HEIGHT_PX}px` }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectRow(entry.row)}
+                          data-chat-right-done-marker={entry.key}
+                          data-analysis-report-state={report?.state}
+                          className={cn(
+                            "flex h-full w-full items-center justify-between gap-1.5 rounded-md border border-border/55 bg-sidebar/95 px-2 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            !report || isPostedReport ? "hover:border-success/50" : "hover:border-border",
+                          )}
+                          title={hoverTitle}
+                        >
                           <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <CircleCheckIcon
-                              className="size-3 shrink-0 text-success"
-                              strokeWidth={2}
-                              aria-hidden
-                            />
+                            {report && !isPostedReport ? (
+                              <FileTextIcon
+                                className="size-3 shrink-0 text-muted-foreground"
+                                strokeWidth={2}
+                                aria-hidden
+                              />
+                            ) : (
+                              <CircleCheckIcon
+                                className="size-3 shrink-0 text-success"
+                                strokeWidth={2}
+                                aria-hidden
+                              />
+                            )}
                             <span className="min-w-0 truncate text-foreground">
-                              {m.title}
+                              {entry.title}
                             </span>
                           </span>
-                          <span className="shrink-0 font-mono tabular-nums text-success">
-                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
+                          <span
+                            className={cn(
+                              "shrink-0 font-mono tabular-nums",
+                              !report || isPostedReport ? "text-success" : "text-muted-foreground",
+                            )}
+                          >
+                            {statusShort}
                           </span>
-                        </>
+                        </button>
+                      </div>
+                    )
+                  }
+
+                  const isOpen = openClusterKey === m.key
+                  const reportCount = m.entries.filter((e) => Boolean(e.row.analysisReport)).length
+                  const allReports = reportCount === m.entries.length
+                  const timeRange = m.firstHm === m.lastHm ? m.firstHm : `${m.firstHm}–${m.lastHm}`
+                  const clusterLabel = allReports
+                    ? t("pages:chatRight.today.clusterReports", { count: m.entries.length })
+                    : reportCount === 0
+                      ? t("pages:chatRight.today.clusterDone", { count: m.entries.length })
+                      : t("pages:chatRight.today.clusterMixed", { count: m.entries.length, reports: reportCount })
+                  return (
+                    <div
+                      key={m.key}
+                      className={cn("absolute z-10", horizontalClass)}
+                      style={{ top: `${m.topPx}px`, height: `${DONE_MARKER_HEIGHT_PX}px` }}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        data-chat-right-done-cluster={m.key}
+                        onClick={() => setOpenClusterKey((cur) => (cur === m.key ? null : m.key))}
+                        className="flex h-full w-full items-center justify-between gap-1.5 rounded-md border border-border/65 bg-sidebar/95 px-2 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        title={`${timeRange} · ${clusterLabel}`}
+                      >
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          {reportCount > 0 ? (
+                            <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
+                          ) : (
+                            <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                          )}
+                          <span className="truncate font-medium text-foreground">{clusterLabel}</span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1 font-mono tabular-nums text-muted-foreground">
+                          <span>{timeRange}</span>
+                          <ChevronDownIcon className={cn("size-3 transition-transform", isOpen && "rotate-180")} aria-hidden />
+                        </span>
+                      </button>
+                      {isOpen && (
+                        <Popover
+                          open
+                          onClose={() => setOpenClusterKey(null)}
+                          side="bottom"
+                          align="end"
+                          width="min(320px, calc(100vw - 24px))"
+                          title={t("pages:chatRight.today.clusterTitle", { range: timeRange, count: m.entries.length })}
+                          description={t("pages:chatRight.today.clusterHint")}
+                        >
+                          <div className="flex max-h-72 flex-col gap-1 overflow-y-auto pr-0.5">
+                            {m.entries.map((entry) => {
+                              const report = entry.row.analysisReport
+                              const isPostedReport = report?.state === "done"
+                              const statusLabel = report
+                                ? t(analysisReportLabelKey(report))
+                                : t("pages:chatRight.today.doneShort")
+                              return (
+                                <button
+                                  key={entry.key}
+                                  type="button"
+                                  data-chat-right-cluster-item={entry.key}
+                                  onClick={() => {
+                                    setOpenClusterKey(null)
+                                    onSelectRow(entry.row)
+                                  }}
+                                  className="flex w-full cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                >
+                                  {report && !isPostedReport ? (
+                                    <FileTextIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
+                                  ) : (
+                                    <CircleCheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-baseline justify-between gap-2">
+                                      <span className="line-clamp-2 min-w-0 flex-1 break-words type-callout font-medium text-foreground">
+                                        {entry.title}
+                                      </span>
+                                      <span className="shrink-0 font-mono type-label tabular-nums text-tertiary">
+                                        {entry.hm}
+                                      </span>
+                                    </div>
+                                    <div
+                                      className={cn(
+                                        "mt-0.5 type-footnote",
+                                        !report || isPostedReport ? "text-success" : "text-muted-foreground",
+                                      )}
+                                      data-analysis-report-state={report?.state}
+                                    >
+                                      {statusLabel}
+                                    </div>
+                                  </div>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </Popover>
                       )}
-                    </button>
+                    </div>
                   )
                 })}
 

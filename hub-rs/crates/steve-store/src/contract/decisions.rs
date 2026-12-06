@@ -249,6 +249,15 @@ fn emit(w: &mut W<'_>, d: &Decision) {
         id: d.id.clone().into(),
         item_id: Some(d.item_id.clone().map(Into::into)),
     }));
+    if d.subject_type == crate::github::COMMENT_SUBJECT_TYPE
+        && d.requested_by == crate::github::ANALYSIS_APPROVAL_ACTOR
+        && let Some(item_id) = d.item_id.as_ref()
+    {
+        w.emit(DomainEvent::from(WorkEvent::Item {
+            ws: d.workspace_id.clone().into(),
+            id: item_id.clone().into(),
+        }));
+    }
 }
 
 impl DecisionRows<'_, W<'_>> {

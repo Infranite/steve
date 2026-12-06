@@ -1042,6 +1042,273 @@ try {
     }
   }
 
+  /* ── 6. Dense Today timeline non-overlap, clustering popover & truthful analysis report states ── */
+  {
+    const mkReport = (no, title, h, m, state = "available", extra = {}) => ({
+      id: `ST-${no}`,
+      ws: "ws_c2",
+      no,
+      title,
+      state: { kind: "closed", outcome: "finished", by: "rule" },
+      cycle: 1,
+      revision: 1,
+      delivery_revision: 0,
+      delivery: [],
+      waits: [],
+      op_blockers: [],
+      priority: "medium",
+      star: false,
+      archived: false,
+      design_gate: false,
+      project_id: "proj_ba",
+      bot_id: "steve",
+      source: "GitHub",
+      created: at(0, h, m) - 60_000,
+      updated: at(0, h, m),
+      goals: 1,
+      tags: [],
+      plan_done: 0,
+      plan_total: 0,
+      detail_stamp: 0,
+      has_branch: false,
+      analysis_report: { kind: "pr_review", state, ...extra },
+    })
+    const mkDone = (no, title, h, m) => ({
+      id: `ST-${no}`,
+      ws: "ws_c2",
+      no,
+      title,
+      state: { kind: "closed", outcome: "finished", by: "owner" },
+      cycle: 1,
+      revision: 1,
+      delivery_revision: 0,
+      delivery: [],
+      waits: [],
+      op_blockers: [],
+      priority: "medium",
+      star: false,
+      archived: false,
+      design_gate: false,
+      project_id: "proj_oh",
+      bot_id: "steve",
+      source: "chat",
+      created: at(0, h, m) - 300_000,
+      updated: at(0, h, m),
+      goals: 1,
+      tags: [],
+      plan_done: 2,
+      plan_total: 2,
+      detail_stamp: 0,
+      has_branch: false,
+    })
+
+    const denseItems = [
+      // 3 in 09:00 hour -> clustered
+      mkReport(401, "PR 评审 #401 acme/demo-app", 9, 5, "available"),
+      mkReport(402, "PR 评审 #402 acme/demo-app", 9, 18, "done", { url: "https://github.com/acme/demo-app/pull/402#issuecomment-1" }),
+      mkDone(403, "核对发布检查", 9, 32),
+      // 5 in 12:00 hour -> clustered
+      mkReport(404, "PR 评审 #404 acme/demo-app", 12, 2, "available"),
+      mkReport(405, "PR 评审 #405 acme/demo-app", 12, 10, "approval"),
+      mkReport(406, "PR 评审 #406 acme/demo-app", 12, 19, "available"),
+      mkReport(407, "PR 评审 #407 acme/demo-app", 12, 31, "stale"),
+      mkDone(408, "清理过期配置", 12, 45),
+      // Standalone PR review report (well-spaced at 14:10)
+      mkReport(410, "PR 评审 #410 acme/demo-app", 14, 10, "available"),
+      // Standalone ordinary item whose title starts with "PR 评审" — must STILL say 办完!
+      mkDone(411, "PR 评审会议纪要", 16, 10),
+      // 4 consecutive evening items after 18:00 -> clustered without end-of-day pile-up
+      mkReport(412, "PR 评审 #412 acme/demo-app", 18, 5, "available"),
+      mkReport(413, "PR 评审 #413 acme/demo-app", 18, 16, "available"),
+      mkReport(414, "PR 评审 #414 acme/demo-app", 18, 30, "available"),
+      mkReport(415, "PR 评审 #415 acme/demo-app", 18, 48, "failed", { error: "GitHub 403" }),
+    ]
+    const denseEvents = [
+      {
+        id: "ev_dense_sync",
+        meeting_id: "m_dense_sync",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "周会同步",
+        all_day: false,
+        start_ms: at(0, 10, 0),
+        end_ms: at(0, 11, 0),
+        start: "2026-12-06 10:00",
+        end: "2026-12-06 11:00",
+        status: "confirmed",
+        busy_only: false,
+        location: "Zoom",
+        version: 1,
+      },
+    ]
+
+    const denseNow = at(0, 18, 30)
+    const commentDraftCalls = []
+    const mountDense = async (page) => {
+      await page.addInitScript(() => {
+        localStorage.setItem("steve-lang", "zh-CN")
+        localStorage.setItem("steve-onboarded", "1")
+        localStorage.setItem("steve-theme", "light")
+        localStorage.removeItem("steve-chat-rail")
+        sessionStorage.removeItem("steve-chat-right-selection:ws_c2")
+      })
+      await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
+        const req = route.request()
+        const u = new URL(req.url())
+        const p = u.pathname
+        const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
+        if (p === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
+        if (p === "/api/stream") return
+        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done" }, devices: [], runtimes: [], notifications: [], notifySeen: 0 })
+        if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: [], next: null, rev: 1 } } })
+        if (p === "/api/views") return json({ rev: 1, views: [], missing: [] })
+        if (p === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
+        if (p === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
+        if (p === "/api/plugins/themes") return json({ themes: [] })
+        if (p === "/api/summary") return json({ ws: "ws_c2", workspace_name: ws.name, thinking: false, hold: null })
+        if (p === "/api/notifications") return json([])
+        if (p === "/api/conversations/channels") return json({ channels: [] })
+        if (p === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
+        if (p === "/api/calendar/sources") return json([])
+        if (p === "/api/calendar/events") return json({ range: { from: "2026-12-06", to: "2026-12-07", tz: TZ, from_ms: at(0, 0, 0), to_ms: at(2, 0, 0) }, events: denseEvents, calendars: [{ id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] })
+        if (p === "/api/digest/todos") return json({ todos: [] })
+        if (p === "/api/settings/models") return json({ steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null }, harnesses: [], max: 3, purposes: [], agents: [] })
+        if (p === "/api/github/analysis/ST-410/comment-draft" && req.method() === "POST") {
+          commentDraftCalls.push(p)
+          return json({ id: "dec_draft_410" })
+        }
+        if (/^\/api\/items\/ST-\d+$/.test(p)) {
+          const id = p.split("/").pop()
+          const it = denseItems.find((x) => x.id === id)
+          return json({
+            id,
+            source: [it.source, it.source],
+            cwd: "/srv/billing-api",
+            branch: null,
+            plan: [],
+            goalsList: [{ version: 1, text: it.title, created: it.created }],
+            planRounds: [],
+            timeline: [{ id: 1, ts: it.updated, actor: "steve", kind: "sys", text: "Bot 已生成内部分析报告；没有写回 GitHub。", session_id: null }],
+            artifacts: [],
+            decisions: [],
+            dependents: [],
+            annotations: [],
+            thread: null,
+          })
+        }
+        if (/^\/api\/items\/[^/]+\/git$/.test(p)) return json({ status: "no_branch", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false })
+        if (/^\/api\/items\/[^/]+\/workflow$/.test(p)) return json({ run: null })
+        if (/^\/api\/sessions\/[^/]+\/events$/.test(p)) return json({ events: [], next: null })
+        if (/^\/api\/sessions\/[^/]+\/queued$/.test(p)) return json([])
+        return route.fulfill({ status: 404, json: {} }).catch(() => {})
+      })
+    }
+
+    const assertMarkersDisjoint = async (page, label) => {
+      const boxes = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-chat-right-done-marker], [data-chat-right-done-cluster]')].map((el) => {
+          const r = el.getBoundingClientRect()
+          return {
+            key: el.getAttribute("data-chat-right-done-marker") || el.getAttribute("data-chat-right-done-cluster"),
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+          }
+        }).sort((a, b) => a.top - b.top),
+      )
+      assert.ok(boxes.length >= 4, `${label}: expected multiple rendered markers/clusters, got ${boxes.length}`)
+      for (let i = 1; i < boxes.length; i += 1) {
+        const prev = boxes[i - 1]
+        const cur = boxes[i]
+        assert.ok(
+          cur.top >= prev.bottom + 2,
+          `${label}: marker ${cur.key} (top=${cur.top}) overlaps ${prev.key} (bottom=${prev.bottom})`,
+        )
+      }
+    }
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce", locale: "zh-CN", timezoneId: TZ })
+    try {
+      const page = await ctx.newPage()
+      page.setDefaultTimeout(10_000)
+      await page.clock.setFixedTime(denseNow)
+      page.on("pageerror", (e) => errors.push(`dense-desktop: ${e.message}`))
+      await mountDense(page)
+      await page.goto(`${base}/#/`)
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-right-done-marker="done:item:ST-410"]').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+
+      // Pairwise non-overlapping geometry on desktop (1440x900)
+      await assertMarkersDisjoint(page, "1440-today")
+
+      // Truthful report vs ordinary item text
+      const reportMarkerText = await page.locator('[data-chat-right-done-marker="done:item:ST-410"]').innerText()
+      assert.ok(reportMarkerText.includes("报告已生成"), `report marker must say 报告已生成, got: ${reportMarkerText}`)
+      assert.equal(reportMarkerText.includes("办完"), false, `report marker must not say 办完: ${reportMarkerText}`)
+
+      const ordinaryMarkerText = await page.locator('[data-chat-right-done-marker="done:item:ST-411"]').innerText()
+      assert.ok(ordinaryMarkerText.includes("办完"), `ordinary item titled PR 评审会议纪要 must still say 办完, got: ${ordinaryMarkerText}`)
+      assert.equal(ordinaryMarkerText.includes("报告已生成"), false, `ordinary item must not be guessed by title: ${ordinaryMarkerText}`)
+
+      // Expand first cluster pill -> inspect popover entries -> click report item ST-401 -> see right-rail overview status & Prepare Comment button
+      const firstCluster = page.locator('[data-chat-right-done-cluster]').first()
+      await firstCluster.click()
+      await page.locator('[data-chat-right-cluster-item="done:item:ST-401"]').waitFor()
+      const clusterReportText = await page.locator('[data-chat-right-cluster-item="done:item:ST-401"]').innerText()
+      assert.ok(clusterReportText.includes("评审报告已生成 · 未发到 GitHub"), `cluster entry must show full report status: ${clusterReportText}`)
+      const clusterOrdText = await page.locator('[data-chat-right-cluster-item="done:item:ST-403"]').innerText()
+      assert.ok(clusterOrdText.includes("办完"), `ordinary item in cluster must say 办完: ${clusterOrdText}`)
+
+      await page.locator('[data-chat-right-cluster-item="done:item:ST-401"]').click()
+      await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-analysis-report-status="available"]').waitFor()
+      await page.locator('[data-analysis-prepare-comment]').waitFor()
+
+      // Clear back to Today & verify narrow 1120px overlay rail non-overlap as well
+      await page.locator('[data-chat-right-clear]').click()
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.setViewportSize({ width: 1120, height: 800 })
+      await page.evaluate(() => {
+        localStorage.removeItem("steve-chat-rail")
+      })
+      await page.goto(`${base}/#/`)
+      await page.reload()
+      await page.locator('[data-rail-toggle]').click()
+      await page.locator('[data-rail-overlay="true"] [data-chat-right-panel="today"]').waitFor()
+      await assertMarkersDisjoint(page, "1120-overlay-today")
+
+      // Item page (#/items/ST-410): truthful headline & Prepare GitHub Comment action
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await page.goto(`${base}/#/items/ST-410`)
+      await page.locator('[data-state-title]').waitFor()
+      const itemTitleState = await page.locator('[data-state-title]').innerText()
+      assert.ok(itemTitleState.includes("评审报告已生成 · 未发到 GitHub"), `expected truthful item headline, got: ${itemTitleState}`)
+      assert.equal(itemTitleState.includes("已完成"), false, `report item page must not say 已完成: ${itemTitleState}`)
+      await page.locator('[data-analysis-prepare-comment]').click()
+      assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
+
+      // Items list (#/items): truthful report label on ST-410, ordinary ST-411 intact
+      await page.goto(`${base}/#/items`)
+      await page.locator('[data-item-row="ST-410"] [data-analysis-report-state="available"]').waitFor()
+      const listRowText = await page.locator('[data-item-row="ST-410"]').innerText()
+      assert.ok(listRowText.includes("评审报告已生成 · 未发到 GitHub"), `items list row must show report status, got: ${listRowText}`)
+      assert.equal(await page.locator('[data-item-row="ST-411"] [data-analysis-report-state]').count(), 0, "ordinary item must not have analysis-report badge")
+
+      // Mobile 390x844: sheet recent deliveries, items list & item page have no horizontal overflow and truthful report status
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.goto(`${base}/#/`)
+      await page.locator('[data-rail-toggle]').click()
+      await page.locator('[data-rail="sheet"] [data-rail-row="done-ST-415"]').waitFor()
+      await noHorizontalOverflow(page, "390-dense-rail")
+      await page.goto(`${base}/#/items/ST-410`)
+      await page.locator('[data-analysis-prepare-comment]').waitFor()
+      await noHorizontalOverflow(page, "390-dense-item-report")
+    } finally {
+      await ctx.close()
+    }
+  }
+
   assert.deepEqual(errors, [])
   console.log("chat-right-rail browser verification passed")
 } finally {

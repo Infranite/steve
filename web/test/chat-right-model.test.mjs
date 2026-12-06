@@ -403,8 +403,13 @@ test("buildTodayTimelineModel renders past without strikethrough, now line, done
   assert.equal(model.timedEvents.length, 2)
   assert.equal(model.timedEvents[0].status, "past")
   assert.equal(model.timedEvents[1].status, "current")
-  assert.equal(model.doneMarkers.length, 2)
-  assert.equal(model.doneMarkers[0].lane !== model.doneMarkers[1].lane, true)
+  assert.equal(model.doneMarkers.length, 1)
+  assert.equal(model.totalDoneCount, 2)
+  assert.deepEqual(
+    model.doneMarkers[0].entries.map((e) => e.key),
+    ["done:item:ST-190", "done:item:ST-191"],
+  )
+  assert.ok(model.doneMarkers[0].bottomPx > model.doneMarkers[0].topPx)
   assert.equal(model.tomorrowEntries.length, 2)
   assert.equal(model.tomorrowEntries[0].kind, "meeting")
   assert.equal(model.tomorrowEntries[1].kind, "todo")
@@ -569,4 +574,107 @@ test("M3: normalizeItemTimeline accepts only Item.tl tuples and extractRecentAct
       { id: "11", kind: "me", source: "timeline", failed: false },
     ],
   )
+})
+
+function makeDoneRow(no, h, m, title = `Item #${no}`, analysisReport = undefined) {
+  const at = Date.UTC(2026, 11, 6, h - 8, m, 0)
+  return {
+    key: `done:item:ST-${no}`,
+    group: "done",
+    entityKind: "item",
+    entityId: `ST-${no}`,
+    itemId: `ST-${no}`,
+    sessionId: null,
+    title,
+    note: `ST-${no}`,
+    projectId: null,
+    projectName: null,
+    projectTag: null,
+    sourceKind: "chat",
+    href: `#/items/ST-${no}`,
+    harness: null,
+    time: { kind: "hm", at },
+    dueUrgent: false,
+    urgent: false,
+    sortAt: at,
+    priorityRank: 0,
+    ...(analysisReport ? { analysisReport } : {}),
+  }
+}
+
+function assertMarkersNeverOverlap(model, label) {
+  const gridHeightPx = (model.endHour - model.startHour) * chatRightModel.TIMELINE_HOUR_HEIGHT_PX
+  for (let i = 0; i < model.doneMarkers.length; i += 1) {
+    const cur = model.doneMarkers[i]
+    assert.ok(cur.topPx >= 0, `${label}: marker ${cur.key} topPx ${cur.topPx} < 0`)
+    assert.ok(cur.bottomPx <= gridHeightPx, `${label}: marker ${cur.key} bottomPx ${cur.bottomPx} > gridHeight ${gridHeightPx}`)
+    if (i > 0) {
+      const prev = model.doneMarkers[i - 1]
+      const gap = cur.topPx - prev.bottomPx
+      assert.ok(
+        gap >= chatRightModel.DONE_MARKER_VERTICAL_GAP_PX - 1e-6,
+        `${label}: overlap between ${prev.key} (bottom=${prev.bottomPx}) and ${cur.key} (top=${cur.topPx}), gap=${gap}`,
+      )
+    }
+  }
+}
+
+test("today timeline derives spacing from marker height and prevents overlap across dense hours and evening edge", () => {
+  const tz = "Asia/Shanghai"
+  const nowMs = Date.UTC(2026, 11, 6, 18 - 8, 30, 0)
+  const expectedMinGap = Math.ceil(
+    (chatRightModel.DONE_MARKER_HEIGHT_PX + chatRightModel.DONE_MARKER_VERTICAL_GAP_PX) /
+      (chatRightModel.TIMELINE_HOUR_HEIGHT_PX / 60),
+  )
+  assert.equal(chatRightModel.DONE_MARKER_MIN_GAP_MIN, expectedMinGap)
+
+  // 3 items in one hour
+  const threeInHour = [
+    makeDoneRow(1, 9, 5, "PR 评审 #1", { kind: "pr_review", state: "available" }),
+    makeDoneRow(2, 9, 18, "PR 评审 #2", { kind: "pr_review", state: "available" }),
+    makeDoneRow(3, 9, 35, "PR 评审 #3", { kind: "pr_review", state: "done", url: "https://github.com/acme/demo/pull/3#issuecomment-1" }),
+  ]
+  const m3 = buildTodayTimelineModel({ events: [], todos: [], doneRows: threeInHour, nowMs, tz })
+  assert.equal(m3.totalDoneCount, 3)
+  assert.deepEqual(m3.doneMarkers.flatMap((m) => m.entries.map((e) => e.key)), threeInHour.map((r) => r.key))
+  assertMarkersNeverOverlap(m3, "3-in-hour")
+
+  // 5 items in one hour
+  const fiveInHour = [
+    makeDoneRow(11, 12, 2),
+    makeDoneRow(12, 12, 10),
+    makeDoneRow(13, 12, 19),
+    makeDoneRow(14, 12, 31),
+    makeDoneRow(15, 12, 48),
+  ]
+  const m5 = buildTodayTimelineModel({ events: [], todos: [], doneRows: fiveInHour, nowMs, tz })
+  assert.equal(m5.totalDoneCount, 5)
+  assert.deepEqual(m5.doneMarkers.flatMap((m) => m.entries.map((e) => e.key)), fiveInHour.map((r) => r.key))
+  assertMarkersNeverOverlap(m5, "5-in-hour")
+
+  // Several consecutive items after 18:00 (including past default endHour clamp edge)
+  const evening = [
+    makeDoneRow(21, 18, 5),
+    makeDoneRow(22, 18, 15),
+    makeDoneRow(23, 18, 28),
+    makeDoneRow(24, 18, 45),
+    makeDoneRow(25, 18, 58),
+    makeDoneRow(26, 19, 20),
+  ]
+  const mEve = buildTodayTimelineModel({ events: [], todos: [], doneRows: evening, nowMs, tz })
+  assert.equal(mEve.totalDoneCount, 6)
+  assert.deepEqual(mEve.doneMarkers.flatMap((m) => m.entries.map((e) => e.key)), evening.map((r) => r.key))
+  assertMarkersNeverOverlap(mEve, "after-18:00")
+
+  // Well-spaced items remain standalone single markers without clustering
+  const spaced = [
+    makeDoneRow(31, 9, 30),
+    makeDoneRow(32, 11, 0),
+    makeDoneRow(33, 14, 0),
+  ]
+  const mSpaced = buildTodayTimelineModel({ events: [], todos: [], doneRows: spaced, nowMs, tz })
+  assert.equal(mSpaced.totalDoneCount, 3)
+  assert.equal(mSpaced.doneMarkers.length, 3)
+  assert.deepEqual(mSpaced.doneMarkers.map((m) => m.key), spaced.map((r) => r.key))
+  assertMarkersNeverOverlap(mSpaced, "well-spaced")
 })

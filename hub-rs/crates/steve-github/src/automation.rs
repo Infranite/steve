@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_flow::nodes::{NodeOutcome, RunCx, bot::pick_bot};
 use steve_flow::{Action, DropReason, FlowCx, IngestCommit, Ingested, RawEvent, ingest_in};
@@ -15,7 +14,13 @@ use steve_modules::outbound::quote_untrusted;
 use steve_modules::{ApiError, ApiResult};
 use steve_store::base::{ObjRef, links};
 use steve_store::decision_repo::DecisionChange;
-use steve_store::github::{IssueRow, RepoRow};
+pub(crate) use steve_store::github::ANALYSIS_APPROVAL_ACTOR as APPROVAL_ACTOR;
+use steve_store::github::{
+    ANALYSIS_RESULT_PREDICATE as RESULT, AnalysisSubject as Subject, IssueRow, RepoRow,
+    analysis_decision_matches_subject as decision_matches_subject,
+    analysis_decision_subject_prefix as decision_subject_prefix, analysis_local_target,
+    analysis_report_view, decode_analysis_result_props,
+};
 use steve_store::{DecisionRows, NewItem, uid};
 
 use crate::GitHub;
@@ -33,22 +38,20 @@ pub const ISSUE_TYPE: &str = "github.issue_triage";
 pub const PR_FLOW: &str = "template:github-pr-review";
 pub const ISSUE_FLOW: &str = "template:github-issue-triage";
 const ACTION: &str = "github.analyze";
-const RESULT: &str = "github_analysis";
 const PR_CARRIER: &str = "github_pr_review_carrier";
 const PR_CARRIER_OBJ_KIND: &str = "gh_pr_review";
-pub(crate) const APPROVAL_ACTOR: &str = "github_analysis";
 const INPUT_LIMIT: usize = 24_000;
 const OUTPUT_LIMIT: usize = 8_000;
 const SHORT_SHA_LEN: usize = 7;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    PrReview,
-    IssueTriage,
+type Kind = steve_types::AnalysisReportKind;
+
+trait KindExt {
+    fn enabled(self, repo: &RepoRow) -> bool;
+    fn event(self) -> &'static str;
 }
 
-impl Kind {
+impl KindExt for Kind {
     fn enabled(self, repo: &RepoRow) -> bool {
         let s = Settings::of(&repo.settings);
         match self {
@@ -65,18 +68,17 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Subject {
-    kind: Kind,
-    repo_id: String,
-    number: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    base: Option<String>,
+trait SubjectExt {
+    fn key(&self, github_repo_id: i64) -> String;
+    fn pr_carrier_key(&self) -> String;
+    fn path(&self, repo: &RepoRow) -> String;
+    fn url(&self, repo: &RepoRow) -> String;
+    fn check_live(&self, v: &Value) -> Result<(), TargetMismatch>;
+    fn provenance(&self) -> String;
+    fn label(&self) -> &'static str;
 }
 
-impl Subject {
+impl SubjectExt for Subject {
     fn key(&self, github_repo_id: i64) -> String {
         // GitHub IDs and number stay stable on rename. Never use a delivery ID as the event key.
         match (&self.base, &self.head) {
@@ -1615,49 +1617,21 @@ fn publication(
     item: &str,
     event_id: Option<&str>,
 ) -> ApiResult<Option<Value>> {
-    let latest = item_result(c, ws, item)?;
-    let result = match event_id {
-        Some(ev) => item_result_for_event(c, ws, item, ev)?,
-        None => latest.clone(),
-    };
-    let Some((subject, _)) = result else {
+    let Some(report) = analysis_report_view(c, ws, item, event_id)? else {
         return Ok(None);
     };
-    let is_latest = latest.as_ref().is_some_and(|(l, _)| *l == subject);
-    if let Some(d) = result_decision_for_subject(c, ws, item, &subject)? {
-        let effect = steve_store::github::effect_of(c, &d.id)?;
-        let state = if d.result["choice"] == "no" {
-            "declined"
-        } else if let Some(e) = &effect {
-            e.state.as_str()
-        } else if matches!(
-            d.status,
-            steve_types::DecisionStatus::Superseded | steve_types::DecisionStatus::Expired
-        ) {
-            "stale"
-        } else if d.status == steve_types::DecisionStatus::Open {
-            if is_latest && local_target(c, ws, &subject)?.is_some() {
-                "approval"
-            } else {
-                "stale"
-            }
-        } else {
-            "closed"
-        };
-        return Ok(Some(json!({
-            "state": state,
-            "error": effect.as_ref().and_then(|e| e.last_error.as_deref()),
-            "url": effect.as_ref().and_then(|e| e.result["url"].as_str()),
-        })));
+    if report.error.is_none() && report.url.is_none() {
+        return Ok(Some(json!({ "state": report.state })));
     }
     Ok(Some(json!({
-        "state": if is_latest && local_target(c, ws, &subject)?.is_some() { "available" } else { "stale" }
+        "state": report.state,
+        "error": report.error,
+        "url": report.url,
     })))
 }
 
 fn decode_result_props(props: Value) -> ApiResult<(Subject, String)> {
-    let subject = serde_json::from_value(props["subject"].clone())?;
-    Ok((subject, props["report"].as_str().unwrap_or("").to_owned()))
+    Ok(decode_analysis_result_props(props)?)
 }
 
 fn item_result(
@@ -1670,30 +1644,8 @@ fn item_result(
         .transpose()
 }
 
-fn item_result_for_event(
-    c: &mut impl steve_store::Read,
-    ws: &str,
-    item: &str,
-    event_id: &str,
-) -> ApiResult<Option<(Subject, String)>> {
-    steve_store::link_repo::item_props_for_object(c, ws, item, RESULT, "event", event_id)?
-        .map(decode_result_props)
-        .transpose()
-}
-
 fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn decision_subject_prefix(item: &str, subject: &Subject) -> String {
-    match subject.kind {
-        Kind::PrReview => format!(
-            "automation:{item}:{}:{}:",
-            subject.head.as_deref().unwrap_or(""),
-            subject.base.as_deref().unwrap_or("")
-        ),
-        Kind::IssueTriage => format!("automation:{item}:issue:"),
-    }
 }
 
 fn decision_pinned_pr_revs<'a>(
@@ -1710,14 +1662,6 @@ fn decision_pinned_pr_revs<'a>(
     let (head, rest) = rest.split_once(':')?;
     let (base, _) = rest.split_once(':')?;
     (is_sha40(head) && is_sha40(base)).then_some((head, base))
-}
-
-fn decision_matches_subject(d: &steve_store::Decision, item: &str, subject: &Subject) -> bool {
-    let prefix = decision_subject_prefix(item, subject);
-    matches!(
-        &d.source_revision,
-        Some(steve_store::DecisionSource::Revision { revision }) if revision.starts_with(&prefix)
-    )
 }
 
 fn result_decision_for_subject(
@@ -1743,29 +1687,14 @@ fn local_target(
     ws: &str,
     subject: &Subject,
 ) -> ApiResult<Option<crate::comment::Target>> {
-    let Some(repo) = steve_store::github::repo_get(c, &subject.repo_id)?
-        .filter(|r| r.workspace_id == ws && r.enabled)
-    else {
-        return Ok(None);
-    };
-    let id = match subject.kind {
-        Kind::PrReview => steve_store::github::pr_by_number(c, &repo.id, subject.number)?
-            .filter(|pr| {
-                pr.state == "open"
-                    && !pr.draft
-                    && Some(pr.head_sha.as_str()) == subject.head.as_deref()
-            })
-            .map(|p| p.id),
-        Kind::IssueTriage => steve_store::github::issue_by_number(c, &repo.id, subject.number)?
-            .filter(|i| i.state == "open")
-            .map(|i| i.id),
-    };
-    Ok(id.map(|id| crate::comment::Target {
-        repo,
-        subject: id,
-        number: subject.number,
-        is_pr: subject.kind == Kind::PrReview,
-    }))
+    Ok(
+        analysis_local_target(c, ws, subject)?.map(|(repo, id)| crate::comment::Target {
+            repo,
+            subject: id,
+            number: subject.number,
+            is_pr: subject.kind == Kind::PrReview,
+        }),
+    )
 }
 
 /// Manual request only. Opens an ordinary one-shot comment decision, never an external effect.

@@ -4,6 +4,7 @@ import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
 import { byUrgency, dayOf, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
+import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
 export const GROUP_VISIBLE_LIMIT = 5
@@ -45,6 +46,7 @@ export type ChatTodoItemInput = {
   q?: unknown[] | null
   dispatching?: boolean
   waitingSubtasks?: boolean
+  analysisReport?: ItemAnalysisReport
   created: number
   updated: number
   ss?: readonly string[]
@@ -84,6 +86,7 @@ export type ChatTodoRow = {
   urgent: boolean
   urgentDetail?: string
   todo?: Todo
+  analysisReport?: ItemAnalysisReport
   sortAt: number
   priorityRank: number
 }
@@ -571,6 +574,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         time: { kind: "hm", at: item.updated },
         dueUrgent: false,
         urgent: false,
+        ...(item.analysisReport ? { analysisReport: item.analysisReport } : {}),
         sortAt: item.updated,
         priorityRank: 0,
       })

@@ -480,6 +480,7 @@ pub fn insert_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
 
 /// Writes every mutable column of `r` back.
 pub fn update_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
+    let prev_enabled = repo_get(c, &r.id)?.map(|old| old.enabled);
     c.exec(
         Query::update()
             .table("gh_repos")
@@ -500,6 +501,9 @@ pub fn update_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
             .value("updated", r.updated)
             .and_where(Expr::col("id").eq(r.id.as_str())),
     )?;
+    if prev_enabled.is_some_and(|enabled| enabled != r.enabled) {
+        super::analysis::emit_analysis_items_for_repo(c, &r.workspace_id, &r.id)?;
+    }
     Ok(())
 }
 
@@ -651,6 +655,7 @@ pub fn open_counts(c: &mut impl Read, repo: &str) -> Result<(i64, i64)> {
 
 /// Inserts or replaces the row with `p.id` (the `(repo_id, number)` key must match it).
 pub fn upsert_pr(c: &mut W<'_>, p: &PrRow) -> Result<()> {
+    let prev = pr_get(c, &p.id)?;
     c.exec(
         Query::insert()
             .into_table("gh_prs")
@@ -709,6 +714,17 @@ pub fn upsert_pr(c: &mut W<'_>, p: &PrRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
+    if prev.is_some_and(|old| {
+        old.state != p.state || old.draft != p.draft || old.head_sha != p.head_sha
+    }) {
+        super::analysis::emit_analysis_items_for_target(
+            c,
+            &p.workspace_id,
+            &p.repo_id,
+            steve_types::AnalysisReportKind::PrReview,
+            p.number,
+        )?;
+    }
     Ok(())
 }
 
@@ -857,6 +873,7 @@ pub fn checks_for_sha(c: &mut impl Read, repo: &str, sha: &str) -> Result<Vec<Ch
 }
 
 pub fn upsert_issue(c: &mut W<'_>, i: &IssueRow) -> Result<()> {
+    let prev = issue_get(c, &i.id)?;
     c.exec(
         Query::insert()
             .into_table("gh_issues")
@@ -891,6 +908,15 @@ pub fn upsert_issue(c: &mut W<'_>, i: &IssueRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
+    if prev.is_some_and(|old| old.state != i.state) {
+        super::analysis::emit_analysis_items_for_target(
+            c,
+            &i.workspace_id,
+            &i.repo_id,
+            steve_types::AnalysisReportKind::IssueTriage,
+            i.number,
+        )?;
+    }
     Ok(())
 }
 
@@ -1067,6 +1093,7 @@ pub fn insert_effect(c: &mut W<'_>, ws: &str, decision: &str, kind: &str, now: i
             ])
             .on_conflict(OnConflict::columns(["decision_id"]).do_nothing().to_owned()),
     )?;
+    super::analysis::emit_analysis_item_for_decision(c, decision)?;
     Ok(())
 }
 
@@ -1112,7 +1139,7 @@ pub fn due_effects(c: &mut impl Read, now: i64, limit: i64) -> Result<Vec<Effect
 /// `pending|unknown → running` if it is still as read (`attempts`) and due; `false`: another took
 /// it, or it changed meanwhile.
 pub fn claim_effect(c: &mut W<'_>, id: &str, attempts: i64, now: i64) -> Result<bool> {
-    Ok(c.exec(
+    let changed = c.exec(
         Query::update()
             .table("gh_effects")
             .value("state", "running")
@@ -1123,7 +1150,19 @@ pub fn claim_effect(c: &mut W<'_>, id: &str, attempts: i64, now: i64) -> Result<
             .and_where(Expr::col("attempts").eq(attempts))
             .and_where(Expr::col("next_at").is_not_null())
             .and_where(Expr::col("next_at").lte(now)),
-    )? == 1)
+    )? == 1;
+    if changed
+        && let Some(decision_id) = c.one(
+            Query::select()
+                .column("decision_id")
+                .from("gh_effects")
+                .and_where(Expr::col("id").eq(id)),
+            |r| r.get::<String>(0),
+        )?
+    {
+        super::analysis::emit_analysis_item_for_decision(c, &decision_id)?;
+    }
+    Ok(changed)
 }
 
 /// What a run is about, merged into `result` (the commit to push).
@@ -1161,13 +1200,29 @@ pub fn settle_effect(
             .value("updated", now)
             .and_where(Expr::col("id").eq(id)),
     )?;
+    if let Some(decision_id) = c.one(
+        Query::select()
+            .column("decision_id")
+            .from("gh_effects")
+            .and_where(Expr::col("id").eq(id)),
+        |r| r.get::<String>(0),
+    )? {
+        super::analysis::emit_analysis_item_for_decision(c, &decision_id)?;
+    }
     Ok(())
 }
 
 /// After a restart: what was running may or may not have happened on GitHub.
 /// Reconciled from `next_at` on: after a request the restart cut off could still have landed.
 pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usize> {
-    Ok(c.exec(
+    let decisions: Vec<String> = c.all(
+        Query::select()
+            .column("decision_id")
+            .from("gh_effects")
+            .and_where(Expr::col("state").eq("running")),
+        |r| r.get(0),
+    )?;
+    let n = c.exec(
         Query::update()
             .table("gh_effects")
             .value("state", "unknown")
@@ -1175,7 +1230,9 @@ pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usiz
             .value("last_error", "重启时还在进行")
             .value("updated", now)
             .and_where(Expr::col("state").eq("running")),
-    )? as usize)
+    )? as usize;
+    super::analysis::emit_analysis_items_for_decisions(c, &decisions)?;
+    Ok(n)
 }
 
 fn issue_claimed_query(

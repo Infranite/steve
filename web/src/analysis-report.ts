@@ -1,0 +1,65 @@
+/* Pure presentation helpers for structured GitHub analysis report items.
+ * Kept free of React and DOM imports so Node unit tests exercise the exact production mapping. */
+import type { AnalysisPublishState, AnalysisReportKind, ItemAnalysisReport } from "./gen/index.ts"
+
+export type AnalysisReportTone = "done" | "fail" | "wait" | "run" | "neutral"
+export type AnalysisReportLabelKey = `views:analysisReport.full.${AnalysisReportKind}.${AnalysisPublishState}`
+export type AnalysisReportShortKey = `views:analysisReport.short.${AnalysisPublishState}`
+
+export type TranslateFn = (key: string, opts?: Record<string, unknown>) => string
+
+const TONE_MAP: Record<AnalysisPublishState, AnalysisReportTone> = {
+  available: "neutral",
+  approval: "wait",
+  pending: "run",
+  running: "run",
+  done: "done",
+  failed: "fail",
+  unknown: "wait",
+  declined: "neutral",
+  closed: "neutral",
+  stale: "neutral",
+}
+
+export function analysisReportTone(state: AnalysisPublishState): AnalysisReportTone {
+  return TONE_MAP[state]
+}
+
+export function analysisReportDotStatus(state: AnalysisPublishState): string {
+  switch (analysisReportTone(state)) {
+    case "done":
+      return "done"
+    case "fail":
+      return "fail"
+    case "wait":
+      return "wait"
+    case "run":
+      return "run"
+    case "neutral":
+      return "idle"
+  }
+}
+
+export function analysisReportLabelKey(
+  report: Pick<ItemAnalysisReport, "kind" | "state">,
+): AnalysisReportLabelKey {
+  return `views:analysisReport.full.${report.kind}.${report.state}`
+}
+
+export function analysisReportShortKey(state: AnalysisPublishState): AnalysisReportShortKey {
+  return `views:analysisReport.short.${state}`
+}
+
+export function formatAnalysisReportLabel(
+  t: TranslateFn,
+  report: Pick<ItemAnalysisReport, "kind" | "state">,
+): string {
+  return t(analysisReportLabelKey(report))
+}
+
+export function formatAnalysisReportShort(
+  t: TranslateFn,
+  report: Pick<ItemAnalysisReport, "state">,
+): string {
+  return t(analysisReportShortKey(report.state))
+}

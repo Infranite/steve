@@ -24,12 +24,30 @@ export const CHAT_RIGHT_SELECTION_PREFIX = "steve-chat-right-selection:"
 export const TIMELINE_DEFAULT_START_HOUR = 9
 export const TIMELINE_DEFAULT_END_HOUR = 19
 export const TIMELINE_HOUR_HEIGHT_PX = 40
+/** Fixed rendered height (px) of a single done/cluster pill on the Today timeline. */
+export const DONE_MARKER_HEIGHT_PX = 24
+/** Minimum clear vertical gap (px) preserved between any two consecutive Today markers/clusters. */
+export const DONE_MARKER_VERTICAL_GAP_PX = 4
+export const TIMELINE_PX_PER_MIN = TIMELINE_HOUR_HEIGHT_PX / 60
+/**
+ * Minimum minute separation needed so two 24 px pills stay at least 4 px apart vertically
+ * on a 40 px/hr grid: ceil((24 + 4) / (40 / 60)) = 42 min.
+ * Markers closer than this are collapsed into a clickable cluster popover rather than split
+ * into side-by-side lanes, because 3–5+ items in one hour or near the evening edge cannot
+ * remain readable side-by-side inside a 360–454 px right rail.
+ */
+export const DONE_MARKER_MIN_GAP_MIN = Math.ceil(
+  (DONE_MARKER_HEIGHT_PX + DONE_MARKER_VERTICAL_GAP_PX) / TIMELINE_PX_PER_MIN,
+)
+/** Edge padding (in minutes) so markers anchored near start/end of day stay inside the grid. */
+export const DONE_MARKER_EDGE_PAD_MIN = Math.ceil(DONE_MARKER_HEIGHT_PX / 2 / TIMELINE_PX_PER_MIN)
+/** Clearance window (in minutes) used to offset markers/hour labels adjacent to timed meetings. */
+export const DONE_MARKER_EVENT_CLEARANCE_MIN = DONE_MARKER_EDGE_PAD_MIN
 export const ACTION_ROW_HEIGHT_PX = 24
 export const ACTION_ROW_GAP_PX = 4
 export const ACTION_DEFAULT_VISIBLE_COUNT = 4
 export const MIN_VISIBLE_ACTIONS = 2
 export const MAX_VISIBLE_ACTIONS = 28
-export const DONE_MARKER_GAP_MIN = 18
 /** Eagerly fetch diffs for only the first N changed files; the rest load lazily on scroll or click. */
 export const INITIAL_EAGER_DIFF_FILES = 3
 /** Hide static hour labels within this many minutes of the red now indicator to avoid label collision. */
@@ -488,14 +506,22 @@ export type TodayTimedBlock = {
   awaitsReply: boolean
 }
 
-export type TodayDoneMarker = {
+export type TodayDoneEntry = {
   key: string
   title: string
   hm: string
   minutes: number
-  slotMinutes: number
-  lane: number
   row: ChatTodoRow
+}
+
+export type TodayDoneMarker = {
+  key: string
+  slotMinutes: number
+  topPx: number
+  bottomPx: number
+  firstHm: string
+  lastHm: string
+  entries: TodayDoneEntry[]
 }
 
 export type TomorrowAgendaEntry = {
@@ -522,6 +548,7 @@ export type TodayTimelineModel = {
   allDayEvents: CalEvent[]
   timedEvents: TodayTimedBlock[]
   doneMarkers: TodayDoneMarker[]
+  totalDoneCount: number
   tomorrowEntries: TomorrowAgendaEntry[]
 }
 
@@ -604,26 +631,48 @@ export function buildTodayTimelineModel(input: {
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .sort((a, b) => a.minutes - b.minutes || a.row.key.localeCompare(b.row.key))
 
-  const lastSlotByLane: [number, number] = [-Infinity, -Infinity]
-  const doneMarkers: TodayDoneMarker[] = rawDone.map(({ row, hm, minutes }) => {
-    const baseMin = Math.max(startMin + 4, Math.min(endMin - DONE_MARKER_GAP_MIN, minutes))
-    let lane = 0
-    if (baseMin - lastSlotByLane[0] < DONE_MARKER_GAP_MIN) {
-      lane = baseMin - lastSlotByLane[1] >= DONE_MARKER_GAP_MIN ? 1 : 0
-    }
-    const slotMinutes = Math.min(
-      endMin - DONE_MARKER_GAP_MIN,
-      Math.max(baseMin, lastSlotByLane[lane] + DONE_MARKER_GAP_MIN),
-    )
-    lastSlotByLane[lane] = slotMinutes
-    return {
+  const minSlotMin = startMin + DONE_MARKER_EDGE_PAD_MIN
+  const maxSlotMin = Math.max(minSlotMin, endMin - DONE_MARKER_EDGE_PAD_MIN)
+  const gridHeightPx = (maxEndHour - minStartHour) * TIMELINE_HOUR_HEIGHT_PX
+  const groups: { slotMinutes: number; firstHm: string; lastHm: string; entries: TodayDoneEntry[] }[] = []
+
+  for (const { row, hm, minutes } of rawDone) {
+    const entry: TodayDoneEntry = {
       key: row.key,
       title: row.title,
       hm,
       minutes,
-      slotMinutes,
-      lane,
       row,
+    }
+    const anchorMin = Math.max(minSlotMin, Math.min(maxSlotMin, minutes))
+    const prev = groups[groups.length - 1]
+    if (prev && anchorMin - prev.slotMinutes < DONE_MARKER_MIN_GAP_MIN) {
+      prev.entries.push(entry)
+      prev.lastHm = hm
+      continue
+    }
+    groups.push({
+      slotMinutes: anchorMin,
+      firstHm: hm,
+      lastHm: hm,
+      entries: [entry],
+    })
+  }
+
+  const doneMarkers: TodayDoneMarker[] = groups.map((g) => {
+    const rawTop = ((g.slotMinutes - startMin) * TIMELINE_HOUR_HEIGHT_PX) / 60 - DONE_MARKER_HEIGHT_PX / 2
+    const topPx = Math.max(0, Math.min(gridHeightPx - DONE_MARKER_HEIGHT_PX, rawTop))
+    const bottomPx = topPx + DONE_MARKER_HEIGHT_PX
+    const key =
+      g.entries.length === 1 ? g.entries[0].key : `cluster:${g.entries[0].key}:${g.entries.length}`
+    return {
+      key,
+      slotMinutes: g.slotMinutes,
+      topPx,
+      bottomPx,
+      firstHm: g.firstHm,
+      lastHm: g.lastHm,
+      entries: g.entries,
     }
   })
 
@@ -678,6 +727,7 @@ export function buildTodayTimelineModel(input: {
     allDayEvents,
     timedEvents,
     doneMarkers,
+    totalDoneCount: rawDone.length,
     tomorrowEntries: [...tomorrowMeetings, ...tomorrowTodos],
   }
 }

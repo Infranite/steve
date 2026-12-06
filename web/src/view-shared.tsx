@@ -14,7 +14,8 @@ import { go, ItemNo, Meta, Pill, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
-import { ChevronRightIcon, CornerDownRightIcon, GitBranchIcon, StarIcon } from "lucide-react"
+import { analysisReportDotStatus, analysisReportLabelKey } from "@/analysis-report"
+import { ChevronRightIcon, CornerDownRightIcon, FileTextIcon, GitBranchIcon, StarIcon } from "lucide-react"
 import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
 
@@ -283,7 +284,15 @@ export const ItemRow = memo(function ItemRow({
     >
       {depth > 0 && <span aria-hidden data-item-guide className="pointer-events-none absolute inset-y-1 w-px bg-border/80" />}
       <span className="col-start-1 row-start-1 flex h-[calc(22px*var(--type-scale))] items-center justify-center" data-row-indicator>
-        {pick ? <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} /> : <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />}
+        {pick ? (
+          <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} />
+        ) : i.analysisReport ? (
+          i.analysisReport.state === "done"
+            ? <StatusDot s="done" />
+            : <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} aria-hidden />
+        ) : (
+          <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />
+        )}
       </span>
       <ItemNo id={i.id} className="col-start-2 row-start-1 inline-flex h-[calc(22px*var(--type-scale))] min-w-[7.5ch] items-center" />
       <div className="col-start-3 row-start-1 flex min-h-[calc(22px*var(--type-scale))] min-w-0 items-center gap-2">
@@ -307,9 +316,21 @@ export const ItemRow = memo(function ItemRow({
             <span>{t("shell:item.childrenCount", { count: childCount })}</span>
           </button>
         )}
-        {closed && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
+        {closed && !i.analysisReport && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
       </div>
       {side}
+      {closed && i.analysisReport && (
+        <Meta one className="col-span-2 col-start-3 mt-0.5">
+          <span
+            className="inline-flex min-w-0 items-center gap-1.5 truncate type-footnote text-muted-foreground"
+            data-analysis-report-state={i.analysisReport.state}
+            title={t(analysisReportLabelKey(i.analysisReport))}
+          >
+            <StatusDot s={analysisReportDotStatus(i.analysisReport.state)} className="size-1.5" />
+            <span className="truncate">{t(analysisReportLabelKey(i.analysisReport))}</span>
+          </span>
+        </Meta>
+      )}
       {/* a card waiting on you says what it asks and takes you to it; otherwise the row says what is going on now */}
       {!closed && w && (
         <div className="col-span-2 col-start-3 mt-0.5 flex min-w-0 items-center gap-2">

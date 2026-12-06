@@ -389,7 +389,7 @@ impl Links<'_, W<'_>> {
         confidence: f64,
         created: i64,
     ) -> Result<bool> {
-        Ok(self.0.exec(
+        let inserted = self.0.exec(
             Query::insert()
                 .into_table("links")
                 .columns(
@@ -409,7 +409,19 @@ impl Links<'_, W<'_>> {
                     created.into(),
                 ])
                 .on_conflict(OnConflict::columns(KEY).do_nothing().to_owned()),
-        )? != 0)
+        )? != 0;
+        if inserted
+            && subject.kind == "item"
+            && predicate == crate::github::ANALYSIS_RESULT_PREDICATE
+        {
+            self.0.emit(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Item {
+                    ws: ws.into(),
+                    id: subject.id.as_str().into(),
+                },
+            ));
+        }
+        Ok(inserted)
     }
 
     pub fn set_props(&mut self, ws: &str, key: &LinkKey, props: &Value) -> Result<bool> {
