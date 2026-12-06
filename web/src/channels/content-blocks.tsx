@@ -69,11 +69,18 @@ function stripColons(raw: string): string {
   return s
 }
 
+/** Lowercase ASCII shortcode slug (`[a-z0-9_+-]+` containing at least one `a-z` letter,
+ *  e.g. `thumbsup`, `party_parrot`, `custom-1`). Human-readable labels — non-ASCII text
+ *  (`抠鼻`, `打call`), signed or numeric labels (`+1`, `-1`, `2022`), uppercase acronyms
+ *  (`LGTM`, `GET`, `OKR`), and spaced phrases — render verbatim without `:…:`. */
+const ASCII_EMOJI_SLUG_RE = /^(?=.*[a-z])[a-z0-9_+-]+$/
+
 /** Formats a Unicode or custom emoji reference without exposing internal storage keys. */
 export function emojiLabel(emoji: EmojiRef): string {
   if (emoji.kind === "unicode") return emoji.glyph
   const sc = stripColons(emoji.shortcode)
-  return sc ? `:${sc}:` : `:${emoji.key}:`
+  if (!sc) return `:${emoji.key}:`
+  return ASCII_EMOJI_SLUG_RE.test(sc) ? `:${sc}:` : sc
 }
 
 /** Collects `ContentBlock::Attachment` refs in deterministic pre-order DFS matching the Hub's

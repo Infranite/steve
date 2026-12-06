@@ -626,10 +626,10 @@ pub async fn register_v2_driver(
     })?;
 
     let now = ch.now();
-    let (outcome, conn_caps) = ch.store().write(
-        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>)> {
+    let (outcome, conn_caps, is_ext_ws) = ch.store().write(
+        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>, bool)> {
             let Some(existing) = conn_v2::load_state(w, ws, connection_id)? else {
-                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new()));
+                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new(), false));
             };
             if let Some(locked) = existing.account_mode
                 && locked != hello.account_mode
@@ -640,13 +640,19 @@ pub async fn register_v2_driver(
                         attempted: hello.account_mode,
                     },
                     Vec::new(),
+                    false,
                 ));
             }
-            let conn_caps = steve_store::Connections(w)
+            let conn_row = steve_store::Connections(w)
                 .get(connection_id)?
-                .filter(|rc| rc.workspace_id == ws)
-                .map(|rc| rc.caps)
-                .unwrap_or_default();
+                .filter(|rc| rc.workspace_id == ws);
+            let is_ext_ws = conn_row.as_ref().is_some_and(|rc| {
+                matches!(
+                    rc.adapter.as_str(),
+                    crate::adapters::ext_ws::ADAPTER | crate::adapters::ext_ws::BOT_ADAPTER
+                )
+            });
+            let conn_caps = conn_row.map(|rc| rc.caps).unwrap_or_default();
             let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
             let org_party_id = if directory_enabled {
                 sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello)
@@ -665,7 +671,7 @@ pub async fn register_v2_driver(
                 &hello.capabilities,
                 now,
             )?;
-            Ok((saved, conn_caps))
+            Ok((saved, conn_caps, is_ext_ws))
         },
     )?;
 
@@ -715,6 +721,25 @@ pub async fn register_v2_driver(
         armed: true,
     };
     push_connection_capabilities(&bound, connection_id, allow, timeout).await;
+    let effective_hello = bound.effective_hello();
+    if effective_hello.auth_state == steve_channel_api::AuthState::Ready {
+        if is_ext_ws && let Ok(cx) = ch.connections().cx_for(ws, connection_id, None) {
+            crate::adapters::ext_ws::ExtWs::remember_write_policy_if_ready(
+                &cx,
+                effective_hello.auth_state,
+                effective_hello.write_policy,
+            )
+            .await;
+        }
+        crate::adapters::ext_ws::lift_connection_refusals_if_ready(
+            ch,
+            connection_id,
+            effective_hello.auth_state,
+            effective_hello.write_policy,
+        )
+        .await;
+        ch.wake_outbox_deferred();
+    }
     rollback.armed = false;
     Ok(bound)
 }

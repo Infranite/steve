@@ -16,6 +16,7 @@ mod feed;
 mod provider;
 pub mod wire;
 
+pub(crate) use feed::lift_connection_refusals_if_ready;
 pub use feed::{CURSOR, ExtWsHook};
 pub use provider::{
     CHANNEL_MESSAGING, ExtWs, ME, PIN, PLATFORM, PLUGIN_ID, REALM, REVOKE_HINT, SOCK,
