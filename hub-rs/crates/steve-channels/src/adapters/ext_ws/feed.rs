@@ -257,10 +257,18 @@ impl ExtWsHook {
 
         if self.ext.claims_self() && hello.auth_state == AuthState::Ready {
             let info = self.ext.self_identity(&hello);
-            run.cx
+            if let Err(error) = run
+                .cx
                 .connections()
                 .reclaim_self(&run.state.ws, &run.state.id, info)
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    conn = %run.state.id,
+                    %error,
+                    "ext_ws: reclaim_self failed during reconnect"
+                );
+            }
         }
 
         let manifest = match fetch_connector_manifest(&driver, &hello).await {

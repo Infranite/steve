@@ -37,12 +37,9 @@ impl Connections {
         })?;
         // Your own identity, proven by the provider: claim or propose merging matching contacts
         // on initial connect and re-authorization alike.
-        let reclaim_skipped_unproven_me = if u.info.owner == Owner::Me && p.claims_self() {
-            self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?
-                .skipped_unproven_me
-        } else {
-            false
-        };
+        if u.info.owner == Owner::Me && p.claims_self() {
+            let _ = self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?;
+        }
         let mut run = Upserting {
             conns: self,
             tx,
@@ -82,7 +79,7 @@ impl Connections {
             Some(c) => run.reconnect(c, &account, &u, verified)?,
             None => run.create(&account, &u, verified)?,
         };
-        run.finish(&account, &done, &u, reclaim_skipped_unproven_me)?;
+        run.finish(&account, &done, &u)?;
         Ok((done, old))
     }
 }
@@ -392,7 +389,6 @@ impl Upserting<'_, '_> {
         account: &arepo::Account,
         done: &Connected,
         u: &Upsert,
-        reclaim_skipped_unproven_me: bool,
     ) -> VaultResult<()> {
         let conns = self.conns;
         let tx = &mut *self.tx;
@@ -401,22 +397,19 @@ impl Upserting<'_, '_> {
         let ws = self.viewer.ws.as_str();
         steve_store::vault_items::VaultItems(tx).link_account(&u.item, &account.id)?;
         conns.link_stewards(tx, ws, actor, &account, &done.connection_id, &u.info)?;
-        let skip_unproven_me_attach = if reclaim_skipped_unproven_me {
-            true
-        } else if u.info.owner == Owner::Me {
-            match tx.contacts().current_party(&account.party_id)? {
-                Some(ref party) if party.is_me() => {
-                    !tx.contacts().is_verified_me_party(ws, party)?
-                }
-                _ => false,
-            }
-        } else {
-            false
+        let target_party = tx.contacts().current_party(&account.party_id)?;
+        let skip_unproven_me_attach = match target_party.as_ref() {
+            Some(party) if party.is_me() => !tx.contacts().is_verified_me_party(ws, party)?,
+            _ => false,
         };
         if skip_unproven_me_attach {
             if !u.info.extra_handles.is_empty() || !u.info.aliases.is_empty() {
+                let resolved_party_id = target_party
+                    .as_ref()
+                    .map(|p| p.id.as_str())
+                    .unwrap_or(account.party_id.as_str());
                 tracing::warn!(
-                    party = %account.party_id,
+                    party = %resolved_party_id,
                     account = %account.id,
                     connection = %done.connection_id,
                     actor = %actor,

@@ -720,3 +720,94 @@ impl<C: Read> Accounts<'_, C> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Accounts, NewAccount};
+    use crate::{NewParty, NoPublisher, Store, WS};
+
+    #[test]
+    fn add_handle_is_idempotent_and_does_not_overwrite_existing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let (acc1_id, acc2_id) = store
+            .write(|w| {
+                let p1 = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Owner One", "actor"))?;
+                let p2 = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Owner Two", "actor"))?;
+                let a1 = Accounts(w).insert(
+                    WS,
+                    &NewAccount {
+                        system_id: "feishu".into(),
+                        family: "feishu_user".into(),
+                        party_id: p1.id,
+                        kind: "personal".into(),
+                        handle: "ou_primary_1".into(),
+                        handle_display: "ou_primary_1".into(),
+                        display_name: "Owner One".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "me".into(),
+                        source_label: "test".into(),
+                    },
+                )?;
+                let a2 = Accounts(w).insert(
+                    WS,
+                    &NewAccount {
+                        system_id: "feishu".into(),
+                        family: "feishu_user".into(),
+                        party_id: p2.id,
+                        kind: "personal".into(),
+                        handle: "ou_primary_2".into(),
+                        handle_display: "ou_primary_2".into(),
+                        display_name: "Owner Two".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "me".into(),
+                        source_label: "test".into(),
+                    },
+                )?;
+                Ok::<_, crate::StoreError>((a1.id, a2.id))
+            })
+            .unwrap();
+
+        let first = store
+            .write(|w| Accounts(w).add_handle(WS, "feishu_user", "ou_shared", &acc1_id, None))
+            .unwrap();
+        assert!(first, "first add_handle must insert");
+        assert_eq!(
+            store
+                .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_shared"))
+                .unwrap(),
+            Some(acc1_id.clone())
+        );
+
+        let same_acc = store
+            .write(|w| Accounts(w).add_handle(WS, "feishu_user", "ou_shared", &acc1_id, None))
+            .unwrap();
+        assert!(
+            !same_acc,
+            "duplicate add_handle on same account must return Ok(false)"
+        );
+
+        let other_acc = store
+            .write(|w| Accounts(w).add_handle(WS, "feishu_user", "ou_shared", &acc2_id, None))
+            .unwrap();
+        assert!(
+            !other_acc,
+            "conflicting add_handle for second account must return Ok(false)"
+        );
+        assert_eq!(
+            store
+                .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_shared"))
+                .unwrap(),
+            Some(acc1_id),
+            "conflict must preserve original owner account"
+        );
+    }
+}

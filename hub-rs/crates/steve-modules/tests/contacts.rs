@@ -1778,3 +1778,118 @@ async fn owner_address_contexts_never_fall_back_to_each_other_and_scopes_do_not_
     .await;
     assert_eq!(s, 400);
 }
+
+#[tokio::test]
+async fn patch_contact_rels_cannot_promote_unproven_me_to_verified() {
+    let t = env();
+    let r = app(&t, Ports::default());
+    let unproven_id = t
+        .store()
+        .write(|tx| {
+            let mut p = contacts::repo::NewParty::new("contact", "Legacy Me", ME);
+            p.user_id = Some(ME.into());
+            tx.contacts().insert(WS, &p)
+        })
+        .unwrap()
+        .id;
+
+    let verified = |pid: &str| {
+        t.store()
+            .read(|c| {
+                let p = c.contacts().party(pid)?.expect("contact");
+                c.contacts().is_verified_me_party(WS, &p)
+            })
+            .unwrap()
+    };
+    assert!(!verified(&unproven_id), "129.sql-style row starts unproven");
+
+    // Attempting to inject `"me"` via PATCH must fail instead of promoting the unproven row.
+    let (status, body) = req(
+        &r,
+        &me(),
+        "PATCH",
+        &format!("/contacts/{unproven_id}"),
+        Some(json!({ "rels": ["me", "friend"] })),
+    )
+    .await;
+    assert_eq!(status, 400, "PATCH rels adding 'me' must fail: {body}");
+    assert!(
+        !verified(&unproven_id),
+        "unproven row must remain unverified after rejected PATCH"
+    );
+
+    // Editing ordinary rels on an unproven row without `"me"` must succeed and stay unproven.
+    let (status, body) = req(
+        &r,
+        &me(),
+        "PATCH",
+        &format!("/contacts/{unproven_id}"),
+        Some(json!({ "rels": ["friend"] })),
+    )
+    .await;
+    assert_eq!(status, 200, "PATCH rels without 'me' must succeed: {body}");
+    assert_eq!(body["rels"], json!(["friend"]));
+    assert!(
+        !verified(&unproven_id),
+        "PATCH rels must not promote unproven me row to verified"
+    );
+
+    // Verified `"me"` row (created by ensure_base via GET /me/contact) keeps `"me"` required.
+    let verified_me = req(&r, &other(), "GET", "/me/contact", None).await.1;
+    let verified_id = id(&verified_me);
+    assert!(verified(&verified_id));
+    let (status, body) = req(
+        &r,
+        &other(),
+        "PATCH",
+        &format!("/contacts/{verified_id}"),
+        Some(json!({ "rels": ["friend"] })),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "verified me row must reject dropping 'me': {body}"
+    );
+    let (status, body) = req(
+        &r,
+        &other(),
+        "PATCH",
+        &format!("/contacts/{verified_id}"),
+        Some(json!({ "rels": ["me", "friend"] })),
+    )
+    .await;
+    assert_eq!(status, 200, "verified me row can retain 'me': {body}");
+
+    // Audit-only verified `"me"` row without `"me"` rel keeps `"me"` absent rather than forcing or allowing it back.
+    steve_store::testkit::modules::connections_pairing::strip_me_rel(t.store(), &verified_id)
+        .unwrap();
+    assert!(
+        verified(&verified_id),
+        "still verified by party.create audit"
+    );
+    let (status, body) = req(
+        &r,
+        &other(),
+        "PATCH",
+        &format!("/contacts/{verified_id}"),
+        Some(json!({ "rels": ["me", "colleague"] })),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "audit-only verified me row without 'me' rel must reject re-adding 'me': {body}"
+    );
+    let (status, body) = req(
+        &r,
+        &other(),
+        "PATCH",
+        &format!("/contacts/{verified_id}"),
+        Some(json!({ "rels": ["colleague"] })),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "audit-only verified me row can update ordinary rels: {body}"
+    );
+    assert_eq!(body["rels"], json!(["colleague"]));
+}

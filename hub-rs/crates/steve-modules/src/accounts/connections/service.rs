@@ -2546,9 +2546,14 @@ impl Connections {
     /// - connection is not `paused` / `revoked`, provider `claims_self()`, `info.owner == Owner::Me`;
     /// - normalized primary `info.handle` resolves to `conn.account_id`;
     /// - target “我” row satisfies [`steve_store::Contacts::is_verified_me_party`] (`rels` contains `"me"` or `party.create` carries `detail.me == true`).
-    pub async fn reclaim_self(&self, ws: &str, id: &str, info: AccountInfo) -> ReclaimReport {
+    pub async fn reclaim_self(
+        &self,
+        ws: &str,
+        id: &str,
+        info: AccountInfo,
+    ) -> VaultResult<ReclaimReport> {
         if info.owner != Owner::Me {
-            return ReclaimReport::default();
+            return Ok(ReclaimReport::default());
         }
         let (ws, id) = (ws.to_string(), id.to_string());
         let res = self
@@ -2625,13 +2630,11 @@ impl Connections {
                 })
             })
             .await;
-        match res {
-            Ok(report) => report,
-            Err(error) => {
-                tracing::warn!(%error, "connections: reclaim_self failed");
-                ReclaimReport::default()
-            }
+        if let Err(ref error) = res {
+            record_outcome("error");
+            tracing::warn!(%error, "connections: reclaim_self failed");
         }
+        res
     }
 
     /// Marks `reauth` every connection stored under another [`ConnectionProvider::config_version`]

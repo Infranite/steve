@@ -5280,8 +5280,12 @@ async fn ext_ws_reconnect_degraded_skips_reclaim_confirmed_proposes_once_and_unp
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ext_ws_reconnect_concurrent_two_connections_dedupes_merge_proposal_and_attach() {
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_ws_reconnect_two_connections_sequential_reclaim_converges() {
+    // Store writes are serialized by the write mutex + `BEGIN IMMEDIATE`; SQL idempotency is
+    // covered deterministically in `steve-store` (`merge_proposals::tests`, `account_rows::tests`).
+    // Here we verify two independent `ext_ws` connections reconnecting sequentially converge on
+    // a single merge, one open proposal, and single handle ownership on `me`.
     use steve_channel_api::{IdentityKey, IdentityKeyKind};
     use steve_modules::accounts::{Hints, identify};
     use steve_store::testkit::modules::connections_pairing as acc_fixture;
@@ -5391,26 +5395,16 @@ async fn ext_ws_reconnect_concurrent_two_connections_dedupes_merge_proposal_and_
     );
     let _srv2_next = UnixChannelServer::bind(&sock2, fake2_next.clone()).expect("bind srv2 next");
 
-    // 3. Resume both feeds concurrently so both reclaim_self handshakes race on shared keys.
+    // 3. Resume conn1 first and wait until its reclaim has completed, then resume conn2.
     h.conns.patch(&who, &conn1, Some(false), None).unwrap();
-    h.conns.patch(&who, &conn2, Some(false), None).unwrap();
     h.flush_events().await;
-    eventually("both ext_ws feeds ready and subscribed", || async {
+    eventually("conn1 ready and reclaim converged", || async {
         h.channels
             .drivers()
             .get(&conn1)
             .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
-            && h.channels
-                .drivers()
-                .get(&conn2)
-                .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
             && fake1_next.subscriber_count() > 0
-            && fake2_next.subscriber_count() > 0
-    })
-    .await;
-
-    eventually("concurrent reclaim outcomes converged", || async {
-        acc_fixture::party_status(h.env.store(), &claimable).ok() == Some(json!("merged"))
+            && acc_fixture::party_status(h.env.store(), &claimable).ok() == Some(json!("merged"))
             && acc_fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
                 .ok()
                 .is_some_and(|v| v.len() == 1)
@@ -5420,6 +5414,17 @@ async fn ext_ws_reconnect_concurrent_two_connections_dedupes_merge_proposal_and_
                 .ok()
                 .flatten()
                 .is_some()
+    })
+    .await;
+
+    h.conns.patch(&who, &conn2, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("conn2 ready and subscribed", || async {
+        h.channels
+            .drivers()
+            .get(&conn2)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake2_next.subscriber_count() > 0
     })
     .await;
 
@@ -5441,6 +5446,7 @@ async fn ext_ws_reconnect_concurrent_two_connections_dedupes_merge_proposal_and_
             .len(),
         1
     );
+    // Primary key guarantees <= 1 handle row; assert it is present and owned by `me_id`.
     assert_eq!(
         acc_fixture::handle_row_count(h.env.store(), WS, "email", "ext_conc@example.com").unwrap(),
         1

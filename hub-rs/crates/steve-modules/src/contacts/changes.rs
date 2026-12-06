@@ -1502,7 +1502,7 @@ fn fields_of(op: &Value, keys: &[&str]) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn check_party_fields(p: &Party, f: &Map<String, Value>) -> ApiResult<()> {
+fn check_party_fields(p: &Party, f: &Map<String, Value>, keep_me: bool) -> ApiResult<()> {
     let mut ck = Check::new();
     let strs = |k: &str| -> Option<Vec<String>> {
         f.get(k).map(|v| {
@@ -1518,7 +1518,7 @@ fn check_party_fields(p: &Party, f: &Map<String, Value>) -> ApiResult<()> {
     }
     if let Some(r) = strs("rels") {
         ck.list("rels", &r, 5, 20)
-            .that("rels", r.iter().any(|x| x == "me") == p.is_me());
+            .that("rels", r.iter().any(|x| x == "me") == keep_me);
     }
     if let Some(i) = f.get("important") {
         ck.that("important", i.is_boolean());
@@ -1603,7 +1603,9 @@ impl ChangeOp for PartyPatchOp {
         let c = w;
         let a: IdArg = args(op)?;
         let p = own_party_in(c, &viewer(cx), &a.id, "contact", "联系人", true)?;
-        check_party_fields(&p, &fields_of(op, &CONTACT_FIELDS))
+        let keep_me =
+            p.rels.iter().any(|x| x == "me") && Contacts::new(c).is_verified_me_party(cx.ws, &p)?;
+        check_party_fields(&p, &fields_of(op, &CONTACT_FIELDS), keep_me)
     }
 
     fn apply(&self, w: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
@@ -1749,7 +1751,7 @@ impl ChangeOp for OrgPatchOp {
         let c = w;
         let a: IdArg = args(op)?;
         let o = own_party_in(c, &viewer(cx), &a.id, "org", "组织", true)?;
-        check_party_fields(&o, &fields_of(op, &ORG_FIELDS))?;
+        check_party_fields(&o, &fields_of(op, &ORG_FIELDS), false)?;
         if let Some(d) = op.get("domains") {
             check_domains(c, cx.ws, &o.id, d)?;
         }

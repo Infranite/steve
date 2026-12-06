@@ -296,3 +296,101 @@ impl ContactMerges<'_, W<'_>> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MergeProposals, NewMergeProposal};
+    use crate::{NewParty, NoPublisher, Store, WS};
+
+    #[test]
+    fn insert_is_idempotent_while_open_and_allows_repropose_after_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let (from_id, into_id) = store
+            .write(|w| {
+                let from = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Claimable", "actor"))?;
+                let into = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Me", "actor"))?;
+                Ok::<_, crate::StoreError>((from.id, into.id))
+            })
+            .unwrap();
+
+        let first = store
+            .write(|w| {
+                MergeProposals(w).insert(&NewMergeProposal {
+                    id: "mp_1",
+                    workspace: WS,
+                    from: &from_id,
+                    into: &into_id,
+                    account: "acc_1",
+                    reason: "email match",
+                    confidence: 0.9,
+                })
+            })
+            .unwrap();
+        assert!(first, "first open proposal must insert");
+
+        // Second insert for the same open (workspace_id, from_id, into_id) under a distinct id
+        // hits the `merge_open` partial unique index and returns `Ok(false)` via ON CONFLICT DO NOTHING.
+        let dup = store
+            .write(|w| {
+                MergeProposals(w).insert(&NewMergeProposal {
+                    id: "mp_2",
+                    workspace: WS,
+                    from: &from_id,
+                    into: &into_id,
+                    account: "acc_1",
+                    reason: "email match again",
+                    confidence: 0.95,
+                })
+            })
+            .unwrap();
+        assert!(
+            !dup,
+            "duplicate open proposal must be ignored without error"
+        );
+
+        let open_rows = store
+            .read(|r| MergeProposals(r).involving(WS, &from_id))
+            .unwrap();
+        assert_eq!(open_rows.len(), 1);
+        assert_eq!(open_rows[0].id, "mp_1");
+
+        // Resolving/rejecting the open proposal frees the partial unique index (`WHERE status = 'open'`).
+        store
+            .write(|w| MergeProposals(w).set_status("mp_1", "rejected"))
+            .unwrap();
+        assert_eq!(
+            store
+                .read(|r| MergeProposals(r).involving(WS, &from_id))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let reproposed = store
+            .write(|w| {
+                MergeProposals(w).insert(&NewMergeProposal {
+                    id: "mp_3",
+                    workspace: WS,
+                    from: &from_id,
+                    into: &into_id,
+                    account: "acc_1",
+                    reason: "reproposed",
+                    confidence: 0.9,
+                })
+            })
+            .unwrap();
+        assert!(reproposed, "new proposal must insert after prior resolved");
+        let open_after = store
+            .read(|r| MergeProposals(r).involving(WS, &from_id))
+            .unwrap();
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].id, "mp_3");
+    }
+}
