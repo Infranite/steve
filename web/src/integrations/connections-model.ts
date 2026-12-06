@@ -31,7 +31,28 @@ const AREA_TO_DOMAIN: Record<string, DomainId> = {
 export const domainOfArea = (area: AreaId): DomainId => AREA_TO_DOMAIN[area] ?? "im"
 
 export const connectionHref = (id: string, focus?: DomainId): string =>
-  `#/integrations/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`
+  connectionHrefWithBase("#/integrations", id, focus)
+
+/** Builds a connection detail hash under a specific base (`#/settings/myconn`, `#/settings/connections`, or `#/integrations`). */
+export const connectionHrefWithBase = (base: string, id: string, focus?: DomainId): string => {
+  const clean = base.replace(/\/+$/, "")
+  return `${clean}/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`
+}
+
+/** Scope filter splitting personal (`我的连接`) and workspace-shared (`连接与账号`) connections. */
+export type ConnectionScope = "all" | "mine" | "shared"
+
+/** Classifies a connection into personal (`true`, acting as you -> 我的连接) vs shared/company (`false`, -> 连接与账号).
+ *  Matches `steve-modules/src/accounts/connections/integration.rs::identity_kind` (`"bot" | "app" => "steve"`) while
+ *  respecting `owner.is_me` so org/team-owned mailboxes and calendars stay in shared `连接与账号`.
+ *  Strictly partitions every connection so none is duplicated or dropped across the two pages. */
+export function isPersonalConnection(c: IConnection, installationKind?: "steve" | "you"): boolean {
+  if (c.identity === "bot" || c.identity === "app") return false
+  if (c.identity === "self") return true
+  if (c.owner !== undefined) return Boolean(c.owner.is_me)
+  if (installationKind !== undefined) return installationKind === "you"
+  return true
+}
 
 export type ConnectionAttention =
   | { kind: "not_installed" }
@@ -195,10 +216,14 @@ export function linkedForDomain(c: IConnection, domain: DomainId): ILinkedSummar
 }
 
 /** Builds the ordered domain projection and flat connection list from `GET /connections/integrations`. */
-export function buildConnectionsModel(x: Integrations): ConnectionsViewModel {
+export function buildConnectionsModel(x: Integrations, scope: ConnectionScope = "all"): ConnectionsViewModel {
   const instByConn = new Map<string, IInstallation>()
+  const kindByConn = new Map<string, "steve" | "you">()
   for (const inst of x.installations) {
-    for (const id of inst.identities) instByConn.set(id.connection.id, inst)
+    for (const id of inst.identities) {
+      instByConn.set(id.connection.id, inst)
+      kindByConn.set(id.connection.id, id.kind)
+    }
   }
 
   const seen = new Set<string>()
@@ -207,6 +232,9 @@ export function buildConnectionsModel(x: Integrations): ConnectionsViewModel {
     for (const c of p.connections) {
       if (seen.has(c.id)) continue
       seen.add(c.id)
+      const personal = isPersonalConnection(c, kindByConn.get(c.id))
+      if (scope === "mine" && !personal) continue
+      if (scope === "shared" && personal) continue
       const providerId = c.provider || p.id
       const providerName = c.provider_name || p.name
       all.push({

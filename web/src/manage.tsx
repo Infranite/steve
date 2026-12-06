@@ -9,7 +9,7 @@ import { HubData } from "@/backup-settings"
 import { OutboxDead } from "@/outbox-settings"
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronRightIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, BotIcon, CheckCheckIcon, CheckIcon, ClockIcon, CopyIcon, EyeIcon, FilePlusIcon, FolderIcon, HandIcon, InfoIcon, LayoutTemplateIcon, ListTodoIcon, MoreHorizontalIcon, PencilIcon, PlusIcon, ShieldAlertIcon, ShieldOffIcon, SlidersHorizontalIcon, SparklesIcon, TrashIcon, UserCheckIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -32,7 +32,12 @@ import {
   setSetting, toast, emit, closedSt, type ExecutionSurface,
 } from "@/store"
 import { api } from "@/api"
-import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Notice, Pill, Tile, Chevron, Loading, LIFT, Blank, Strip, EASE } from "@/ui"
+import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Notice, Pill, Tile, Chevron, Loading, Blank, Strip, EASE } from "@/ui"
+import { Kbd } from "@/components/ui/kbd"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { isMacNativeApp } from "@/native-shell"
+import { SETTINGS_BODY_GROUPS, resolveSettingsCategory, settingsHref, visibleSettingsGroups, type SettingsCatId } from "@/settings-nav"
+import { SETTINGS_ICONS, ScopeHint, SettingsFallback, SettingsFrame, settingsCategoryCopy } from "@/settings-shell"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { PersonasSection } from "@/channels/persona"
 import { OwnerChip } from "@/people/owner-chip"
@@ -40,12 +45,12 @@ import { Select } from "@/view-shared"
 import { showTag } from "@/items-list"
 import { AskSteve } from "@/config-ui"
 import { AppearanceSection } from "@/appearance-settings"
-import { VAULT_CAT, VaultSettingsPane } from "@/vault/settings"
+import { VaultSettingsPane } from "@/vault/settings"
 import { BotCaps } from "@/caps/bot"
-import { STATS_CAT, StatsSettingsPane } from "@/stats/prices"
-import { AUDIT_CAT, AuditSettingsPane } from "@/audit-settings"
-import { MODELS_CAT, ModelsSettingsPane, SteveJudges } from "@/models-settings"
-import { PLUGINS_CAT, PluginsSettingsPane } from "@/plugins"
+import { StatsSettingsPane } from "@/stats/prices"
+import { AuditSettingsPane } from "@/audit-settings"
+import { ModelsSettingsPane, SteveJudges } from "@/models-settings"
+import { PluginsSettingsPane } from "@/plugins"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker, effortShortLabel, normalizeEffort } from "@/effort-picker"
 import { SetSelect, SetSwitch } from "@/settings-controls"
@@ -53,7 +58,7 @@ import { TextField } from "@/components/ui/input"
 import { TextArea } from "@/components/affect/text-area-clean"
 import { AboutVersions } from "@/version"
 import { NotificationSettingsPane } from "@/notification-settings"
-import { currentHub } from "@/hub"
+import { currentHub, nativeBridge } from "@/hub"
 import { flowApi, errText } from "@/api/flow"
 import { useHubQuery } from "@/data/use-hub-query"
 import { when } from "@/auto/common"
@@ -309,7 +314,15 @@ export let botTab: "概览" | "设置" | "对外身份" | "能力" | "系统提�
 /** open a bot's 设置 tab */
 export function editBot(k: string) { botTab = "设置"; lastBot = k; go("#/bots/" + k) }
 const BOT_TABS = [["概览", "tabOverview"], ["设置", "tabSettings"], ["能力", "tabCaps"], ["系统提示词", "tabPrompt"], ["记忆", "tabMemory"], ["对外身份", "tabPersona"], ["定时与流程", "tabSchedule"]] as const
-function FallbackSurfacesEditor({ value, onChange, disabled }: { value: ExecutionSurface[]; onChange: (next: ExecutionSurface[]) => void; disabled?: boolean }) {
+function FallbackSurfacesEditor({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: ExecutionSurface[]
+  onChange: (next: ExecutionSurface[]) => void
+  disabled?: boolean
+}) {
   const t = useT()
   const runtimes = useRuntimes()
   const updateAt = (idx: number, patch: Partial<ExecutionSurface>) =>
@@ -330,9 +343,23 @@ function FallbackSurfacesEditor({ value, onChange, disabled }: { value: Executio
   return (
     <F label={t("manage:form.fallbackSurfaces")} hint={t("manage:form.fallbackSurfacesHint")}>
       <div className="flex flex-col gap-2" data-bot-fallbacks>
+        {disabled && <p className="type-footnote text-muted-foreground" data-main-model-owner-only>{t("manage:form.mainModelOwnerOnly")}</p>}
         {value.length === 0 && <div className="type-footnote text-muted-foreground">{t("manage:form.fallbackSurfacesEmpty")}</div>}
         {value.map((s, idx) => {
           const eff = normalizeEffort(s.reasoning_effort)
+          if (disabled) {
+            const summary = [
+              runtimeName(s.harness),
+              s.model || t("pages:models.setup.adapterDefault"),
+              eff !== "default" ? effortShortLabel(t, eff) : null,
+            ].filter(Boolean).join(" · ")
+            return (
+              <div key={idx} className="flex items-center justify-between gap-2 rounded-lg border border-border/70 px-3 py-2 type-callout text-muted-foreground" data-bot-fallback-row={idx}>
+                <span className="type-footnote font-medium">#{idx + 1}</span>
+                <span className="min-w-0 flex-1 truncate">{summary}</span>
+              </div>
+            )
+          }
           return (
             <div key={idx} className="flex flex-col gap-2 rounded-lg border border-border/70 p-3" data-bot-fallback-row={idx}>
               <div className="flex items-center justify-between gap-2">
@@ -382,21 +409,12 @@ export function BotView({ k }: { k: string }) {
   const displayName = formatBotName(b.n, b.main)
   const modelReadOnly = !!b.main && !st.owner
   const saveAll = async () => {
-    await saveBot(k, {
-      n: fm.n.trim() || b.n,
-      role: fm.role,
-      specialties,
-      pers: fm.pers,
-      pro: PRO.indexOf(fm.pro),
-      rule: fm.rule,
-      acc: fm.acc,
-      ...(modelReadOnly ? {} : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: fm.fallbackSurfaces ?? [] }),
-      color: fm.color,
-      round: fm.round,
-      accessory: fm.accessory ?? null,
-      project: fm.project === "none" ? null : fm.project,
-      permMode: fm.permMode,
-    })
+    const nextFallbacks = fm.fallbackSurfaces ?? []
+    const fallbacksChanged = JSON.stringify(nextFallbacks) !== JSON.stringify(b.fallbackSurfaces ?? [])
+    const modelPatch = b.main
+      ? (!modelReadOnly && fallbacksChanged ? { fallbackSurfaces: nextFallbacks } : {})
+      : { harness: fm.harness, model: fm.model || null, reasoningEffort: effort, fallbackSurfaces: nextFallbacks }
+    await saveBot(k, { n: fm.n.trim() || b.n, role: fm.role, specialties, pers: fm.pers, pro: PRO.indexOf(fm.pro), rule: fm.rule, acc: fm.acc, ...modelPatch, color: fm.color, round: fm.round, accessory: fm.accessory ?? null, project: fm.project === "none" ? null : fm.project, permMode: fm.permMode })
     if (!b.main && JSON.stringify([...fm.ws].sort()) !== JSON.stringify([...b.workspaces].sort())) setBotWorkspaces(k, fm.ws)
     setForm(null); botTab = "概览"; r()
   }
@@ -454,20 +472,37 @@ export function BotView({ k }: { k: string }) {
           )}
 
           {settingsTab === "model" && (
-            <>
-              <Section label={t("manage:form.run")}><Card className="flex flex-col gap-5 p-5">
-                {modelReadOnly && <p className="type-footnote text-muted-foreground" data-main-model-owner-only>{t("manage:form.mainModelOwnerOnly")}</p>}
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <F label="Harness"><RuntimeSelect disabled={modelReadOnly} testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} />{!modelReadOnly && <RuntimeSetupLink />}</F>
-                  <F label={t("manage:form.model")}><ModelPicker disabled={modelReadOnly} field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
-                  <F label={t("manage:form.effort")} hint={b.main ? t("manage:form.effortHintMain") : t("manage:form.effortHint")}><EffortPicker disabled={modelReadOnly} wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
-                </div>
-                <RuntimeAvailability harness={fm.harness} />
-                <FallbackSurfacesEditor disabled={modelReadOnly} value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
-                {b.main && <SteveJudges harness={fm.harness} model={fm.model ?? ""} />}
-              </Card></Section>
-              {!b.main && <ExecutionNodes key={`${st.workspace?.id}:${k}`} bot={k} />}
-            </>
+            b.main ? (
+              /* Appendix D: Steve's model has a single full editor in 设置 · 模型与用量; show read-only summary + link here. */
+              <Section label={t("manage:form.run")} data-steve-model-readonly>
+                <Panel>
+                  <Row
+                    title={<RunsOn k={k} effort={b.reasoningEffort && b.reasoningEffort !== "default" ? effortShortLabel(t, normalizeEffort(b.reasoningEffort)) : null} />}
+                    sub={t("manage:form.steveModelHint")}
+                    onClick={() => go("#/settings/models")}
+                    data-steve-model-link
+                  >
+                    <span className="type-footnote text-muted-foreground">{t("manage:settings.goSettings")}</span>
+                    <Chevron />
+                  </Row>
+                </Panel>
+                <div className="mt-4"><Card className="p-5"><FallbackSurfacesEditor disabled={modelReadOnly} value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} /></Card></div>
+                <div className="mt-4"><Card className="p-5"><SteveJudges harness={b.harness} model={b.model ?? ""} /></Card></div>
+              </Section>
+            ) : (
+              <>
+                <Section label={t("manage:form.run")}><Card className="flex flex-col gap-5 p-5">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <F label="Harness"><RuntimeSelect testId="bot-harness" value={fm.harness} onChange={(v) => set({ harness: v, model: "" })} /><RuntimeSetupLink /></F>
+                    <F label={t("manage:form.model")}><ModelPicker field harness={fm.harness} value={fm.model ?? ""} allowDefault testId="bot-model" onChange={(m) => set({ model: m })} /></F>
+                    <F label={t("manage:form.effort")} hint={t("manage:form.effortHint")}><EffortPicker wide testId="bot-effort" label={t("manage:form.effort")} harness={fm.harness} model={fm.model} value={effort} onChange={(v) => set({ reasoningEffort: v })} /></F>
+                  </div>
+                  <RuntimeAvailability harness={fm.harness} />
+                  <FallbackSurfacesEditor value={fm.fallbackSurfaces ?? []} onChange={(fallbackSurfaces) => set({ fallbackSurfaces })} />
+                </Card></Section>
+                <ExecutionNodes key={`${st.workspace?.id}:${k}`} bot={k} />
+              </>
+            )
           )}
 
           {settingsTab === "permissions" && (
@@ -527,65 +562,132 @@ function BotMemories({ k }: { k: string }) {
 }
 const editMemFn = (k: string, id: string, t: string) => editMem(k, id, t)
 
-/* ═════════ 设置：分类页 ═════════ */
-/* the categories, in the language of the moment: [id, label, icon, summary] */
-const cats = (t: T): [string, string, any, string][] => [
-  ["general", t("manage:settings.catGeneral"), SlidersHorizontalIcon, t("manage:settings.catGeneralSub")],
-  ["workspace", t("manage:settings.catWorkspace"), LayersIcon, t("manage:settings.catWorkspaceSub")],
-  ["items", t("manage:settings.catItems"), ListChecksIcon, t("manage:settings.catItemsSub")],
-  ["tags", t("manage:settings.catTags"), TagIcon, t("manage:settings.catTagsSub")],
-  ["notify", t("manage:settings.catNotify"), BellIcon, t("manage:settings.catNotifySub")],
-  ["look", t("manage:settings.catLook"), SunMoonIcon, t("manage:settings.catLookSub")],
-  MODELS_CAT,
-  VAULT_CAT,
-  STATS_CAT,
-  /* the audit trail names every member, client and token: the Hub answers the instance's owner only */
-  ...(st.owner ? [AUDIT_CAT] : []),
-  /* what this Hub has installed beside it (channels, themes): the instance's, so it sits with data and about */
-  PLUGINS_CAT,
-  ["data", t("manage:settings.catData"), DatabaseIcon, t("manage:settings.catDataSub")],
-  ["about", t("manage:settings.catAbout"), InfoIcon, t("manage:settings.catAboutSub")],
-]
-const PH_KEYS: Record<string, "phGeneral" | "phItems" | "phTags" | "phModels" | "phNotify" | "phLook" | "phData"> = {
-  general: "phGeneral", items: "phItems", tags: "phTags", models: "phModels", look: "phLook", data: "phData",
+/* ═════════ 设置：分类页（Phase 1 A2：三组 21 类，桌面由 App.tsx 的 SettingsSidebar 替换主左栏） ═════════ */
+const PH_KEYS: Partial<Record<SettingsCatId, "phGeneral" | "phItems" | "phTags" | "phModels" | "phLook" | "phData">> = {
+  general: "phGeneral",
+  items: "phItems",
+  tags: "phTags",
+  models: "phModels",
+  look: "phLook",
+  retention: "phData",
 }
 const Sel = ({ v, o, on, testId, label }: { v: string; o: [string, string][]; on: (v: string) => void; testId?: string; label?: string }) => <SetSelect testId={testId} label={label} value={v} options={o} onChange={on} />
-export function SettingsView() {
-  useShellStore()
+
+function MobileSettingsIndex() {
   const t = useT()
-  const [, cat] = useRoute()
-  const wide = typeof window !== "undefined" && window.innerWidth >= 768
-  const cur = cat ?? (wide ? "general" : "")
-  if (["runtime", "accounts"].includes(cur)) { setTimeout(() => go(cur === "runtime" ? "#/devices" : "#/accounts")); return null }
-  const CATS = cats(t)
-  const C = CATS.find((c) => c[0] === cur)
-  const nav = (
-    <nav className="flex flex-col gap-0.5" data-settings-nav>
-      {CATS.map(([id, l, I, d]) => (
-        <a key={id} href={"#/settings/" + id} data-settings-cat={id} aria-current={cur === id ? "page" : undefined} className={cn("group/cat flex items-center gap-3 rounded-lg px-2.5 py-2 type-body text-foreground/80 transition-colors hover:bg-accent hover:text-foreground md:py-1.5 md:type-callout", cur === id && "bg-accent font-medium text-foreground")}>
-          <I className={cn("size-4 shrink-0 text-muted-foreground transition-colors", cur === id && "text-foreground")} strokeWidth={1.75} /><span className="min-w-0 flex-1"><span className="flex items-center gap-1.5">{l}{id === "about" && st.update && <span className="size-1.5 rounded-full bg-attention" data-settings-update-dot />}</span><span className="block truncate type-footnote font-normal text-muted-foreground md:hidden">{d}</span></span><ChevronRightIcon className="size-4 shrink-0 text-tertiary md:hidden" />
-        </a>))}
-    </nav>
-  )
-  if (!wide && !C) return <Page title={t("manage:settings.title")} max={640}><div className={cn(LIFT, "p-1 [&_[data-settings-cat]]:py-2.5")}>{nav}</div></Page>
-  if (!C) return null
+  const groups = visibleSettingsGroups({ hubAdmin: st.owner })
+  const bodyGroups = groups.filter((g) => (SETTINGS_BODY_GROUPS as readonly string[]).includes(g.id))
+  const aboutSpec = groups.find((g) => g.id === "end")?.items[0]
   return (
-    <Page title={wide ? t("manage:settings.title") : C[1]} back={wide ? undefined : ["#/settings", t("manage:settings.title")]} max={960}>
-      <div className="grid gap-12 md:grid-cols-[200px_minmax(0,1fr)]">
-        {wide && <div className="-mt-1"><div className="sticky top-4">{nav}</div></div>}
-        <div key={cur} className="min-w-0 max-w-[680px] anim-in [&_[data-slot=item-description]]:line-clamp-none" data-settings-pane={cur}>
-          {/* every pane opens the same way: its title and one line on what it holds */}
-          {wide ? <><h2 className="mb-1 type-title">{C[1]}</h2><p className="mb-6 type-callout text-muted-foreground">{C[3]}</p></> : <p className="-mt-4 mb-6 px-1 type-callout text-muted-foreground">{C[3]}</p>}
-          {PH_KEYS[cur] && <AskSteve key={cur} className="mb-8" ctx={cur === "tags" || cur === "models" ? { kind: cur as "tags" | "models" } : { kind: "settings", id: cur }} placeholder={t(`manage:settings.${PH_KEYS[cur]}`)} />}
-          <Pane id={cur} />
-        </div>
-      </div>
+    <Page title={t("manage:settings.title")} back={["#/more", t("views:more.title")]} max={640}>
+      <nav className="flex flex-col gap-7" data-settings-nav data-settings-mobile-index>
+        {bodyGroups.map((group) => (
+          <Section
+            key={group.id}
+            label={t(`manage:settings.group.${group.id as "mine" | "workspace" | "hub"}`)}
+            data-settings-group={group.id}
+          >
+            <Panel>
+              {group.items.map((spec) => {
+                const Icon = SETTINGS_ICONS[spec.id]
+                const copy = settingsCategoryCopy(t, spec.id)
+                return (
+                  <Row
+                    key={spec.id}
+                    icon={<Tile I={Icon} />}
+                    title={copy.label}
+                    sub={<span className="block truncate">{copy.subPhone ?? copy.sub}</span>}
+                    onClick={() => go(settingsHref(spec.id))}
+                    data-settings-cat={spec.id}
+                  >
+                    <Chevron />
+                  </Row>
+                )
+              })}
+            </Panel>
+          </Section>
+        ))}
+        {aboutSpec && (
+          <Panel data-settings-group="end">
+            <Row
+              icon={<Tile I={InfoIcon} />}
+              title={
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{settingsCategoryCopy(t, "about").label}</span>
+                  {/* A3 scopes the About dot strictly to update.owner; preserve existing condition in A2. */}
+                  {st.update && <span className="size-1.5 shrink-0 rounded-full bg-attention" data-settings-update-dot />}
+                </span>
+              }
+              sub={
+                <span className="block truncate">
+                  {st.update
+                    ? t("manage:settings.aboutUpdateSub", { version: st.update.version })
+                    : settingsCategoryCopy(t, "about").sub}
+                </span>
+              }
+              onClick={() => go(settingsHref("about"))}
+              data-settings-cat="about"
+            >
+              <Chevron />
+            </Row>
+          </Panel>
+        )}
+      </nav>
     </Page>
   )
 }
+
+export function SettingsView() {
+  useShellStore()
+  const t = useT()
+  const [, rawCat] = useRoute()
+  const isDesktop = !useIsMobile()
+  const resolved = resolveSettingsCategory(rawCat, { hubAdmin: st.owner, isDesktop })
+  if (resolved.kind === "index") return <MobileSettingsIndex />
+  if (resolved.kind === "unknown") return <SettingsFallback kind="unknown" name={resolved.raw} isDesktop={isDesktop} />
+  if (resolved.kind === "forbidden") {
+    return <SettingsFallback kind="forbidden" name={settingsCategoryCopy(t, resolved.spec.id).label} isDesktop={isDesktop} />
+  }
+  const { spec } = resolved
+  const cur = spec.id
+  const copy = settingsCategoryCopy(t, cur)
+  const phKey = PH_KEYS[cur]
+  const askCtx = cur === "tags" || cur === "models"
+    ? { kind: cur as "tags" | "models" }
+    : { kind: "settings" as const, id: cur === "retention" ? "data" : cur }
+  return (
+    <SettingsFrame
+      key={cur}
+      title={copy.label}
+      sub={!isDesktop && copy.subPhone ? copy.subPhone : copy.sub}
+      wsScope={spec.wsScoped ? st.workspace?.name : null}
+      wide={Boolean(spec.wide)}
+      paneId={cur}
+    >
+      {phKey && <AskSteve key={cur} className="mb-8" ctx={askCtx} placeholder={t(`manage:settings.${phKey}`)} />}
+      <Pane id={cur} />
+    </SettingsFrame>
+  )
+}
+
 function LanguageRow() {
   const t = useT()
-  return <Row title={t("common:settings.language")} sub={t("common:settings.languageSub")} data-language-row><LanguageSwitch /></Row>
+  return (
+    <Row
+      title={t("common:settings.language")}
+      sub={
+        <span className="flex flex-col gap-1">
+          <span>
+            <Trans t={t} i18nKey="manage:look.languageSub" components={{ a: <a href="#/settings/profile" className="steve-link" /> }} />
+          </span>
+          <ScopeHint kind="device">{t("manage:settings.scopeDevice")}</ScopeHint>
+        </span>
+      }
+      data-language-row
+    >
+      <LanguageSwitch />
+    </Row>
+  )
 }
 /** a Bot's schedules, read from 自动化 where they are made and changed */
 function BotSchedules({ k }: { k: string }) {
@@ -600,38 +702,97 @@ function BotSchedules({ k }: { k: string }) {
       : <Blank>{t("manage:detail.scheduleNone")}</Blank>}
   </Section>
 }
-function Pane({ id }: { id: string }) {
+function Pane({ id }: { id: SettingsCatId }) {
   useShellStore()
   const t = useT()
+  const isMobile = useIsMobile()
   const c = st.settings
   if (id === "tags") return <TagsPane />
   if (id === "workspace") return <WorkspacePane />
+  if (id === "permissions") return <PermissionPolicyPanel />
   if (id === "vault") return <VaultSettingsPane />
-  if (id === "stats") return <StatsSettingsPane />
   if (id === "audit") return <AuditSettingsPane />
-  if (id === "models") return <ModelsSettingsPane />
+  if (id === "models") {
+    return (
+      <div className="flex flex-col gap-10" data-models-usage-pane>
+        <ModelsSettingsPane />
+        <StatsSettingsPane embedded />
+      </div>
+    )
+  }
   if (id === "plugins") return <PluginsSettingsPane />
+  if (id === "storage") {
+    return (
+      <div className="flex flex-col gap-8" data-storage-pane>
+        <HubData />
+        <WorkspaceDisk />
+        <OutboxDead />
+      </div>
+    )
+  }
   if (id === "general") {
+    const macApp = isMacNativeApp(nativeBridge())
     const awayOpts: [string, string][] = WORKSPACE_SETTING_VALUES.awayH.map((v) => [
       v,
       v === "0" ? t("manage:general.awayNever") : t("common:dur.hours", { count: Number(v) }),
     ])
+    const shortcutItems: { keys: string[]; label: string }[] = [
+      { keys: ["⌘K"], label: t("core:sidebar.shortcuts.search") },
+      ...(!macApp ? [{ keys: ["⌘,"], label: t("core:nav.settings") }] : []),
+      { keys: ["G", "S"], label: t("manage:general.shortcutChord") },
+      { keys: ["⌘B"], label: t("core:sidebar.shortcuts.sidebar") },
+      { keys: ["#"], label: t("core:sidebar.shortcuts.itemRef") },
+      { keys: ["@"], label: t("core:sidebar.shortcuts.mention") },
+      { keys: ["/"], label: t("core:sidebar.shortcuts.slash") },
+    ]
     const wsOwner = isWorkspaceOwner()
     const awayVal = c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH
     const awayLabel = awayOpts.find(([k]) => k === awayVal)?.[1] ?? awayVal
     return <div className="flex flex-col gap-8">
-      <Section label={t("manage:general.assistant")}><Panel><Row icon={<ActorAvatar actorId="steve" size={36} />} title={st.bots.steve?.n} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel></Section>
       <Panel>
-        <Row title={t("manage:general.away")} sub={t("manage:general.awaySub")}>
+        <Row icon={<ActorAvatar actorId="steve" size={36} />} title={t("manage:general.assistantRow", { name: st.bots.steve?.n ?? "Steve" })} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row>
+      </Panel>
+      <Panel>
+        <Row title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind="ws">{t("manage:settings.scopeWsShared")}</ScopeHint></span>}>
           {wsOwner
             ? <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
             : <span className="type-callout text-muted-foreground" data-away-owner-only>{awayLabel} · {t("manage:settings.ownerOnlyEditable")}</span>}
         </Row>
       </Panel>
-      <Panel>
-        <Row title={t("manage:general.onboard")} sub={t("manage:general.onboardSub")}><Button size="sm" variant="outline" onClick={() => { localStorage.removeItem("steve-onboarded"); st.onboard = 0; emit(); go("#/") }} data-restart-onboard>{t("manage:general.restart")}</Button></Row>
-        <Row title={t("manage:general.shortcuts")} sub={t("manage:general.shortcutsSub")} />
-      </Panel>
+      {(st.owner || !isMobile) && (
+        <Panel>
+          {st.owner && (
+            <Row
+              title={t("manage:general.onboard")}
+              sub={<span className="flex flex-col gap-1"><span>{t("manage:general.onboardSub")}</span><ScopeHint kind="hub">{t("manage:general.onboardScope")}</ScopeHint></span>}
+            >
+              <Button size="sm" variant="outline" onClick={() => { localStorage.removeItem("steve-onboarded"); st.onboard = 0; emit(); go("#/") }} data-restart-onboard>{t("manage:general.restart")}</Button>
+            </Row>
+          )}
+          {/* Phones have no hardware keyboard: omit keyboard shortcuts on viewports < md. */}
+          {!isMobile && (
+            <Row
+              data-general-shortcuts
+              title={t("manage:general.shortcuts")}
+              sub={
+                <span className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 type-footnote text-muted-foreground">
+                  {shortcutItems.map((item) => (
+                    <span key={item.keys.join("+")} className="inline-flex items-center gap-1">
+                      {item.keys.map((k) => (
+                        <Kbd key={k} className="h-4.5 min-w-4.5 justify-center bg-muted/60 px-1 type-label text-foreground/80 shadow-[inset_0_0_0_1px_var(--border)]">{k}</Kbd>
+                      ))}
+                      <span>{item.label}</span>
+                    </span>
+                  ))}
+                </span>
+              }
+              onClick={() => openSheet("shortcuts")}
+            >
+              <Chevron />
+            </Row>
+          )}
+        </Panel>
+      )}
     </div>
   }
   if (id === "items") {
@@ -655,14 +816,14 @@ function Pane({ id }: { id: string }) {
       v === "0" ? t("manage:items.quotaWaitMinutesOff") : t("manage:items.quotaWaitMinutesMin", { minutes: Number(v) }),
     ])
     return <div className="flex flex-col gap-8">
-      {/* the pane's title already says 事项: the first group goes without a label; the number prefix lives in 工作空间 */}
+      {/* the pane's title already says 事项与验收: the first group goes without a label; the number prefix lives in 概况 */}
       <Panel>
         <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.noExecutor")} sub={t("manage:items.noExecutorSub")}><SetSelect testId="settings-no-executor" label={t("manage:items.noExecutor")} value={c.noExecutor === "steve" ? "steve" : WORKSPACE_SETTING_DEFAULTS.noExecutor} disabled={!isWorkspaceOwner()} options={noExecOpts} onChange={(v) => setSetting({ noExecutor: v })} /></Row>
         <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.accDefault")} sub={t("manage:items.accDefaultSub")}><Segmented size="sm" value={c.accDefault === "manual" ? "manual" : WORKSPACE_SETTING_DEFAULTS.accDefault} onChange={(v) => setSetting({ accDefault: v })} options={accOpts} /></Row>
         <Row title={t("manage:items.depsAfter")} sub={t("manage:items.depsAfterSub")}><Sel label={t("manage:items.depsAfter")} testId="deps-after" v={c.depsAfter ?? WORKSPACE_SETTING_DEFAULTS.depsAfter} o={depsOpts} on={(v) => setSetting({ depsAfter: v })} /></Row>
         <Row title={t("manage:items.archDays")} sub={t("manage:items.archDaysSub")}><Sel label={t("manage:items.archDays")} testId="arch-days" v={c.archDays ?? WORKSPACE_SETTING_DEFAULTS.archDays} o={archOpts} on={(v) => setSetting({ archDays: v })} /></Row>
-        {/* the personal agent config default is the Hub's (a Node serves every workspace): set on Devices · Hub */}
-        <Row title={t("manage:items.ownerContext")} sub={t("manage:items.ownerContextSub")}><Button size="sm" variant="outline" onClick={() => go("#/devices/hub")} data-owner-context-link>{t("manage:items.ownerContextOpen")}</Button></Row></Panel>
+        {/* the personal agent config default is the Hub's (a Node serves every workspace): set on 这台 Hub · 设备 */}
+        <Row title={t("manage:items.ownerContext")} sub={t("manage:items.ownerContextSub")}><Button size="sm" variant="outline" onClick={() => go("#/settings/devices")} data-owner-context-link>{t("manage:items.ownerContextOpen")}</Button></Row></Panel>
       <Section label={t("manage:items.sessions")}><Panel>
         <Row title={t("manage:items.quotaAutoHandoff")} sub={t("manage:items.quotaAutoHandoffSub")}><Sel label={t("manage:items.quotaAutoHandoff")} testId="quota-auto-handoff" v={c.quotaAutoHandoff ?? WORKSPACE_SETTING_DEFAULTS.quotaAutoHandoff} o={quotaAutoOpts} on={(v) => setSetting({ quotaAutoHandoff: v })} /></Row>
         <Row title={t("manage:items.quotaWaitMinutes")} sub={t("manage:items.quotaWaitMinutesSub")}><Sel label={t("manage:items.quotaWaitMinutes")} testId="quota-wait-minutes" v={c.quotaWaitMinutes ?? WORKSPACE_SETTING_DEFAULTS.quotaWaitMinutes} o={quotaWaitOpts} on={(v) => setSetting({ quotaWaitMinutes: v })} /></Row></Panel></Section>
@@ -674,9 +835,9 @@ function Pane({ id }: { id: string }) {
     const wsOwner = isWorkspaceOwner()
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:look.ui")}><Panel>
-        <Row title={t("manage:look.theme")}><ThemeSwitch labels /></Row>
+        <Row title={t("manage:look.theme")} sub={<ScopeHint kind="device">{t("manage:settings.scopeDevice")}</ScopeHint>}><ThemeSwitch labels /></Row>
         <LanguageRow />
-        <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}>
+        <Row title={t("manage:look.reduceMotion")} sub={<span className="flex flex-col gap-1"><span>{t("manage:look.reduceMotionSub")}</span><ScopeHint kind="ws">{t("manage:look.reduceMotionScope")}</ScopeHint></span>}>
           {wsOwner
             ? <SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} />
             : <span className="type-callout text-muted-foreground" data-reduce-motion-owner-only>{c.reduceMotion === motionOn ? t("manage:look.reduceMotionOn") : t("manage:look.reduceMotionOff")} · {t("manage:settings.ownerOnlyEditable")}</span>}
@@ -688,22 +849,46 @@ function Pane({ id }: { id: string }) {
         <span className="hidden items-center gap-1 sm:flex" aria-hidden>{Object.keys(st.bots).slice(0, 5).map((k) => <Robot key={k} k={k} size={22} />)}</span><Chevron /></Row></Panel>
     </div>
   }
-  if (id === "data") {
+  if (id === "retention") {
     const [keep90d, keep1y, keepForever] = WORKSPACE_SETTING_VALUES.keepSess
     const keepSess = c.keepSess || WORKSPACE_SETTING_DEFAULTS.keepSess
+    const keepRaw = c.keepRaw || WORKSPACE_SETTING_DEFAULTS.keepRaw
+    const keepMail = c.keepMail || WORKSPACE_SETTING_DEFAULTS.keepMail
     const wsOwner = isWorkspaceOwner()
-    return <div className="flex flex-col gap-8">
-      <HubData />
-      <WorkspaceDisk />
-      <OutboxDead />
-      <Section label={t("manage:data.keep")}><Panel>
-        {/* read-only: whole logs are kept for good; a shorter keepSess (set by a confirmed config draft) compacts archived sessions */}
-        <Row title={t("manage:data.sessions")} sub={keepSess !== keepForever ? t("manage:data.sessionsCompact", { period: keepSess === keep1y ? t("manage:data.keepYear") : t("common:dur.days", { count: 90 }) }) : t("manage:data.sessionsForever")} data-keep-sess={keepSess}>
-          <span className="type-callout text-muted-foreground">{keepSess === keep1y ? t("manage:data.keepYear") : keepSess === keep90d ? t("common:dur.days", { count: 90 }) : t("manage:data.keepForever")}</span></Row></Panel></Section>
+    return <div className="flex flex-col gap-8" data-retention-pane>
+      <Section label={t("manage:data.keep")} note={t("manage:data.keepNote")}><Panel>
+        {/* read-only: changed through Steve via AskSteve above (WORKSPACE_SETTINGS_SCHEMA.data) */}
+        <Row
+          title={t("manage:data.sessions")}
+          sub={<span className="flex flex-col gap-1"><span>{keepSess !== keepForever ? t("manage:data.sessionsCompact", { period: keepSess === keep1y ? t("manage:data.keepYear") : t("common:dur.days", { count: 90 }) }) : t("manage:data.sessionsForever")}</span><ScopeHint kind="ws">{t("manage:settings.scopeWsShared")}</ScopeHint></span>}
+          data-keep-sess={keepSess}
+        >
+          <span className="type-callout text-muted-foreground">{keepSess === keep1y ? t("manage:data.keepYear") : keepSess === keep90d ? t("common:dur.days", { count: 90 }) : t("manage:data.keepForever")}</span>
+        </Row>
+        <Row
+          title={t("manage:data.rawEvents")}
+          sub={<span className="flex flex-col gap-1"><span>{t("manage:data.rawEventsSub")}</span><ScopeHint kind="ws">{t("manage:settings.scopeWsShared")}</ScopeHint></span>}
+          data-keep-raw={keepRaw}
+        >
+          <span className="type-callout tabular-nums text-muted-foreground">{t("common:dur.days", { count: Number(keepRaw) })}</span>
+        </Row>
+        <Row
+          title={t("manage:data.mailBody")}
+          sub={<span className="flex flex-col gap-1"><span>{t("manage:data.mailBodySub")}</span><ScopeHint kind="ws">{t("manage:settings.scopeWsShared")}</ScopeHint></span>}
+          data-keep-mail={keepMail}
+        >
+          <span className="type-callout tabular-nums text-muted-foreground">{t("common:dur.days", { count: Number(keepMail) })}</span>
+        </Row>
+      </Panel></Section>
       <Section label={t("manage:data.danger")} data-danger-zone><Panel className={wsOwner ? "shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]" : undefined}>
         {wsOwner
           ? <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} />
           : <div data-danger="clear-mem"><Row title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")}><span className="type-footnote text-muted-foreground" data-clear-mem-owner-only>{t("manage:data.clearMemOwnerOnly")}</span></Row></div>}</Panel></Section>
+      {st.owner && (
+        <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-retention-storage-link>
+          <Trans t={t} i18nKey="manage:data.storageCrosslink" components={{ a: <a href="#/settings/storage" className="steve-link" /> }} />
+        </p>
+      )}
     </div>
   }
   if (id === "about") return <AboutVersions />
@@ -753,7 +938,6 @@ function WorkspacePane() {
     </Panel></Section>
     <Section label={t("manage:ws.desc")}>
       <TextArea minRows={3} maxRows={10} value={d} aria-label={t("manage:ws.desc")} placeholder={t("manage:ws.descPlaceholder")} hint={t("manage:ws.descHint")} error={unsaved && d.trim() !== w.description ? unsaved : undefined} onChange={(e) => setD(e.target.value)} onBlur={save} onKeyDown={keys(() => setD(w.description))} data-ws-desc /></Section>
-    <Section label={t("core:approval.title")}><PermissionPolicyPanel /></Section>
     <Section label={t("manage:ws.here")}><Panel>
       <Row icon={<Tile I={FolderIcon} />} title={t("manage:ws.projects", { count: st.projects.length })} onClick={() => go("#/projects")}><Chevron /></Row>
       <Row icon={<Tile I={BotIcon} />} title={t("manage:ws.bots", { count: Object.keys(st.bots).length })} onClick={() => go("#/bots")}><Chevron /></Row>

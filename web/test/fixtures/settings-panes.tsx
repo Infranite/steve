@@ -15,7 +15,7 @@ if (params.get("theme") === "dark") document.documentElement.classList.add("dark
 const ws: RWorkspace = { id: "ws_1", name: "Steve", description: "开源智能体枢纽", item_prefix: "ST", sort: 0, created: 0, role: params.get("role") ?? "owner" }
 st.workspace = ws
 st.workspaces = [ws]
-st.owner = params.get("owner") === "1"
+st.owner = params.get("owner") !== "0"
 st.settings = { digestAt: "09:00", quiet: "关闭" }
 st.prefix = "ST"
 seedItems([{ id: "ST-43", t: "Fixture", st: "run", b: "dev" }])

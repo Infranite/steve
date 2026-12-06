@@ -51,7 +51,6 @@ export default {
     noRepoYet: "No repositories linked yet",
     noProject: "No linked project",
     noRepoSub: "Add a repository and link it to a project, and Steve will track that project's PRs and checks.",
-    moreSub: "Repositories, PRs and checks",
   },
   connect: {
     title: "Connect GitHub",

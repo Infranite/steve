@@ -60,25 +60,25 @@ test("formatSidebarVersionLines renders zh-CN and en labels for pre-online and u
       formatSidebarVersionLines("0.24.2", "0.24.2", { channel: null, commit: FULL_COMMIT }, copy()),
       {
         stacked: false,
-        text: "客户端 0.24.2 · 服务端 0.24.2",
-        title: "客户端 0.24.2 · 服务端 0.24.2",
+        text: "网页 0.24.2 · Hub 0.24.2",
+        title: "网页 0.24.2 · Hub 0.24.2",
       },
     )
     assert.deepEqual(
       formatSidebarVersionLines("0.24.2", "0.24.2", { channel: "pre-online", commit: FULL_COMMIT }, copy()),
       {
         stacked: true,
-        frontend: "客户端 0.24.2",
-        backend: "服务端 0.24.2 (pre-online @ afdc7619)",
-        title: `客户端 0.24.2 · 服务端 0.24.2 (pre-online @ ${FULL_COMMIT})`,
+        frontend: "网页 0.24.2",
+        backend: "Hub 0.24.2 (pre-online @ afdc7619)",
+        title: `网页 0.24.2 · Hub 0.24.2 (pre-online @ ${FULL_COMMIT})`,
       },
     )
     assert.deepEqual(
       formatSidebarVersionLines("20261105-120301-4d419d6a", "", { channel: "pre-online", commit: FULL_COMMIT }, copy()),
       {
         stacked: false,
-        text: "客户端 4d419d6a · 服务端 …",
-        title: "客户端 20261105-120301-4d419d6a · 服务端 正在获取…",
+        text: "网页 4d419d6a · Hub …",
+        title: "网页 20261105-120301-4d419d6a · Hub 正在获取…",
       },
     )
 
@@ -87,17 +87,17 @@ test("formatSidebarVersionLines renders zh-CN and en labels for pre-online and u
       formatSidebarVersionLines("0.24.2", "0.24.2", { channel: null, commit: FULL_COMMIT }, copy()),
       {
         stacked: false,
-        text: "Frontend 0.24.2 · Backend 0.24.2",
-        title: "Frontend 0.24.2 · Backend 0.24.2",
+        text: "Web 0.24.2 · Hub 0.24.2",
+        title: "Web 0.24.2 · Hub 0.24.2",
       },
     )
     assert.deepEqual(
       formatSidebarVersionLines("0.24.2", "0.24.2", { channel: "pre-online", commit: FULL_COMMIT }, copy()),
       {
         stacked: true,
-        frontend: "Frontend 0.24.2",
-        backend: "Backend 0.24.2 (pre-online @ afdc7619)",
-        title: `Frontend 0.24.2 · Backend 0.24.2 (pre-online @ ${FULL_COMMIT})`,
+        frontend: "Web 0.24.2",
+        backend: "Hub 0.24.2 (pre-online @ afdc7619)",
+        title: `Web 0.24.2 · Hub 0.24.2 (pre-online @ ${FULL_COMMIT})`,
       },
     )
   } finally {

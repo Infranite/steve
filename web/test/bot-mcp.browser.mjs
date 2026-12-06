@@ -49,7 +49,7 @@ const run = async ({ width, height, scheme }) => {
   const settle = async (n) => { for (let i = 0; i < 50 && calls.length < n; i++) await page.waitForTimeout(100) }
   const caps = async (id) => {
     await page.goto(base + '/#/bots/' + id)
-    try { await page.getByRole('tab', { name: '能力', exact: true }).click() }
+    try { await page.getByRole('tab', { name: '可用能力', exact: true }).click() }
     catch (e) { console.error({ pageErrors: errors, body: await page.locator('body').innerText() }); throw e }
     await page.locator('[data-mcp]').waitFor()
   }

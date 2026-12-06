@@ -8,9 +8,10 @@ import { Files } from "@/attach"
 import { MineButton } from "@/mine"
 import { cue, onCue, type HeroCue } from "@/bus"
 import { ChatRail, LiveSteps, NoticeLine, RailToggle, showNotices, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
+import { ChatTodosPane } from "@/thread/chat-todos"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
-import { Markdown } from "@/components/markdown"
+import { Markdown, preloadMarkdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
@@ -222,6 +223,9 @@ const estimateMessage = ({ m }: { m: Msg }) => {
 const Onboarding = lazy(() => import("@/onboarding").then((m) => ({ default: m.Onboarding })))
 
 export const ChatView = memo(function ChatView() {
+  useEffect(() => {
+    preloadMarkdown()
+  }, [])
   const { channels, error: channelsError, retry: retryChannels } = useChannels()
   useShellSelector(() => st.bots.steve)
   const focusId = useShellSelector(() => st.focus?.item)
@@ -499,7 +503,7 @@ export const ChatView = memo(function ChatView() {
   const lastMe = list.findLast((m) => m.k === "me")?.id, lastSteve = list.findLast((m) => m.k === "steve" && !m.notice)?.id
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
-    <div className="flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><div className="relative flex min-w-0 flex-1 flex-col">
+    <div className="flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane /><div className="relative flex min-w-0 flex-1 flex-col">
       <header className="flex h-13 shrink-0 items-center gap-2 border-b border-border/70 px-3 sm:px-5" data-chat-header>
         <MineButton />
         <Hero />

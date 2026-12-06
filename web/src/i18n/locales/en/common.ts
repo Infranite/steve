@@ -41,8 +41,7 @@ export default {
     none: "None",
   },
   settings: {
-    language: "Language",
-    languageSub: "Only affects this device",
+    language: "UI language",
   },
   lang: {
     "zh-CN": "简体中文",
