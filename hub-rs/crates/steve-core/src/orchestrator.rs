@@ -736,8 +736,8 @@ impl Core {
                 steve_i18n::t!("core.decision.handled"),
             ));
         }
-        let is_channel_fail =
-            d.subject_type == steve_store::views::ABOUT_CHAT_MESSAGE && d.kind == "fail";
+        let is_channel_fail = d.subject_type == steve_store::views::ABOUT_CHAT_MESSAGE
+            && d.kind == steve_store::base::DecisionKind::Fail.code();
         if let Some(m) = self.modules()
             && m.registry.handles_decision(&d.subject_type)
         {

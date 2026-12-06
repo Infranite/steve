@@ -121,5 +121,3 @@ export function SendRecovery({ i, w }: { i: Item; w: Wait }) {
     </div> : <Button size="sm" variant="outline" className="self-start" disabled={locked || body == null} onClick={() => { setText(body ?? ""); setEditing(true) }} data-fail="rewrite">{t("core:sendRecovery.edit")}</Button>)}
   </div>
 }
-
-export { inactiveRecord }

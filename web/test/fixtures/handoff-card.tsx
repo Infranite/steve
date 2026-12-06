@@ -49,7 +49,6 @@ api.dismiss = async (id, revision) => {
       subject_type: w.subject,
       result: w.type === "fail" ? { choice: "discard" } : { choice: "no" },
       undo: { operation: "domain" },
-      undo_until: Date.now() + 86_400_000,
     })
   }
   return fixtureDecisionAnswer({
@@ -60,7 +59,6 @@ api.dismiss = async (id, revision) => {
     subject_type: w.subject,
     result: { dismissed: true },
     undo: null,
-    undo_until: null,
   })
 }
 api.undo = async (id, revision) => {

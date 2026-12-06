@@ -396,21 +396,14 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
   }, [data, ownedDrafts])
   const items = useMemo(() => imTimeline(visibleRecords, me), [visibleRecords, me])
   const shownOut = useMemo(() => {
-    const ids = new Set<string>()
-    const decisions = new Set<string>()
-    const actionableIds = new Set<string>()
-    const errorIds = new Set<string>()
+    const ids = new Set<string>(), decisions = new Set<string>()
     for (const r of visibleRecords) {
       if (r.direction === "out" && r.out && r.out.status !== "sent") {
         ids.add(r.id)
-        if (r.out.decision) {
-          decisions.add(r.out.decision)
-          actionableIds.add(r.id)
-        }
-        if (r.out.error?.trim()) errorIds.add(r.id)
+        if (r.out.decision) decisions.add(r.out.decision)
       }
     }
-    return { ids, decisions, actionableIds, errorIds }
+    return { ids, decisions }
   }, [visibleRecords])
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
   const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
@@ -733,9 +726,8 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
           {items.map((x, n) => {
             const h = x.k === "msg" ? x.r.handling : undefined
             const hideHandling = !!h && (
-              (!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) ||
-              (!!h.out_message_id && (shownOut.actionableIds.has(h.out_message_id) || shownOut.errorIds.has(h.out_message_id))) ||
-              (h.state === "drafted" && !!h.out_message_id && shownOut.ids.has(h.out_message_id))
+              (h.state === "drafted" && ((!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id)))) ||
+              ((h.state === "failed" || h.state === "blocked" || h.state === "unknown") && ((!!h.decision && shownOut.decisions.has(h.decision)) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id))))
             )
             const stoppable = x.k === "msg" && canStopHandling(h)
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))

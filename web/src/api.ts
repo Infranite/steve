@@ -318,7 +318,6 @@ export type DecisionAnswer = {
   subject_type: string
   result?: any
   undo?: { operation: string } | null
-  undo_until?: number | null
 }
 /* the newest revision a command committed (`x-steve-rev`), by its answer: the views catch up to it (data/sync.ts) */
 const writeRevs = new WeakMap<object, number>()

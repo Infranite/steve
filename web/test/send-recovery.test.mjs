@@ -11,13 +11,14 @@ test("inactiveRecord relies strictly on structured out.decision identity rather 
   assert.equal(inactiveRecord({}, "dec_f"), true)
 })
 
-test("canUndoDecisionAnswer checks Hub undo contract and never offers undo without undo metadata", () => {
+test("canUndoDecisionAnswer checks Hub undo contract and never depends on undo_until on HTTP DecisionAnswer", () => {
   const now = 1_700_000_000_000
   assert.equal(canUndoDecisionAnswer({ undo: { operation: "domain" } }, null, now), true)
-  assert.equal(canUndoDecisionAnswer({ undo: null, undo_until: null }, null, now), false)
+  assert.equal(canUndoDecisionAnswer({ undo: null }, null, now), false)
   assert.equal(canUndoDecisionAnswer({}, null, now), false)
-  assert.equal(canUndoDecisionAnswer({ undo: null, undo_until: now + 60_000 }, null, now), true)
-  assert.equal(canUndoDecisionAnswer({ undo: { operation: "domain" }, undo_until: now - 1 }, null, now), false)
+  // HTTP DecisionAnswer never carries undo_until; unexpected undo_until fields on d must be ignored.
+  assert.equal(canUndoDecisionAnswer({ undo: null, undo_until: now + 60_000 }, null, now), false)
+  assert.equal(canUndoDecisionAnswer({ undo: { operation: "domain" }, undo_until: now - 1 }, null, now), true)
   assert.equal(canUndoDecisionAnswer({ undo: { operation: "domain" } }, { undo_until: null }, now), false)
   assert.equal(canUndoDecisionAnswer({ undo: null }, { undo_until: now + 60_000 }, now), true)
   assert.equal(canUndoDecisionAnswer({ undo: null }, { undo_until: now }, now), false)

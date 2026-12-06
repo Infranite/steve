@@ -32,11 +32,10 @@ export const isModuleCard = (subject: string): subject is ModuleCardSubject => (
 
 /** Returns true iff a settled/dismissed decision exposes an active undo contract from the Hub. */
 export function canUndoDecisionAnswer(
-  d: { undo?: { operation?: string } | null; undo_until?: number | null },
+  d: { undo?: { operation?: string } | null },
   settledView?: { undo_until?: number | null } | null,
   now = Date.now(),
 ): boolean {
   if (settledView) return (settledView.undo_until ?? 0) > now
-  if (d.undo_until != null) return d.undo_until > now
   return d.undo != null
 }
