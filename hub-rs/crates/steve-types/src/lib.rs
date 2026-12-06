@@ -85,6 +85,7 @@ pub use projects::{
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
+    BOT_NOTICE_FOLD_WINDOW_MS, BOT_NOTICE_RECENT_MAX, BotNoticeProposalPrompt, BotNoticeSample,
     ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget, CiSuggestedAction,
     CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason,
     ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op,

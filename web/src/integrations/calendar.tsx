@@ -148,7 +148,8 @@ function CalendarRow({ c, index, paused, readOnly, onChange }: { c: CalCalendar;
 /** a connection's calendars; nothing when it is no calendar source */
 export function CalendarSection({ conn, bare }: { conn: string; bare?: boolean }) {
   const t = useT(), now = useMinute(), tz = knownTz()
-  const L = useHubQuery(["calendar", "source", conn], () => calendarApi.source(conn), { events: ["calendar", "connection"] })
+  // Config-plane subscription only: background calendar event sync emits `"calendar"` continuously.
+  const L = useHubQuery(["calendar", "source", conn], () => calendarApi.source(conn), { events: ["connection"], refetchOnVisible: true })
   const [x, setX] = useState<CalSource | null>(null)
   const [busy, act] = useBusy()
   const file = useRef<HTMLInputElement>(null)

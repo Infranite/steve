@@ -100,6 +100,30 @@ pub(crate) fn vault_err(e: VaultError) -> ProviderError {
     }
 }
 
+/// Typed failure when reading a connection credential or secret field from the vault.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SecretError {
+    #[error("这个连接没有凭据")]
+    NoCredential,
+    #[error("凭据不见了，需要重新接入")]
+    MissingItem,
+    #[error("凭据里没有 {0}")]
+    MissingField(String),
+    #[error("{0}")]
+    Vault(VaultError),
+}
+
+impl From<SecretError> for ProviderError {
+    fn from(e: SecretError) -> Self {
+        match e {
+            SecretError::NoCredential => Self::Config("这个连接没有凭据".into()),
+            SecretError::MissingItem => Self::Auth("凭据不见了，需要重新接入".into()),
+            SecretError::MissingField(key) => Self::Config(format!("凭据里没有 {key}")),
+            SecretError::Vault(v) => vault_err(v),
+        }
+    }
+}
+
 /// One connection, as its adapter sees it. Cheap to clone.
 #[derive(Clone)]
 pub struct ConnCx {
@@ -163,35 +187,52 @@ impl ConnCx {
         &self.conns
     }
 
-    /// Lends the decrypted credential to `f` (blocking: one SQLite read and the decryption; call it
-    /// from `spawn_blocking` when that matters). Use is logged once per day (`mode=internal`).
-    pub fn with_credential<R>(&self, f: impl FnOnce(&Credential) -> R) -> Result<R, ProviderError> {
-        let item = self
-            .item
-            .as_deref()
-            .ok_or_else(|| ProviderError::Config("这个连接没有凭据".into()))?;
+    fn with_credential_raw<R>(&self, f: impl FnOnce(&Credential) -> R) -> Result<R, SecretError> {
+        let item = self.item.as_deref().ok_or(SecretError::NoCredential)?;
         let now = steve_store::now();
         if let Some(e) = self.conns.vault_wait().waiting(&self.id, now) {
-            return Err(vault_err(e));
+            return Err(match e {
+                VaultError::Api(crate::ApiError::NotFound(_)) => SecretError::MissingItem,
+                other => SecretError::Vault(other),
+            });
         }
         let r = self
             .conns
             .vault()
             .with_credential(&self.ws, item, &self.id, "连接", f);
         self.conns.vault_wait().record(&self.id, now, &r);
-        r.map_err(vault_err)
+        r.map_err(|e| match e {
+            VaultError::Api(crate::ApiError::NotFound(_)) => SecretError::MissingItem,
+            other => SecretError::Vault(other),
+        })
+    }
+
+    /// Lends the decrypted credential to `f` (blocking: one SQLite read and the decryption; call it
+    /// from `spawn_blocking` when that matters). Use is logged once per day (`mode=internal`).
+    pub fn with_credential<R>(&self, f: impl FnOnce(&Credential) -> R) -> Result<R, ProviderError> {
+        self.with_credential_raw(f).map_err(ProviderError::from)
+    }
+
+    /// One credential field, by key (off the runtime), preserving why reading failed.
+    pub async fn secret_detailed(&self, key: &str) -> Result<Zeroizing<String>, SecretError> {
+        let cx = self.clone();
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            cx.with_credential_raw(|c| c.text(&key).map(|v| Zeroizing::new(v.to_string())))?
+                .ok_or(SecretError::MissingField(key))
+        })
+        .await
+        .map_err(|_| SecretError::Vault(VaultError::internal("任务失败")))?
     }
 
     /// One credential field, by key (off the runtime).
     pub async fn secret(&self, key: &str) -> Result<Zeroizing<String>, ProviderError> {
-        let cx = self.clone();
-        let key = key.to_string();
-        tokio::task::spawn_blocking(move || {
-            cx.with_credential(|c| c.text(&key).map(|v| Zeroizing::new(v.to_string())))?
-                .ok_or_else(|| ProviderError::Config(format!("凭据里没有 {key}")))
-        })
-        .await
-        .map_err(|_| ProviderError::Config("任务失败".into()))?
+        self.secret_detailed(key).await.map_err(ProviderError::from)
+    }
+
+    /// Stores a short-lived minted token in the framework's in-memory cache for this connection.
+    pub fn cache_minted(&self, minted: &super::provider::Minted) {
+        self.conns.cache_minted(&self.id, minted);
     }
 
     /// A valid bearer token: refreshes stored OAuth tokens 5 minutes before they expire (the new set

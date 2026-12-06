@@ -494,23 +494,34 @@ pub fn resolve_subject(
     about: &[ObjRef],
 ) -> ApiResult<(String, String, String)> {
     let me_party = if !user.is_empty() {
-        Contacts::new(c).user_party(ws, user)?
+        match Contacts::new(c).user_party(ws, user)? {
+            Some(id) => Some(crate::subjects::canonical_party_id(c, ws, &id)?),
+            None => None,
+        }
     } else {
         None
     };
     let Some(first) = about.first() else {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     };
-    if (first.kind == "me" && first.id == "me")
-        || (first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()))
+    let resolved = if first.kind == "party" {
+        ObjRef::new(
+            "party",
+            &crate::subjects::canonical_party_id(c, ws, &first.id)?,
+        )
+    } else {
+        first.clone()
+    };
+    if (resolved.kind == "me" && resolved.id == "me")
+        || (resolved.kind == "party" && me_party.as_deref() == Some(resolved.id.as_str()))
     {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     }
     let name = References(c)
-        .name(first)?
+        .name(&resolved)?
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| first.id.clone());
-    Ok((first.kind.clone(), first.id.clone(), name))
+        .unwrap_or_else(|| resolved.id.clone());
+    Ok((resolved.kind, resolved.id, name))
 }
 
 // ---------------------------------------------------------------- Unified MCP Tool Entry Points
@@ -815,15 +826,23 @@ pub fn ingest_digest_memory_in(
     now: i64,
 ) -> ApiResult<IngestOutcome> {
     let me_party = if !user.is_empty() {
-        Contacts::new(tx).user_party(ws, user)?
+        match Contacts::new(tx).user_party(ws, user)? {
+            Some(id) => Some(crate::subjects::canonical_party_id(tx, ws, &id)?),
+            None => None,
+        }
     } else {
         None
     };
-    let target_party = party_ids
-        .iter()
-        .find(|id| me_party.as_deref() != Some(id.as_str()));
+    let mut target_party = None;
+    for id in party_ids {
+        let resolved = crate::subjects::canonical_party_id(tx, ws, id)?;
+        if me_party.as_deref() != Some(resolved.as_str()) {
+            target_party = Some(resolved);
+            break;
+        }
+    }
     let about: Vec<ObjRef> = target_party
-        .map(|id| vec![ObjRef::new("party", id)])
+        .map(|id| vec![ObjRef::new("party", &id)])
         .unwrap_or_default();
     let (subject_type, subject_id, subject_name) = resolve_subject(tx, ws, user, &about)?;
     let is_explicit =

@@ -23,6 +23,7 @@ import { t as tr, useT } from "@/i18n"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
+import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, optionLabel, decideCards, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
 import { permissionCommand, Pill } from "@/ui"
@@ -126,7 +127,9 @@ function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait;
     {/* the draft's headings are text: a "## 交付" never outranks the question above it */}
     {w.prompt?.code === "ci_failure_proposal"
       ? <CiFailureProposalDetail prompt={w.prompt} rawPayload={w.draft} />
-      : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
+      : w.prompt?.code === "bot_notice_proposal"
+        ? <BotNoticeProposalDetail prompt={w.prompt} />
+        : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
     {extra}
     {w.busy && <div role="status" className="flex items-center gap-1.5 type-footnote text-muted-foreground" data-agent-busy><span className="size-1.5 rounded-full bg-blue dot-running" aria-hidden />{t("core:card.agentBusy")}</div>}
     {st.pendingActions.has("decision:" + w.decision) && !channelAnswer(w) && <div role="status" className="type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}
@@ -325,9 +328,28 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     const yesLabel = w.subject === "gh_ci_rerun"
       ? tr("views:decision.ciSuggestedAction.rerun_failed_jobs")
       : tr("core:card.start")
+    const rows: DecisionOption[] = [
+      opt("yes", yesLabel, { "data-propose-yes": "" }),
+      opt("no", tr("core:card.notNeeded")),
+    ]
+    if (w.prompt?.code === "bot_notice_proposal") {
+      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
+      const canChangeBotNotices = wsRole === undefined || wsRole === "owner"
+      if (canChangeBotNotices && w.options.includes("set_record")) {
+        rows.push(opt("set_record", tr("views:decision.botNoticeSetRecord"), { "data-propose-set-record": "" }))
+      }
+      if (canChangeBotNotices && w.options.includes("set_item") && w.prompt.bot_notices !== "item") {
+        rows.push(opt("set_item", tr("views:decision.botNoticeSetItem"), { "data-propose-set-item": "" }))
+      }
+    }
     return {
-      d: { ...base, options: [opt("yes", yesLabel, { "data-propose-yes": "" }), opt("no", tr("core:card.notNeeded"))], own: false },
-      answer: (a) => pick(a, { yes: () => act("yes"), no: () => act("no") }),
+      d: { ...base, options: rows, own: false },
+      answer: (a) => pick(a, {
+        yes: () => act("yes"),
+        no: () => act("no"),
+        set_record: () => act("set_record"),
+        set_item: () => act("set_item"),
+      }),
     }
   }
   // SendRecovery owns recovery.authorization_url -> Proposal -> apply/undo; retry stays a separate decision.

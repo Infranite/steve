@@ -184,6 +184,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Bytes written by repository initialization, completed backups or restores. Labels: operation, purpose.",
     ),
     MetricSpec::counter(
+        "steve_bot_notice_total",
+        Count,
+        "Bot DM notice pipeline outcomes. Label: outcome (created, folded, rate_limited, seen, switched_item, switched_record).",
+    ),
+    MetricSpec::counter(
         "steve_bot_selection_blocked_total",
         Count,
         "Requests with no eligible placement. Counted once for each distinct reason. Label: reason.",

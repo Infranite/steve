@@ -1,9 +1,10 @@
 //! Channel behavior and history counters scoped to a connection.
 
-use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Query};
+use sea_query::{Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::base::Viewer;
 use crate::contract::Json;
 
 use crate::{Read, Result, W};
@@ -27,8 +28,35 @@ impl Mode {
     }
 
     pub fn parse(s: &str) -> Self {
-        if s == "self" { Self::Own } else { Self::Bot }
+        if s == Self::Own.code() {
+            Self::Own
+        } else {
+            Self::Bot
+        }
     }
+}
+
+/// Resolves a connection's effective channel mode consistently across SQL and runtime reads.
+pub fn resolve_mode(stored_mode: Option<&str>, has_personal_user: bool) -> Mode {
+    match stored_mode {
+        Some(mode) => Mode::parse(mode),
+        None if has_personal_user => Mode::Own,
+        None => Mode::Bot,
+    }
+}
+
+fn is_bot_mode_cond() -> sea_query::Condition {
+    Cond::any()
+        .add(
+            Expr::col(("cs", "mode"))
+                .is_not_null()
+                .and(Expr::col(("cs", "mode")).ne(Mode::Own.code())),
+        )
+        .add(
+            Expr::col(("cs", "mode"))
+                .is_null()
+                .and(Expr::col(("p", "user_id")).is_null()),
+        )
 }
 
 /// One `channel_settings` row.
@@ -115,9 +143,152 @@ pub fn bot_connections(r: &mut impl Read, ws: &str) -> Result<Vec<String>> {
             .column("connection_id")
             .from("channel_settings")
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("mode").eq("bot")),
+            .and_where(Expr::col("mode").eq(Mode::Bot.code())),
         |row| row.get(0),
     )
+}
+
+/// Live bot connection joined to its visible owner party and account metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotConnectionAccount {
+    pub connection_id: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub handle_display: String,
+}
+
+/// Returns true when the workspace has any connection that can back `used_by`:
+/// either a live configured `Mode::Bot` connection, or a non-personal (`resolve_mode == Mode::Bot`)
+/// connection participating in or owning an active space. Uses `LIMIT 1` + indexed `EXISTS`
+/// so personal-only workspaces (even with non-channel integrations) skip scanning spaces on `GET /personas`.
+pub fn has_any_bot_connection(r: &mut impl Read, ws: &str) -> Result<bool> {
+    let active_identity = Query::select()
+        .column(("i", "space_id"))
+        .from_as("space_identities", "i")
+        .join_as(
+            JoinType::InnerJoin,
+            "spaces",
+            "s",
+            Expr::col(("s", "id"))
+                .eq(Expr::col(("i", "space_id")))
+                .and(Expr::col(("s", "workspace_id")).eq(ws))
+                .and(Expr::col(("s", "status")).eq("active")),
+        )
+        .and_where(Expr::col(("i", "connection_id")).eq(Expr::col(("c", "id"))))
+        .and_where(Expr::col(("i", "left_at")).is_null())
+        .take();
+    let active_space_owner = Query::select()
+        .column(("s", "id"))
+        .from_as("spaces", "s")
+        .and_where(Expr::col(("s", "workspace_id")).eq(ws))
+        .and_where(Expr::col(("s", "connection_id")).eq(Expr::col(("c", "id"))))
+        .and_where(Expr::col(("s", "status")).eq("active"))
+        .take();
+    let row = r.one(
+        Query::select()
+            .column(("c", "id"))
+            .from_as("connections", "c")
+            .join_as(
+                JoinType::LeftJoin,
+                "channel_settings",
+                "cs",
+                Expr::col(("cs", "connection_id"))
+                    .eq(Expr::col(("c", "id")))
+                    .and(Expr::col(("cs", "workspace_id")).eq(ws)),
+            )
+            .join_as(
+                JoinType::LeftJoin,
+                "accounts",
+                "a",
+                Expr::col(("a", "id"))
+                    .eq(Expr::col(("c", "account_id")))
+                    .and(Expr::col(("a", "workspace_id")).eq(ws)),
+            )
+            .join_as(
+                JoinType::LeftJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id"))
+                    .eq(Expr::col(("a", "party_id")))
+                    .and(Expr::col(("p", "workspace_id")).eq(ws)),
+            )
+            .and_where(Expr::col(("c", "workspace_id")).eq(ws))
+            .cond_where(is_bot_mode_cond())
+            .cond_where(
+                Cond::any()
+                    .add(
+                        Expr::col(("cs", "mode"))
+                            .eq(Mode::Bot.code())
+                            .and(Expr::col(("c", "status")).ne("revoked")),
+                    )
+                    .add(Expr::exists(active_identity))
+                    .add(Expr::exists(active_space_owner)),
+            )
+            .limit(1),
+        |row| row.get::<String>(0),
+    )?;
+    Ok(row.is_some())
+}
+
+/// Lists non-revoked bot connections and their visible accounts without scanning workspace contacts.
+pub fn visible_bot_accounts(
+    r: &mut impl Read,
+    ws: &str,
+    viewer: &Viewer,
+) -> Result<Vec<BotConnectionAccount>> {
+    let mut query = Query::select();
+    query
+        .columns([
+            ("cs", "connection_id"),
+            ("a", "id"),
+            ("a", "display_name"),
+            ("a", "handle_display"),
+        ])
+        .from_as("channel_settings", "cs")
+        .join_as(
+            JoinType::InnerJoin,
+            "connections",
+            "c",
+            Expr::col(("c", "id"))
+                .eq(Expr::col(("cs", "connection_id")))
+                .and(Expr::col(("c", "workspace_id")).eq(ws))
+                .and(Expr::col(("c", "status")).ne("revoked")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            "accounts",
+            "a",
+            Expr::col(("a", "id"))
+                .eq(Expr::col(("c", "account_id")))
+                .and(Expr::col(("a", "workspace_id")).eq(viewer.ws.as_str())),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            "parties",
+            "p",
+            Expr::col(("p", "id"))
+                .eq(Expr::col(("a", "party_id")))
+                .and(Expr::col(("p", "workspace_id")).eq(viewer.ws.as_str()))
+                .and(Expr::col(("p", "status")).ne("deleted")),
+        )
+        .and_where(Expr::col(("cs", "workspace_id")).eq(ws))
+        .and_where(Expr::col(("cs", "mode")).eq(Mode::Bot.code()))
+        .order_by_columns([
+            (("a", "display_name"), Order::Asc),
+            (("a", "id"), Order::Asc),
+            (("cs", "connection_id"), Order::Asc),
+        ]);
+    if viewer.is_service() {
+        query.and_where(Expr::col(("p", "visibility")).eq("workspace"));
+    }
+    r.all(&query, |row| {
+        Ok(BotConnectionAccount {
+            connection_id: row.get(0)?,
+            account_id: row.get(1)?,
+            display_name: row.get(2)?,
+            handle_display: row.get(3)?,
+        })
+    })
 }
 
 pub fn initialize(

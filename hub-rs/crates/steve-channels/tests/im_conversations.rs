@@ -7067,6 +7067,8 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
         muted: false,
         trigger: Some(String::new()),
         burst_message_ids: vec![bare_msg.message_id.clone()],
+        proposal_prompt: None,
+        proposal_draft: None,
     };
     let bare_layers = compose::gather(
         h.env.store(),
@@ -7128,9 +7130,8 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_only_privacy_boundary_rework_regressions() {
     use steve_channels::channel::{HandleRef, MemberInfo, SpaceEvent};
-    use steve_channels::disclosure::{
-        self, AudienceReason, AudienceScope, MEMBERSHIP_VERIFY_TTL_MS,
-    };
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+    use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
     use steve_store::channel_spaces::{members as member_repo, registration, rows as space_rows};
 
     let h = setup(true).await;
@@ -7889,6 +7890,8 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         muted: false,
         trigger: Some("查下我的日程与群聊".into()),
         burst_message_ids: Vec::new(),
+        proposal_prompt: None,
+        proposal_draft: None,
     };
     let d_trigger = h
         .outbox
@@ -8043,6 +8046,8 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         muted: false,
         trigger: Some("总结刚才群聊".into()),
         burst_message_ids: Vec::new(),
+        proposal_prompt: None,
+        proposal_draft: None,
     };
     let d_hist = h
         .outbox
@@ -8160,6 +8165,8 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         muted: false,
         trigger: Some("查下我的日程".into()),
         burst_message_ids: Vec::new(),
+        proposal_prompt: None,
+        proposal_draft: None,
     };
     let d_dm = h
         .outbox
@@ -8218,6 +8225,8 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
         muted: false,
         trigger: Some("查下我的私密资料".into()),
         burst_message_ids: Vec::new(),
+        proposal_prompt: None,
+        proposal_draft: None,
     };
 
     // Case (a): Single private tool_result exceeding 6,000 chars (`MAX_PRIVATE_TOOL_KNOWLEDGE_ENTRY_CHARS`)

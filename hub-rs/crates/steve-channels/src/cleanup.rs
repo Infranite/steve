@@ -688,6 +688,10 @@ pub async fn run(
                         id: id.as_str().into(),
                     });
                 }
+                tx.emit(steve_types::ChannelsEvent::SpaceCleanup {
+                    ws: v.ws.clone().into(),
+                    id: t.account_id.as_str().into(),
+                });
                 Ok(s)
             })?;
             out.backup = Some(snapshot);

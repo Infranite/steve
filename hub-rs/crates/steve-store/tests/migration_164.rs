@@ -11,7 +11,9 @@ use steve_store::channel_message_repo::v2::{
     MessageRowKind, UpsertReactionV2, V2MessagePatch, apply_delete, apply_edit, apply_sent_edit,
     load_v2_by_ids, record_v2_fields, resolve_locator, upsert_v2_reaction,
 };
-use steve_store::channel_spaces::v2::{SpaceV2MetaUpdate, get_meta, list_meta, update_meta};
+use steve_store::channel_spaces::v2::{
+    SpaceV2MetaUpdate, get_meta, list_meta, update_meta, update_presentation_meta,
+};
 use steve_store::channel_task_bindings::{
     BindTaskChannel, TaskReportingMode, bind, find_active_by_space_thread, get,
     update_status_message,
@@ -19,7 +21,8 @@ use steve_store::channel_task_bindings::{
 use steve_store::connections::v2::{
     SaveConnectionV2Outcome, load_state, save_state, set_org_party_id, update_capabilities,
 };
-use steve_store::{NoPublisher, Store, StoreError, db};
+use steve_store::{BusEvent, FnPublisher, NoPublisher, Store, StoreError, db};
+use steve_types::{ChannelsEvent, DomainEvent};
 
 fn sample_capabilities() -> ChannelCapabilities {
     let unavail = CapabilityGapReason::PlatformUnsupported;
@@ -914,4 +917,265 @@ fn retention_purge_clears_content_json_and_load_v2_filters_purged() {
             Ok::<_, StoreError>(())
         })
         .unwrap();
+}
+
+#[test]
+fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
+    use std::sync::{Arc, Mutex};
+    use steve_store::testkit::SqliteFixtures;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve_noop_meta.sqlite3");
+    let events: Arc<Mutex<Vec<BusEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let store = Store::open(
+        &path,
+        FnPublisher(move |ev| events_sink.lock().unwrap().push(ev)),
+    )
+    .unwrap();
+
+    store
+        .fixture_write(|c| {
+            c.execute_batch(
+                r#"INSERT INTO workspaces(id, name, created) VALUES('default', 'Fixture', 1);
+                   INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated)
+                     VALUES('p_me', 'default', 'person', 'Owner', 'owner', 1, 1);
+                   INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated)
+                     VALUES('acc_me', 'default', 'chat', 'other', 'p_me', 'app_bot', 'me', 'me', 'Bot', 'connect', 1, 1);
+                   INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, caps, created_by, created, updated)
+                     VALUES('conn_1', 'default', 'acc_me', 'ext_ws', 'credential', 'ok', '[]', 'owner', 1, 1);
+                   INSERT INTO spaces(id, workspace_id, system_id, connection_id, kind, external_id, name, member_count, has_external, created, updated)
+                     VALUES('spc_1', 'default', 'chat', 'conn_1', 'group', 'chat_1', 'Core', 0, 0, 100, 100);"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let take_space_events = |ev: &Mutex<Vec<BusEvent>>| -> usize {
+        ev.lock()
+            .unwrap()
+            .drain(..)
+            .filter(|e| {
+                matches!(
+                    e,
+                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
+                )
+            })
+            .count()
+    };
+    let read_timestamps = |store: &Store| -> (i64, Option<String>, Option<i64>) {
+        store
+            .read(|r| {
+                let row = steve_store::channel_spaces::rows::get(r, "spc_1")?.unwrap();
+                Ok::<_, StoreError>((
+                    row.updated,
+                    row.membership_verified_conn,
+                    row.membership_verified_at,
+                ))
+            })
+            .unwrap()
+    };
+
+    // 1. Initial incomplete sync writes and emits Space once; identical repeat must no-op cleanly.
+    let changed_first = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::Unknown,
+                    members_complete: false,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: None,
+                    verified_conn: None,
+                },
+                200,
+            )
+        })
+        .unwrap();
+    assert!(changed_first);
+    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(read_timestamps(&store), (200, None, None));
+
+    let changed_repeat = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::Unknown,
+                    members_complete: false,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: None,
+                    verified_conn: None,
+                },
+                300,
+            )
+        })
+        .unwrap();
+    assert!(
+        !changed_repeat,
+        "identical incomplete update_meta must return false"
+    );
+    assert_eq!(
+        take_space_events(&events),
+        0,
+        "identical incomplete update_meta must emit 0 Space events"
+    );
+    assert_eq!(
+        read_timestamps(&store).0,
+        200,
+        "spaces.updated must remain untouched on no-op"
+    );
+
+    // 2. Transition to verified InternalOnly writes, emits once, skips recent no-op, and silently
+    //    renews membership_verified_at past half-TTL without bumping updated or emitting Space.
+    let verified_first = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some("conn_1"),
+                },
+                400,
+            )
+        })
+        .unwrap();
+    assert!(verified_first);
+    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(
+        read_timestamps(&store),
+        (400, Some("conn_1".into()), Some(400))
+    );
+
+    let verified_early_repeat = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some("conn_1"),
+                },
+                40_400,
+            )
+        })
+        .unwrap();
+    assert!(!verified_early_repeat);
+    assert_eq!(take_space_events(&events), 0);
+    assert_eq!(
+        read_timestamps(&store),
+        (400, Some("conn_1".into()), Some(400))
+    );
+
+    // After >= TTL / 2 (150_000 ms for 5 min TTL): renews membership_verified_at silently.
+    let renewed = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: Some("conn_1"),
+                },
+                160_400,
+            )
+        })
+        .unwrap();
+    assert!(
+        !renewed,
+        "TTL renewal alone must not report metadata change or emit Space"
+    );
+    assert_eq!(take_space_events(&events), 0);
+    assert_eq!(
+        read_timestamps(&store),
+        (400, Some("conn_1".into()), Some(160_400))
+    );
+
+    // 3. Real change (verified_conn: None) still writes, clears verification, bumps updated, emits Space.
+    let cleared = store
+        .write(|w| {
+            update_meta(
+                w,
+                "default",
+                "spc_1",
+                &SpaceV2MetaUpdate {
+                    avatar_asset_id: Some("a.c.chat_1.YWJj"),
+                    native_url: Some("https://chat.example.invalid/c/chat_1"),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    verified_conn: None,
+                },
+                160_500,
+            )
+        })
+        .unwrap();
+    assert!(cleared);
+    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(read_timestamps(&store), (160_500, None, None));
+
+    // 4. update_presentation_meta: no-op emits 0 and leaves updated untouched; real change emits 1.
+    let pres_noop = store
+        .write(|w| {
+            update_presentation_meta(
+                w,
+                "default",
+                "spc_1",
+                Some("a.c.chat_1.YWJj"),
+                Some("https://chat.example.invalid/c/chat_1"),
+                170_000,
+            )
+        })
+        .unwrap();
+    assert!(!pres_noop);
+    assert_eq!(take_space_events(&events), 0);
+    assert_eq!(read_timestamps(&store).0, 160_500);
+
+    let pres_changed = store
+        .write(|w| update_presentation_meta(w, "default", "spc_1", None, None, 170_100))
+        .unwrap();
+    assert!(pres_changed);
+    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(read_timestamps(&store).0, 170_100);
+
+    let pres_none_repeat = store
+        .write(|w| update_presentation_meta(w, "default", "spc_1", None, None, 170_200))
+        .unwrap();
+    assert!(!pres_none_repeat);
+    assert_eq!(take_space_events(&events), 0);
+    assert_eq!(read_timestamps(&store).0, 170_100);
 }

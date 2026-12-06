@@ -10,6 +10,8 @@ pub struct Source {
     pub ws: String,
     pub space_id: String,
     pub external_id: Option<String>,
+    pub sender_account_id: Option<String>,
+    pub sender_party_id: Option<String>,
     pub direction: String,
     pub status: String,
     pub event_id: Option<String>,
@@ -26,6 +28,8 @@ pub fn get(r: &mut impl Read, id: &str) -> Result<Option<Source>> {
                 "workspace_id",
                 "space_id",
                 "external_id",
+                "sender_account_id",
+                "sender_party_id",
                 "direction",
                 "status",
                 "event_id",
@@ -36,20 +40,22 @@ pub fn get(r: &mut impl Read, id: &str) -> Result<Option<Source>> {
             .from("chan_messages")
             .and_where(Expr::col("id").eq(id)),
         |row| {
-            let raw: Option<String> = row.get(8)?;
+            let raw: Option<String> = row.get(10)?;
             Ok(Source {
                 id: row.get(0)?,
                 ws: row.get(1)?,
                 space_id: row.get(2)?,
                 external_id: row.get(3)?,
-                direction: row.get(4)?,
-                status: row.get(5)?,
-                event_id: row.get(6)?,
-                text: row.get(7)?,
+                sender_account_id: row.get(4)?,
+                sender_party_id: row.get(5)?,
+                direction: row.get(6)?,
+                status: row.get(7)?,
+                event_id: row.get(8)?,
+                text: row.get(9)?,
                 attachments: raw
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!([])),
-                purged: row.get(9)?,
+                purged: row.get(11)?,
             })
         },
     )

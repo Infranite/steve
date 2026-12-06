@@ -131,7 +131,10 @@ try {
       await page.waitForFunction(() => document.querySelector('[data-msg="panel-8"]')?.hasAttribute("data-flash"))
       await page.locator("[data-jump-latest]").click()
       await page.locator("[data-rail-toggle]").click()
-      await page.locator('[data-rail-row="run-ST-2"]').click()
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-todo-row="item:ST-2"]').click()
+      await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-chat-right-open-detail]').click()
       await page.waitForURL("**/#/items/ST-2")
     }
     await page.close()

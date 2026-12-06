@@ -4017,6 +4017,8 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                 muted: false,
                 trigger: None,
                 burst_message_ids: Vec::new(),
+                proposal_prompt: None,
+                proposal_draft: None,
             },
         )
         .await
@@ -4038,4 +4040,279 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
             .reactions
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
+    use steve_channel_api::{
+        CardAction, CardHeader, CardTone, MemberRole, SemanticCard, SpaceMember,
+    };
+    use steve_store::channel_spaces::preferences;
+    use steve_store::testkit::channels::inspect;
+
+    let e = IsolatedHubEnv::start().await;
+    let now = e.channels.now();
+    let bound = e
+        .channels
+        .drivers()
+        .get(&e.delegated_conn_id)
+        .expect("delegated wire driver");
+    let owner_member = PrincipalRef::human(DEFAULT_OWNER_ID, "Owner");
+
+    let seed_bot_dm = |remote: &str, bot_id: &str, name: &str| {
+        let bot_sender = PrincipalRef::bot(bot_id, name);
+        e.delegated_fake.upsert_space(
+            SpaceMetadata {
+                space_id: RemoteSpaceId::from(remote),
+                kind: SpaceKind::Direct,
+                name: name.to_owned(),
+                topic: None,
+                avatar_url: None,
+                avatar_asset_id: None,
+                member_count: Some(2),
+                human_member_count: Some(1),
+                bot_member_count: Some(1),
+                external_boundary: ExternalBoundary::InternalOnly,
+                shared_space_key: None,
+                archived: false,
+                native_url: None,
+            },
+            vec![
+                SpaceMember {
+                    principal: owner_member.clone(),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                },
+                SpaceMember {
+                    principal: bot_sender.clone(),
+                    role: MemberRole::Bot,
+                    joined_at: None,
+                },
+            ],
+            true,
+        );
+        let sid = e
+            .store
+            .write(|w| {
+                channel_spaces::registration::create(
+                    w,
+                    &channel_spaces::registration::Space {
+                        ws: &e.ws,
+                        system: FakeChannel::SYSTEM,
+                        connection: &e.delegated_conn_id,
+                        kind: "dm",
+                        external: remote,
+                        name,
+                        member_count: 2,
+                        bot_count: Some(1),
+                        membership_verified_conn: Some(&e.delegated_conn_id),
+                        has_external: false,
+                        disclosure: "private",
+                        muted: false,
+                        platform: Some("example"),
+                        now,
+                    },
+                )?;
+                Ok::<_, StoreError>(
+                    channel_spaces::rows::by_chat(w, &e.ws, remote)?
+                        .into_iter()
+                        .find(|s| s.connection_id == e.delegated_conn_id)
+                        .expect("seeded DM")
+                        .id,
+                )
+            })
+            .expect("create bot DM space");
+        (sid, bot_sender)
+    };
+
+    let make_card = |summary: &str, url: &str| {
+        MessageContent::from_blocks(
+            vec![ContentBlock::Card {
+                card: SemanticCard {
+                    header: Some(CardHeader {
+                        title: "Notice".to_owned(),
+                        subtitle: None,
+                        tone: CardTone::Warn,
+                    }),
+                    body: vec![ContentBlock::Paragraph {
+                        inlines: vec![InlineNode::text(summary)],
+                    }],
+                    fields: vec![],
+                    actions: vec![CardAction::Link {
+                        label: "Open".to_owned(),
+                        url: url.to_owned(),
+                    }],
+                    footer: None,
+                },
+            }],
+            Default::default(),
+        )
+    };
+
+    let ingest_bot_card =
+        |remote: &str, sender: &PrincipalRef, ev_id: &str, summary: &str, url: &str, at: i64| {
+            let content = make_card(summary, url);
+            let loc = e.delegated_fake.inject_message(
+                remote,
+                sender.clone(),
+                ActorOrigin::Peer,
+                content.clone(),
+                None,
+                None,
+            );
+            let channels = e.channels.clone();
+            let ws = e.ws.clone();
+            let bound_c = bound.clone();
+            let ev_owned = ev_id.to_owned();
+            let sender_c = sender.clone();
+            async move {
+                match inbound_v2::handle_envelope(
+                    &channels,
+                    &ws,
+                    &bound_c,
+                    InboundEnvelope {
+                        event_id: EventId::new(ev_owned),
+                        cursor: None,
+                        occurred_at: TimestampMs::new(at),
+                        time_precision_ms: 1,
+                        received_at: TimestampMs::new(at),
+                        payload: InboundEvent::MessageCreated(
+                            steve_channel_api::MessageCreatedEvent {
+                                locator: loc,
+                                thread_id: None,
+                                root_locator: None,
+                                reply_to: None,
+                                sender: sender_c,
+                                actor_origin: ActorOrigin::Peer,
+                                content,
+                                created_at: TimestampMs::new(at),
+                                edited_at: None,
+                                mentions_self: false,
+                                is_backfill: false,
+                                deleted: None,
+                                reactions: Vec::new(),
+                            },
+                        ),
+                    },
+                )
+                .await
+                .expect("ingest card")
+                {
+                    InboundV2Outcome::StoredMessage { message_id, .. } => message_id,
+                    other => panic!("expected StoredMessage, got {other:?}"),
+                }
+            }
+        };
+
+    // 1. Two structurally matching cards in Bot DM #1 fold into ONE open decision card.
+    let (dm_1, bot_1) = seed_bot_dm("dm_fold_e2e_1", "bot_fold_1", "AlertBot");
+    let cm_1 = ingest_bot_card(
+        "dm_fold_e2e_1",
+        &bot_1,
+        "ev_fold_1",
+        "Disk high on node-1",
+        "https://example.invalid/alerts/201",
+        now,
+    )
+    .await;
+    let sig_1 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_1).unwrap();
+    let item_1 = sig_1[1].as_str().expect("item 1 created").to_owned();
+
+    let cm_2 = ingest_bot_card(
+        "dm_fold_e2e_1",
+        &bot_1,
+        "ev_fold_2",
+        "Memory pressure on node-2",
+        "https://example.invalid/alerts/202",
+        now + 5_000,
+    )
+    .await;
+    let sig_2 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_2).unwrap();
+    assert_eq!(sig_2[1].as_str(), Some(item_1.as_str()));
+
+    let dec_1 = e
+        .store
+        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_1))
+        .unwrap()
+        .expect("folded open decision");
+    assert_eq!(dec_1.options, vec!["yes", "no", "set_record", "set_item"]);
+    let folded = dec_1
+        .question_template
+        .as_ref()
+        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+        .expect("BotNoticeProposal payload");
+    assert_eq!(folded.total_count, 2);
+    assert_eq!(folded.recent.len(), 2);
+
+    // 2. Owner clicks `set_record` -> item cancels, `space_prefs.bot_notices = "record"`, next card only records.
+    let (st_rec, body_rec) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", dec_1.id),
+            Some(json!({"choice": "set_record"})),
+        )
+        .await;
+    assert_eq!(st_rec, 200, "set_record failed: {body_rec}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        e.store
+            .read(|r| preferences::bot_notices(r, &dm_1))
+            .unwrap()
+            .as_deref(),
+        Some("record")
+    );
+    let item_1_after = e.store.items().get(&item_1).unwrap().unwrap();
+    assert_eq!(item_1_after.phase, ItemPhase::Closed);
+
+    let cm_3 = ingest_bot_card(
+        "dm_fold_e2e_1",
+        &bot_1,
+        "ev_fold_3",
+        "Another alert after record-only switch",
+        "https://example.invalid/alerts/203",
+        now + 10_000,
+    )
+    .await;
+    let sig_3 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_3).unwrap();
+    assert!(
+        sig_3[1].is_null(),
+        "after set_record, subsequent cards must only be recorded: {sig_3:?}"
+    );
+
+    // 3. In Bot DM #2, owner clicks `set_item` -> sets `bot_notices = "item"` and starts the item silently.
+    let (dm_2, bot_2) = seed_bot_dm("dm_fold_e2e_2", "bot_fold_2", "DeployBot");
+    let cm_4 = ingest_bot_card(
+        "dm_fold_e2e_2",
+        &bot_2,
+        "ev_fold_4",
+        "Deploy pipeline ready",
+        "https://example.invalid/deploys/301",
+        now + 15_000,
+    )
+    .await;
+    let sig_4 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_4).unwrap();
+    let item_2 = sig_4[1].as_str().expect("item 2 created").to_owned();
+    let dec_2 = e
+        .store
+        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_2))
+        .unwrap()
+        .expect("open decision 2");
+
+    let (st_item, body_item) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", dec_2.id),
+            Some(json!({"choice": "set_item"})),
+        )
+        .await;
+    assert_eq!(st_item, 200, "set_item failed: {body_item}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        e.store
+            .read(|r| preferences::bot_notices(r, &dm_2))
+            .unwrap()
+            .as_deref(),
+        Some("item")
+    );
+    assert!(e.delegated_fake.sent_messages().is_empty());
 }
