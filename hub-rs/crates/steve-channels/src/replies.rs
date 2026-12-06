@@ -850,7 +850,7 @@ fn prepare_item_request(
                 .unwrap_or_else(|| item_goal_display(&plan.text, &context))
         });
         let proposal_prompt = (mode == ItemMode::Propose)
-            .then(|| plan.proposal_prompt.clone())
+            .then(|| plan.proposal_prompt.as_deref().cloned())
             .flatten();
         let space_name = spaces::display_title(r, &space)?;
         let title = {

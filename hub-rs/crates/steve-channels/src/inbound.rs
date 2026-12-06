@@ -2296,7 +2296,7 @@ impl Channels {
         } else {
             None
         };
-        let mut r = self.respond_unmarked(ws, conn, inbound).await?;
+        let mut r = Box::pin(self.respond_unmarked(ws, conn, inbound)).await?;
         if let Some(a) = &alert {
             r.label = format!("{} · {}", r.label, a.label());
         }
@@ -2322,7 +2322,7 @@ impl Channels {
         // a bot's notice on your own account: proposed as an item by its structure or your setting,
         // never by its words (crate::decide, G0); otherwise recorded
         if label == Some(LABEL_BOT)
-            && let Some(r) = self.bot_notice(ws, conn, inbound).await?
+            && let Some(r) = Box::pin(self.bot_notice(ws, conn, inbound)).await?
         {
             return Ok(r);
         }
@@ -2675,7 +2675,7 @@ impl Channels {
             .map(steve_types::BotNoticeProposalPrompt::render_draft)
             .unwrap_or_default();
         plan.act = rules::Act::CreateItem(rules::ItemMode::Propose);
-        plan.proposal_prompt = Some(prompt_enum);
+        plan.proposal_prompt = Some(Box::new(prompt_enum));
         plan.proposal_draft = Some(draft);
         let mut r = self.execute(&plan).await?;
         if r.item_id.is_some() {
@@ -2968,7 +2968,7 @@ impl Channels {
                 )) => {
                     let incoming =
                         build_bot_notice_prompt(&plan, &kind, setting, url, summary, now);
-                    return self.propose_bot_notice_item(plan, incoming).await;
+                    return Box::pin(self.propose_bot_notice_item(plan, incoming)).await;
                 }
                 Some((
                     crate::decide::BotNotice::Item { .. } | crate::decide::BotNotice::Fold { .. },
@@ -3421,6 +3421,144 @@ mod tests {
             h_lim.core.created().len(),
             BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW,
             "rate-limited Fold race must not bypass hourly cap by creating item #6"
+        );
+    }
+
+    /// Regression guard keeping inbound and backward-paging futures compact enough for
+    /// unoptimized debug builds executing on Tokio's 2 MiB multi-thread worker stacks (#1092).
+    #[test]
+    fn bot_notice_and_inbound_futures_stay_size_bounded() {
+        // Boxing `Plan.proposal_prompt` reduced `Plan` from 688 B to 368 B.
+        const MAX_PLAN_BYTES: usize = 512;
+        // `Channels::respond` pins `respond_unmarked` (14,720 B pre-fix).
+        const MAX_RESPOND_FUTURE_BYTES: usize = 2 * 1024;
+        // Unmarked inner path still holds normal flow planning, capped below 14,584 B pre-fix.
+        const MAX_RESPOND_UNMARKED_FUTURE_BYTES: usize = 12 * 1024;
+        // `bot_notice` pins `propose_bot_notice_item` (12,712 B pre-fix).
+        const MAX_BOT_NOTICE_FUTURE_BYTES: usize = 6 * 1024;
+        // Boxing `Plan.proposal_prompt` shaved ~640 B off `propose_bot_notice_item` (8,672 B pre-fix).
+        const MAX_PROPOSE_ITEM_FUTURE_BYTES: usize = 8 * 1024 + 256;
+        // `older_history_fetch` pins `handle_envelope_with_timeout` (26,248 B pre-fix -> 2,592 B).
+        const MAX_OLDER_HISTORY_FUTURE_BYTES: usize = 4 * 1024;
+
+        let h = BotRaceHarness::new();
+        let inbound = crate::inbound::Inbound {
+            message_id: "cm_1".into(),
+            space_id: "spc_1".into(),
+            duplicate: false,
+            blocked: false,
+            space_created: false,
+            decision_id: None,
+            sender_account_id: None,
+            sender_party_id: None,
+            sender_is_ours: false,
+            type_key: "im.dm".into(),
+            event: None,
+            next: crate::inbound::Next::Record(super::LABEL_BOT),
+            facts: None,
+            history: None,
+            from_owner: false,
+            response: None,
+        };
+        let plan = crate::respond::Plan {
+            ws: WS.into(),
+            connection_id: h.conn.clone(),
+            mode: crate::spaces::Mode::Bot,
+            space_id: "spc_1".into(),
+            space_name: "Alert Bot".into(),
+            message_id: "cm_1".into(),
+            external_id: "ext_1".into(),
+            thread_key: None,
+            text: "alert".into(),
+            sender_account_id: None,
+            sender_party_id: None,
+            sender_name: "Bot".into(),
+            act: crate::rules::Act::Record,
+            rule: None,
+            muted: false,
+            trigger: None,
+            burst_message_ids: Vec::new(),
+            proposal_prompt: None,
+            proposal_draft: None,
+        };
+        let prompt = steve_types::BotNoticeProposalPrompt {
+            space_id: "spc_1".into(),
+            space_name: "Alert Bot".into(),
+            sender_id: "u_bot".into(),
+            sender_name: "Bot".into(),
+            kind_key: "alert".into(),
+            link_host: None,
+            template: None,
+            bot_notices: "auto".into(),
+            total_count: 1,
+            first_at: 0,
+            last_at: 0,
+            recent: Vec::new(),
+        };
+        let viewer = steve_store::base::Viewer::bare(WS, ME);
+        let cursor = crate::history_paging::RemoteBeforeCursor {
+            before_ms: 1,
+            page_token: None,
+        };
+
+        let plan_bytes = std::mem::size_of::<crate::respond::Plan>();
+        let prompt_bytes = std::mem::size_of::<steve_types::DecisionPrompt>();
+        let respond_bytes = {
+            let fut = h.ch.respond(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let respond_unmarked_bytes = {
+            let fut = h.ch.respond_unmarked(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let bot_notice_bytes = {
+            let fut = h.ch.bot_notice(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let propose_item_bytes = {
+            let fut = h.ch.propose_bot_notice_item(plan, prompt);
+            std::mem::size_of_val(&fut)
+        };
+        let older_history_bytes = {
+            let fut =
+                crate::history_paging::older_history_fetch(&h.ch, &viewer, "spc_1", cursor, 50);
+            std::mem::size_of_val(&fut)
+        };
+
+        eprintln!(
+            "FUTURE_SIZES plan={} prompt={} respond={} respond_unmarked={} bot_notice={} propose_item={} older_history={}",
+            plan_bytes,
+            prompt_bytes,
+            respond_bytes,
+            respond_unmarked_bytes,
+            bot_notice_bytes,
+            propose_item_bytes,
+            older_history_bytes,
+        );
+
+        assert!(
+            plan_bytes <= MAX_PLAN_BYTES,
+            "Plan={plan_bytes} > {MAX_PLAN_BYTES}"
+        );
+        assert!(
+            respond_bytes <= MAX_RESPOND_FUTURE_BYTES,
+            "respond={respond_bytes} > {MAX_RESPOND_FUTURE_BYTES}"
+        );
+        assert!(
+            respond_unmarked_bytes <= MAX_RESPOND_UNMARKED_FUTURE_BYTES,
+            "respond_unmarked={respond_unmarked_bytes} > {MAX_RESPOND_UNMARKED_FUTURE_BYTES}"
+        );
+        assert!(
+            bot_notice_bytes <= MAX_BOT_NOTICE_FUTURE_BYTES,
+            "bot_notice={bot_notice_bytes} > {MAX_BOT_NOTICE_FUTURE_BYTES}"
+        );
+        assert!(
+            propose_item_bytes <= MAX_PROPOSE_ITEM_FUTURE_BYTES,
+            "propose_item={propose_item_bytes} > {MAX_PROPOSE_ITEM_FUTURE_BYTES}"
+        );
+        assert!(
+            older_history_bytes <= MAX_OLDER_HISTORY_FUTURE_BYTES,
+            "older_history={older_history_bytes} > {MAX_OLDER_HISTORY_FUTURE_BYTES}"
         );
     }
 }

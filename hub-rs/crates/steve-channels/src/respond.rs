@@ -167,7 +167,7 @@ pub struct Plan {
     /// when a burst spans multiple messages, so multimodal prep covers the whole burst; #268/#278).
     pub burst_message_ids: Vec<String>,
     /// Optional structured decision prompt when proposing an item (e.g. bot DM notice proposals).
-    pub proposal_prompt: Option<steve_types::DecisionPrompt>,
+    pub proposal_prompt: Option<Box<steve_types::DecisionPrompt>>,
     /// Optional pre-rendered draft overriding the default raw context draft on item proposals.
     pub proposal_draft: Option<String>,
 }

@@ -3444,7 +3444,7 @@ async fn handle_message_created(
             )
             .await;
             let t_respond = Instant::now();
-            let r = ch.respond(ws, conn, &inbound).await?;
+            let r = Box::pin(ch.respond(ws, conn, &inbound)).await?;
             timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
