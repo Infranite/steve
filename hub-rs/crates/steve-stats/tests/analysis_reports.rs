@@ -57,7 +57,9 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
     let q = day_query();
     let sm = s.read(|c| summary(c, &q)).unwrap().unwrap();
 
-    // Summary throughput & WIP: ST-1 and ST-2 are done; ST-3 dropped; ST-12 reopened -> WIP; ST-10/ST-11 excluded from done and not leaked into WIP.
+    // Summary throughput & WIP: ST-1 and ST-2 are done (excluding ST-10/ST-11 reports); ST-3 dropped;
+    // ST-12 reopened -> WIP. Method A keeps throughput.net balanced (`created - all_done - dropped = 6 - 5 - 1 = 0`)
+    // because `created` includes reports and completed reports must not inflate net backlog.
     assert_eq!(
         (
             sm.throughput.created,
@@ -66,7 +68,7 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
             sm.throughput.wip,
             sm.throughput.net,
         ),
-        (6, 2, 1, 1, 3)
+        (6, 2, 1, 1, 0)
     );
     assert_eq!(sm.throughput.drop_rate, Some(1.0 / 3.0));
     assert_eq!(
@@ -91,8 +93,16 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
     assert_eq!(sm.delivery.sessions_per_item.n, 2);
     assert_eq!(sm.delivery.sessions_per_item.sum, 3);
 
-    // Derived per-done ratios use done = 2 (1 rework / 2 done = 0.5; (3 resolved + 1 me msg) / 2 done = 2.0).
+    // Derived per-done & quality rates exclude analysis report interactions/stalls/reopens while keeping total counts visible:
+    // - ST-1 has 3 resolved decisions + 1 owner message; ST-10 report publish approval + note are excluded from human.per_done (4 / 2 = 2.0).
+    // - ST-10 and ST-3 both stall (fails["stall"] == 2), but stalled_then_done excludes ST-10 (0 / 1 = 0.0).
+    // - ST-12's report reopen mark is excluded from quality.reopened (0).
     assert_eq!(sm.quality.reworks_per_done, Some(0.5));
+    assert_eq!(sm.quality.fails.get("stall"), Some(&2));
+    assert_eq!(sm.quality.stalled_then_done, Some(0.0));
+    assert_eq!(sm.quality.reopened, 0);
+    assert_eq!(sm.human.decisions, 4);
+    assert_eq!(sm.human.messages, 2);
     assert_eq!(sm.human.per_done, Some(2.0));
 
     // Total usage/spend stays honest and includes analysis report tokens (120 + 240 + 600 = 960).
@@ -115,7 +125,8 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
     direct_completed.sort();
     assert_eq!(direct_completed, ["ST-1", "ST-2"]);
 
-    // Scoped summaries by bot & project only count the genuine completed item in each slice.
+    // Scoped summaries by bot & project only count the genuine completed item in each slice,
+    // and exercise `DecisionReads::created` with item filters (`items AS i`).
     for (bot, expected_done) in [("dev", 1_i64), ("rev", 1_i64)] {
         let bq = Query {
             bot: Some(bot.into()),
@@ -124,6 +135,25 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
         let bs = s.read(|c| summary(c, &bq)).unwrap().unwrap();
         assert_eq!(bs.throughput.done, expected_done, "bot {bot}");
         assert_eq!(bs.time.lead.n, expected_done as usize, "bot {bot} lead.n");
+        assert_eq!(bs.quality.reopened, 0, "bot {bot} reopened");
+        if bot == "dev" {
+            assert_eq!(
+                bs.human.per_done,
+                Some(4.0),
+                "bot dev per_done excludes ST-10"
+            );
+            assert_eq!(
+                bs.quality.stalled_then_done,
+                Some(0.0),
+                "bot dev stalled_then_done excludes ST-10"
+            );
+        } else {
+            assert_eq!(bs.human.per_done, Some(0.0), "bot rev per_done");
+            assert_eq!(
+                bs.quality.stalled_then_done, None,
+                "bot rev stalled_then_done"
+            );
+        }
     }
     for (project, expected_done) in [("p1", 1_i64), ("p2", 1_i64)] {
         let pq = Query {

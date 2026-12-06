@@ -1092,9 +1092,11 @@ pub fn seed_analysis_report_mix(s: &Store, m: impl Fn(i64) -> i64) -> Result<()>
          INSERT INTO decisions (id, workspace_id, kind, subject_type, subject_id, item_id, question, status, result, requested_by, created, resolved) VALUES
            ('d_ask',    'default', 'ask',    'question', 'ST-1', 'ST-1', 'q?', 'resolved', '{{\"choice\":\"a\"}}',      'dev', {m10}, {m20}),
            ('d_rework', 'default', 'accept', 'item',     'ST-1', 'ST-1', 'ok', 'resolved', '{{\"choice\":\"rework\"}}', 'dev', {m30}, {m35}),
-           ('d_pass',   'default', 'accept', 'item',     'ST-1', 'ST-1', 'ok', 'resolved', '{{\"choice\":\"pass\"}}',   'dev', {m50}, {m60});
+           ('d_pass',       'default', 'accept',  'item',       'ST-1',  'ST-1',  'ok',           'resolved', '{{\"choice\":\"pass\"}}',   'dev',             {m50}, {m60}),
+           ('d_report_pub', 'default', 'approve', 'gh_comment', 'ghp_1', 'ST-10', 'post review?', 'resolved', '{{\"choice\":\"yes\"}}',    'github_analysis', {m66}, {m68});
          INSERT INTO timeline (item_id, ts, actor, kind, text) VALUES
-           ('ST-1', {m15}, 'me', 'me', 'go ahead');
+           ('ST-1',  {m15}, 'me', 'me', 'go ahead'),
+           ('ST-10', {m67}, 'me', 'me', 'note on report');
          INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, ref, detail) VALUES
            ('default', 'ST-1',  {m0},  'status',  NULL,        'active',    '',      NULL,       '{{}}'),
            ('default', 'ST-1',  {m30}, 'deliver', NULL,        'manual',    'dev',   'd_rework', '{{}}'),
@@ -1104,7 +1106,9 @@ pub fn seed_analysis_report_mix(s: &Store, m: impl Fn(i64) -> i64) -> Result<()>
            ('default', 'ST-2',  {m129}, 'deliver', NULL,       'auto',      'rev',   NULL,       '{{}}'),
            ('default', 'ST-2',  {m130}, 'status',  'active',   'completed', 'steve', NULL,       '{{}}'),
            ('default', 'ST-3',  {m5},  'status',  NULL,        'active',    '',      NULL,       '{{}}'),
+           ('default', 'ST-3',  {m15}, 'fail',    NULL,        'stall',     'dev',   NULL,       '{{}}'),
            ('default', 'ST-3',  {m30}, 'status',  'active',    'cancelled', 'usr_1', NULL,       '{{}}'),
+           ('default', 'ST-10', {m64}, 'fail',    NULL,        'stall',     'dev',   NULL,       '{{}}'),
            ('default', 'ST-10', {m65}, 'status',  NULL,        'active',    '',      NULL,       '{{}}'),
            ('default', 'ST-10', {m65}, 'status',  'active',    'completed', 'steve', NULL,       '{{}}'),
            ('default', 'ST-11', {m135}, 'status', NULL,        'active',    '',      NULL,       '{{}}'),
@@ -1139,6 +1143,8 @@ pub fn seed_analysis_report_mix(s: &Store, m: impl Fn(i64) -> i64) -> Result<()>
         m64 = m(64),
         m65 = m(65),
         m66 = m(66),
+        m67 = m(67),
+        m68 = m(68),
         m129 = m(129),
         m130 = m(130),
         m135 = m(135),

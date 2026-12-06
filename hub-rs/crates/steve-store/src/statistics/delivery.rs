@@ -20,7 +20,7 @@ impl<C: Read> SessionReads<'_, C> {
             .and_where(Expr::col(("s", "workspace_id")).eq(scope.ws))
             .and_where(range(Expr::col(("s", "done_at")), scope));
         join_items(&mut q, "s", scope);
-        exclude_analysis_reports(&mut q);
+        exclude_analysis_reports(&mut q, "i");
         self.0.all(&q, |r| r.get(0))
     }
 

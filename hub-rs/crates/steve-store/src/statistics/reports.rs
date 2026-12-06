@@ -75,9 +75,10 @@ pub(super) fn join_items(q: &mut SelectStatement, table: &'static str, scope: Re
     dimensions(q, "i", scope);
 }
 
-/// Excludes items carrying a structured `github_analysis` link from completed-work statistics.
-pub(super) fn exclude_analysis_reports(q: &mut SelectStatement) {
-    q.and_where(crate::github::has_analysis_report_link("i").not());
+/// Excludes rows whose joined `items` table (`item_alias`) carries a structured
+/// `github_analysis` link. Callers must join `items` as `item_alias` beforehand.
+pub(super) fn exclude_analysis_reports(q: &mut SelectStatement, item_alias: &'static str) {
+    q.and_where(crate::github::has_analysis_report_link(item_alias).not());
 }
 
 pub(super) fn token_sum(table: &'static str) -> Expr {
@@ -113,7 +114,7 @@ impl<C: Read> ItemHistory<'_, C> {
 }
 
 impl<C: Read> MarkReads<'_, C> {
-    pub fn changes(&mut self, scope: ReportScope<'_>, kind: &str) -> Result<Vec<MarkChange>> {
+    fn changes_query(scope: ReportScope<'_>, kind: &str) -> SelectStatement {
         let mut q = Query::select();
         q.columns([
             ("m", "item_id"),
@@ -128,6 +129,19 @@ impl<C: Read> MarkReads<'_, C> {
         .order_by(("m", "ts"), Order::Asc)
         .order_by(("m", "id"), Order::Asc);
         join_items(&mut q, "m", scope);
+        q
+    }
+
+    pub fn changes(&mut self, scope: ReportScope<'_>, kind: &str) -> Result<Vec<MarkChange>> {
+        let q = Self::changes_query(scope, kind);
+        self.0
+            .all(&q, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    }
+
+    /// Like [`Self::changes`], excluding items carrying a structured `github_analysis` link.
+    pub fn work_changes(&mut self, scope: ReportScope<'_>, kind: &str) -> Result<Vec<MarkChange>> {
+        let mut q = Self::changes_query(scope, kind);
+        exclude_analysis_reports(&mut q, "i");
         self.0
             .all(&q, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     }
@@ -145,7 +159,7 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(Expr::col(("s", "workspace_id")).eq(scope.ws))
             .and_where(range(Expr::col(("s", "done_at")), scope));
         join_items(&mut q, "s", scope);
-        exclude_analysis_reports(&mut q);
+        exclude_analysis_reports(&mut q, "i");
         self.0.all(&q, |r| {
             Ok(CompletedItem {
                 id: r.get(0)?,
@@ -175,7 +189,7 @@ impl<C: Read> ItemStats<'_, C> {
 }
 
 impl<C: Read> DecisionReads<'_, C> {
-    pub fn created(&mut self, scope: ReportScope<'_>) -> Result<Vec<(DecisionRow, String)>> {
+    pub fn created(&mut self, scope: ReportScope<'_>) -> Result<Vec<(DecisionRow, String, bool)>> {
         let mut q = Query::select();
         q.columns(
             [
@@ -194,8 +208,20 @@ impl<C: Read> DecisionReads<'_, C> {
         .and_where(range(Expr::col(("d", "created")), scope));
         if scope.has_item_filters() {
             join_items(&mut q, "d", scope);
+            q.expr(crate::github::has_analysis_report_link("i"));
+        } else {
+            q.join_as(
+                JoinType::LeftJoin,
+                "items",
+                "ri",
+                Expr::col(("ri", "id"))
+                    .equals(("d", "item_id"))
+                    .and(Expr::col(("ri", "workspace_id")).equals(("d", "workspace_id"))),
+            )
+            .expr(crate::github::has_analysis_report_link("ri"));
         }
-        self.0.all(&q, |r| Ok((decision_row(r)?, r.get(6)?)))
+        self.0
+            .all(&q, |r| Ok((decision_row(r)?, r.get(6)?, r.get(7)?)))
     }
 
     pub fn reworks(&mut self, scope: ReportScope<'_>) -> Result<i64> {
@@ -217,7 +243,7 @@ impl<C: Read> DecisionReads<'_, C> {
 }
 
 impl<C: Read> TimelineReads<'_, C> {
-    pub fn owner_messages(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+    fn owner_messages_query(scope: ReportScope<'_>) -> SelectStatement {
         let mut q = Query::select();
         q.expr(Func::count(Expr::col(("t", "item_id"))))
             .from_as("timeline", "t")
@@ -226,6 +252,18 @@ impl<C: Read> TimelineReads<'_, C> {
             .and_where(Expr::col(("t", "actor")).eq("me"))
             .and_where(range(Expr::col(("t", "ts")), scope));
         join_items(&mut q, "t", scope);
+        q
+    }
+
+    pub fn owner_messages(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+        let q = Self::owner_messages_query(scope);
+        Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
+    }
+
+    /// Like [`Self::owner_messages`], excluding messages on GitHub analysis report items.
+    pub fn work_owner_messages(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+        let mut q = Self::owner_messages_query(scope);
+        exclude_analysis_reports(&mut q, "i");
         Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
     }
 }
@@ -333,32 +371,26 @@ mod tests {
     use crate::{NoPublisher, Store, WS};
     use sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
 
-    fn dummy_done_query() -> SelectStatement {
+    #[test]
+    fn analysis_report_exclusion_uses_links_covering_index_and_avoids_pg_param() {
         let scope = ReportScope {
             ws: WS,
-            lo: 0,
-            hi: i64::MAX,
+            lo: 1_793_491_200_000,
+            hi: 1_793_577_600_000,
             project: None,
             bot: None,
         };
-        let mut q = Query::select();
-        q.columns([("m", "item_id"), ("m", "ts")])
-            .from_as("item_marks", "m")
-            .and_where(Expr::col(("m", "workspace_id")).eq(scope.ws))
-            .and_where(Expr::col(("m", "kind")).eq("status"))
-            .and_where(Expr::col(("m", "to_v")).eq("completed"));
-        join_items(&mut q, "m", scope);
-        exclude_analysis_reports(&mut q);
-        q
-    }
-
-    #[test]
-    fn analysis_report_exclusion_uses_links_covering_index_and_renders_both_dialects() {
-        let q = dummy_done_query();
+        let q = super::super::views::completed_at_query(scope);
         let (sqlite_sql, sqlite_vals) = q.build(SqliteQueryBuilder);
-        let (pg_sql, _pg_vals) = q.build(PostgresQueryBuilder);
-        assert!(sqlite_sql.contains("NOT EXISTS("), "{sqlite_sql}");
-        assert!(pg_sql.contains("NOT EXISTS("), "{pg_sql}");
+        let (_pg_sql, pg_vals) = q.build(PostgresQueryBuilder);
+        assert!(
+            pg_vals
+                .0
+                .iter()
+                .all(|v| *v != sea_query::Value::BigInt(Some(1))),
+            "SELECT 1 inside EXISTS must not become a bound Postgres parameter: {:?}",
+            pg_vals.0
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("plan.sqlite3"), NoPublisher).unwrap();
@@ -384,7 +416,6 @@ mod tests {
             })
             .unwrap();
         let joined = plan.join("\n");
-        eprintln!("EXPLAIN QUERY PLAN:\n{joined}");
         assert!(
             joined.contains("SEARCH al USING COVERING INDEX sqlite_autoindex_links_1"),
             "expected covering index lookup on links, got:\n{joined}"

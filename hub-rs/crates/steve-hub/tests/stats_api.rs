@@ -1664,6 +1664,7 @@ async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
     let (status, sm) = e.call("GET", "/api/stats/summary?range=today", None).await;
     assert_eq!(status, 200, "{sm}");
     assert_eq!(sm["throughput"]["done"], json!(1), "{sm}");
+    assert_eq!(sm["throughput"]["net"], json!(0), "{sm}");
     assert_eq!(sm["time"]["lead"]["n"], json!(1), "{sm}");
     assert_eq!(sm["per_item"]["tokens"]["n"], json!(1), "{sm}");
 
