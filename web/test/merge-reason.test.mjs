@@ -49,19 +49,19 @@ test("formatMergeProposalReason renders all 6 typed variants identically to prio
       en: "Email signature lists Sarah Chen · Acme, matching Sarah Chen's name and organization",
     },
     {
-      reason: { code: "me_email", email: "me@acme.io", me_name: "Lee" },
-      zh: "邮箱 me@acme.io 是「Lee」用过的邮箱",
-      en: "Email me@acme.io was previously used by Lee",
+      reason: { code: "me_email", email: "me@acme.io", me_name: "Morgan" },
+      zh: "邮箱 me@acme.io 是「Morgan」用过的邮箱",
+      en: "Email me@acme.io was previously used by Morgan",
     },
     {
       reason: {
         code: "me_name_and_domain",
-        name: "Lee",
+        name: "Morgan",
         domain: "corp.example",
-        me_name: "Lee Peng",
+        me_name: "Morgan Taylor",
       },
-      zh: "Lee 和「Lee Peng」同名，邮箱域名 corp.example 也是「Lee Peng」在用的",
-      en: "Lee shares a name with Lee Peng, and Lee Peng also uses email domain corp.example",
+      zh: "Morgan 和「Morgan Taylor」同名，邮箱域名 corp.example 也是「Morgan Taylor」在用的",
+      en: "Morgan shares a name with Morgan Taylor, and Morgan Taylor also uses email domain corp.example",
     },
   ]
 
@@ -73,7 +73,7 @@ test("formatMergeProposalReason renders all 6 typed variants identically to prio
 
 test("decisionText localizes party_merge prompt in zh-CN and en", async () => {
   const said = {
-    kind: "template",
+    kind: "key",
     template: {
       code: "party_merge",
       handle: "sarah.c.design@gmail.com",

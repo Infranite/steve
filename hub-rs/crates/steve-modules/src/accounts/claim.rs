@@ -10,8 +10,8 @@
 //!    silently merging.
 //!
 //! Every target “我” row must satisfy [`steve_store::Contacts::is_verified_me_party`] (`rels`
-//! contains `"me"` or a `party.create` audit entry carries `detail.me == true`, guarding against
-//! legacy display-name `user_id` backfills from `129.sql:5-59`).
+//! contains `"me"` or a `party.create` audit entry carries `detail.me == true`), so a `user_id`
+//! backfilled by display name alone (`129.sql:5-59`) is not proof.
 
 use std::sync::Arc;
 

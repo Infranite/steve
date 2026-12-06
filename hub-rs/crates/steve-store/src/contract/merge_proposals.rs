@@ -27,8 +27,8 @@ pub struct Proposal {
     pub status: String,
 }
 
-/// Lightweight structural header read by decision resolution without decoding `reason`, so
-/// historical `'rejected'` / `'merged'` / `'expired'` rows never deserialize legacy text reasons.
+/// Lightweight structural header containing only the indexed/status columns; never decodes
+/// `reason`, so decision resolution does not depend on the reason payload.
 #[derive(Debug)]
 pub struct ProposalMeta {
     pub id: String,
@@ -70,11 +70,6 @@ fn proposal(row: &super::Row<'_>) -> Result<Proposal> {
 }
 
 impl<C: Read> MergeProposals<'_, C> {
-    pub fn get(&mut self, id: &str) -> Result<Option<Proposal>> {
-        self.0
-            .one(proposals().and_where(Expr::col("id").eq(id)), proposal)
-    }
-
     pub fn get_meta(&mut self, id: &str) -> Result<Option<ProposalMeta>> {
         self.0.one(
             Query::select()
@@ -542,11 +537,6 @@ mod tests {
         assert!(
             matches!(pending_err, Err(StoreError::Json(_))),
             "decoding corrupt open reason must return StoreError::Json, got: {pending_err:?}"
-        );
-        let get_err = store.read(|r| MergeProposals(r).get("mp_legacy_rejected"));
-        assert!(
-            matches!(get_err, Err(StoreError::Json(_))),
-            "strict get on plain-text row must return StoreError::Json, got: {get_err:?}"
         );
         let meta = store
             .read(|r| MergeProposals(r).get_meta("mp_legacy_rejected"))

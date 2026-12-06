@@ -13,10 +13,20 @@ let fail = true, orgFail = true, accounts = [
 ]
 let org = { id: 'o1', name: '旧组织', name_state: 'workspace', name_reason: 'permission', name_scope: 'tenant:tenant:readonly', kind: 'self', domains: [], aliases: [], tags: [], note: '', attrs: [], people: [], revision: 1 }
 let contact = { id:'c1', name:'同事', kind:'real', aliases:[], rels:[], tags:[], org:null, avatar:null, note:'', status:'active', visibility:'workspace', profile:{checked:1,next_check:null,source:'chat',fields:{name:{state:'known'},org:{state:'missing',reason:'pending'},title:{state:'missing',reason:'external'},email:{state:'missing',reason:'permission',scope:'contact:user.email:readonly'}}},jobs:[], attrs:[{ id:'a1', key:'address', label:'地址', value:'上海市浦东新区世纪大道 100 号 环球金融中心 52 层 5201 室', source_label:'手动', level:'conclusion', status:'confirmed' }], teams:[], merges:[], reports_to:[] }
+let mergeProposals = [
+  {
+    id: 'mp_1',
+    from: { id: 'p_from', name: 'Morgan', kind: 'real', aliases: [], rels: [], tags: [], accounts: 1, items: 0, org: null, avatar: null },
+    into: { id: 'p_me', name: 'Morgan Taylor', kind: 'real', aliases: [], rels: ['me'], tags: [], accounts: 1, items: 0, org: null, avatar: null },
+    account: { id: 'acc_1', handle: 'morgan@example.test', system: 'mail', system_name: '邮件' },
+    reason: { code: 'verified_self_handle', handle: 'morgan@example.test' },
+    decision_id: 'dec_mp_1',
+  },
+]
 await page.route(`${base}/api/**`, async route => {
  const u = new URL(route.request().url())
  let data = [], status = 200; const method = route.request().method(), body = method === 'PATCH' || method === 'POST' ? route.request().postDataJSON() : null
- if (u.pathname === '/api/merges') data = {proposals:[],unconfirmed:pending}
+ if (u.pathname === '/api/merges') data = {proposals:mergeProposals,unconfirmed:pending}
  else if (u.pathname.startsWith('/api/contacts/p') && method === 'PATCH') { const id = u.pathname.split('/').at(-1); if (id === 'p0' && fail) { status=500; data={error:'模拟失败'}; fail=false } else { pending=pending.filter(x=>x.id!==id); data={ok:true} } }
  else if (u.pathname === '/api/me/contact') data = contact
  else if (u.pathname === '/api/orgs/o1') { if(method==='PATCH') { if(orgFail) {orgFail=false; status=500; data={error:'模拟保存失败'} } else {assert.equal(body.kind,undefined); org={...org,...body}; data=org} } else data=org }
@@ -30,6 +40,10 @@ await page.route(`${base}/api/**`, async route => {
 const fits = async () => assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
 try {
  await page.goto(base+'/test/fixtures/people-management.html'); await page.getByRole('button',{name:'全选筛选结果（125）'}).waitFor()
+ await page.locator('[data-merge="mp_1"]').waitFor()
+ const proposalReason = await page.locator('[data-merge="mp_1"] [data-merge-reason]').innerText()
+ assert.ok(proposalReason.includes('连接验证的本人账号标识（morgan@example.test）与该联系人相同，需确认是否为同一人'), `unexpected ProposalCard reason: ${proposalReason}`)
+ assert.ok(!proposalReason.includes('{') && !proposalReason.includes('verified_self_handle'), `ProposalCard leaked raw JSON/code: ${proposalReason}`)
  await fits()
  await page.getByLabel('联系人筛选',{exact:true}).click(); await page.getByRole('option',{name:'未知用户',exact:true}).click()
  await page.getByRole('button',{name:'全选筛选结果（120）'}).click()
@@ -70,5 +84,18 @@ try {
  await page.keyboard.press('Escape')
  await page.locator('[data-identity-sheet="feishu"]').waitFor({ state: 'detached' })
  await page.setViewportSize({width:1280,height:900}); await fits()
- assert.deepEqual(errors,[]); console.log('PASS: 125 contacts, filtered selection, partial failure/retry, zero results, org save retry/self kind, contact edit/jobs, 390px/1280px layout')
+ // Render typed party_merge decision card (DecisionCard + PeopleDecisionBody) at desktop & mobile widths.
+ await page.goto(base+'/test/fixtures/people-management.html?merge-decision')
+ const mergeCard = page.locator('[data-decision="propose"]')
+ await mergeCard.waitFor()
+ const cardText = await mergeCard.innerText()
+ assert.ok(cardText.includes('alex.work@example.test 可能是 Alex'), `unexpected party_merge card headline: ${cardText}`)
+ const decReason = await mergeCard.locator('[data-merge-reason]').innerText()
+ assert.ok(decReason.includes('Alex 和「Alex Rivera」同名，邮箱域名 corp.example 也是「Alex Rivera」在用的'), `unexpected PeopleDecisionBody reason: ${decReason}`)
+ assert.ok(!decReason.includes('{') && !decReason.includes('me_name_and_domain'), `PeopleDecisionBody leaked raw JSON/code: ${decReason}`)
+ assert.equal(await mergeCard.locator('[data-merge-yes]').isVisible(), true)
+ assert.equal(await mergeCard.locator('[data-merge-no]').isVisible(), true)
+ await fits()
+ await page.setViewportSize({width:390,height:844}); await fits()
+ assert.deepEqual(errors,[]); console.log('PASS: 125 contacts, typed ProposalCard + PeopleDecisionBody, filtered selection, partial failure/retry, zero results, org save retry/self kind, contact edit/jobs, 390px/1280px layout')
 } catch(e) { console.error(await page.locator("body").innerText(),errors); throw e } finally {await browser.close()}

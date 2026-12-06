@@ -1313,7 +1313,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
         assert_eq!(
             store
-                .read(|r| MergeProposals(r).get(prop_id))
+                .read(|r| MergeProposals(r).get_meta(prop_id))
                 .unwrap()
                 .unwrap()
                 .status,

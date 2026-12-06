@@ -44,6 +44,25 @@ fn migration_173_drops_open_proposals_and_schedules_decision_expiry_without_casc
         )
         .unwrap();
 
+        // Open pre-typed orphan party_merge decision (`question_template IS NULL`, proposal row already
+        // absent from `merge_proposals`): must also be scheduled for expiry.
+        c.execute(
+            "INSERT INTO decisions
+             (id,workspace_id,kind,subject_type,subject_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
+             VALUES('dec_orphan','default','propose','party_merge','mp_gone','Old orphan','old draft','[\"merge\",\"not_same\"]','open','steve',?1,'owner',?1,?2,'close')",
+            params![created, future_deadline],
+        )
+        .unwrap();
+
+        // Open typed party_merge decision (`question_template IS NOT NULL`) must keep its deadline.
+        c.execute(
+            "INSERT INTO decisions
+             (id,workspace_id,kind,subject_type,subject_id,question,question_template,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
+             VALUES('dec_typed','default','propose','party_merge','mp_typed','','{\"code\":\"party_merge\",\"handle\":\"a@example.com\",\"into_name\":\"A\",\"reason\":{\"code\":\"external_handle_match\",\"name\":\"A\"}}','','[\"merge\",\"not_same\"]','open','steve',?1,'owner',?1,?2,'close')",
+            params![created, future_deadline],
+        )
+        .unwrap();
+
         // Unrelated open decision must not be touched.
         c.execute(
             "INSERT INTO decisions
@@ -101,14 +120,21 @@ fn migration_173_drops_open_proposals_and_schedules_decision_expiry_without_casc
         .expect("get_meta must read retained rejected row without decoding reason");
     assert_eq!(rej_meta.status, "rejected");
 
-    // 2. Open party_merge decision remains in `decisions`, receipt survives, and due_decisions picks it up.
+    // 2. Open party_merge decisions remain in `decisions`, receipts survive, and due_decisions picks up
+    //    both the linked pre-typed card and orphan pre-typed card while leaving typed/unrelated cards alone.
     let open_dec = store
         .read(|r| DecisionRows(r).get("dec_open"))
         .unwrap()
         .expect("dec_open must NOT be deleted");
     assert_eq!(open_dec.status, DecisionStatus::Open);
-    assert_eq!(open_dec.wait.started_at.0, 0);
-    assert_eq!(open_dec.wait.deadline.0, 0);
+    assert_eq!(open_dec.wait.started_at.0, created);
+    assert_eq!(open_dec.wait.deadline.0, created);
+
+    let typed_dec = store
+        .read(|r| DecisionRows(r).get("dec_typed"))
+        .unwrap()
+        .expect("dec_typed must remain");
+    assert_eq!(typed_dec.wait.deadline.0, future_deadline);
 
     let receipt_count: i64 = Connection::open(&path)
         .unwrap()
@@ -126,6 +152,14 @@ fn migration_173_drops_open_proposals_and_schedules_decision_expiry_without_casc
     assert!(
         due.iter().any(|d| d.id == "dec_open"),
         "dec_open must appear in due_decisions for expiry sweep"
+    );
+    assert!(
+        due.iter().any(|d| d.id == "dec_orphan"),
+        "dec_orphan with NULL question_template must also appear in due_decisions"
+    );
+    assert!(
+        !due.iter().any(|d| d.id == "dec_typed"),
+        "typed party_merge decision must keep its future deadline"
     );
     assert!(
         !due.iter().any(|d| d.id == "dec_other"),
