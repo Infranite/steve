@@ -31,6 +31,7 @@ import type {
   NodeUpgradeFailureCode,
   NodeUpgradeStep,
   NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
   Params,
   Reason,
   ReasoningEffort,
@@ -53,6 +54,7 @@ export type {
   NodeUpgradeFailureCode,
   NodeUpgradeStep,
   NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
 }
 import type { BusEvent, Envelope, StreamControl, ById, DecisionView, PageOf, Snapshot, ItemView, SessionView, OptionalModules, BotAccessory, BotProposal, PlacementBlocked, MemberIdentity, ThreadLiveSnapshot } from "./gen"
 /* Hub API: raw shapes (as the Hub's store returns them) and calls. store.ts maps them onto the view model. */

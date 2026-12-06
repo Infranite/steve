@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -49,6 +50,30 @@ pub const UPGRADE_FETCH_AT_HEADER: &str = "x-steve-node-at";
 pub const UPGRADE_FETCH_SIG_HEADER: &str = "x-steve-node-sig";
 /// Maximum allowed clock skew between a Node's upgrade fetch signature and the Hub's clock.
 pub const UPGRADE_FETCH_MAX_SKEW_MS: i64 = 5 * 60 * 1_000;
+/// Maximum silence with zero newly received bytes before HTTP upgrade staging fails.
+pub const UPGRADE_STAGE_STALL: Duration = Duration::from_secs(10 * 60);
+/// Minimum interval between best-effort Node progress reports (`POST /node/upgrades/{operation}/progress`).
+pub const UPGRADE_PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(15);
+/// Number of [`UPGRADE_PROGRESS_REPORT_INTERVAL`] intervals during which Node-reported throughput stays fresh.
+pub const UPGRADE_PROGRESS_RATE_FRESH_INTERVALS: u32 = 3;
+/// Extended freshness window for Node-reported upgrade download throughput.
+pub const UPGRADE_NODE_RATE_FRESH: Duration = Duration::from_secs(
+    UPGRADE_PROGRESS_REPORT_INTERVAL.as_secs() * UPGRADE_PROGRESS_RATE_FRESH_INTERVALS as u64,
+);
+/// Per-key GCRA replenishment period shared by Node pairing and upgrade HTTP endpoints.
+pub const UPGRADE_HTTP_RATE_LIMIT_PER: Duration = Duration::from_secs(10);
+/// Per-key GCRA burst allowance shared by Node pairing and upgrade HTTP endpoints.
+pub const UPGRADE_HTTP_RATE_LIMIT_BURST: u32 = 5;
+
+/// Structured JSON refusal body returned by the Hub on authenticated upgrade HTTP endpoints when a
+/// specific machine-readable reason must cross the wire without text parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum UpgradeHttpRefusal {
+    /// The Node's request timestamp differed from the Hub's clock by more than
+    /// [`UPGRADE_FETCH_MAX_SKEW_MS`].
+    ClockSkew { hub_ms: i64 },
+}
 
 /// The bytes signed by a Node for `GET /node/upgrades/{operation}`: bound to this Hub, this Node,
 /// this upgrade operation, and the request timestamp (`at_ms`, Unix epoch milliseconds).
@@ -60,6 +85,31 @@ pub fn upgrade_fetch_message(hub_id: &str, node_id: &str, operation: &str, at_ms
         node_id.as_bytes(),
         operation.as_bytes(),
         at.as_bytes(),
+    ] {
+        m.push(0);
+        m.extend_from_slice(part);
+    }
+    m
+}
+
+/// The bytes signed by a Node for `POST /node/upgrades/{operation}/progress`: bound to this Hub,
+/// this Node, this upgrade operation, the request timestamp (`at_ms`), and monotonic `received`.
+pub fn upgrade_progress_message(
+    hub_id: &str,
+    node_id: &str,
+    operation: &str,
+    at_ms: i64,
+    received: u64,
+) -> Vec<u8> {
+    let at = at_ms.to_string();
+    let rec = received.to_string();
+    let mut m = b"steve-node-upgrade-progress-v1".to_vec();
+    for part in [
+        hub_id.as_bytes(),
+        node_id.as_bytes(),
+        operation.as_bytes(),
+        at.as_bytes(),
+        rec.as_bytes(),
     ] {
         m.push(0);
         m.extend_from_slice(part);
@@ -228,5 +278,48 @@ mod tests {
             rotate_message("hub_abc", "node_1", &id.public(), &id.public())
         );
         assert_ne!(msg, pair_message("hub_abc", &id.public()));
+
+        let pmsg = upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_000, 128);
+        let psig = id.sign(&pmsg);
+        assert!(verify(&id.public(), &pmsg, &psig));
+        assert_ne!(pmsg, msg);
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_other", "node_1", "nup_42", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_2", "nup_42", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_43", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_001, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_000, 129)
+        );
+    }
+
+    #[test]
+    fn upgrade_http_contract_constants_and_refusal_payload_align() {
+        assert!(UPGRADE_PROGRESS_REPORT_INTERVAL > UPGRADE_HTTP_RATE_LIMIT_PER);
+        assert_eq!(
+            UPGRADE_NODE_RATE_FRESH,
+            UPGRADE_PROGRESS_REPORT_INTERVAL * UPGRADE_PROGRESS_RATE_FRESH_INTERVALS
+        );
+        let refusal = UpgradeHttpRefusal::ClockSkew {
+            hub_ms: 1_700_000_000_000,
+        };
+        let encoded = serde_json::to_string(&refusal).unwrap();
+        assert_eq!(encoded, r#"{"error":"clock_skew","hub_ms":1700000000000}"#);
+        assert_eq!(
+            serde_json::from_str::<UpgradeHttpRefusal>(&encoded).unwrap(),
+            refusal
+        );
     }
 }
