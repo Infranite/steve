@@ -66,7 +66,8 @@ pub const THREAD_ACTIVE_MS: i64 = 3 * 24 * 3_600_000;
 /// A chat Feishu refused is tried again after this long.
 pub const ERROR_RETRY_MS: i64 = 3_600_000;
 /// The default workspace quiet hours.
-pub const DEFAULT_QUIET: &str = "23:00 – 08:00";
+pub const DEFAULT_QUIET: &str = steve_types::settings::QUIET_HOURS_DEFAULT;
+const INVALID_QUIET_SETTING_METRIC: &str = "steve_feishu_quiet_setting_invalid_total";
 
 const CHATS_PAGE: &str = "20";
 const MESSAGES_PAGE: &str = "50";
@@ -130,7 +131,7 @@ pub struct Quiet {
 }
 
 impl Quiet {
-    /// “23:00 – 08:00” (en dash or hyphen); “关闭” and anything unreadable → `None`.
+    /// Parses `"HH:MM – HH:MM"` (en dash or hyphen) into a minute window; returns `None` if malformed.
     pub fn parse(s: &str) -> Option<Self> {
         let (a, b) = s.split_once('–').or_else(|| s.split_once('-'))?;
         let hm = |x: &str| -> Option<u32> {
@@ -151,13 +152,33 @@ impl Quiet {
     }
 }
 
+/// Resolves stored workspace `quiet` setting into an active window: `"off"` disables quiet hours,
+/// unset defaults to [`DEFAULT_QUIET`], and unrecognized legacy/malformed values fall back to
+/// [`DEFAULT_QUIET`] with a metric counter increment.
+fn resolve_quiet(raw: Option<&str>) -> Option<Quiet> {
+    let Some(value) = raw else {
+        return Quiet::parse(DEFAULT_QUIET);
+    };
+    if value == steve_types::settings::QUIET_HOURS_OFF {
+        return None;
+    }
+    if let Some(q) = Quiet::parse(value) {
+        return Some(q);
+    }
+    metrics::counter!(INVALID_QUIET_SETTING_METRIC).increment(1);
+    tracing::warn!(
+        value = %value,
+        default = DEFAULT_QUIET,
+        "unrecognized workspace quiet-hours setting; falling back to default"
+    );
+    Quiet::parse(DEFAULT_QUIET)
+}
+
 /// The workspace's quiet hours (`quiet`, a JSON string) in its owner's resolved time zone.
 fn in_quiet_hours(r: &mut impl Read, ws: &str, now: i64) -> ChannelResult<bool> {
     let mut settings = Settings::new(r);
-    let quiet = settings
-        .quiet_hours(ws)?
-        .unwrap_or_else(|| DEFAULT_QUIET.into());
-    let Some(q) = Quiet::parse(&quiet) else {
+    let raw = settings.quiet_hours(ws)?;
+    let Some(q) = resolve_quiet(raw.as_deref()) else {
         return Ok(false);
     };
     let tz = steve_modules::zone::Zone::for_owner(r, ws)?;
@@ -1088,9 +1109,102 @@ mod tests {
         assert!(!q.contains(8 * 60) && !q.contains(12 * 60));
         let d = Quiet::parse("09:00-17:30").expect("day");
         assert!(d.contains(9 * 60) && !d.contains(17 * 60 + 30) && !d.contains(8 * 60));
+        assert_eq!(Quiet::parse(steve_types::settings::QUIET_HOURS_OFF), None);
         assert_eq!(Quiet::parse("关闭"), None);
         assert_eq!(Quiet::parse("25:00 – 08:00"), None);
         assert_eq!(Quiet::parse("08:00 – 08:00"), None);
+    }
+
+    #[test]
+    fn resolve_quiet_recognizes_off_code_and_counts_invalid_values() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct InvalidCounter(Arc<AtomicU64>);
+        impl metrics::CounterFn for InvalidCounter {
+            fn increment(&self, value: u64) {
+                self.0.fetch_add(value, Ordering::SeqCst);
+            }
+            fn absolute(&self, value: u64) {
+                self.0.store(value, Ordering::SeqCst);
+            }
+        }
+        struct Recorder(Arc<AtomicU64>);
+        impl metrics::Recorder for Recorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                if key.name() == INVALID_QUIET_SETTING_METRIC {
+                    metrics::Counter::from_arc(Arc::new(InvalidCounter(self.0.clone())))
+                } else {
+                    metrics::Counter::noop()
+                }
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let invalid_count = Arc::new(AtomicU64::new(0));
+        let rec = Recorder(invalid_count.clone());
+        metrics::with_local_recorder(&rec, || {
+            assert_eq!(resolve_quiet(None), Quiet::parse(DEFAULT_QUIET));
+            assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(
+                resolve_quiet(Some(steve_types::settings::QUIET_HOURS_OFF)),
+                None
+            );
+            assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(
+                resolve_quiet(Some("22:00 – 09:00")),
+                Quiet::parse("22:00 – 09:00")
+            );
+            assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
+
+            assert_eq!(resolve_quiet(Some("关闭")), Quiet::parse(DEFAULT_QUIET));
+            assert_eq!(invalid_count.load(Ordering::SeqCst), 1);
+
+            assert_eq!(
+                resolve_quiet(Some("not-a-window")),
+                Quiet::parse(DEFAULT_QUIET)
+            );
+            assert_eq!(invalid_count.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[test]

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
+import { readdirSync, readFileSync, statSync } from "node:fs"
+import { dirname, join, relative, sep } from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 
 import {
   createSettingsAccess,
@@ -9,7 +12,7 @@ import {
   settingSpec,
   shouldShowUpdateIndicator,
 } from "../src/settings-access.ts"
-import { WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
+import { QUIET_HOURS_OFF, WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
 import { feishuQuietAccountInsertIndex, feishuQuietInsertIndex } from "../src/integrations/connections-model.ts"
 
 test("settingScope, editor, and settingEditAccess derive directly from Hub schema", () => {
@@ -29,7 +32,7 @@ test("settingScope, editor, and settingEditAccess derive directly from Hub schem
 
   assert.equal(settingScope("quiet"), "workspace")
   assert.equal(settingSpec("quiet").editor, "workspace_owner")
-  assert.equal(settingSpec("quiet").offValue, "关闭")
+  assert.equal(QUIET_HOURS_OFF, "off")
   assert.equal(settingRequiresWorkspaceOwner("quiet"), true)
   assert.deepEqual(settingEditAccess("quiet", { wsOwner: true }), {
     scope: "workspace",
@@ -66,17 +69,15 @@ test("settingScope, editor, and settingEditAccess derive directly from Hub schem
 
   for (const spec of Object.values(WORKSPACE_SETTINGS_SCHEMA).flat()) {
     assert.equal(
+      spec.editor === "member" || spec.editor === "workspace_owner",
+      true,
+      `${spec.key} must declare an explicit editor role`,
+    )
+    assert.equal(
       spec.scope === "member" && spec.editor === "workspace_owner",
       false,
       `${spec.key} must not combine member scope with workspace_owner editor`,
     )
-    if (spec.offValue !== undefined) {
-      assert.equal(
-        spec.values.includes(spec.offValue),
-        true,
-        `${spec.key} offValue ${spec.offValue} must be a valid option`,
-      )
-    }
   }
 
   assert.deepEqual(
@@ -84,7 +85,7 @@ test("settingScope, editor, and settingEditAccess derive directly from Hub schem
     ["quiet"],
   )
   const quietSpec = settingSpec("quiet")
-  assert.deepEqual([...quietSpec.values], ["23:00 – 08:00", "22:00 – 09:00", "关闭"])
+  assert.deepEqual([...quietSpec.values], ["23:00 – 08:00", "22:00 – 09:00", QUIET_HOURS_OFF])
   assert.equal(quietSpec.def, "23:00 – 08:00")
   assert.equal(
     WORKSPACE_SETTINGS_SCHEMA.look.some((s) => s.key === "reduceMotion"),
@@ -191,5 +192,35 @@ test("feishuQuietAccountInsertIndex places quiet hours right after the last Feis
       account("mail", "Mail"),
     ]),
     1,
+  )
+})
+
+test("all settings UI controls route writes through settings-controls.tsx wrapper", () => {
+  const srcRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "src")
+  const walk = (dir) => {
+    const files = []
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name)
+      if (statSync(p).isDirectory()) {
+        files.push(...walk(p))
+      } else if (/\.(ts|tsx)$/.test(name)) {
+        files.push(p)
+      }
+    }
+    return files
+  }
+  const directCallers = []
+  for (const file of walk(srcRoot)) {
+    const rel = relative(srcRoot, file).split(sep).join("/")
+    if (rel === "store.ts" || rel === "settings-controls.tsx") continue
+    const text = readFileSync(file, "utf8")
+    if (/\bsetSetting\s*\(/.test(text)) {
+      directCallers.push(rel)
+    }
+  }
+  assert.deepEqual(
+    directCallers,
+    [],
+    `setting controls must use schema-gated wrappers in settings-controls.tsx instead of calling setSetting directly: ${directCallers.join(", ")}`,
   )
 })

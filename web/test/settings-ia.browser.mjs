@@ -26,6 +26,8 @@
  *    `我的` `权限` row routes to `#/settings/permissions`; zero horizontal overflow in light & dark. */
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
+import { settingEditAccess, settingRequiresWorkspaceOwner } from "../src/settings-access.ts"
+import { WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
 import { agentEntry, capsHub, mcpServer, skillEntry } from "./caps-mock.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
@@ -479,7 +481,7 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
     }
     if (p === "/api/settings" && m === "PATCH") {
       const body = req.postDataJSON() ?? {}
-      if (!isWsOwner && ("quiet" in body || "noExecutor" in body)) {
+      if (!isWsOwner && Object.keys(body).some((k) => settingRequiresWorkspaceOwner(k))) {
         return json({ error: "workspace_owner_required" }, 403)
       }
       Object.assign(settings, body)
@@ -729,7 +731,7 @@ try {
       await acctQuietSelect.click()
       await page.getByRole("option", { name: "关闭" }).click()
       await page.waitForFunction(() => document.querySelector('[data-account-list] [data-select="settings-feishu-quiet"]')?.textContent?.includes("关闭"))
-      assert.deepEqual(settingsPatches.at(-1), { quiet: "关闭" })
+      assert.deepEqual(settingsPatches.at(-1), { quiet: "off" })
       await page.locator('[data-connections-view-toggle] [data-view-opt="domain"]').click()
 
       await page.locator('[data-settings-cat="mydevices"]').click()
@@ -749,6 +751,44 @@ try {
 
       await page.locator('[data-settings-cat="items"]').click()
       await page.locator('[data-settings-pane="items"] [data-select="settings-no-executor"]').waitFor()
+      {
+        const collectControlStates = async () =>
+          page.locator("[data-setting-key]").evaluateAll((els) =>
+            els.map((el) => {
+              const interactive = [...el.querySelectorAll("button[data-select], button[data-seg]")]
+              return {
+                key: el.getAttribute("data-setting-key"),
+                attrEditable: el.getAttribute("data-setting-editable"),
+                allDisabled: interactive.length > 0 && interactive.every((b) => b.disabled),
+                anyEnabled: interactive.some((b) => !b.disabled),
+                interactiveCount: interactive.length,
+              }
+            }),
+          )
+        const ownerSeen = new Map()
+        for (const cat of ["general", "myconn", "items"]) {
+          await page.locator(`[data-settings-cat="${cat}"]`).click()
+          await page.locator(`[data-settings-pane="${cat}"] [data-setting-key]`).first().waitFor()
+          for (const row of await collectControlStates()) ownerSeen.set(row.key, row)
+        }
+        const expectedSpecs = [
+          ...WORKSPACE_SETTINGS_SCHEMA.general,
+          ...WORKSPACE_SETTINGS_SCHEMA.myconn,
+          ...WORKSPACE_SETTINGS_SCHEMA.items,
+        ]
+        assert.deepEqual(
+          [...ownerSeen.keys()].sort(),
+          expectedSpecs.map((s) => s.key).sort(),
+          "owner DOM [data-setting-key] set matches schema categories",
+        )
+        for (const spec of expectedSpecs) {
+          const row = ownerSeen.get(spec.key)
+          const expected = settingEditAccess(spec.key, { wsOwner: true })
+          assert.ok(row.interactiveCount > 0, `${spec.key} has interactive control`)
+          assert.equal(row.attrEditable, String(expected.editable), `${spec.key} owner attrEditable`)
+          assert.equal(!row.allDisabled && row.anyEnabled, expected.editable, `${spec.key} owner disabled matches schema`)
+        }
+      }
 
       await page.locator('[data-settings-cat="tags"]').click()
       await page.locator('[data-settings-pane="tags"] [data-tags-pane]').waitFor()
@@ -923,6 +963,48 @@ try {
       await page.goto(base + "/#/settings/items")
       assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true)
       assert.match(await page.locator('[data-no-executor-owner-only]').innerText(), /只有工作空间主人能改/)
+      {
+        const collectControlStates = async () =>
+          page.locator("[data-setting-key]").evaluateAll((els) =>
+            els.map((el) => {
+              const interactive = [...el.querySelectorAll("button[data-select], button[data-seg]")]
+              return {
+                key: el.getAttribute("data-setting-key"),
+                attrEditable: el.getAttribute("data-setting-editable"),
+                allDisabled: interactive.length > 0 && interactive.every((b) => b.disabled),
+                anyDisabled: interactive.some((b) => b.disabled),
+                interactiveCount: interactive.length,
+              }
+            }),
+          )
+        const memberSeen = new Map()
+        for (const cat of ["general", "myconn", "items"]) {
+          await page.goto(`${base}/#/settings/${cat}`)
+          await page.locator(`[data-settings-pane="${cat}"] [data-setting-key]`).first().waitFor()
+          for (const row of await collectControlStates()) memberSeen.set(row.key, row)
+        }
+        const expectedSpecs = [
+          ...WORKSPACE_SETTINGS_SCHEMA.general,
+          ...WORKSPACE_SETTINGS_SCHEMA.myconn,
+          ...WORKSPACE_SETTINGS_SCHEMA.items,
+        ]
+        assert.deepEqual(
+          [...memberSeen.keys()].sort(),
+          expectedSpecs.map((s) => s.key).sort(),
+          "member DOM [data-setting-key] set matches schema categories",
+        )
+        for (const spec of expectedSpecs) {
+          const row = memberSeen.get(spec.key)
+          const expected = settingEditAccess(spec.key, { wsOwner: false })
+          assert.ok(row.interactiveCount > 0, `${spec.key} has interactive control`)
+          assert.equal(row.attrEditable, String(expected.editable), `${spec.key} member attrEditable`)
+          assert.equal(
+            expected.editable ? !row.anyDisabled : row.allDisabled,
+            true,
+            `${spec.key} member disabled state matches schema editor`,
+          )
+        }
+      }
 
       // A3 Item #1: retention clear memories shows disabled button + owner-only reason
       await page.goto(base + "/#/settings/retention")

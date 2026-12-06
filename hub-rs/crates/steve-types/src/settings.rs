@@ -69,10 +69,9 @@ pub enum SettingScope {
 }
 
 /// Who may modify a setting. `Member`: any workspace member (member-scoped keys apply to themselves only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingEditor {
-    #[default]
     Member,
     WorkspaceOwner,
 }
@@ -81,6 +80,12 @@ pub enum SettingEditor {
 pub const AWAY_HOURS_KEY: &str = "awayH";
 /// Default value for [`AWAY_HOURS_KEY`] when a member has not configured an override.
 pub const AWAY_HOURS_DEFAULT: &str = "4";
+/// Key for workspace Feishu auto-poll quiet hours in [`WorkspaceSettingsSchema`].
+pub const QUIET_HOURS_KEY: &str = "quiet";
+/// Stored code value that disables Feishu auto-poll quiet hours.
+pub const QUIET_HOURS_OFF: &str = "off";
+/// Default value for [`QUIET_HOURS_KEY`] when unset or unrecognized.
+pub const QUIET_HOURS_DEFAULT: &str = "23:00 – 08:00";
 
 /// One workspace setting's contract: key, allowed values, default, and optional value labels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,10 +97,7 @@ pub struct SettingSpec {
     pub live: bool,
     #[serde(default)]
     pub scope: SettingScope,
-    #[serde(default)]
     pub editor: SettingEditor,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub off_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<SettingLabels>,
 }
@@ -261,15 +263,6 @@ mod tests {
                 "setting {} cannot combine member scope with workspace_owner editor",
                 spec.key
             );
-            if let Some(off) = &spec.off_value {
-                assert!(
-                    spec.allows(off),
-                    "off_value {:?} of {} must be in values {:?}",
-                    off,
-                    spec.key,
-                    spec.values
-                );
-            }
         }
         assert!(find("reduceMotion").is_none());
         assert!(!allowed("reduceMotion", "开"));
@@ -306,8 +299,8 @@ mod tests {
         assert!(!requires_workspace_owner(AWAY_HOURS_KEY));
         assert!(!requires_workspace_owner("nope"));
         assert_eq!(
-            find("quiet").and_then(|spec| spec.off_value.as_deref()),
-            Some("关闭")
+            find(QUIET_HOURS_KEY).map(|spec| spec.def.as_str()),
+            Some(QUIET_HOURS_DEFAULT)
         );
         assert_eq!(
             find(AWAY_HOURS_KEY).map(|spec| spec.def.as_str()),
@@ -323,7 +316,6 @@ mod tests {
             live: true,
             scope: SettingScope::Workspace,
             editor: SettingEditor::WorkspaceOwner,
-            off_value: Some("off".into()),
             labels: None,
         });
         assert!(extended.requires_workspace_owner("customGuard"));
@@ -339,5 +331,29 @@ mod tests {
             serde_json::from_str(schema_json()).expect("reparse schema_json");
         assert_eq!(parsed, *schema());
         assert_eq!(serde_json::to_string(&parsed).unwrap(), schema_json());
+    }
+
+    #[test]
+    fn setting_spec_rejects_missing_editor_and_quiet_stores_off_code() {
+        let missing_editor = r#"{
+            "key": "noEditor",
+            "label": "No Editor",
+            "values": ["a", "b"],
+            "def": "a",
+            "live": true
+        }"#;
+        let res = serde_json::from_str::<SettingSpec>(missing_editor);
+        assert!(
+            res.is_err(),
+            "SettingSpec must require explicit `editor` instead of defaulting: {res:?}"
+        );
+        assert!(
+            allowed("quiet", "off"),
+            "quiet must accept ASCII code `off`"
+        );
+        assert!(
+            !allowed("quiet", "关闭"),
+            "quiet must reject UI Chinese literal `关闭`"
+        );
     }
 }

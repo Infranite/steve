@@ -22,11 +22,10 @@ import { Badge } from "@/components/affect/badge-clean"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
 import { cn } from "cn"
 import { Trans } from "react-i18next"
-import { ScopeHint, SettingsFrame } from "@/settings-shell"
-import { SetSelect } from "@/settings-controls"
-import { settingEditAccess, settingSpec } from "@/settings-access"
-import { WORKSPACE_SETTING_DEFAULTS, WORKSPACE_SETTING_VALUES } from "@/gen/settings-schema"
-import { isWorkspaceOwner, setSetting, st, useShellStore } from "@/store"
+import { SettingsFrame } from "@/settings-shell"
+import { SchemaSettingSelect, SchemaSettingSub } from "@/settings-controls"
+import { QUIET_HOURS_OFF, WORKSPACE_SETTING_DEFAULTS, WORKSPACE_SETTING_VALUES } from "@/gen/settings-schema"
+import { st, useShellStore } from "@/store"
 import { lang, t as tr, useT } from "@/i18n"
 import { hubQueryKey, useHubQuery } from "@/data/use-hub-query"
 import { qc } from "@/data/sync"
@@ -778,46 +777,41 @@ function ConnectionsOverview({
 function FeishuPullQuietRow({ indented = false }: { indented?: boolean }) {
   useShellStore()
   const t = useT()
-  const access = settingEditAccess("quiet", { wsOwner: isWorkspaceOwner() })
-  const quietSpec = settingSpec("quiet")
   const values = WORKSPACE_SETTING_VALUES.quiet as readonly string[]
   const raw = st.settings?.quiet
   const quietVal = raw && values.includes(raw) ? raw : WORKSPACE_SETTING_DEFAULTS.quiet
   const opts: [string, string][] = WORKSPACE_SETTING_VALUES.quiet.map((v) => [
     v,
-    v === quietSpec.offValue ? t("manage:connections.pullQuietOff") : v,
+    v === QUIET_HOURS_OFF ? t("manage:connections.pullQuietOff") : v,
   ])
   return (
     <Row
       className={cn("max-sm:flex-col max-sm:items-stretch max-sm:gap-2", indented && "pl-9.5!")}
       title={t("manage:connections.pullQuietTitle")}
       sub={
-        <span className="flex flex-col gap-1">
-          <span>
+        <SchemaSettingSub
+          settingKey="quiet"
+          alwaysShowHint
+          editableHintText={t("manage:connections.pullQuietScope")}
+          lockedHintText={t("manage:connections.pullQuietScopeOwnerOnly")}
+          lockedDataAttr="data-pull-quiet-owner-only"
+          description={
             <Trans
               t={t}
               i18nKey="manage:connections.pullQuietSub"
               components={{ a: <a href="#/settings/notify" className="steve-link" /> }}
             />
-          </span>
-          <ScopeHint
-            kind={access.editable ? "ws" : "owner"}
-            data-pull-quiet-owner-only={!access.editable ? "" : undefined}
-          >
-            {t(access.editable ? "manage:connections.pullQuietScope" : "manage:connections.pullQuietScopeOwnerOnly")}
-          </ScopeHint>
-        </span>
+          }
+        />
       }
       data-row="pull-quiet"
     >
-      <SetSelect
+      <SchemaSettingSelect
+        settingKey="quiet"
         testId="settings-feishu-quiet"
         label={t("manage:connections.pullQuietTitle")}
         value={quietVal}
-        disabled={!access.editable}
-        title={!access.editable ? t("manage:settings.scopeWsOwnerOnly") : undefined}
         options={opts}
-        onChange={(v) => { if (access.editable) setSetting({ quiet: v }) }}
       />
     </Row>
   )

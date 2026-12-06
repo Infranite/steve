@@ -2072,7 +2072,6 @@ mod tests {
             live: true,
             scope: steve_types::settings::SettingScope::Workspace,
             editor: steve_types::settings::SettingEditor::WorkspaceOwner,
-            off_value: Some("off".into()),
             labels: None,
         });
         let custom_patch: Map<String, Value> =

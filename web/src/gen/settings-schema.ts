@@ -12,7 +12,7 @@ export const WORKSPACE_SETTINGS_SCHEMA = {
     { key: "archDays", values: ["7","30","90","0"], def: "30", live: true, scope: "workspace", editor: "member" },
   ],
   "myconn": [
-    { key: "quiet", values: ["23:00 – 08:00","22:00 – 09:00","关闭"], def: "23:00 – 08:00", live: false, scope: "workspace", editor: "workspace_owner", offValue: "关闭" },
+    { key: "quiet", values: ["23:00 – 08:00","22:00 – 09:00","off"], def: "23:00 – 08:00", live: false, scope: "workspace", editor: "workspace_owner" },
   ],
   "look": [
   ],
@@ -22,6 +22,8 @@ export const WORKSPACE_SETTINGS_SCHEMA = {
     { key: "keepMail", values: ["30","90","365"], def: "90", live: true, scope: "workspace", editor: "member" },
   ],
 } as const
+
+export const QUIET_HOURS_OFF = "off" as const
 
 export const WORKSPACE_SETTING_DEFAULTS = {
   "awayH": "4",
@@ -45,7 +47,7 @@ export const WORKSPACE_SETTING_VALUES = {
   "quotaAutoHandoff": ["on","off"],
   "quotaWaitMinutes": ["0","5","10","15","30"],
   "archDays": ["7","30","90","0"],
-  "quiet": ["23:00 – 08:00","22:00 – 09:00","关闭"],
+  "quiet": ["23:00 – 08:00","22:00 – 09:00","off"],
   "keepSess": ["90 天","1 年","永久"],
   "keepRaw": ["7","30","90"],
   "keepMail": ["30","90","365"],

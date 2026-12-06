@@ -2867,7 +2867,7 @@ mod tests {
         let err = settings_patch(
             State(st.clone()),
             Extension(owner_cx.clone()),
-            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
         )
         .await
         .unwrap_err()
@@ -2919,7 +2919,7 @@ mod tests {
         let ok_resp = settings_patch(
             State(st.clone()),
             Extension(owner_cx.clone()),
-            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
         )
         .await
         .unwrap();
@@ -2931,12 +2931,22 @@ mod tests {
                 .as_deref(),
             Some("0")
         );
+        let invalid = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static("{\"quiet\":\"关闭\"}".as_bytes()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
         assert_eq!(
             st.backend
                 .settings_all(steve_store::WS)
                 .unwrap()
                 .get("quiet"),
-            Some(&json!("关闭"))
+            Some(&json!("off"))
         );
         assert_eq!(audit_count(), baseline_audits + 1);
         let mut committed_settings_events = 0usize;
@@ -3056,7 +3066,6 @@ mod tests {
             live: true,
             scope: steve_types::settings::SettingScope::Workspace,
             editor: steve_types::settings::SettingEditor::WorkspaceOwner,
-            off_value: Some("off".into()),
             labels: None,
         });
 

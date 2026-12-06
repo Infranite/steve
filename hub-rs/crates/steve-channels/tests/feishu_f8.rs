@@ -280,7 +280,7 @@ const MY_CHATS: usize = 6;
 #[tokio::test]
 async fn first_round_sets_cursors_without_backfill_then_a_dm_lands_within_a_round() {
     let h = setup().await;
-    set_setting(&h, "quiet", "关闭");
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     let lists_before = h.fake.requests_to(Endpoint::ListChats).len();
     let mut p = poller(&h);
     let r = p.round().await;
@@ -366,7 +366,7 @@ async fn first_round_sets_cursors_without_backfill_then_a_dm_lands_within_a_roun
     assert_eq!(p.next_delay(&r, now), BURST_INTERVAL);
     h.env.clock.advance(self_poll::BURST_FOR_MS + 1);
     let quiet_off = h.env.clock.now();
-    set_setting(&h, "quiet", "关闭");
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     assert_eq!(
         p.next_delay(&Default::default(), quiet_off),
         DEFAULT_INTERVAL
@@ -548,7 +548,7 @@ async fn a_group_the_bot_only_hears_mentions_in_is_still_read() {
 #[tokio::test]
 async fn a_rate_limit_ends_the_round_and_carries_the_rest_over() {
     let h = setup().await;
-    set_setting(&h, "quiet", "关闭");
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     let mut p = poller(&h);
     p.round().await;
     add(
@@ -577,7 +577,7 @@ async fn a_rate_limit_ends_the_round_and_carries_the_rest_over() {
     assert_eq!(self_messages(&h).len(), 1);
 
     // a short reset still waits one interval
-    set_setting(&h, "quiet", "关闭");
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     h.fake.set_rate_limit_reset(1);
     h.fake.rate_limit_next(Endpoint::ListChats, 1);
     let r = p.round().await;
@@ -608,7 +608,11 @@ async fn quiet_hours_slow_the_pace() {
         QUIET_INTERVAL,
         "08:30"
     );
+    // Legacy unrecognized Chinese literal falls back to default quiet hours instead of disabling them;
+    // the structured `"off"` code disables quiet hours cleanly.
     set_setting(&h, "quiet", "关闭");
+    assert_eq!(p.next_delay(&r, night), QUIET_INTERVAL);
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     assert_eq!(p.next_delay(&r, night), DEFAULT_INTERVAL);
     // the zone setting moves them: 02:00 Taipei is 18:00 UTC the day before
     set_setting(&h, "quiet", "23:00 – 08:00");
@@ -778,7 +782,7 @@ async fn your_account_reads_a_chats_history_on_demand() {
 #[tokio::test]
 async fn more_than_fifty_messages_in_one_second_are_paged_and_not_repeated() {
     let h = setup().await;
-    set_setting(&h, "quiet", "关闭");
+    set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);
     let mut p = poller(&h);
     assert!(p.round().await.error.is_none());
     let at = add(

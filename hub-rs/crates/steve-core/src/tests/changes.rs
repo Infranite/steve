@@ -482,6 +482,26 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
         proposal["changes"],
         json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "关闭"}])
     );
+    let draft_id = proposal["id"].as_str().expect("proposal id");
+    assert_eq!(
+        proposal["patch"],
+        json!({"quiet": steve_types::settings::QUIET_HOURS_OFF})
+    );
+    let stored_ops = k
+        .core
+        .store()
+        .store()
+        .read(|r| steve_store::base::changesets::ChangeSets(r).get(draft_id))
+        .unwrap()
+        .unwrap()
+        .ops;
+    assert_eq!(
+        stored_ops,
+        vec![json!({
+            "op": "core.settings.patch",
+            "patch": {"quiet": steve_types::settings::QUIET_HOURS_OFF}
+        })]
+    );
 }
 
 #[tokio::test]
@@ -1605,7 +1625,12 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
     };
 
     for (key, initial, next_val, overwrite_val) in [
-        ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
+        (
+            steve_types::settings::QUIET_HOURS_KEY,
+            steve_types::settings::QUIET_HOURS_DEFAULT,
+            "22:00 – 09:00",
+            steve_types::settings::QUIET_HOURS_OFF,
+        ),
         ("noExecutor", "ask", "steve", "ask"),
     ] {
         let mut init_map = serde_json::Map::new();

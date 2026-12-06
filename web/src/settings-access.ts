@@ -12,7 +12,6 @@ export type SchemaSettingSpec<K extends string = WorkspaceSettingKey> = {
   readonly live: boolean
   readonly scope: SettingScope
   readonly editor: SettingEditor
-  readonly offValue?: string
 }
 
 /** Derives all setting metadata and editability lookups from a single schema index. */
