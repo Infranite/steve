@@ -311,8 +311,35 @@ export function toggleRail() {
   if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; localStorage.setItem(RAIL, railOpen ? "1" : "0") } else sheetOpen = !sheetOpen
   bump()
 }
+export function openRail() {
+  if (wide()) {
+    historyOpen = false
+    railOpen = true
+    try {
+      localStorage.setItem(RAIL, "1")
+    } catch {
+      /* ignore storage errors */
+    }
+  } else sheetOpen = true
+  bump()
+}
 export function setHistory(open: boolean) { historyOpen = open; if (open && !wide()) sheetOpen = false; bump() }
+export function openNoticeSheet() {
+  sheetOpen = true
+  bump()
+  setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50)
+}
 export function showNotices() { if (wide()) { historyOpen = false; if (!railOpen) toggleRail(); else bump() } else { sheetOpen = true; bump() } setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50) }
+export function ChatRailSheet() {
+  useRail()
+  const t = useT()
+  const head = <PanelHead title={t("shell:chat.items")} closeLabel={t("shell:chat.hideRail")} onClose={() => { sheetOpen = false; bump() }} closeTest="data-rail-close" data-rail-head />
+  return (
+    <Sheet open={sheetOpen} onOpenChange={(o) => { sheetOpen = o; bump() }}>
+      <SheetContent side="right" showCloseButton={false} className="w-[88vw] max-w-[360px]! gap-0 overflow-hidden p-0" data-rail="sheet"><SheetTitle className="sr-only">{t("shell:chat.railTitle")}</SheetTitle>{head}<div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 pb-8 pt-4"><RailBody /></div></SheetContent>
+    </Sheet>
+  )
+}
 
 /* the same notice again (a disk that keeps filling, the same release failing): one line, the latest, with the others under it */
 const family = (n: RNotice) => n.kind + ":" + n.text.split(/[\d(:,\uFF08\uFF1A\uFF0C]/)[0].trim()

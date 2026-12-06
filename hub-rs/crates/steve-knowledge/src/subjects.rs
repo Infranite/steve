@@ -4,7 +4,7 @@
 //! (`person` | `org` | `project` | `bot` | `other`), and `GET /kb/subjects/{type}/{id}` gives one
 //! subject's memories, documents, project proposals and recent uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::routing::get;
@@ -89,6 +89,91 @@ fn subject_category(
     }
 }
 
+pub(crate) fn canonical_party_id(
+    c: &mut impl Read,
+    ws: &str,
+    id: &str,
+) -> Result<String, StoreError> {
+    if memory_file::is_unresolved_subject(id) {
+        return Ok(id.to_string());
+    }
+    let mut contacts = Contacts::new(c);
+    let Some(start) = contacts.party(id)? else {
+        return Ok(id.to_string());
+    };
+    if start.workspace_id != ws {
+        return Ok(id.to_string());
+    }
+    if start.status == "merged" && start.merged_into.is_some() {
+        let resolved = contacts
+            .current_party(&start.id)?
+            .filter(|p| p.workspace_id == ws)
+            .map(|p| p.id)
+            .unwrap_or(start.id);
+        if resolved != id {
+            tracing::debug!(ws, from = id, into = %resolved, "resolved merged party subject");
+        }
+        return Ok(resolved);
+    }
+    Ok(start.id)
+}
+
+struct Canonicalizer<'a> {
+    ws: &'a str,
+    user: &'a str,
+    me_party: Option<&'a str>,
+    party_cache: HashMap<String, ObjRef>,
+}
+
+impl<'a> Canonicalizer<'a> {
+    fn new(viewer: &'a Viewer, me_party: Option<&'a str>) -> Self {
+        Self {
+            ws: &viewer.ws,
+            user: &viewer.user,
+            me_party,
+            party_cache: HashMap::new(),
+        }
+    }
+
+    fn canonical(&mut self, c: &mut impl Read, r: &ObjRef) -> Result<ObjRef, StoreError> {
+        match r.kind.as_str() {
+            "party" => {
+                if let Some(cached) = self.party_cache.get(&r.id) {
+                    return Ok(cached.clone());
+                }
+                let resolved_id = canonical_party_id(c, self.ws, &r.id)?;
+                let target = if self.me_party == Some(resolved_id.as_str()) {
+                    ObjRef::new("me", "me")
+                } else {
+                    ObjRef::new("party", &resolved_id)
+                };
+                self.party_cache.insert(r.id.clone(), target.clone());
+                Ok(target)
+            }
+            "me" if r.id == "me" || (!self.user.is_empty() && r.id == self.user) => {
+                Ok(ObjRef::new("me", "me"))
+            }
+            _ => Ok(r.clone()),
+        }
+    }
+}
+
+fn canonical_unique(
+    canon: &mut Canonicalizer<'_>,
+    c: &mut impl Read,
+    refs: impl IntoIterator<Item = ObjRef>,
+) -> Result<Vec<ObjRef>, StoreError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for r in refs {
+        let resolved = canon.canonical(c, &r)?;
+        if seen.insert(resolved.clone()) {
+            out.push(resolved);
+        }
+    }
+    Ok(out)
+}
+
 /// Everything visible to the viewer, gathered once: legacy memories, file-backed `memory_entries`,
 /// documents with their sources, and which project each item belongs to.
 struct Seen {
@@ -133,7 +218,10 @@ fn seen(c: &mut impl Read, viewer: &Viewer) -> Result<Seen, StoreError> {
     }
     let project_of = ItemEvidence(c).projects(&viewer.ws)?.into_iter().collect();
     let me_party = if !viewer.user.is_empty() {
-        Contacts::new(c).user_party(&viewer.ws, &viewer.user)?
+        match Contacts::new(c).user_party(&viewer.ws, &viewer.user)? {
+            Some(id) => Some(canonical_party_id(c, &viewer.ws, &id)?),
+            None => None,
+        }
     } else {
         None
     };
@@ -181,6 +269,7 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
     let viewer = m.viewer(who)?;
     crate::read_api(&m.store, |c| {
         let s = seen(c, &viewer)?;
+        let mut canon = Canonicalizer::new(&viewer, s.me_party.as_deref());
         let mut order: Vec<ObjRef> = Vec::new();
         let mut tally: HashMap<ObjRef, Tally> = HashMap::new();
         let mut bump = |r: ObjRef, f: &dyn Fn(&mut Tally)| {
@@ -190,7 +279,7 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
             f(tally.entry(r).or_default());
         };
         for x in &s.mems {
-            for r in mem_subjects(x, &s) {
+            for r in canonical_unique(&mut canon, c, mem_subjects(x, &s))? {
                 let (cand, at) = (x.status == "candidate", x.updated);
                 bump(r, &|t| {
                     t.mems += 1;
@@ -201,7 +290,7 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
         }
         let mut entry_doc_ids: HashMap<ObjRef, String> = HashMap::new();
         for e in &s.entries {
-            let r = ObjRef::new(&e.subject_type, &e.subject_id);
+            let r = canon.canonical(c, &ObjRef::new(&e.subject_type, &e.subject_id))?;
             if let Some(ref did) = e.doc_id {
                 entry_doc_ids
                     .entry(r.clone())
@@ -214,7 +303,8 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
             });
         }
         for (d, _) in &s.docs {
-            for r in doc_subjects(c, d)? {
+            let doc_refs = doc_subjects(c, d)?;
+            for r in canonical_unique(&mut canon, c, doc_refs)? {
                 let at = d.updated;
                 bump(r, &|t| {
                     t.docs += 1;
@@ -224,8 +314,9 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
         }
         for p in ProjectProposals(c).list(&viewer.ws, None, Some("pending"))? {
             if let Some(pid) = p.project_id.as_deref() {
+                let r = canon.canonical(c, &ObjRef::new("project", pid))?;
                 let at = p.updated;
-                bump(ObjRef::new("project", pid), &|t| {
+                bump(r, &|t| {
                     t.proposals += 1;
                     t.last = t.last.max(at);
                 });
@@ -272,13 +363,13 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
     })
 }
 
-fn entry_matches_subject(e: &MemoryEntryRow, r: &ObjRef, me_party: Option<&str>) -> bool {
-    if e.subject_type == r.kind && e.subject_id == r.id {
-        return true;
-    }
-    e.subject_type == "me"
-        && ((r.kind == "me" && r.id == "me")
-            || (r.kind == "party" && me_party == Some(r.id.as_str())))
+fn entry_matches_subject(
+    canon: &mut Canonicalizer<'_>,
+    c: &mut impl Read,
+    e: &MemoryEntryRow,
+    target: &ObjRef,
+) -> Result<bool, StoreError> {
+    Ok(&canon.canonical(c, &ObjRef::new(&e.subject_type, &e.subject_id))? == target)
 }
 
 /// `GET /kb/subjects/{type}/{id}`: `{type, id, name, category, party_kind, href, mems: [Mem…],
@@ -288,31 +379,36 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
     let viewer = m.viewer(who)?;
     crate::read_api(&m.store, |c| {
         let s = seen(c, &viewer)?;
-        let matching_entries: Vec<&MemoryEntryRow> = s
-            .entries
-            .iter()
-            .filter(|e| entry_matches_subject(e, r, s.me_party.as_deref()))
-            .collect();
-        let ref_name = References(c).in_workspace(&viewer, r)?;
-        if ref_name.is_none() && r.kind != "me" && matching_entries.is_empty() {
+        let mut canon = Canonicalizer::new(&viewer, s.me_party.as_deref());
+        let target = canon.canonical(c, r)?;
+        let mut matching_entries = Vec::new();
+        for e in &s.entries {
+            if entry_matches_subject(&mut canon, c, e, &target)? {
+                matching_entries.push(e);
+            }
+        }
+        let ref_name = References(c).in_workspace(&viewer, &target)?;
+        if ref_name.is_none() && target.kind != "me" && matching_entries.is_empty() {
             return Err(ApiError::not_found("对象"));
         }
         let name = ref_name
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| {
                 let doc_id = matching_entries.iter().find_map(|e| e.doc_id.as_deref());
-                memory_subject_name(c, &viewer, &r.kind, &r.id, doc_id)
+                memory_subject_name(c, &viewer, &target.kind, &target.id, doc_id)
             });
-        let (category, party_kind) = subject_category(c, &viewer.ws, r)?;
+        let (category, party_kind) = subject_category(c, &viewer.ws, &target)?;
         let mem_uses = use_counts(c, &who.ws, "mem")?;
         let doc_uses = use_counts(c, &who.ws, "chunk")?;
         let mut objs = Vec::new();
         let mut mems_with_ts: Vec<(i64, String, Value)> = Vec::new();
-        for x in s.mems.iter().filter(|x| mem_subjects(x, &s).contains(r)) {
-            let mut v = mem_json_for(c, &viewer, x);
-            add_used(&mut v, &mem_uses);
-            objs.push(("mem".to_string(), x.id.clone()));
-            mems_with_ts.push((x.updated, x.id.clone(), v));
+        for x in &s.mems {
+            if canonical_unique(&mut canon, c, mem_subjects(x, &s))?.contains(&target) {
+                let mut v = mem_json_for(c, &viewer, x);
+                add_used(&mut v, &mem_uses);
+                objs.push(("mem".to_string(), x.id.clone()));
+                mems_with_ts.push((x.updated, x.id.clone(), v));
+            }
         }
         for e in matching_entries {
             if let Some((_, v)) = memory_entry_json(c, &viewer, e) {
@@ -324,30 +420,32 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
         let mems_out: Vec<Value> = mems_with_ts.into_iter().map(|(_, _, v)| v).collect();
         let mut docs_out = Vec::new();
         for (d, src) in &s.docs {
-            if doc_subjects(c, d)?.contains(r) {
+            let doc_refs = doc_subjects(c, d)?;
+            if canonical_unique(&mut canon, c, doc_refs)?.contains(&target) {
                 let mut v = doc_brief(d, src);
                 add_used(&mut v, &doc_uses);
                 objs.push(("chunk".to_string(), d.id.clone()));
                 docs_out.push(v);
             }
         }
-        let proposals_out = if r.kind == "project" && !memory_file::is_unresolved_subject(&r.id) {
-            ProjectProposals(c)
-                .list(&viewer.ws, Some(&r.id), None)?
-                .iter()
-                .map(|p| proposal_out(c, p))
-                .collect::<ApiResult<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        let proposals_out =
+            if target.kind == "project" && !memory_file::is_unresolved_subject(&target.id) {
+                ProjectProposals(c)
+                    .list(&viewer.ws, Some(&target.id), None)?
+                    .iter()
+                    .map(|p| proposal_out(c, p))
+                    .collect::<ApiResult<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
         let uses = provenance::recent_uses(c, &who.ws, &objs, USES_SHOWN)?;
         Ok(json!({
-            "type": r.kind,
-            "id": r.id,
+            "type": target.kind,
+            "id": target.id,
             "name": name,
             "category": category,
             "party_kind": party_kind,
-            "href": subject_href(r),
+            "href": subject_href(&target),
             "mems": mems_out,
             "docs": docs_out,
             "proposals": proposals_out,

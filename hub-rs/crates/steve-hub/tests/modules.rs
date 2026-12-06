@@ -302,7 +302,8 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
     let c = Client::login(&hub).await;
     let hub_tz = steve_runtime::tz::Zone::system().name();
 
-    // Workspace settings no longer carry a separate `tz` key.
+    // Workspace settings no longer carry a separate `tz`, device-only `reduceMotion`, or
+    // stats-owned `stats.timezone`.
     let (_, schema) = c.call("GET", "/api/settings/schema", None, None).await;
     assert!(
         schema["general"]
@@ -312,11 +313,29 @@ async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
         "workspace settings must not expose tz: {schema}"
     );
     assert_eq!(
+        schema["look"],
+        json!([]),
+        "look schema must not expose reduceMotion: {schema}"
+    );
+    assert_eq!(
         c.call("PATCH", "/api/settings", Some(json!({ "tz": "UTC" })), None)
             .await
             .0,
         400
     );
+    for (key, val) in [
+        ("reduceMotion", "开"),
+        ("reduceMotion", "关"),
+        ("stats.timezone", "UTC"),
+    ] {
+        assert_eq!(
+            c.call("PATCH", "/api/settings", Some(json!({ key: val })), None)
+                .await
+                .0,
+            400,
+            "PATCH /api/settings must reject {key}={val}"
+        );
+    }
 
     // 1) New user (unset): resolves to Hub machine timezone, never hardcoded UTC.
     let (code, tz) = c.call("GET", "/api/me/timezone", None, None).await;

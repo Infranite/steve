@@ -16,7 +16,7 @@ const table = [
   { match: "claude-sonnet-5-5", input: 2, output: 10, cache_read: 0.2, cache_write: 2.5, note: "官方标价" },
 ]
 const quote = (p, source, x = {}) => ({ ...p, source, via: null, since: 0, ...x })
-const prices = (failed) => ({
+const prices = (failed, { tzExplicit = null, tzSource = "hub", canEditTz = true } = {}) => ({
   prices: table, custom: false, defaults: table,
   unpriced: [{ model: "mystery-1", tokens: 500 }],
   models: [
@@ -26,20 +26,32 @@ const prices = (failed) => ({
     { model: "mystery-1", tokens: 500, match: null, via: null, price: null },
   ],
   catalog: { source: "Models.dev", url: "https://models.dev/api.json", enabled: true, synced: now - 26 * H, tried: failed ? now - H / 2 : now, error: failed ? "连接 Models.dev 超时" : null, models: 8536 },
-  tz: null, hub_tz: "Asia/Shanghai",
+  tz: tzExplicit ?? "Asia/Shanghai",
+  tz_explicit: tzExplicit,
+  tz_source: tzSource,
+  hub_tz: "Asia/Shanghai",
+  can_edit_tz: canEditTz,
 })
 
 const errors = []
 try {
   for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
-    let failed = true, synced = 0
+    let failed = true, synced = 0, tzExplicit = null, tzSource = "hub"
+    const tzPuts = []
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: width === 390 ? 844 : 1000 }, reducedMotion: "reduce", colorScheme: theme })
     page.on("pageerror", (e) => errors.push(e.message))
     await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
       const u = new URL(route.request().url())
       let data
-      if (u.pathname === "/api/stats/prices") data = prices(failed)
+      if (u.pathname === "/api/stats/prices") data = prices(failed, { tzExplicit, tzSource, canEditTz: true })
       else if (u.pathname === "/api/stats/prices/sync" && route.request().method() === "POST") { synced++; failed = false; data = { ok: true, models: 8536, changed: 3 } }
+      else if (u.pathname === "/api/stats/timezone" && route.request().method() === "PUT") {
+        const body = route.request().postDataJSON()
+        tzPuts.push(body.timezone)
+        tzExplicit = body.timezone
+        tzSource = body.timezone ? "workspace" : "hub"
+        data = { explicit: tzExplicit, effective: tzExplicit ?? "Asia/Shanghai", hub: "Asia/Shanghai", source: tzSource, rebuilding: true }
+      }
       else return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
       await route.fulfill({ contentType: "application/json", body: JSON.stringify(data) })
     })
@@ -89,6 +101,41 @@ try {
     assert.match(await last.getByLabel(`第 ${rows + 1} 行备注`).inputValue(), /Models\.dev · openai\/gpt-5/)
     assert.ok(await page.locator('[data-price-override="gpt-5"]').isDisabled(), "already in the table")
     assert.ok(await page.locator("[data-price-save]").isEnabled())
+
+    /* 按哪个时区切天: workspace owner can choose curated, custom IANA, and follow Hub; no Me link */
+    assert.equal(await page.locator('[data-stats-tz] a[href*="contacts/me"]').count(), 0)
+    assert.equal(await page.locator("[data-stats-tz-source]").getAttribute("data-stats-tz-source"), "hub")
+    await page.locator("[data-stats-tz-select]").click()
+    await page.getByRole("option", { name: "America/New_York", exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('[data-stats-tz-source]')?.getAttribute("data-stats-tz-source") === "workspace")
+    await page.locator("[data-stats-tz-select]").click()
+    await page.getByRole("option", { name: /其他 IANA 时区/ }).click()
+    await page.locator("[data-stats-tz-input]").fill("Europe/Berlin")
+    await page.locator("[data-stats-tz-save]").click()
+    await page.locator("[data-stats-tz-custom]").waitFor({ state: "detached" })
+    await page.locator("[data-stats-tz-select]").click()
+    await page.getByRole("option", { name: /跟随 Hub 机器时区/ }).click()
+    await page.waitForFunction(() => document.querySelector('[data-stats-tz-source]')?.getAttribute("data-stats-tz-source") === "hub")
+    assert.deepEqual(tzPuts, ["America/New_York", "Europe/Berlin", null])
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll("[data-stats-settings] section")].filter((s) => s.getBoundingClientRect().right > innerWidth + 1).length), 0)
+    await page.close()
+  }
+
+  /* Non-owner member sees read-only workspace stats timezone with no editable select or Me link */
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: width === 390 ? 844 : 1000 }, reducedMotion: "reduce", colorScheme: "light" })
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+      const u = new URL(route.request().url())
+      if (u.pathname === "/api/stats/prices") return route.fulfill({ contentType: "application/json", body: JSON.stringify(prices(false, { tzExplicit: "Asia/Tokyo", tzSource: "workspace", canEditTz: false })) })
+      return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
+    })
+    await page.goto(base + "/test/fixtures/stats-prices.html")
+    await page.locator("[data-stats-settings]").waitFor()
+    assert.equal(await page.locator("[data-stats-tz-select]").count(), 0)
+    assert.equal(await page.locator('[data-stats-tz] a[href*="contacts/me"]').count(), 0)
+    assert.equal(await page.locator("[data-stats-tz-readonly]").getAttribute("data-stats-tz-readonly"), "Asia/Tokyo")
+    assert.equal(await page.locator("[data-stats-tz-source]").getAttribute("data-stats-tz-source"), "workspace")
     await page.close()
   }
 

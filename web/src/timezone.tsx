@@ -1,5 +1,5 @@
 /* Single user-timezone UI: edited ONLY in "我" (#/contacts/me), displayed as "跟随你的时区"
- * with a direct link everywhere else (Notifications, Stats, Automations, Calendar). */
+ * with a direct link everywhere else (Notifications, Automations, Calendar). */
 import { useState } from "react"
 import { CheckIcon, GlobeIcon } from "lucide-react"
 import { Button as AffectButton } from "@/components/affect/button-clean"
@@ -173,7 +173,7 @@ export function UserTimezoneControl({ hideScopeNote = false }: { hideScopeNote?:
   )
 }
 
-/** Inline read-only indicator shown on other pages (Notifications, Stats, Morning Brief)
+/** Inline read-only indicator shown on personal/module pages (Notifications, Morning Brief)
  *  pointing back to the single timezone setting in "我". */
 export function TimezoneFollowInline({
   tzOverride,

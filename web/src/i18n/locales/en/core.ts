@@ -77,6 +77,8 @@ export default {
     confirmNo: "Not right",
     proposeYes: "Start",
     proposeNo: "Not needed",
+    botNoticeSetRecord: "Switched chat to record only",
+    botNoticeSetItem: "Started & set to always propose",
     handled: "Handled",
     allow: "Allow",
     deny: "Deny",

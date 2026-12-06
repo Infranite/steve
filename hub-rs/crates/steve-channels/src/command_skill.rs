@@ -156,6 +156,8 @@ impl Channels {
                             muted: set.muted,
                             trigger: Some(command.instruction),
                             burst_message_ids: Vec::new(),
+                            proposal_prompt: None,
+                            proposal_draft: None,
                         }),
                         from_self: command.from_self,
                     }))
@@ -478,6 +480,8 @@ mod tests {
             muted: false,
             trigger: Some("看下告警".into()),
             burst_message_ids: Vec::new(),
+            proposal_prompt: None,
+            proposal_draft: None,
         }
     }
 

@@ -136,7 +136,7 @@ try {
     await page.close()
   }
 
-  /* A5: Shared settings drafts (`awayH`, `reduceMotion`, `quiet`, `noExecutor`) require workspace owner on apply/undo, while non-owner settings (`depsAfter`) remain editable for members. */
+  /* A5: Shared settings drafts (`awayH`, `quiet`, `noExecutor`) require workspace owner on apply/undo, while non-owner settings (`depsAfter`) remain editable for members. */
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce", colorScheme: "light" })
     page.on("pageerror", e => errors.push(e.message))
@@ -147,7 +147,7 @@ try {
     assert.equal(await cards.nth(0).locator("[data-apply]").isDisabled(), true)
     assert.equal(await cards.nth(0).locator("[data-drop]").isDisabled(), false)
     assert.match(await cards.nth(0).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
-    // 1: reduceMotion applied -> undo disabled (collapsed and expanded)
+    // 1: awayH applied -> undo disabled (collapsed and expanded)
     assert.equal(await cards.nth(1).locator("[data-undo]").isDisabled(), true)
     assert.match(await cards.nth(1).locator("[data-proposal-owner-only]").innerText(), /工作空间主人/)
     await cards.nth(1).locator("[data-proposal-open]").click()

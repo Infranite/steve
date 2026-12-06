@@ -260,16 +260,10 @@ pub async fn me_timezone_put(
         ),
     };
     let mode_label = if canonical.is_some() { "user" } else { "hub" };
-    let (tz, owned, raw_store) = st
-        .write(move |r| {
-            let (tz, owned) = r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?;
-            Ok((tz, owned, r.raw_store()))
-        })
+    let tz = st
+        .write(move |r| Ok(r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?))
         .await?;
     metrics::counter!("steve_user_timezone_updates_total", "source" => mode_label).increment(1);
-    for ws_id in owned {
-        super::stats::spawn_rebuild(raw_store.clone(), ws_id);
-    }
     ok(serde_json::to_value(tz).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 

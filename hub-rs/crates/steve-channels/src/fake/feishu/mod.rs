@@ -14,7 +14,7 @@ mod registration;
 mod user;
 mod ws;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -156,6 +156,13 @@ pub(crate) struct TokenInfo {
     pub revoked: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct FakeOverride {
+    pub status: u16,
+    pub body: serde_json::Value,
+    pub append_bearer: bool,
+}
+
 /// Mutable runtime state besides the world.
 #[derive(Debug)]
 pub(crate) struct Runtime {
@@ -198,6 +205,8 @@ pub(crate) struct Runtime {
     pub resource_delay: Duration,
     /// … and answers this instead of the resource: `(status, content type, body)`.
     pub resource_answer: Option<(u16, String, Vec<u8>)>,
+    pub next_response: HashMap<Endpoint, VecDeque<FakeOverride>>,
+    pub endpoint_delay: HashMap<Endpoint, Duration>,
 }
 
 impl Runtime {
@@ -232,6 +241,8 @@ impl Runtime {
             reg: registration::RegFake::default(),
             resource_delay: Duration::ZERO,
             resource_answer: None,
+            next_response: HashMap::new(),
+            endpoint_delay: HashMap::new(),
         }
     }
 
@@ -443,6 +454,45 @@ impl FakeFeishu {
     /// `ep` answers tenant (bot) tokens with the missing-scope error; user tokens pass.
     pub fn deny_bot(&self, ep: Endpoint) {
         self.shared.rt().denied_tenant.insert(ep);
+    }
+
+    /// Makes the next request to `ep` answer `(status, body)` right after auth/rate-limit gating.
+    pub fn fail_next(&self, ep: Endpoint, status: u16, body: serde_json::Value) {
+        self.shared
+            .rt()
+            .next_response
+            .entry(ep)
+            .or_default()
+            .push_back(FakeOverride {
+                status,
+                body,
+                append_bearer: false,
+            });
+    }
+
+    /// Makes the next request to `ep` answer with `code` and a `msg` containing `prefix` plus the
+    /// request's bearer token (for testing exact-token scrubbing).
+    pub fn fail_next_echo_bearer(&self, ep: Endpoint, status: u16, code: i64, prefix: &str) {
+        self.shared
+            .rt()
+            .next_response
+            .entry(ep)
+            .or_default()
+            .push_back(FakeOverride {
+                status,
+                body: serde_json::json!({"code": code, "msg": prefix}),
+                append_bearer: true,
+            });
+    }
+
+    /// Delays responses on `ep` by `d` (set `Duration::ZERO` to clear).
+    pub fn delay_endpoint(&self, ep: Endpoint, d: Duration) {
+        let mut rt = self.shared.rt();
+        if d.is_zero() {
+            rt.endpoint_delay.remove(&ep);
+        } else {
+            rt.endpoint_delay.insert(ep, d);
+        }
     }
 
     /// The user granted more scopes: every user token of `open_id` issued so far has them too (as

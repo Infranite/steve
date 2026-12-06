@@ -184,6 +184,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Bytes written by repository initialization, completed backups or restores. Labels: operation, purpose.",
     ),
     MetricSpec::counter(
+        "steve_bot_notice_total",
+        Count,
+        "Bot DM notice pipeline outcomes. Label: outcome (created, folded, rate_limited, seen, switched_item, switched_record).",
+    ),
+    MetricSpec::counter(
         "steve_bot_selection_blocked_total",
         Count,
         "Requests with no eligible placement. Counted once for each distinct reason. Label: reason.",
@@ -1896,6 +1901,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_sse_lagged_total",
         Count,
         "Times a stream fell behind the bus and replayed or reset.",
+    ),
+    MetricSpec::counter(
+        "steve_stats_timezone_updates_total",
+        Count,
+        "Workspace statistics day-cut time zone updates via PUT /api/stats/timezone. Labels: source (workspace, hub), rebuild (true, false).",
     ),
     MetricSpec::counter(
         "steve_store_queries_total",

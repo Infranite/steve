@@ -68,6 +68,8 @@ export type ChatTodoRow = {
   group: ChatTodoGroupId
   entityKind: "decision" | "todo" | "item" | "session"
   entityId: string
+  itemId?: string | null
+  sessionId?: string | null
   title: string
   note: string
   projectId: string | null
@@ -440,6 +442,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         group: "decide",
         entityKind: "decision",
         entityId: d.id,
+        itemId: linked?.id ?? null,
+        sessionId: session?.id ?? null,
         title,
         note,
         ...proj,
@@ -480,6 +484,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
           group: "done",
           entityKind: "todo",
           entityId: td.id,
+          itemId: linked?.id ?? null,
+          sessionId: null,
           title: td.text,
           note: linked ? `${linked.id}` : "",
           ...proj,
@@ -522,6 +528,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       group: "todo",
       entityKind: "todo",
       entityId: td.id,
+      itemId: linked?.id ?? null,
+      sessionId: null,
       title: td.text,
       note,
       ...proj,
@@ -552,6 +560,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         group: "done",
         entityKind: "item",
         entityId: item.id,
+        itemId: item.id,
+        sessionId: item.ss?.[0] ?? null,
         title: item.t,
         note: item.id,
         ...proj,
@@ -582,6 +592,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         group: "idle",
         entityKind: "item",
         entityId: item.id,
+        itemId: item.id,
+        sessionId: item.ss?.[0] ?? null,
         title: item.t,
         note: step ? `${idleLabel} · ${step}` : idleLabel,
         ...proj,
@@ -609,6 +621,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       group: "running",
       entityKind: "item",
       entityId: item.id,
+      itemId: item.id,
+      sessionId: active?.id ?? item.ss?.[0] ?? null,
       title: item.t,
       note,
       ...proj,
@@ -634,6 +648,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       group: "running",
       entityKind: "session",
       entityId: s.id,
+      itemId: null,
+      sessionId: s.id,
       title: s.title || s.id,
       note,
       ...proj,

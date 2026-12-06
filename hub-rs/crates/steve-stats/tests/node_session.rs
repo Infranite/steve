@@ -19,7 +19,7 @@ fn setup() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
     s.ensure_workspace().unwrap();
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("UTC")).unwrap();
     s.bots()
         .seed(
             "dev",

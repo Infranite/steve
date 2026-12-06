@@ -572,7 +572,6 @@ fn setting_label_shown(key: &str) -> Option<String> {
         "quotaWaitMinutes" => steve_i18n::t!("core.draft.setting.quotaWaitMinutes"),
         "archDays" => steve_i18n::t!("core.draft.setting.archDays"),
         "quiet" => steve_i18n::t!("core.draft.setting.quiet"),
-        "reduceMotion" => steve_i18n::t!("core.draft.setting.reduceMotion"),
         "keepSess" => steve_i18n::t!("core.draft.setting.keepSess"),
         "keepRaw" => steve_i18n::t!("core.draft.setting.keepRaw"),
         "keepMail" => steve_i18n::t!("core.draft.setting.keepMail"),
@@ -702,7 +701,7 @@ fn cat_title(cat: &str) -> String {
     match cat {
         "general" => steve_i18n::t!("core.settings_cat.general"),
         "items" => steve_i18n::t!("core.settings_cat.items"),
-        "notify" => steve_i18n::t!("core.settings_cat.notify"),
+        "myconn" => steve_i18n::t!("core.settings_cat.myconn"),
         "look" => steve_i18n::t!("core.settings_cat.look"),
         "data" => steve_i18n::t!("core.settings_cat.data"),
         _ => "undefined".into(),
@@ -1052,14 +1051,7 @@ pub struct ConfigAutoApplyOutcome {
 
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
-const AUTO_SETTINGS: [&str; 6] = [
-    "awayH",
-    "depsAfter",
-    "archDays",
-    "quiet",
-    "reduceMotion",
-    "item_prefix",
-];
+const AUTO_SETTINGS: [&str; 5] = ["awayH", "depsAfter", "archDays", "quiet", "item_prefix"];
 /// The module operations a request in the conversation applies at once: field edits of a contact,
 /// an organization or a team. Creating, closing, adding and anything of GitHub, channels or
 /// mail stays a preview.
@@ -1249,12 +1241,11 @@ const NEW_BOT_OPTION: &str = "bot:new:<名字> — 新建一个 Bot，名字写�
 const CORE_KINDS: [&str; 5] = ["bot", "project", "settings", "models", "tags"];
 
 /// The option lines of the core targets after the bots and projects (prompt display text).
-fn core_options() -> [&'static str; 7] {
+fn core_options() -> [&'static str; 6] {
     [
         "settings:general — 离开期间汇报",
         "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
-        "settings:notify — 免打扰时段",
-        "settings:look — 动态效果",
+        "settings:myconn — 飞书自动拉取的安静时段",
         "settings:data — 会话记录、事件原文、邮件正文的保留期限",
         "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
         "tags — 事项标签：新建、改名、改分类、改描述、删除",
@@ -2938,7 +2929,19 @@ mod tests {
         assert_eq!(d["archDays"], "30");
         assert_eq!(d["quotaAutoHandoff"], "on");
         assert_eq!(d["quotaWaitMinutes"], "10");
-        assert_eq!(d.len(), 12);
+        assert_eq!(d.len(), 11);
+        assert!(!d.contains_key("reduceMotion"));
+        assert!(
+            !ws_settings::allowed("reduceMotion", "开")
+                && !ws_settings::allowed("reduceMotion", "关")
+        );
+        assert!(!AUTO_SETTINGS.contains(&"reduceMotion"));
+        assert!(setting_label_shown("reduceMotion").is_none());
+        assert!(
+            !core_options()
+                .iter()
+                .any(|l| l.starts_with("settings:look"))
+        );
         assert!(!d.contains_key("lang") && !d.contains_key("home"));
         assert!(
             !ws_settings::allowed("lang", "简体中文") && !ws_settings::allowed("lang", "English")
@@ -2972,7 +2975,7 @@ mod tests {
             .into_iter()
             .map(|(k, _)| k)
             .collect();
-        assert_eq!(keys, ["general", "items", "notify", "look", "data"]);
+        assert_eq!(keys, ["general", "items", "myconn", "look", "data"]);
     }
 
     #[test]

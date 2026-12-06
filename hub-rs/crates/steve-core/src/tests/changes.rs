@@ -456,7 +456,7 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
 
     let (ask, drafted) = k
         .core
-        .config_request(WS, "免打扰：关闭", None)
+        .config_request(WS, "飞书自动拉取的安静时段：关闭", None)
         .await
         .unwrap();
     assert!(!ask);
@@ -464,11 +464,13 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
     let proposal = drafted[0].proposal.as_ref().expect("proposal");
     assert_eq!(
         proposal["target"],
-        json!({"kind": "settings", "id": "notify"})
+        json!({"kind": "settings", "id": "myconn"})
     );
+    assert_eq!(proposal["title"], json!("设置 · 我的连接"));
+    assert_eq!(proposal["href"], json!("#/settings/myconn"));
     assert_eq!(
         proposal["changes"],
-        json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "关闭"}])
+        json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "关闭"}])
     );
 }
 
@@ -480,23 +482,24 @@ async fn prose_question_negation_or_compound_setting_request_still_uses_model_pi
     k.gw.set(move |p, _| {
         seen_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"],"ask":true}"#.into())
+            Ok(r#"{"targets":["settings:myconn"],"ask":true}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
     for req in [
-        "现在免打扰是几点",
-        "免打扰现在是关闭吗",
-        "不要把免打扰改成关闭",
+        "现在飞书自动拉取的安静时段是几点",
+        "飞书自动拉取的安静时段现在是关闭吗",
+        "不要把飞书自动拉取的安静时段改成关闭",
         "字号太大了",
         "is tz UTC",
-        "免打扰=关闭，字号=大",
+        "飞书自动拉取的安静时段=关闭，字号=大",
+        "现在免打扰是几点",
     ] {
         let picked = k.core.pick_targets(WS, req, None).await.unwrap();
         assert!(picked.ask, "request must go through model picker: {req}");
     }
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 7);
 }
 
 #[tokio::test]
@@ -809,6 +812,93 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     let after_second_restart = k.reopened();
     after_second_restart.undo(&p.id, "me", WS).unwrap();
     assert_eq!(k.db().bot("dev").unwrap().unwrap().accept_mode, "inherit");
+}
+
+#[tokio::test]
+async fn retired_reduce_motion_setting_is_omitted_and_rejected() {
+    let k = Kit::new();
+    let (title, href, now) = k
+        .core
+        .describe(WS, &target("settings", Some("look")))
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), href.as_str()),
+        ("设置 · 外观", "#/settings/look")
+    );
+    assert!(
+        now.is_empty(),
+        "look category has no server settings: {now:?}"
+    );
+
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            assert!(!p.contains("settings:look"));
+            Ok(r#"{"targets":["settings:general"],"ask":false}"#.into())
+        } else {
+            Ok(r#"{"changes":[{"key":"reduceMotion","value":"开"}]}"#.into())
+        }
+    });
+    let (_, drafted) = k
+        .core
+        .config_request(WS, "打开减弱动态效果", None)
+        .await
+        .unwrap();
+    assert_eq!(drafted.len(), 1);
+    assert!(
+        drafted[0].proposal.is_none(),
+        "retired reduceMotion must not produce a proposal: {drafted:?}"
+    );
+
+    // Direct core.settings.patch apply is also rejected fail-closed for retired `reduceMotion`
+    // and stats-owned `stats.timezone`.
+    let mut reg = steve_modules::Registry::default();
+    k.core.register_change_ops(&mut reg);
+    let modules = steve_modules::Modules::new(k.db().store().clone(), k.core.module_gateway(), reg);
+    let caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let prepared = steve_modules::changes::Prepared {
+        target_id: Some("look".into()),
+        revision: None,
+        title: "Patch settings".into(),
+        href: String::new(),
+        subject: String::new(),
+        fields: vec![],
+        ops: vec![],
+        free_text: None,
+        context: json!(null),
+    };
+    for bad_patch in [
+        json!({ "reduceMotion": "开" }),
+        json!({ "stats.timezone": "UTC" }),
+    ] {
+        let plan = steve_modules::changes::Plan {
+            ops: vec![json!({
+                "op": "core.settings.patch",
+                "patch": bad_patch,
+            })],
+            changes: vec![],
+        };
+        let proposal = steve_modules::changes::store_plan_with_request(
+            &modules,
+            &caller,
+            "settings",
+            &prepared,
+            plan,
+            steve_modules::changes::Origin::default(),
+            "patch",
+        )
+        .unwrap();
+        let err = steve_modules::changes::apply(&modules, &caller, &proposal.id).unwrap_err();
+        assert!(
+            matches!(err, steve_modules::ApiError::Rule(_)),
+            "expected Rule error for {bad_patch}, got {err:?}"
+        );
+    }
+    let all = k.db().settings_all(WS).unwrap();
+    assert!(!all.contains_key("reduceMotion"));
+    assert!(!all.contains_key("stats.timezone"));
 }
 
 #[test]
@@ -1259,7 +1349,6 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
 
     for (key, initial, next_val, overwrite_val) in [
         ("awayH", "4", "8", "2"),
-        ("reduceMotion", "关", "开", "关"),
         ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
         ("noExecutor", "ask", "steve", "ask"),
     ] {
@@ -1319,10 +1408,10 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
     let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
     k.gw.set(|p, _| {
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"]}"#.into())
+            Ok(r#"{"targets":["settings:myconn"]}"#.into())
         } else {
             assert!(
-                p.contains("Steve settings · notify"),
+                p.contains("Steve settings · myconn"),
                 "unexpected prompt: {p}"
             );
             Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
