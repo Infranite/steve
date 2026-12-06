@@ -103,6 +103,7 @@ async function openWorkspace({ lang = "zh-CN", editable = true, breakerTripped =
     return route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
   })
   await page.goto(base + "/test/fixtures/settings-panes.html#/settings/permissions")
+  await page.waitForFunction((l) => document.documentElement.lang === l, lang)
   await page.locator('[data-permission-policy]').waitFor()
   await page.locator('[data-delegated-approval]').waitFor()
   return { page, puts, delegatedPuts, getBreakerResets: () => breakerResets }
@@ -192,6 +193,7 @@ try {
     await group.locator('[data-choice="full_access"]').click()
     const dlg = page.locator("[data-full-access-confirm]")
     await dlg.waitFor()
+    await dlg.locator("[data-full-access-risks]").filter({ hasText: /no longer ask/i }).waitFor()
     const risksText = await dlg.locator("[data-full-access-risks]").innerText()
     assert.match(risksText, /no longer ask/i)
     assert.match(risksText, /network/i)
