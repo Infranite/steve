@@ -79,7 +79,7 @@ pub struct CardAttr {
 /// Storage backing a [`CardMem`] entry rendered into a contact card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardMemSource {
-    /// Legacy SQLite `memories` table (`mem:<id>`).
+    /// SQLite `mems` rows (`mem:<id>`).
     Memory,
     /// File-backed `memory_entries` sidecar + `kb_chunks` prose (`memory_entry:<id>`).
     MemoryEntry,
