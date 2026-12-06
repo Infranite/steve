@@ -1,8 +1,8 @@
 //! Shared structured projection & invalidation helpers for GitHub analysis reports.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
-use sea_query::{Expr, ExprTrait, Order, Query};
+use sea_query::{Expr, ExprTrait, JoinType, Order, Query, SelectStatement, WindowStatement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_types::{
@@ -30,7 +30,6 @@ pub const ISSUE_TARGET_OBJECT_KIND: &str = "gh_issue_triage";
 pub const REPO_TARGET_OBJECT_KIND: &str = "gh_repo";
 pub const ANALYSIS_APPROVAL_ACTOR: &str = "github_analysis";
 pub const COMMENT_SUBJECT_TYPE: &str = "gh_comment";
-const HYDRATE_BATCH_SIZE: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisSubject {
@@ -298,8 +297,49 @@ impl crate::contract::backend::FromCol for RawSubjectText {
     }
 }
 
+fn latest_analysis_subjects_query(
+    dialect: crate::contract::backend::Dialect,
+    ws: &str,
+    item_ids: &[&str],
+) -> SelectStatement {
+    let tie = dialect.insertion_order(Some("links"));
+    let window = WindowStatement::partition_by("subject_id")
+        .order_by("created", Order::Desc)
+        .order_by_expr(tie.clone(), Order::Desc)
+        .take();
+    let ranked = Query::select()
+        .expr_as(tie, "link_order")
+        .expr_window_as(Expr::cust("ROW_NUMBER()"), window, "rn")
+        .from("links")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("subject_type").eq("item"))
+        .and_where(Expr::col("subject_id").is_in(item_ids.iter().copied()))
+        .and_where(Expr::col("predicate").eq(ANALYSIS_RESULT_PREDICATE))
+        .take();
+    let props = Expr::col(("l", "props"));
+    let subj_expr: Expr = Expr::case(
+        dialect.json_valid(props.clone()),
+        dialect.json_field(props, "subject"),
+    )
+    .into();
+    Query::select()
+        .column(("l", "subject_id"))
+        .expr(subj_expr)
+        .from_subquery(ranked, "ranked")
+        .join_as(
+            JoinType::InnerJoin,
+            "links",
+            "l",
+            dialect
+                .insertion_order(Some("l"))
+                .eq(Expr::col(("ranked", "link_order"))),
+        )
+        .and_where(Expr::col(("ranked", "rn")).eq(1_i64))
+        .take()
+}
+
 /// Batch-hydrates latest `ItemAnalysisReport` projections for `(ws, item_id)` pairs in O(1)
-/// queries per workspace chunk, selecting only `$.subject` from link `props`.
+/// queries per workspace chunk, selecting only `$.subject` from each item's latest link `props`.
 pub fn analysis_report_views_batch(
     c: &mut impl Read,
     ws_items: &[(&str, &str)],
@@ -315,39 +355,25 @@ pub fn analysis_report_views_batch(
     for (ws, mut items) in by_ws {
         items.sort_unstable();
         items.dedup();
-        for chunk in items.chunks(HYDRATE_BATCH_SIZE) {
-            let subj_expr = c.db().dialect().json_field(Expr::col("props"), "subject");
-            let tie = c.db().dialect().insertion_order(Some("links"));
-            let link_rows: Vec<(String, Option<String>)> = c.all(
-                Query::select()
-                    .column("subject_id")
-                    .expr(subj_expr)
-                    .from("links")
-                    .and_where(Expr::col("workspace_id").eq(ws))
-                    .and_where(Expr::col("subject_type").eq("item"))
-                    .and_where(Expr::col("subject_id").is_in(chunk.iter().copied()))
-                    .and_where(Expr::col("predicate").eq(ANALYSIS_RESULT_PREDICATE))
-                    .order_by("subject_id", Order::Asc)
-                    .order_by("created", Order::Desc)
-                    .order_by_expr(tie, Order::Desc),
-                |r| Ok((r.get(0)?, r.get::<RawSubjectText>(1)?.0)),
-            )?;
-            let mut seen_items = HashSet::with_capacity(chunk.len());
+        for chunk in items.chunks(crate::views::CHUNK) {
+            let query = latest_analysis_subjects_query(c.db().dialect(), ws, chunk);
+            let link_rows: Vec<(String, Option<String>)> =
+                c.all(&query, |r| Ok((r.get(0)?, r.get::<RawSubjectText>(1)?.0)))?;
             let mut subjects: HashMap<String, AnalysisSubject> = HashMap::new();
             for (item_id, raw_subj) in link_rows {
-                if !seen_items.insert(item_id.clone()) {
-                    continue;
-                }
                 let Some(raw) = raw_subj else {
-                    tracing::warn!(item = %item_id, "ignoring github_analysis link missing $.subject");
+                    tracing::warn!(
+                        item = %item_id,
+                        "ignoring github_analysis link with invalid props or non-object $.subject"
+                    );
                     continue;
                 };
                 match serde_json::from_str::<AnalysisSubject>(&raw) {
                     Ok(subject) => {
                         subjects.insert(item_id, subject);
                     }
-                    Err(err) => {
-                        tracing::warn!(item = %item_id, error = %err, "ignoring corrupt $.subject on github_analysis link");
+                    Err(_) => {
+                        tracing::warn!(item = %item_id, "ignoring github_analysis link with invalid $.subject");
                     }
                 }
             }
@@ -464,6 +490,73 @@ pub fn emit_analysis_items_for_decisions(w: &mut W<'_>, decision_ids: &[String])
     Ok(())
 }
 
+fn object_links_query(ws: &str, object_type: &str, object_id: &str) -> SelectStatement {
+    // Projecting `created` prevents SQLite from treating `sqlite_autoindex_links_1` as a covering index.
+    Query::select()
+        .columns(["subject_type", "subject_id", "predicate", "created"])
+        .from("links")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("object_type").eq(object_type))
+        .and_where(Expr::col("object_id").eq(object_id))
+        .take()
+}
+
+fn target_links_query(
+    ws: &str,
+    repo_id: &str,
+    kind: AnalysisReportKind,
+    number: i64,
+) -> SelectStatement {
+    object_links_query(
+        ws,
+        target_object_kind(kind),
+        &target_object_id(repo_id, number),
+    )
+}
+
+fn repo_links_query(ws: &str, repo_id: &str) -> SelectStatement {
+    object_links_query(ws, REPO_TARGET_OBJECT_KIND, repo_id)
+}
+
+#[cfg(feature = "testkit")]
+pub fn analysis_lookup_queries_sql() -> Result<Vec<(&'static str, String)>> {
+    let d = crate::contract::backend::Dialect::Sqlite;
+    Ok(vec![
+        (
+            "emit_analysis_items_for_target_pr",
+            d.render(&target_links_query(
+                "ws",
+                "repo",
+                AnalysisReportKind::PrReview,
+                1,
+            ))?
+            .0,
+        ),
+        (
+            "emit_analysis_items_for_target_issue",
+            d.render(&target_links_query(
+                "ws",
+                "repo",
+                AnalysisReportKind::IssueTriage,
+                1,
+            ))?
+            .0,
+        ),
+        (
+            "emit_analysis_items_for_repo",
+            d.render(&repo_links_query("ws", "repo"))?.0,
+        ),
+    ])
+}
+
+#[cfg(feature = "testkit")]
+pub fn latest_analysis_subjects_query_sql(item_count: usize) -> Result<String> {
+    let ids: Vec<String> = (0..item_count).map(|i| format!("it_{i}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let d = crate::contract::backend::Dialect::Sqlite;
+    Ok(d.render(&latest_analysis_subjects_query(d, "ws", &refs))?.0)
+}
+
 pub fn emit_analysis_items_for_target(
     w: &mut W<'_>,
     ws: &str,
@@ -471,25 +564,14 @@ pub fn emit_analysis_items_for_target(
     kind: AnalysisReportKind,
     number: i64,
 ) -> Result<()> {
-    let obj_id = target_object_id(repo_id, number);
-    // Projecting `created` prevents SQLite from treating `sqlite_autoindex_links_1` as a covering index.
-    let rows: Vec<(String, String, String)> = w.all(
-        Query::select()
-            .columns(["subject_type", "subject_id", "predicate", "created"])
-            .from("links")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("object_type").eq(target_object_kind(kind)))
-            .and_where(Expr::col("object_id").eq(obj_id)),
-        |r| {
-            let _: i64 = r.get(3)?;
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        },
-    )?;
+    let query = target_links_query(ws, repo_id, kind, number);
+    let rows: Vec<(String, String, String)> = w.all(&query, |r| {
+        let _: i64 = r.get(3)?;
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
     let ids: BTreeSet<String> = rows
         .into_iter()
-        .filter(|(stype, _, pred)| {
-            stype == "item" && (pred == ANALYSIS_TARGET_PREDICATE || pred == PR_CARRIER_PREDICATE)
-        })
+        .filter(|(stype, _, pred)| stype == "item" && pred == ANALYSIS_TARGET_PREDICATE)
         .map(|(_, id, _)| id)
         .collect();
     for id in ids {
@@ -502,42 +584,14 @@ pub fn emit_analysis_items_for_target(
 }
 
 pub fn emit_analysis_items_for_repo(w: &mut W<'_>, ws: &str, repo_id: &str) -> Result<()> {
-    let direct: Vec<(String, String, String)> = w.all(
-        Query::select()
-            .columns(["subject_type", "subject_id", "predicate", "created"])
-            .from("links")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("object_type").eq(REPO_TARGET_OBJECT_KIND))
-            .and_where(Expr::col("object_id").eq(repo_id)),
-        |r| {
-            let _: i64 = r.get(3)?;
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        },
-    )?;
-    // Legacy pre-index PR review carriers only carry `github_pr_review_carrier -> gh_pr_review:{repo_id}:{n}`.
-    let prefix_start = format!("{repo_id}:");
-    let prefix_end = format!("{repo_id};");
-    let legacy_pr_carriers: Vec<(String, String, String)> = w.all(
-        Query::select()
-            .columns(["subject_type", "subject_id", "predicate", "created"])
-            .from("links")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("object_type").eq(PR_TARGET_OBJECT_KIND))
-            .and_where(Expr::col("object_id").gte(prefix_start))
-            .and_where(Expr::col("object_id").lt(prefix_end)),
-        |r| {
-            let _: i64 = r.get(3)?;
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        },
-    )?;
-    let emitted: BTreeSet<String> = direct
+    let query = repo_links_query(ws, repo_id);
+    let rows: Vec<(String, String, String)> = w.all(&query, |r| {
+        let _: i64 = r.get(3)?;
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    let emitted: BTreeSet<String> = rows
         .into_iter()
         .filter(|(stype, _, pred)| stype == "item" && pred == ANALYSIS_REPO_PREDICATE)
-        .chain(
-            legacy_pr_carriers
-                .into_iter()
-                .filter(|(stype, _, pred)| stype == "item" && pred == PR_CARRIER_PREDICATE),
-        )
         .map(|(_, id, _)| id)
         .collect();
     for id in emitted {

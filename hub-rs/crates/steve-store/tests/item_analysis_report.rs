@@ -206,6 +206,31 @@ fn upsert_pr_row(
         .unwrap();
 }
 
+fn upsert_issue_row(store: &Store, repo_id: &str, number: i64, state: &str) {
+    store
+        .write(|tx| {
+            github::upsert_issue(
+                tx,
+                &github::IssueRow {
+                    id: format!("ghi_{number}"),
+                    workspace_id: WS.into(),
+                    repo_id: repo_id.into(),
+                    number,
+                    title: format!("Issue #{number}"),
+                    url: format!("https://github.com/acme/demo/issues/{number}"),
+                    state: state.into(),
+                    labels: vec![],
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    item_id: None,
+                    created: 1_000,
+                    updated: 2_000,
+                },
+            )
+        })
+        .unwrap();
+}
+
 fn link_analysis(store: &Store, item_id: &str, subject: &github::AnalysisSubject, event_id: &str) {
     store
         .write(|tx| {
@@ -768,7 +793,7 @@ fn expire_gh_effects_delete_repo_and_new_pr_after_delete_emit_item_events() {
         Some(AnalysisPublishState::Unknown)
     );
 
-    // 2. delete_repo and re-adding repo/PR (prev.is_none()) must emit WorkEvent::Item.
+    // 2. delete_repo and late-arriving local PR / Issue sync (prev.is_none()) must emit WorkEvent::Item.
     let fresh_report = create_completed_item(&t.store, "PR 评审 #52 acme/demo", false);
     upsert_pr_row(&t.store, "ghr_exp", 52, "open", false, HEAD_1);
     let subj_52 = github::AnalysisSubject {
@@ -800,28 +825,81 @@ fn expire_gh_effects_delete_repo_and_new_pr_after_delete_emit_item_events() {
         Some(AnalysisPublishState::Stale)
     );
 
-    seed_repo(&t.store, "ghr_exp", true);
-    t.events.take();
-    upsert_pr_row(&t.store, "ghr_exp", 52, "open", false, HEAD_1);
-    assert!(
-        has_item_event(&t.events.take(), &fresh_report.id),
-        "re-inserting PR after repo re-add must emit WorkEvent::Item"
-    );
+    // Report saved BEFORE local PR and Issue rows are synced into gh_prs / gh_issues.
+    seed_repo(&t.store, "ghr_late_sync", true);
+    let late_pr_report = create_completed_item(&t.store, "PR 评审 #53 acme/demo", false);
+    let subj_53 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_late_sync".into(),
+        number: 53,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    link_analysis(&t.store, &late_pr_report.id, &subj_53, "ev_exp_53");
+
+    let late_issue_report = create_completed_item(&t.store, "Issue 初筛 #54 acme/demo", false);
+    let subj_54 = github::AnalysisSubject {
+        kind: AnalysisReportKind::IssueTriage,
+        repo_id: "ghr_late_sync".into(),
+        number: 54,
+        head: None,
+        base: None,
+    };
+    link_analysis(&t.store, &late_issue_report.id, &subj_54, "ev_exp_54");
     assert_eq!(
         t.store
-            .read(|c| c
-                .item_views()
-                .of(WS, std::slice::from_ref(&fresh_report.id)))
-            .unwrap()[0]
-            .analysis_report
-            .as_ref()
-            .map(|r| r.state),
+            .read(|c| c.item_views().of(
+                WS,
+                &[late_pr_report.id.clone(), late_issue_report.id.clone()],
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.id.to_string(), v.analysis_report.map(|r| r.state)))
+            .collect::<std::collections::HashMap<_, _>>(),
+        std::collections::HashMap::from([
+            (late_pr_report.id.clone(), Some(AnalysisPublishState::Stale)),
+            (
+                late_issue_report.id.clone(),
+                Some(AnalysisPublishState::Stale)
+            ),
+        ])
+    );
+
+    t.events.take();
+    upsert_pr_row(&t.store, "ghr_late_sync", 53, "open", false, HEAD_1);
+    assert!(
+        has_item_event(&t.events.take(), &late_pr_report.id),
+        "late upsert_pr inserting local PR row after report save must emit WorkEvent::Item"
+    );
+    upsert_issue_row(&t.store, "ghr_late_sync", 54, "open");
+    assert!(
+        has_item_event(&t.events.take(), &late_issue_report.id),
+        "late upsert_issue inserting local Issue row after report save must emit WorkEvent::Item"
+    );
+    let late_views: std::collections::HashMap<String, _> = t
+        .store
+        .read(|c| {
+            c.item_views().of(
+                WS,
+                &[late_pr_report.id.clone(), late_issue_report.id.clone()],
+            )
+        })
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.id.to_string(), v.analysis_report.map(|r| r.state)))
+        .collect();
+    assert_eq!(
+        late_views[&late_pr_report.id],
+        Some(AnalysisPublishState::Available)
+    );
+    assert_eq!(
+        late_views[&late_issue_report.id],
         Some(AnalysisPublishState::Available)
     );
 }
 
 #[test]
-fn legacy_pr_carrier_link_without_index_links_still_emits_on_pr_and_repo_change() {
+fn carrier_link_without_index_links_does_not_emit_after_cutover() {
     let t = fresh();
     seed_steve_bot(&t.store);
     seed_repo(&t.store, "ghr_leg", true);
@@ -835,7 +913,7 @@ fn legacy_pr_carrier_link_without_index_links_still_emits_on_pr_and_repo_change(
         base: Some(BASE_SHA.into()),
     };
     // Insert only the main `github_analysis` link + `github_pr_review_carrier`, omitting
-    // `github_analysis_target` and `github_analysis_repo` to simulate pre-index rows.
+    // `github_analysis_target` and `github_analysis_repo` (legacy rows are backfilled by migration 174).
     t.store
         .write(|tx| {
             let mut main = NewLink::new(
@@ -851,7 +929,10 @@ fn legacy_pr_carrier_link_without_index_links_still_emits_on_pr_and_repo_change(
                 &NewLink::new(
                     ObjRef::new("item", &legacy_item.id),
                     github::PR_CARRIER_PREDICATE,
-                    ObjRef::new(github::PR_TARGET_OBJECT_KIND, "ghr_leg:77"),
+                    ObjRef::new(
+                        github::PR_TARGET_OBJECT_KIND,
+                        &github::target_object_id("ghr_leg", 77),
+                    ),
                     "github",
                 ),
             )?;
@@ -862,30 +943,72 @@ fn legacy_pr_carrier_link_without_index_links_still_emits_on_pr_and_repo_change(
 
     upsert_pr_row(&t.store, "ghr_leg", 77, "open", false, HEAD_2);
     assert!(
-        has_item_event(&t.events.take(), &legacy_item.id),
-        "legacy PR carrier must still receive WorkEvent::Item on PR update"
+        !has_item_event(&t.events.take(), &legacy_item.id),
+        "single-path invalidation must not query carrier links after migration 174 cutover"
     );
 
     t.store
         .write(|tx| github::delete_repo(tx, "ghr_leg"))
         .unwrap();
     assert!(
-        has_item_event(&t.events.take(), &legacy_item.id),
-        "legacy PR carrier must still receive WorkEvent::Item on delete_repo"
+        !has_item_event(&t.events.take(), &legacy_item.id),
+        "single-path invalidation must not range-scan carrier links on delete_repo"
     );
 }
 
 #[test]
 fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct WarnLog(Arc<Mutex<Vec<String>>>);
+
+    struct FieldFmt<'a>(&'a mut String);
+    impl tracing::field::Visit for FieldFmt<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for WarnLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            if *e.metadata().level() == tracing::Level::WARN
+                && e.metadata().target().contains("github::analysis")
+            {
+                let mut line = String::new();
+                e.record(&mut FieldFmt(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     let t = fresh();
     seed_steve_bot(&t.store);
     seed_repo(&t.store, "ghr_bad", true);
     upsert_pr_row(&t.store, "ghr_bad", 1, "open", false, HEAD_1);
     upsert_pr_row(&t.store, "ghr_bad", 2, "open", false, HEAD_1);
+    upsert_pr_row(&t.store, "ghr_bad", 3, "open", false, HEAD_1);
+    upsert_pr_row(&t.store, "ghr_bad", 4, "open", false, HEAD_1);
 
     let ok1 = create_completed_item(&t.store, "Valid 1", false);
     let corrupt = create_completed_item(&t.store, "Corrupt object subject", false);
     let scalar = create_completed_item(&t.store, "Scalar subject", false);
+    let malformed = create_completed_item(&t.store, "Malformed non-JSON props", false);
+    let old_bad_new_good = create_completed_item(&t.store, "Old malformed then new valid", false);
+    let old_good_new_bad = create_completed_item(&t.store, "Old valid then new malformed", false);
     let ok2 = create_completed_item(&t.store, "Valid 2", false);
 
     let subj1 = github::AnalysisSubject {
@@ -902,8 +1025,24 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
         head: Some(HEAD_1.into()),
         base: Some(BASE_SHA.into()),
     };
+    let subj3 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_bad".into(),
+        number: 3,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    let subj4 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_bad".into(),
+        number: 4,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
     link_analysis(&t.store, &ok1.id, &subj1, "ev_ok1");
     link_analysis(&t.store, &ok2.id, &subj2, "ev_ok2");
+    link_analysis(&t.store, &old_bad_new_good.id, &subj3, "ev_obng_good");
+    link_analysis(&t.store, &old_good_new_bad.id, &subj4, "ev_ognb_good");
 
     t.store
         .write(|tx| {
@@ -924,6 +1063,52 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
             );
             s_link.props = json!({ "subject": 123, "report": "scalar" });
             Links(tx).add(WS, &s_link)?;
+
+            let m_link = NewLink::new(
+                ObjRef::new("item", &malformed.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_malformed"),
+                "github",
+            );
+            Links(tx).add(WS, &m_link)?;
+            let obng_bad = NewLink::new(
+                ObjRef::new("item", &old_bad_new_good.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_obng_bad"),
+                "github",
+            );
+            Links(tx).add(WS, &obng_bad)?;
+            let ognb_bad = NewLink::new(
+                ObjRef::new("item", &old_good_new_bad.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_ognb_bad"),
+                "github",
+            );
+            Links(tx).add(WS, &ognb_bad)?;
+
+            let conn = sqlite_writer(tx);
+            conn.execute(
+                "UPDATE links SET props = '{not valid json SECRET_MARKER' WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_malformed'",
+                [WS, malformed.id.as_str()],
+            )?;
+            // Make ev_obng_bad OLDER (created = 1) than ev_obng_good (created = 200): S1 skips older row cleanly.
+            conn.execute(
+                "UPDATE links SET props = '{old malformed SECRET_OLD', created = 1 WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_obng_bad'",
+                [WS, old_bad_new_good.id.as_str()],
+            )?;
+            conn.execute(
+                "UPDATE links SET created = 200 WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_obng_good'",
+                [WS, old_bad_new_good.id.as_str()],
+            )?;
+            // Make ev_ognb_bad NEWER (created = 200) than ev_ognb_good (created = 1): latest row wins -> None.
+            conn.execute(
+                "UPDATE links SET created = 1 WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_ognb_good'",
+                [WS, old_good_new_bad.id.as_str()],
+            )?;
+            conn.execute(
+                "UPDATE links SET props = '{new malformed SECRET_NEW', created = 200 WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_ognb_bad'",
+                [WS, old_good_new_bad.id.as_str()],
+            )?;
             Ok::<_, StoreError>(())
         })
         .unwrap();
@@ -932,9 +1117,15 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
         ok1.id.clone(),
         corrupt.id.clone(),
         scalar.id.clone(),
+        malformed.id.clone(),
+        old_bad_new_good.id.clone(),
+        old_good_new_bad.id.clone(),
         ok2.id.clone(),
     ];
-    let views = t.store.read(|c| c.item_views().of(WS, &ids)).unwrap();
+    let warns = WarnLog::default();
+    let views = tracing::subscriber::with_default(warns.clone(), || {
+        t.store.read(|c| c.item_views().of(WS, &ids)).unwrap()
+    });
     let by_id: std::collections::HashMap<String, _> =
         views.into_iter().map(|v| (v.id.to_string(), v)).collect();
 
@@ -944,33 +1135,63 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
     );
     assert_eq!(by_id[&corrupt.id].analysis_report, None);
     assert_eq!(by_id[&scalar.id].analysis_report, None);
+    assert_eq!(by_id[&malformed.id].analysis_report, None);
+    assert_eq!(
+        by_id[&old_bad_new_good.id]
+            .analysis_report
+            .as_ref()
+            .map(|r| r.state),
+        Some(AnalysisPublishState::Available)
+    );
+    assert_eq!(by_id[&old_good_new_bad.id].analysis_report, None);
     assert_eq!(
         by_id[&ok2.id].analysis_report.as_ref().map(|r| r.state),
         Some(AnalysisPublishState::Available)
+    );
+
+    // hot() must also succeed despite malformed JSON props in active items.
+    let hot = t.store.read(|c| c.item_views().hot()).unwrap();
+    assert!(hot.iter().any(|v| v.id.as_str() == ok1.id));
+
+    let lines = warns.0.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 warn events (corrupt, scalar, malformed, old_good_new_bad), got {lines:?}"
+    );
+    for expected_id in [&corrupt.id, &scalar.id, &malformed.id, &old_good_new_bad.id] {
+        assert!(
+            lines.iter().any(|l| l.contains(expected_id.as_str())),
+            "expected warn logging item id {expected_id}, got {lines:?}"
+        );
+    }
+    assert!(
+        lines.iter().all(|l| !l.contains(&old_bad_new_good.id)
+            && !l.contains("error=")
+            && !l.contains("SECRET_")
+            && !l.contains("bogus")),
+        "warns must only log item id without payload or old skipped row ids: {lines:?}"
     );
 }
 
 #[test]
 fn emit_analysis_queries_use_links_object_index() {
     let t = fresh();
-    let queries = [
-        (
-            "emit_analysis_items_for_target",
-            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = ? AND object_id = ?",
-        ),
-        (
-            "emit_analysis_items_for_repo_direct",
-            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = 'gh_repo' AND object_id = ?",
-        ),
-        (
-            "emit_analysis_items_for_repo_legacy_carrier",
-            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = 'gh_pr_review' AND object_id >= ? AND object_id < ?",
-        ),
-    ];
+    let queries = github::analysis_lookup_queries_sql().unwrap();
+    let batch_sql = github::latest_analysis_subjects_query_sql(3).unwrap();
+
+    assert!(
+        batch_sql.contains("json_valid("),
+        "batch subject query must guard json_extract with json_valid: {batch_sql}"
+    );
+    assert!(
+        batch_sql.contains("ROW_NUMBER()"),
+        "batch subject query must pick only latest row per item in SQL: {batch_sql}"
+    );
 
     t.store
         .fixture_read(|conn| {
-            for (name, sql) in queries {
+            for (name, sql) in &queries {
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 let mut rows = stmt.raw_query();
                 let mut details = Vec::new();
@@ -989,6 +1210,31 @@ fn emit_analysis_queries_use_links_object_index() {
                     "{name} must not scan primary key or table, got {details:?}"
                 );
             }
+
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {batch_sql}"))
+                .unwrap();
+            let mut rows = stmt.raw_query();
+            let mut batch_details = Vec::new();
+            while let Some(r) = rows.next().unwrap() {
+                batch_details.push(r.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                batch_details
+                    .iter()
+                    .any(|d| d.contains("sqlite_autoindex_links_1")),
+                "batch subject window subquery must search primary key index, got {batch_details:?}"
+            );
+            assert!(
+                batch_details
+                    .iter()
+                    .any(|d| d.contains("INTEGER PRIMARY KEY (rowid=?)")),
+                "batch subject outer join must fetch latest props by rowid, got {batch_details:?}"
+            );
+            assert!(
+                !batch_details.iter().any(|d| d.contains("SCAN links")),
+                "batch subject query must not full-scan links table, got {batch_details:?}"
+            );
             Ok::<_, StoreError>(())
         })
         .unwrap();
@@ -1018,6 +1264,30 @@ fn batch_hydration_query_count_is_o1_and_matches_single_view() {
             base: Some(BASE_SHA.into()),
         };
         link_analysis(&t.store, &item.id, &subj, &format!("ev_batch_{idx}"));
+        if idx == 1 {
+            // Seed a second historical push row earlier than `ev_batch_1` to cover multi-row S1 history.
+            let old_subj = github::AnalysisSubject {
+                head: Some(HEAD_2.into()),
+                ..subj.clone()
+            };
+            t.store
+                .write(|tx| {
+                    let mut old_link = NewLink::new(
+                        ObjRef::new("item", &item.id),
+                        github::ANALYSIS_RESULT_PREDICATE,
+                        ObjRef::new("event", "ev_batch_1_old"),
+                        "github",
+                    );
+                    old_link.props = json!({ "subject": old_subj, "report": "Earlier push." });
+                    Links(tx).add(WS, &old_link)?;
+                    sqlite_writer(tx).execute(
+                        "UPDATE links SET created = 1 WHERE workspace_id = ?1 AND subject_id = ?2 AND object_id = 'ev_batch_1_old'",
+                        [WS, item.id.as_str()],
+                    )?;
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+        }
 
         if idx == 2 || idx == 5 {
             let rev = format!(
@@ -1099,9 +1369,11 @@ fn batch_hydration_query_count_is_o1_and_matches_single_view() {
     let q_one = measure(&report_ids[..1]);
     let q_six = measure(&report_ids[..6]);
     let q_twelve = measure(&report_ids);
+    // The 6 SQL statements generate <= 8 SQLite `AuthAction::Select` callbacks (3 for the S1
+    // windowed `links` statement + up to 5 for `decisions`, `gh_effects`, `gh_repos`, `gh_prs`, `gh_issues`).
     assert!(
-        q_one <= 6 && q_six <= 6 && q_twelve <= 6,
-        "expected <= 6 SELECTs per workspace chunk, got 1={q_one} 6={q_six} 12={q_twelve}"
+        q_one <= 8 && q_six <= 8 && q_twelve <= 8,
+        "expected <= 8 AuthAction::Select callbacks across <= 6 statements, got 1={q_one} 6={q_six} 12={q_twelve}"
     );
     assert_eq!(
         q_six, q_twelve,

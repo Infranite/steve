@@ -29,8 +29,8 @@ use crate::accept::Slot;
 use crate::effects::{self, Fail, Ran};
 use steve_store::github::RepoRow;
 
-/// `subject_type` of “may this bot post this comment” (subject = the `ghp_…` or `ghi_…`).
-pub const COMMENT: &str = "gh_comment";
+use steve_store::github::COMMENT_SUBJECT_TYPE;
+
 pub const OPTIONS: [&str; 3] = ["yes", "no", "grant_8h"];
 /// Hours of the grant `grant_8h` writes.
 pub const GRANT_HOURS: i64 = 8;
@@ -303,7 +303,7 @@ impl GitHub {
         let mut d = NewDecision {
             workspace_id: ws.clone(),
             kind: DecisionKind::Approve.code().into(),
-            subject_type: COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: t.subject.clone(),
             item_id: cx.item_id.clone(),
             session_id: cx.session_id.clone(),
@@ -325,7 +325,7 @@ impl GitHub {
                 let settled = steve_store::decision_repo::settled_count(
                     tx,
                     &ws,
-                    COMMENT,
+                    COMMENT_SUBJECT_TYPE,
                     &t.subject,
                     DecisionKind::Approve.code(),
                 )?;

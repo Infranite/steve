@@ -356,6 +356,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/170.sql"),
     // 171: retire `settings.reduceMotion` and initialize `stats.timezone` from primary owner `users.timezone`.
     include_str!("../migrations/171.sql"),
+    // 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing `github_analysis` rows.
+    include_str!("../migrations/174.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

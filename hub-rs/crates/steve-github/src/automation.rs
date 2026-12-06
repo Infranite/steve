@@ -15,10 +15,10 @@ use steve_modules::{ApiError, ApiResult};
 use steve_store::base::{ObjRef, links};
 use steve_store::decision_repo::DecisionChange;
 use steve_store::github::{
-    ANALYSIS_APPROVAL_ACTOR, ANALYSIS_RESULT_PREDICATE, AnalysisSubject, IssueRow,
-    PR_CARRIER_PREDICATE, PR_TARGET_OBJECT_KIND, RepoRow, add_analysis_link,
+    ANALYSIS_APPROVAL_ACTOR, ANALYSIS_RESULT_PREDICATE, AnalysisSubject, COMMENT_SUBJECT_TYPE,
+    IssueRow, PR_CARRIER_PREDICATE, PR_TARGET_OBJECT_KIND, RepoRow, add_analysis_link,
     analysis_decision_matches_subject, analysis_decision_subject_prefix, analysis_local_target,
-    analysis_report_view, decode_analysis_result_props,
+    analysis_report_view, decode_analysis_result_props, target_object_id,
 };
 use steve_store::{DecisionRows, NewItem, uid};
 use steve_types::AnalysisReportKind;
@@ -66,7 +66,6 @@ impl KindExt for AnalysisReportKind {
 
 trait SubjectExt {
     fn key(&self, github_repo_id: i64) -> String;
-    fn pr_carrier_key(&self) -> String;
     fn path(&self, repo: &RepoRow) -> String;
     fn url(&self, repo: &RepoRow) -> String;
     fn check_live(&self, v: &Value) -> Result<(), TargetMismatch>;
@@ -81,10 +80,6 @@ impl SubjectExt for AnalysisSubject {
             (Some(b), Some(h)) => format!("auto:pr:{github_repo_id}:{}:{b}:{h}", self.number),
             _ => format!("auto:issue:{github_repo_id}:{}", self.number),
         }
-    }
-
-    fn pr_carrier_key(&self) -> String {
-        format!("{}:{}", self.repo_id, self.number)
     }
 
     fn path(&self, repo: &RepoRow) -> String {
@@ -1276,7 +1271,7 @@ fn find_pr_carrier(
     ws: &str,
     subject: &AnalysisSubject,
 ) -> ApiResult<Option<String>> {
-    let carrier_key = subject.pr_carrier_key();
+    let carrier_key = target_object_id(&subject.repo_id, subject.number);
     for item_id in steve_store::link_repo::item_subjects(
         c,
         ws,
@@ -1377,7 +1372,10 @@ fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<SaveR
                     &links::NewLink::new(
                         ObjRef::new("item", &item.id),
                         PR_CARRIER_PREDICATE,
-                        ObjRef::new(PR_TARGET_OBJECT_KIND, &subject.pr_carrier_key()),
+                        ObjRef::new(
+                            PR_TARGET_OBJECT_KIND,
+                            &target_object_id(&subject.repo_id, subject.number),
+                        ),
                         "github",
                     ),
                 )?;
@@ -1424,7 +1422,7 @@ fn supersede_stale_comment_decisions(
         tx,
         ws,
         item_id,
-        crate::comment::COMMENT,
+        COMMENT_SUBJECT_TYPE,
         ANALYSIS_APPROVAL_ACTOR,
     )?;
     let reason = json!({
@@ -1688,7 +1686,7 @@ pub(crate) async fn comment_draft(
             tx,
             ws,
             &item,
-            crate::comment::COMMENT,
+            COMMENT_SUBJECT_TYPE,
             ANALYSIS_APPROVAL_ACTOR,
         )?
         .into_iter()
@@ -1729,7 +1727,7 @@ pub(crate) async fn comment_draft(
         let decision = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
             workspace_id: ws.clone(),
             kind: "approve".into(),
-            subject_type: crate::comment::COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: target.subject,
             item_id: Some(item.clone()),
             session_id: None,
@@ -1903,7 +1901,7 @@ mod tests {
             id: "dec_1".into(),
             workspace_id: "ws_1".into(),
             kind: "approve".into(),
-            subject_type: crate::comment::COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: "ghp_1".into(),
             item_id: Some("ST-7".into()),
             session_id: None,
