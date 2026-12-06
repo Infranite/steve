@@ -5,6 +5,12 @@ import { PendingContacts } from "../../src/people/pending"
 import { OrgView } from "../../src/people/org"
 import { ContactView } from "../../src/people/contact"
 import { ProposalCard } from "../../src/config-ui"
+import { hubSubs, st } from "../../src/store"
+
+window.addEventListener("fixture-hub-event", (e) => {
+  const ev = (e as CustomEvent<Record<string, unknown>>).detail
+  hubSubs.forEach((f) => f({ rev: 1, ws: st.workspace?.id ?? "default", ...ev } as never))
+})
 const proposal = { state: "draft", title: "Update profile", changes: [
   { label: "Project", from: "(empty)", to: "Release tooling" },
   { label: "Obsolete fact", from: "Old role", to: "(empty)" },

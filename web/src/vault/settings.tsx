@@ -49,7 +49,7 @@ export function PasskeysSection() {
         (e: Error) => ({ status, keys: [] as Awaited<ReturnType<typeof vaultApi.passkeys>>, error: e.message }),
       )
     },
-    { events: ["vault"] },
+    { events: ["vault_config"] },
   )
   const [, act] = useBusy()
   const [rm, setRm] = useState<{ id: string; name: string } | null>(null)
@@ -280,7 +280,7 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
 }
 
 export function VaultSettingsPane() {
-  const L = useHubQuery(["vault", "settings"], () => vaultApi.status(), { events: ["vault"] })
+  const L = useHubQuery(["vault", "settings"], () => vaultApi.status(), { events: ["vault_config"] })
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   if (!L.data.initialized) {

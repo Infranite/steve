@@ -176,9 +176,9 @@ test("useHubQuery keeps max 1 in-flight with cancelRefetch:false and runs 1 trai
     assert.deepEqual([...h.lastEvents.events], ["space"])
 
     // Burst 3 SSE events while refetch #1 stays unresolved: must NOT cancel or start #2 concurrently.
-    h.triggerEvent({ type: "space", id: "sp_1" })
-    h.triggerEvent({ type: "space", id: "sp_2" })
-    h.triggerEvent({ type: "space", id: "sp_3" })
+    h.triggerEvent({ type: "space", id: "sp_1", kind: "config" })
+    h.triggerEvent({ type: "space", id: "sp_2", kind: "config" })
+    h.triggerEvent({ type: "space", id: "sp_3", kind: "config" })
     await flush()
 
     assert.equal(calls.length, 1, "must start at most one refetch while first is in-flight")
@@ -218,7 +218,7 @@ test("useHubQuery joins an active initial load and performs 1 trailing dirty ref
   }, 12, { getQueryState: () => ({ fetchStatus }) })
   try {
     h.exports.useHubQuery(["integrations", "channels"], async () => [], { events: ["space"] })
-    h.triggerEvent({ type: "space", id: "sp_during_init" })
+    h.triggerEvent({ type: "space", id: "sp_during_init", kind: "config" })
     await flush()
     assert.equal(refetchCalls.length, 1)
     assert.equal(refetchCalls[0]?.cancelRefetch, false)
@@ -306,13 +306,13 @@ test("useHubQuery deduplicates identical SSE event across sibling hooks sharing 
   multiExports.useHubQuery(["channels", "personas"], async () => [], { events: ["space"] })
   assert.equal(multiSubs.length, 2)
 
-  const sameEvent = { type: "space", id: "sp_shared" }
+  const sameEvent = { type: "space", id: "sp_shared", kind: "config" }
   for (const s of multiSubs) if (!s.filter || s.filter(sameEvent)) s.fn()
   await flush()
   assert.equal(refetches, 1, "same SSE event across two hooks sharing a queryKey must trigger 1 fetch, not 2, and rejection must not loop")
 
   shouldReject = false
-  const nextEvent = { type: "space", id: "sp_next" }
+  const nextEvent = { type: "space", id: "sp_next", kind: "config" }
   if (!multiSubs[0].filter || multiSubs[0].filter(nextEvent)) multiSubs[0].fn()
   await flush()
   assert.equal(refetches, 2)
@@ -347,10 +347,10 @@ test("useHubQuery cleans coalescer map on unmount, avoids unmounted drain refetc
   assert.equal(h.exports.coalescerCountForTest(), 1)
 
   // Start an in-flight refetch, deliver a newer event, then unmount BEFORE the first refetch resolves.
-  h.triggerEvent({ type: "space", id: "sp_1" })
+  h.triggerEvent({ type: "space", id: "sp_1", kind: "config" })
   await flush()
   assert.equal(refetches, 1)
-  h.triggerEvent({ type: "space", id: "sp_2" })
+  h.triggerEvent({ type: "space", id: "sp_2", kind: "config" })
   h.cleanup()
 
   // Settling the first refetch after unmount must NOT call the unmounted runner again;

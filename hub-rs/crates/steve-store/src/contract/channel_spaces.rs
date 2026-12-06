@@ -368,6 +368,7 @@ pub fn disconnect(w: &mut W<'_>, ws: &str, conn: &str, now: i64) -> Result<()> {
         w.emit(steve_types::ChannelsEvent::Space {
             ws: ws.into(),
             id: id.into(),
+            kind: steve_types::SpaceEventKind::Config,
         });
     }
     super::channel_positions::remove_connection(w, conn)?;

@@ -686,6 +686,7 @@ pub async fn run(
                     tx.emit(steve_types::ChannelsEvent::Space {
                         ws: v.ws.clone().into(),
                         id: id.as_str().into(),
+                        kind: steve_types::SpaceEventKind::Config,
                     });
                 }
                 tx.emit(steve_types::ChannelsEvent::SpaceCleanup {

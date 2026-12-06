@@ -510,8 +510,10 @@ impl ChangeOp for RepoPatchOp {
         let p = RepoPatch::parse_with(op, &["op", "id"])?;
         let id = op["id"].as_str().unwrap_or("");
         let before = repo_snapshot(&own_repo(tx, cx.ws, id)?);
-        patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
-        crate::events::emit(tx, cx.ws, id);
+        let (_, changed) = patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
+        if changed {
+            crate::events::emit_config(tx, cx.ws, id);
+        }
         Ok(before)
     }
 
@@ -563,7 +565,7 @@ impl ChangeOp for RepoPatchOp {
                 &r.id,
                 &json!({"undo": true}),
             )?;
-            crate::events::emit(tx, cx.ws, id);
+            crate::events::emit_config(tx, cx.ws, id);
         }
         Ok(())
     }
@@ -621,7 +623,7 @@ impl ChangeOp for GrantOp {
             &json!({"grant": id, "capability": COMMENT_CAP, "bot": a.bot, "hours": a.hours,
                 "changeset": cx.changeset_id}),
         )?;
-        crate::events::emit(tx, cx.ws, a.repo);
+        crate::events::emit_config(tx, cx.ws, a.repo);
         Ok(json!({ "grant": id }))
     }
 
@@ -637,13 +639,17 @@ impl ChangeOp for GrantOp {
         };
         let n = steve_store::grants::revoke(tx, cx.ws, id, now_of(&self.0))?;
         if n > 0 {
+            let repo = op["repo"].as_str().unwrap_or("");
             tx.audit(
                 cx.ws,
                 cx.actor,
                 "grant.revoke",
-                op["repo"].as_str().unwrap_or(""),
+                repo,
                 &json!({"grant": id, "capability": COMMENT_CAP, "undo": true}),
             )?;
+            if !repo.is_empty() {
+                crate::events::emit_config(tx, cx.ws, repo);
+            }
         }
         Ok(())
     }
