@@ -1216,7 +1216,7 @@ pub fn index_memory_entry_chunk(
 
 // ---------------------------------------------------------------- Disk I/O & Atomic Writes
 
-fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
+pub(crate) fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     let p = Path::new(rel_path);
     if rel_path.trim().is_empty()
         || p.is_absolute()
@@ -1227,11 +1227,7 @@ fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     Ok(p.to_path_buf())
 }
 
-/// Reads a memory file from disk under `src`'s root (safe path containment check).
-pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
-    let Some(root) = folder_root(src) else {
-        return Ok(None);
-    };
+pub(crate) fn read_memory_file_at_root(root: &Path, rel_path: &str) -> ApiResult<Option<String>> {
     let rel = validate_rel_path(rel_path)?;
     let full = root.join(rel);
     match std::fs::read_to_string(&full) {
@@ -1239,6 +1235,28 @@ pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ApiError::Internal(format!("read memory file failed: {e}"))),
     }
+}
+
+/// Removes a memory file under `root` if present (`NotFound` is a no-op).
+pub(crate) fn remove_memory_file_if_exists(root: &Path, rel_path: &str) -> ApiResult<()> {
+    let rel = validate_rel_path(rel_path)?;
+    let full = root.join(rel);
+    match std::fs::remove_file(&full) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::Internal(format!(
+            "remove memory file {}: {e}",
+            full.display()
+        ))),
+    }
+}
+
+/// Reads a memory file from disk under `src`'s root (safe path containment check).
+pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
+    let Some(root) = folder_root(src) else {
+        return Ok(None);
+    };
+    read_memory_file_at_root(&root, rel_path)
 }
 
 /// Finds the parsed Markdown block corresponding to a `memory_entries` row, matching by
@@ -1284,7 +1302,11 @@ pub fn read_entry_text_from_disk(
     Ok(find_parsed_block(&parsed, entry).map(|b| b.text.clone()))
 }
 
-fn atomic_write_file(root: &Path, rel_path: &str, content: &str) -> ApiResult<(i64, i64)> {
+pub(crate) fn atomic_write_file(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> ApiResult<(i64, i64)> {
     let rel = validate_rel_path(rel_path)?;
     let full = root.join(&rel);
     if let Some(parent) = full.parent() {
@@ -1649,7 +1671,7 @@ pub fn render_remove_block(
     (joined, removed)
 }
 
-fn make_diff_preview(before: &str, after: &str) -> String {
+pub(crate) fn make_diff_preview(before: &str, after: &str) -> String {
     let mut out = String::new();
     if !before.trim().is_empty() {
         for l in before.lines() {
@@ -2173,6 +2195,11 @@ pub fn apply_proposed_revision(
         return Err(ApiError::conflict(steve_i18n::t!(
             "knowledge.proposal.already_handled"
         )));
+    }
+    if rev.reason == crate::party_memory::REASON_PARTY_MERGE_MOVE
+        || rev.reason == crate::party_memory::REASON_SELF_PARTY_MOVE
+    {
+        return crate::party_memory::apply_proposed_party_move(tx, ws, &rev, actor, now);
     }
     let src = Documents(tx)
         .source(&rev.source_id)?

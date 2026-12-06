@@ -257,6 +257,9 @@ pub struct Built {
     pub caps: steve_modules::caps::Capabilities,
     /// The Hub's connections to the library's MCP servers ([`super::tool_registry`]).
     pub library: Arc<super::library_mcp::LibraryMcp>,
+    /// Shared contacts `Ports` assembled once so MCP, routes, decisions, connections, and
+    /// channels invoke the identical party-hook list.
+    pub ports: steve_modules::contacts::Ports,
 }
 
 /// The objects the event producers call, exactly as wired: G2's sink, E1's events, C1's inbound.

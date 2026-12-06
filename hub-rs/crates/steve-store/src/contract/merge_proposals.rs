@@ -167,6 +167,35 @@ pub struct ContactMerge<T> {
     pub split: Option<i64>,
 }
 
+pub fn merge_cols() -> [&'static str; 8] {
+    [
+        "id",
+        "workspace_id",
+        "from_id",
+        "into_id",
+        "moved",
+        "actor",
+        "created",
+        "split",
+    ]
+}
+
+fn merge_from_row<T: serde::de::DeserializeOwned + Default>(
+    row: &crate::contract::Row<'_>,
+) -> Result<ContactMerge<T>> {
+    let moved: String = row.get(4)?;
+    Ok(ContactMerge {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        from_id: row.get(2)?,
+        into_id: row.get(3)?,
+        moved: serde_json::from_str(&moved).unwrap_or_default(),
+        actor: row.get(5)?,
+        created: row.get(6)?,
+        split: row.get(7)?,
+    })
+}
+
 impl<C: Read> ContactMerges<'_, C> {
     pub fn get<T: serde::de::DeserializeOwned + Default>(
         &mut self,
@@ -175,30 +204,30 @@ impl<C: Read> ContactMerges<'_, C> {
         self.0.one(
             Query::select()
                 .from("merges")
-                .columns([
-                    "id",
-                    "workspace_id",
-                    "from_id",
-                    "into_id",
-                    "moved",
-                    "actor",
-                    "created",
-                    "split",
-                ])
+                .columns(merge_cols())
                 .and_where(Expr::col("id").eq(id)),
-            |row| {
-                let moved: String = row.get(4)?;
-                Ok(ContactMerge {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    from_id: row.get(2)?,
-                    into_id: row.get(3)?,
-                    moved: serde_json::from_str(&moved).unwrap_or_default(),
-                    actor: row.get(5)?,
-                    created: row.get(6)?,
-                    split: row.get(7)?,
-                })
-            },
+            merge_from_row,
+        )
+    }
+
+    /// Returns the most recent unsplit merge row where `from_id` was merged inside `ws`.
+    pub fn latest_unsplit_for_from<T: serde::de::DeserializeOwned + Default>(
+        &mut self,
+        ws: &str,
+        from_id: &str,
+    ) -> Result<Option<ContactMerge<T>>> {
+        let order = self.0.db().dialect().insertion_order(None);
+        self.0.one(
+            Query::select()
+                .from("merges")
+                .columns(merge_cols())
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("from_id").eq(from_id))
+                .and_where(Expr::col("split").is_null())
+                .order_by("created", Order::Desc)
+                .order_by_expr(order, Order::Desc)
+                .limit(1),
+            merge_from_row,
         )
     }
 
@@ -291,6 +320,16 @@ impl ContactMerges<'_, W<'_>> {
             Query::update()
                 .table("merges")
                 .value("split", now())
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
+    }
+
+    pub fn update_moved<T: serde::Serialize>(&mut self, id: &str, moved: &T) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("merges")
+                .value("moved", serde_json::to_string(moved)?)
                 .and_where(Expr::col("id").eq(id)),
         )?;
         Ok(())

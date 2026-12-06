@@ -50,6 +50,30 @@ pub use item_people::{
 };
 pub use teams::{Seen, SeenMessage, SeenSpace, SpacePort, TeamSync};
 
+/// Typed transaction context delivered to [`PartyHooks::on_merge`].
+#[derive(Debug, Clone, Copy)]
+pub struct MergeContext<'a> {
+    pub ws: &'a str,
+    pub merge_id: &'a str,
+    pub from: &'a str,
+    pub into: &'a str,
+    pub actor: &'a str,
+    /// `true` when invoked via an explicit human-confirmed or OAuth-proven flow (`merge_tx_confirmed`).
+    pub confirmed: bool,
+    pub now: i64,
+}
+
+/// Typed transaction context delivered to [`PartyHooks::on_split`].
+#[derive(Debug, Clone, Copy)]
+pub struct SplitContext<'a> {
+    pub ws: &'a str,
+    pub merge_id: &'a str,
+    pub from: &'a str,
+    pub into: &'a str,
+    pub actor: &'a str,
+    pub now: i64,
+}
+
 /// Callbacks into other modules when a contact goes away or is merged. Every method runs
 /// inside the contacts transaction; an error rolls the whole operation back.
 pub trait PartyHooks: Send + Sync {
@@ -62,22 +86,15 @@ pub trait PartyHooks: Send + Sync {
         Ok(())
     }
 
-    /// `from` is being merged into `into`; returns what was moved, for the split.
-    fn on_merge(&self, tx: &mut W<'_>, ws: &str, from: &str, into: &str) -> ApiResult<Value> {
-        let _ = (tx, ws, from, into);
+    /// `ctx.from` is being merged into `ctx.into`; returns what was moved, for the split.
+    fn on_merge(&self, tx: &mut W<'_>, ctx: &MergeContext<'_>) -> ApiResult<Value> {
+        let _ = (tx, ctx);
         Ok(Value::Null)
     }
 
     /// A merge is being split; `moved` is what [`PartyHooks::on_merge`] returned.
-    fn on_split(
-        &self,
-        tx: &mut W<'_>,
-        ws: &str,
-        from: &str,
-        into: &str,
-        moved: &Value,
-    ) -> ApiResult<()> {
-        let _ = (tx, ws, from, into, moved);
+    fn on_split(&self, tx: &mut W<'_>, ctx: &SplitContext<'_>, moved: &Value) -> ApiResult<()> {
+        let _ = (tx, ctx, moved);
         Ok(())
     }
 }

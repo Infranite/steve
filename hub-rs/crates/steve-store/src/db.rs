@@ -354,6 +354,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/169.sql"),
     // 170: remove unused workspace settings `lang` and `home` (IA B1).
     include_str!("../migrations/170.sql"),
+    // 171: allow `'owner_reattributed'` in `memory_entries.origin_class` for self-merge/me-party reattribution.
+    include_str!("../migrations/171.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

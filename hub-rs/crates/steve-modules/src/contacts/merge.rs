@@ -31,7 +31,7 @@ use steve_store::{
 
 use super::repo::{self, AttrDef, AttrValue, PARTY, Party, PartyPatch};
 use super::service::{self as svc, ContactBrief};
-use super::{PartyHooks, Ports};
+use super::{MergeContext, PartyHooks, Ports, SplitContext};
 use crate::decisions::{self, DecisionCx, DecisionHandler, DecisionOutcome};
 use crate::{ApiError, ApiResult, Body, Caller, Modules, Registry};
 
@@ -81,6 +81,9 @@ pub struct Moved {
     pub tags_shared: Vec<String>,
     /// Steward rows (they move like accounts).
     pub stewards: super::stewards::MovedStewards,
+    /// Whether this merge ran through [`merge_tx_confirmed`]. `None` on pre-PR2 legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
     /// [`PartyHooks::on_merge`] results by [`PartyHooks::name`].
     pub hooks: Map<String, Value>,
 }
@@ -283,7 +286,12 @@ fn merge_tx_inner(
         )));
     }
     let (fr, ir) = (pref(&from.id), pref(&into.id));
-    let mut moved = Moved::default();
+    let mut moved = Moved {
+        confirmed: Some(allow_into_me),
+        ..Default::default()
+    };
+    let id = uid("mg");
+    let ts = now();
 
     merge_attributes(tx, ws, &from, &into, &mut moved)?;
 
@@ -295,8 +303,17 @@ fn merge_tx_inner(
 
     moved.stewards = super::stewards::merge_move(tx, ws, &from.id, &into.id)?;
 
+    let ctx = MergeContext {
+        ws,
+        merge_id: &id,
+        from: &from.id,
+        into: &into.id,
+        actor,
+        confirmed: allow_into_me,
+        now: ts,
+    };
     for h in hooks {
-        let v = h.on_merge(tx, ws, &from.id, &into.id)?;
+        let v = h.on_merge(tx, &ctx)?;
         moved.hooks.insert(h.name().to_string(), v);
     }
 
@@ -314,7 +331,6 @@ fn merge_tx_inner(
     set_merged(tx, &from.id, Some(&into.id))?;
     tx.contacts().touch(&into.id)?;
 
-    let id = uid("mg");
     ContactMerges(tx).insert(&ContactMerge {
         id: id.clone(),
         workspace_id: ws.into(),
@@ -322,7 +338,7 @@ fn merge_tx_inner(
         into_id: into.id.clone(),
         moved: &moved,
         actor: actor.into(),
-        created: now(),
+        created: ts,
         split: None,
     })?;
     settle_proposals(tx, ws, actor, &from.id, &into.id)?;
@@ -511,10 +527,18 @@ pub fn split_tx(
         )));
     }
     let mv = &m.moved;
+    let ctx = SplitContext {
+        ws,
+        merge_id: &m.id,
+        from: &from.id,
+        into: &into.id,
+        actor,
+        now: now(),
+    };
 
     for h in hooks.iter().rev() {
         let v = mv.hooks.get(h.name()).cloned().unwrap_or(Value::Null);
-        h.on_split(tx, ws, &from.id, &into.id, &v)?;
+        h.on_split(tx, &ctx, &v)?;
     }
     super::stewards::split_back(tx, ws, &from.id, &into.id, &mv.stewards)?;
 

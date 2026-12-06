@@ -137,7 +137,7 @@ pub use memory_index::{
     Range as MemoryRange,
 };
 pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
-pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
+pub use party_rows::{CANONICAL_PARTY_MAX_HOPS, ContactQuery, NewParty, Party, PartyPatch};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;

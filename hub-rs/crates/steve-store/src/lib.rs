@@ -48,10 +48,10 @@ pub use contract::notifications as notification_repo;
 pub use contract::notify;
 pub use contract::reply_basis;
 pub use contract::{
-    Accounts, AuthSessions, ConnRow, ConnectionBrief, HealthState, MatchRule, MatchRules, NewParty,
-    NewVaultGrant, Party, PartyPatch, PasskeyInfo, PasskeyRows, PrefixConfig, System, Systems,
-    UserRows, VaultGrant, VaultGrantRecord, account_profiles, account_rows, builtin_system_name,
-    is_builtin_system, secret_uses, vault_items, vault_keys,
+    Accounts, AuthSessions, CANONICAL_PARTY_MAX_HOPS, ConnRow, ConnectionBrief, HealthState,
+    MatchRule, MatchRules, NewParty, NewVaultGrant, Party, PartyPatch, PasskeyInfo, PasskeyRows,
+    PrefixConfig, System, Systems, UserRows, VaultGrant, VaultGrantRecord, account_profiles,
+    account_rows, builtin_system_name, is_builtin_system, secret_uses, vault_items, vault_keys,
 };
 pub mod db;
 pub mod diagnostics;

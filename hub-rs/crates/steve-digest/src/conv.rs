@@ -117,25 +117,11 @@ pub struct Msg {
 }
 
 fn canonical_party_id(c: &mut impl Read, ws: &str, id: &str) -> Result<String> {
-    let mut contacts = Contacts::new(c);
-    let Some(start) = contacts.party(id)? else {
-        return Ok(id.to_owned());
-    };
-    if start.workspace_id != ws {
-        return Ok(id.to_owned());
+    let resolved = Contacts::new(c).canonical_party_id(ws, id)?;
+    if resolved != id {
+        tracing::debug!(ws, from = id, into = %resolved, "resolved merged party in conversation");
     }
-    if start.status == "merged" && start.merged_into.is_some() {
-        let resolved = contacts
-            .current_party(&start.id)?
-            .filter(|p| p.workspace_id == ws)
-            .map(|p| p.id)
-            .unwrap_or(start.id);
-        if resolved != id {
-            tracing::debug!(ws, from = id, into = %resolved, "resolved merged party in conversation");
-        }
-        return Ok(resolved);
-    }
-    Ok(start.id)
+    Ok(resolved)
 }
 
 /// The party of the workspace owner, if Steve has one.

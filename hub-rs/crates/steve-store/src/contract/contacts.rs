@@ -1,7 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sea_query::{Expr, ExprTrait, Iden, Query};
+use sea_query::{Expr, ExprTrait, Iden, Order, Query};
 
+use super::party_rows::{CANONICAL_PARTY_MAX_HOPS, Party, parties, party};
 use crate::{R, Read, Result, W};
 
 #[derive(Iden, Clone, Copy)]
@@ -132,6 +133,7 @@ impl<C: Read> Contacts<'_, C> {
         Contacts(handle)
     }
 
+    /// Returns the active party linked to `(ws, user)` with deterministic oldest-first ordering.
     pub fn user_party(&mut self, ws: &str, user: &str) -> Result<Option<String>> {
         self.0.one(
             Query::select()
@@ -139,8 +141,76 @@ impl<C: Read> Contacts<'_, C> {
                 .from("parties")
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("user_id").eq(user))
+                .and_where(Expr::col("status").eq("active"))
+                .order_by("created", Order::Asc)
+                .order_by("id", Order::Asc)
                 .limit(1),
             |row| row.get(0),
+        )
+    }
+
+    /// Resolves `id` along active `merged_into` links inside `ws` within [`CANONICAL_PARTY_MAX_HOPS`],
+    /// validating `workspace_id == ws` and cycle freedom at every hop.
+    pub fn canonical_party_id(&mut self, ws: &str, id: &str) -> Result<String> {
+        let Some(mut cur) = self.party(id)? else {
+            return Ok(id.to_owned());
+        };
+        if cur.workspace_id != ws {
+            return Ok(id.to_owned());
+        }
+        let mut seen = HashSet::new();
+        seen.insert(cur.id.clone());
+        for _ in 0..CANONICAL_PARTY_MAX_HOPS {
+            if cur.status != "merged" {
+                break;
+            }
+            let Some(next_id) = cur.merged_into.as_deref() else {
+                break;
+            };
+            if !seen.insert(next_id.to_owned()) {
+                break;
+            }
+            let Some(next) = self.party(next_id)? else {
+                break;
+            };
+            if next.workspace_id != ws {
+                break;
+            }
+            cur = next;
+        }
+        Ok(cur.id)
+    }
+
+    /// Returns `true` when `audit` records an explicit `party.create` for `party_id` in `ws`
+    /// carrying `detail.me == true`.
+    pub fn has_me_create_audit(&mut self, ws: &str, party_id: &str) -> Result<bool> {
+        let details: Vec<String> = self.0.all(
+            Query::select()
+                .column("detail")
+                .from("audit")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("action").eq("party.create"))
+                .and_where(Expr::col("target").eq(party_id)),
+            |row| row.get(0),
+        )?;
+        Ok(details.iter().any(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("me").and_then(serde_json::Value::as_bool))
+                == Some(true)
+        }))
+    }
+
+    /// Lists all active `parties` rows in `ws` with `user_id IS NOT NULL`, ordered deterministically.
+    pub fn active_user_parties(&mut self, ws: &str) -> Result<Vec<Party>> {
+        self.0.all(
+            parties()
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("user_id").is_not_null())
+                .and_where(Expr::col("status").eq("active"))
+                .order_by("created", Order::Asc)
+                .order_by("id", Order::Asc),
+            party,
         )
     }
 

@@ -383,6 +383,8 @@ impl Channels {
             history: BTreeMap::new(),
             connectors: BTreeMap::new(),
             decls: BTreeMap::new(),
+            // Hub wiring supplies the full hook chain (vault + memory) via `.party_hooks(...)`;
+            // keep `AccountHooks` here only as the minimal standalone default.
             party_hooks: vec![Arc::new(steve_modules::accounts::AccountHooks)],
             links: Vec::new(),
             syntaxes: Vec::new(),
@@ -733,6 +735,11 @@ impl Channels {
 
     pub(crate) fn party_hooks(&self) -> &[Arc<dyn PartyHooks>] {
         &self.0.party_hooks
+    }
+
+    /// Names of all wired [`PartyHooks`] invoked on contact merge/split/delete.
+    pub fn party_hook_names(&self) -> Vec<&str> {
+        self.0.party_hooks.iter().map(|h| h.name()).collect()
     }
 
     /// Registered channel adapters, by id.

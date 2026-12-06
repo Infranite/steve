@@ -55,6 +55,7 @@ install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_
         modules: Some(built.modules),
         module_routes,
         root_routes: built.root_routes,
+        ports: built.ports,
         seams: built.seams,
         tools: built.tools,
         jobs,

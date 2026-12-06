@@ -1328,7 +1328,20 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
 
     let moved = t
         .store()
-        .write(|tx| hooks.on_merge(tx, WS, &got.party_id, &a.sarah))
+        .write(|tx| {
+            hooks.on_merge(
+                tx,
+                &steve_modules::contacts::MergeContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    confirmed: false,
+                    now: 1,
+                },
+            )
+        })
         .unwrap();
     assert_eq!(moved, json!({ "accounts": [got.account_id, id(&extra)] }));
     let on_sarah = ok(
@@ -1367,7 +1380,20 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
     .await;
     fixtures::merge_marker(t.store(), &got.party_id, None).unwrap();
     t.store()
-        .write(|tx| hooks.on_split(tx, WS, &got.party_id, &a.sarah, &moved))
+        .write(|tx| {
+            hooks.on_split(
+                tx,
+                &steve_modules::contacts::SplitContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    now: 2,
+                },
+                &moved,
+            )
+        })
         .unwrap();
     let back = ok(
         &r,
@@ -1400,7 +1426,20 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
     assert_eq!(on_tom[0]["id"], json!(id(&extra)));
     // an empty or foreign `moved` does nothing
     t.store()
-        .write(|tx| hooks.on_split(tx, WS, &got.party_id, &a.sarah, &Value::Null))
+        .write(|tx| {
+            hooks.on_split(
+                tx,
+                &steve_modules::contacts::SplitContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    now: 3,
+                },
+                &Value::Null,
+            )
+        })
         .unwrap();
 }
 

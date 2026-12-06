@@ -8,7 +8,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
         caps: built.caps.clone(),
         store: db.clone(),
         modules: built.modules.clone(),
-        ports: steve_modules::accounts::ports(),
+        ports: built.ports.clone(),
         kb: built.kb.clone(),
         tools: built.tools.clone(),
         library: built.library.clone(),

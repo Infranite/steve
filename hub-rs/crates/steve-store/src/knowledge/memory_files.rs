@@ -173,6 +173,7 @@ pub enum OriginClass {
     OwnerRework,
     OwnerDraftDiff,
     OwnerEdited,
+    OwnerReattributed,
     ImplicitPattern,
     ExternalEntity,
 }
@@ -185,6 +186,7 @@ impl OriginClass {
             Self::OwnerRework => "owner_rework",
             Self::OwnerDraftDiff => "owner_draft_diff",
             Self::OwnerEdited => "owner_edited",
+            Self::OwnerReattributed => "owner_reattributed",
             Self::ImplicitPattern => "implicit_pattern",
             Self::ExternalEntity => "external_entity",
         }
@@ -197,6 +199,7 @@ impl OriginClass {
             "owner_rework" => Some(Self::OwnerRework),
             "owner_draft_diff" => Some(Self::OwnerDraftDiff),
             "owner_edited" => Some(Self::OwnerEdited),
+            "owner_reattributed" => Some(Self::OwnerReattributed),
             "implicit_pattern" => Some(Self::ImplicitPattern),
             "external_entity" => Some(Self::ExternalEntity),
             _ => None,
@@ -486,6 +489,32 @@ pub struct ReconcileUpdate<'a> {
     pub now: i64,
 }
 
+/// Typed update when relocating a memory entry across files/subjects during party merge/split
+/// or owner me-party reconciliation, preserving its `id`, evidence, `mem_about`, and use count.
+#[derive(Debug, Clone)]
+pub struct RelocateEntry<'a> {
+    pub rel_path: &'a str,
+    pub doc_id: Option<&'a str>,
+    pub block_anchor: &'a str,
+    pub obsidian_id: Option<&'a str>,
+    pub heading_path: &'a str,
+    pub line_start: i64,
+    pub line_end: i64,
+    pub subject_type: &'a str,
+    pub subject_id: &'a str,
+    pub source_tier: SourceTrustTier,
+    pub origin_class: OriginClass,
+    pub confidence_tier: ConfidenceTier,
+    pub episode_count: i64,
+    pub correction_count: i64,
+    pub has_conflict: bool,
+    pub level: Level,
+    pub visibility: &'a Visibility,
+    pub status: EntryStatus,
+    pub verified_at: Option<i64>,
+    pub now: i64,
+}
+
 const ENTRY_COLS: [&str; 33] = [
     "id",
     "workspace_id",
@@ -649,6 +678,40 @@ impl<C: Read> MemoryEntries<'_, C> {
         )
     }
 
+    pub fn list_non_deleted_by_subject(
+        &mut self,
+        ws: &str,
+        subject_type: &str,
+        subject_id: &str,
+    ) -> Result<Vec<MemoryEntryRow>> {
+        self.0.all(
+            entry_select()
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("subject_type").eq(subject_type))
+                .and_where(Expr::col("subject_id").eq(subject_id))
+                .and_where(Expr::col("status").ne(EntryStatus::Deleted.code()))
+                .order_by("source_id", Order::Asc)
+                .order_by("rel_path", Order::Asc)
+                .order_by("line_start", Order::Asc)
+                .order_by("id", Order::Asc),
+            entry_from_row,
+        )
+    }
+
+    pub fn list_non_deleted_party_subjects(&mut self, ws: &str) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .distinct()
+                .column("subject_id")
+                .from("memory_entries")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("subject_type").eq("party"))
+                .and_where(Expr::col("status").ne(EntryStatus::Deleted.code()))
+                .order_by("subject_id", Order::Asc),
+            |r| r.get(0),
+        )
+    }
+
     pub fn find_active_by_sha(
         &mut self,
         ws: &str,
@@ -775,6 +838,47 @@ impl MemoryEntries<'_, W<'_>> {
                 .and_where(Expr::col("id").eq(id)),
         )?;
         Ok(())
+    }
+
+    pub fn relocate_entry(&mut self, id: &str, u: &RelocateEntry<'_>) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("memory_entries")
+                .value("rel_path", u.rel_path)
+                .value("doc_id", u.doc_id)
+                .value("block_anchor", u.block_anchor)
+                .value("obsidian_id", u.obsidian_id)
+                .value("heading_path", u.heading_path)
+                .value("line_start", u.line_start)
+                .value("line_end", u.line_end)
+                .value("subject_type", u.subject_type)
+                .value("subject_id", u.subject_id)
+                .value("source_tier", u.source_tier.as_i64())
+                .value("origin_class", u.origin_class.code())
+                .value("confidence_tier", u.confidence_tier.code())
+                .value("episode_count", u.episode_count)
+                .value("correction_count", u.correction_count)
+                .value("has_conflict", i64::from(u.has_conflict))
+                .value("level", u.level.code())
+                .value("visibility", u.visibility.code())
+                .value("status", u.status.code())
+                .value("verified_at", u.verified_at)
+                .value("updated_at", u.now)
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
+    }
+
+    /// Detaches `status = 'deleted'` rows from `doc_id` before removing an emptied `kb_docs` row,
+    /// preventing `ON DELETE CASCADE` from deleting historical deleted/deduped entry records.
+    pub fn detach_deleted_from_doc(&mut self, doc_id: &str) -> Result<usize> {
+        Ok(self.0.exec(
+            Query::update()
+                .table("memory_entries")
+                .value("doc_id", Option::<String>::None)
+                .and_where(Expr::col("doc_id").eq(doc_id))
+                .and_where(Expr::col("status").eq(EntryStatus::Deleted.code())),
+        )? as usize)
     }
 
     pub fn set_status(&mut self, id: &str, status: EntryStatus, now: i64) -> Result<()> {
@@ -986,6 +1090,15 @@ impl MemoryEvidences<'_, W<'_>> {
         )?;
         Ok(n > 0)
     }
+
+    pub fn delete_by_episode(&mut self, entry_id: &str, episode_key: &str) -> Result<usize> {
+        Ok(self.0.exec(
+            Query::delete()
+                .from_table("memory_evidence")
+                .and_where(Expr::col("entry_id").eq(entry_id))
+                .and_where(Expr::col("episode_key").eq(episode_key)),
+        )? as usize)
+    }
 }
 
 // ---------------------------------------------------------------- observations
@@ -1153,6 +1266,20 @@ impl<C: Read> Observations<'_, C> {
             obs_from_row,
         )
     }
+
+    pub fn list_pending_party_subjects(&mut self, ws: &str) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .distinct()
+                .column("subject_id")
+                .from("observations")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("subject_type").eq("party"))
+                .and_where(Expr::col("status").eq(ObservationStatus::Pending.code()))
+                .order_by("subject_id", Order::Asc),
+            |r| r.get(0),
+        )
+    }
 }
 
 impl Observations<'_, W<'_>> {
@@ -1257,6 +1384,32 @@ impl Observations<'_, W<'_>> {
                 .and_where(Expr::col("expires_at").lte(now)),
         )? as usize)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn relocate(
+        &mut self,
+        id: &str,
+        subject_type: &str,
+        subject_id: &str,
+        target_rel_path: &str,
+        source_tier: SourceTrustTier,
+        origin_class: OriginClass,
+        now: i64,
+    ) -> Result<bool> {
+        let n = self.0.exec(
+            Query::update()
+                .table("observations")
+                .value("subject_type", subject_type)
+                .value("subject_id", subject_id)
+                .value("target_rel_path", target_rel_path)
+                .value("source_tier", source_tier.as_i64())
+                .value("origin_class", origin_class.code())
+                .value("updated_at", now)
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq(ObservationStatus::Pending.code())),
+        )?;
+        Ok(n > 0)
+    }
 }
 
 // ---------------------------------------------------------------- rejected_patterns
@@ -1351,6 +1504,19 @@ impl<C: Read> RejectedPatterns<'_, C> {
             reject_from_row,
         )
     }
+
+    pub fn list_party_subjects(&mut self, ws: &str) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .distinct()
+                .column("subject_id")
+                .from("rejected_patterns")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("subject_type").eq("party"))
+                .order_by("subject_id", Order::Asc),
+            |r| r.get(0),
+        )
+    }
 }
 
 impl RejectedPatterns<'_, W<'_>> {
@@ -1378,6 +1544,17 @@ impl RejectedPatterns<'_, W<'_>> {
                         .do_nothing()
                         .to_owned(),
                 ),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn relocate(&mut self, id: &str, subject_type: &str, subject_id: &str) -> Result<bool> {
+        let n = self.0.exec(
+            Query::update()
+                .table("rejected_patterns")
+                .value("subject_type", subject_type)
+                .value("subject_id", subject_id)
+                .and_where(Expr::col("id").eq(id)),
         )?;
         Ok(n > 0)
     }
