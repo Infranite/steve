@@ -2032,7 +2032,7 @@ impl CoreDomain {
         item: Option<String>,
         reply_to: Option<String>,
         client_id: Option<String>,
-    ) -> BResult<()> {
+    ) -> BResult<steve_core::thread::SayReceipt> {
         let files = refs(files)?;
         let (c, ws, user, text) = (
             self.core.clone(),
@@ -2045,7 +2045,7 @@ impl CoreDomain {
             reply_to,
         };
         blocking(move || {
-            c.say_to_with_key(
+            c.say_to_with_key_receipt(
                 &ws,
                 Some(&user),
                 &text,
@@ -2054,7 +2054,6 @@ impl CoreDomain {
                 to,
                 client_id.as_deref(),
             )
-            .map(|_| ())
         })
         .await
     }
@@ -2320,7 +2319,12 @@ impl CoreDomain {
                     .map_err(cerr)?,
             );
         }
-        to_obj(self.core.draft(ws, actor, t, text).await.map_err(cerr)?)
+        to_obj(
+            self.core
+                .draft(ws, t, text, Some(actor))
+                .await
+                .map_err(cerr)?,
+        )
     }
     pub async fn config_mark(&self, ws: &str, id: &str, state: Option<&str>) -> BResult<()> {
         let (c, id, ws, state) = (

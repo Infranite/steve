@@ -70,7 +70,7 @@ fn migration_drops_reduce_motion_and_backfills_workspace_stats_timezone_without_
 
          INSERT INTO settings(workspace_id, key, value, updated) VALUES
            ('ws_explicit', 'reduceMotion', '\"开\"', 100),
-           ('ws_explicit', 'awayH', '\"4\"', 100),
+           ('ws_explicit', 'archDays', '\"30\"', 100),
            ('ws_explicit_utc', 'reduceMotion', '\"关\"', 100),
            ('ws_existing_stats_tz', 'stats.timezone', '\"Australia/Sydney\"', 50);",
     )
@@ -100,8 +100,8 @@ fn migration_drops_reduce_motion_and_backfills_workspace_stats_timezone_without_
         0
     );
     assert_eq!(
-        raw_setting(&c, "ws_explicit", "awayH").as_deref(),
-        Some("\"4\"")
+        raw_setting(&c, "ws_explicit", "archDays").as_deref(),
+        Some("\"30\"")
     );
 
     // 2) Workspace `stats.timezone` initialized iff earliest primary owner had an explicit zone.

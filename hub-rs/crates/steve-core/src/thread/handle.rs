@@ -99,6 +99,7 @@ struct ThinkingGuard<'a> {
     core: &'a Core,
     ws: &'a str,
     space: Option<&'a str>,
+    mid: &'a str,
     task_id: &'a str,
     active: bool,
     is_main: bool,
@@ -118,6 +119,7 @@ impl Drop for ThinkingGuard<'_> {
                         on: false,
                         ws: self.ws.to_owned().into(),
                         space: self.space.map(str::to_owned),
+                        mid: Some(self.mid.to_owned().into()),
                         phase: None,
                         started_at: None,
                         at: Some(steve_types::Millis(now())),
@@ -222,6 +224,7 @@ impl Core {
                 on: true,
                 ws: ws.to_owned().into(),
                 space: live_space.map(str::to_owned),
+                mid: Some(task.origin_message_id.clone().into()),
                 phase: None,
                 started_at: Some(steve_types::Millis(t0)),
                 at: Some(steve_types::Millis(t0)),
@@ -231,6 +234,7 @@ impl Core {
             core: self,
             ws,
             space: live_space,
+            mid: &task.origin_message_id,
             task_id: &task.id,
             active: true,
             is_main,
@@ -669,7 +673,12 @@ impl Core {
                 )?;
                 return Ok(());
             }
-            self.phase(ws, "supplement");
+            self.phase_in(
+                ws,
+                (task.space != super::MAIN).then_some(task.space.as_str()),
+                Some(mid),
+                "supplement",
+            );
             let i = Steps::begin(
                 steps,
                 "supplement",
@@ -1075,9 +1084,12 @@ impl Core {
             None => {
                 lock(&self.0.thread.running_phase)
                     .insert((ws.to_string(), space.to_string()), "route");
-                if !guest {
-                    self.phase(ws, "route");
-                }
+                self.phase_in(
+                    ws,
+                    (space != super::MAIN).then_some(space),
+                    Some(&task.origin_message_id),
+                    "route",
+                );
                 let routed = super::routed_text(text, &files);
                 let active_offers = active_offer_msg
                     .as_ref()
@@ -1249,9 +1261,12 @@ impl Core {
             }
             "supplement" => {
                 let id = r.item.clone().unwrap_or_default();
-                if !guest && task.space == super::MAIN {
-                    self.phase(ws, "supplement");
-                }
+                self.phase_in(
+                    ws,
+                    (task.space != super::MAIN).then_some(task.space.as_str()),
+                    Some(mid),
+                    "supplement",
+                );
                 let i = Steps::begin(
                     steps,
                     "supplement",
@@ -1507,9 +1522,12 @@ impl Core {
         t0: i64,
     ) -> Result<()> {
         let ws = &task.workspace_id;
-        if task.space == super::MAIN {
-            self.phase(ws, "config");
-        }
+        self.phase_in(
+            ws,
+            (task.space != super::MAIN).then_some(task.space.as_str()),
+            Some(&task.origin_message_id),
+            "config",
+        );
         let i = Steps::begin(
             steps,
             "draft_config",
@@ -1740,9 +1758,12 @@ impl Core {
             }
         }
         let bot = named.as_ref().map(|b| b.id.clone());
-        if task.space == super::MAIN {
-            self.phase(ws, "item");
-        }
+        self.phase_in(
+            ws,
+            (task.space != super::MAIN).then_some(task.space.as_str()),
+            Some(mid),
+            "item",
+        );
         let i = Steps::begin(
             steps,
             "create_item",
@@ -2225,9 +2246,12 @@ impl Core {
         let ctx = self.route_ctx_in(ws, conv.guest())?;
 
         lock(&self.0.thread.running_phase).insert((ws.to_string(), space.to_string()), "route");
-        if !conv.guest() {
-            self.phase(ws, "route");
-        }
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(&task.origin_message_id),
+            "route",
+        );
         let gw_fut = crate::stats::tagged(
             "title",
             ws,

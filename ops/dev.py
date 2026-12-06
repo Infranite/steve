@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run this checkout as a development Hub next to the installed one: build, restart, try it in the browser.
 
-    dev.py up [--fresh | --snapshot [--from HOME]]   build the Hub, start it and the web dev server
-    dev.py restart                                   rebuild the Hub and restart it (the web reloads by itself)
+    dev.py up [--fresh | --snapshot [--from HOME]]   build the Hub and its Node, start them and the web dev server
+    dev.py restart                                   rebuild the Hub and its Node and restart them (the web reloads by itself)
     dev.py stop                                      stop the Hub, its Node and the web dev server
     dev.py status                                    what runs, where, and on which data
     dev.py logs                                      follow the Hub's log
@@ -16,7 +16,7 @@ Data, in `STEVE_DEV_HOME` (default ~/.steve-dev), stays across `up` and `restart
 
 The Hub listens on 127.0.0.1:18440 (its own Node on 18443) and the web dev server on 127.0.0.1:18441, which proxies
 /api to it; `STEVE_DEV_PORT` and `STEVE_DEV_WEB_PORT` change them. Web edits show at once (Vite reloads); Rust edits
-need `restart`, an incremental debug build. The Hub's environment is built here, not inherited: `STEVE_*` variables
+need `restart`, an incremental debug build of `steve-hub` and the `steve-node` it starts next to itself. The Hub's environment is built here, not inherited: `STEVE_*` variables
 of the calling shell are dropped, and `<dev home>/steve.env` (KEY=value lines) adds or overrides settings.
 Harness state (CLAUDE_CONFIG_DIR, CODEX_HOME) is in `<dev home>/harness`, seeded once with your own settings files
 (never credentials) and kept by --fresh; sign in there with the harness's own command if it asks.
@@ -46,6 +46,8 @@ PORT = int(os.environ.get("STEVE_DEV_PORT") or 18440)
 WEB_PORT = int(os.environ.get("STEVE_DEV_WEB_PORT") or 18441)
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "hub-rs/target")
 HUB_BIN = TARGET / "debug/steve-hub"
+# The Hub starts its own Node from the `steve-node` binary next to its own executable.
+NODE_BIN = TARGET / "debug/steve-node"
 RUN = DEV / "run"
 MODE = DEV / "mode"
 HARNESS = DEV / "harness"
@@ -69,10 +71,12 @@ def alive(pid):
 
 
 def read_pid(path, expect):
-    """The pid in `path` when that process still runs and its command line contains `expect`."""
+    """The pid on the first line of `path` when that process still runs and its command line contains `expect`.
+
+    The Node's `service.pid` has the build it runs on a second line."""
     try:
-        pid = int(path.read_text().strip())
-    except (OSError, ValueError):
+        pid = int(path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
         return None
     if not alive(pid):
         return None
@@ -107,8 +111,8 @@ def stop_pid(path, expect, name):
 
 def stop_hub():
     stop_pid(RUN / "hub.pid", "steve-hub", "Hub")
-    # the Hub's own Node runs in a process of its own and outlives a Hub restart; a new build replaces it
-    stop_pid(DEV / "data/node/service.pid", "steve-hub", "the Hub's Node")
+    # the Hub's own Node runs in a process of its own and outlives a Hub restart; stop it so the new build runs
+    stop_pid(DEV / "data/node/service.pid", str(NODE_BIN), "the Hub's Node")
 
 
 def stop_web():
@@ -117,9 +121,9 @@ def stop_web():
 
 def build():
     jobs = os.environ.get("CARGO_BUILD_JOBS") or str(min(6, max(1, (os.cpu_count() or 2) // 2)))
-    say(f"building steve-hub (debug, -j {jobs})")
+    say(f"building steve-hub and steve-node (debug, -j {jobs})")
     t = time.monotonic()
-    cmd = ["nice", "cargo", "build", "-p", "steve-hub", "-j", jobs]
+    cmd = ["nice", "cargo", "build", "-p", "steve-hub", "-p", "steve-node-cli", "-j", jobs]
     if subprocess.run(cmd, cwd=REPO / "hub-rs").returncode != 0:
         die("build failed; the running Hub was left as it was")
     say(f"built in {time.monotonic() - t:.0f}s")
@@ -286,8 +290,9 @@ def ready_hub(pid):
 
 
 def start_hub():
-    if not HUB_BIN.is_file():
-        die(f"{HUB_BIN} is missing; run `dev.py up`")
+    for binary in (HUB_BIN, NODE_BIN):
+        if not binary.is_file():
+            die(f"{binary} is missing; run `dev.py up`")
     mode = MODE.read_text().strip() if MODE.is_file() else "fresh"
     RUN.mkdir(parents=True, exist_ok=True)
     seed_harness()
@@ -390,7 +395,9 @@ def cmd_status(_):
         hub_status = f"running ({hub}) on {url}" if url else f"starting ({hub})"
     print(f"hub     {hub_status}")
     print(f"web     {'running (' + str(web) + ') on http://127.0.0.1:' + str(WEB_PORT) if web else 'stopped'}")
-    print(f"build   {HUB_BIN}")
+    node = read_pid(DEV / "data/node/service.pid", str(NODE_BIN))
+    print(f"node    {'running (' + str(node) + ')' if node else 'stopped'}")
+    print(f"build   {HUB_BIN}\n        {NODE_BIN}")
 
 
 def cmd_logs(_):
@@ -400,13 +407,13 @@ def cmd_logs(_):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    up = sub.add_parser("up", help="build, then start the Hub and the web dev server")
+    up = sub.add_parser("up", help="build, then start the Hub, its Node and the web dev server")
     g = up.add_mutually_exclusive_group()
     g.add_argument("--fresh", action="store_true", help="start from an empty database")
     g.add_argument("--snapshot", action="store_true", help="start from a copy of an installed Hub's database")
     up.add_argument("--from", dest="src", default=str(HOME / ".steve"), help="the installed Hub's home (--snapshot)")
     up.add_argument("--no-build", action="store_true", help="run the last build")
-    rs = sub.add_parser("restart", help="rebuild the Hub and restart it")
+    rs = sub.add_parser("restart", help="rebuild the Hub and its Node and restart them")
     rs.add_argument("--no-build", action="store_true", help="restart the last build")
     sub.add_parser("stop")
     sub.add_parser("status")

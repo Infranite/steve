@@ -1108,11 +1108,8 @@ fn private(a: &Audience) -> bool {
 /// Maximum member names rendered in [`Audience::description`].
 const AUDIENCE_SHOWN_MAX: usize = 8;
 
-/// Maximum age of a non-DM space's live membership verification snapshot (`member_count` +
-/// `bot_count`). Because providers like Feishu do not push third-party bot join/leave events and
-/// transient disconnects can drop membership webhooks, non-DM spaces must re-verify within this
-/// window or fail closed to [`AudienceReason::MembershipUnverified`].
-pub const MEMBERSHIP_VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+// Verification TTL constant lives in steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS.
+use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
 
 /// Effective visibility scope derived deterministically for a space's audience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

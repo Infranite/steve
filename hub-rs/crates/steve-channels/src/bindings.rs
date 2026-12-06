@@ -5,16 +5,15 @@
 //! Accounts of your own (`mode=self`) never use a persona: you speak as yourself, so they have no
 //! rows here and setting one is `400`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::Serialize;
 use steve_modules::ApiError;
-use steve_store::account_rows::AccountQuery;
 use steve_store::base::Viewer;
 use steve_store::channel_personas::bindings as repo;
 use steve_store::channel_spaces::{account_settings, rows};
 use steve_store::connections::{self, lifecycle};
-use steve_store::{Accounts, Connections, Read, W};
+use steve_store::{Read, W};
 
 use crate::ChannelResult;
 use crate::personas::{self, PersonaRow, UsedAccount, UsedBy, UsedSpace};
@@ -34,11 +33,13 @@ pub fn connection_account(
     let source = connections::Connections::new(r)
         .source(ws, conn)?
         .ok_or_else(|| ApiError::not_found("连接"))?;
-    let mode = match account_settings::channel_mode(r, ws, conn)?.as_deref() {
-        Some("self") => Mode::Own,
-        Some(_) => Mode::Bot,
-        None if lifecycle::personal_user(r, ws, conn)?.is_some() => Mode::Own,
-        None => Mode::Bot,
+    let stored = account_settings::channel_mode(r, ws, conn)?;
+    let mode = match stored.as_deref() {
+        Some(_) => account_settings::resolve_mode(stored.as_deref(), false),
+        None => {
+            let is_personal = lifecycle::personal_user(r, ws, conn)?.is_some();
+            account_settings::resolve_mode(None, is_personal)
+        }
     };
     Ok((source.account_id, mode))
 }
@@ -236,31 +237,17 @@ pub fn used_by_all(
         return Ok(out);
     }
     let ws = &viewer.ws;
-    let live_ids: HashSet<&str> = personas.iter().map(|p| p.id.as_str()).collect();
+    if !account_settings::has_any_bot_connection(r, ws)? {
+        return Ok(out);
+    }
+    let live_ids: std::collections::HashSet<&str> =
+        personas.iter().map(|p| p.id.as_str()).collect();
     let default_id: Option<&str> = personas
         .iter()
         .find(|p| p.is_default)
         .map(|p| p.id.as_str());
 
-    let bot_connections: HashSet<_> = account_settings::bot_connections(r, ws)?
-        .into_iter()
-        .collect();
-    let accounts: HashMap<_, _> = Accounts(r)
-        .list(viewer, &AccountQuery::default())?
-        .into_iter()
-        .map(|account| (account.id.clone(), account))
-        .collect();
-    let mut connections: Vec<_> = Connections(r)
-        .list(ws)?
-        .into_iter()
-        .filter(|conn| conn.status != "revoked" && bot_connections.contains(&conn.id))
-        .filter_map(|conn| accounts.get(&conn.account_id))
-        .collect();
-    connections.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let bot_accounts = account_settings::visible_bot_accounts(r, ws, viewer)?;
 
     let mut account_effective_cache: HashMap<String, Option<String>> = HashMap::new();
     let resolve_account = |r: &mut _,
@@ -278,16 +265,16 @@ pub fn used_by_all(
         Ok(resolved)
     };
 
-    for account in connections {
-        if let Some(pid) = resolve_account(r, &mut account_effective_cache, &account.id)?
+    for account in bot_accounts {
+        if let Some(pid) = resolve_account(r, &mut account_effective_cache, &account.account_id)?
             && let Some(bucket) = out.get_mut(&pid)
         {
             bucket.accounts.push(UsedAccount {
-                account_id: account.id.clone(),
+                account_id: account.account_id,
                 name: if account.display_name.is_empty() {
-                    account.handle_display.clone()
+                    account.handle_display
                 } else {
-                    account.display_name.clone()
+                    account.display_name
                 },
             });
         }
@@ -334,50 +321,45 @@ pub fn used_by_all(
 /// no default bound), and the active spaces the viewer sees where it speaks.
 pub fn used_by(r: &mut impl Read, viewer: &Viewer, p: &PersonaRow) -> ChannelResult<UsedBy> {
     let ws = &p.workspace_id;
-    let bot_connections: HashSet<_> = account_settings::bot_connections(r, ws)?
-        .into_iter()
-        .collect();
-    let accounts: HashMap<_, _> = Accounts(r)
-        .list(viewer, &AccountQuery::default())?
-        .into_iter()
-        .map(|account| (account.id.clone(), account))
-        .collect();
-    let mut connections: Vec<_> = Connections(r)
-        .list(ws)?
-        .into_iter()
-        .filter(|conn| conn.status != "revoked" && bot_connections.contains(&conn.id))
-        .filter_map(|conn| accounts.get(&conn.account_id))
-        .collect();
-    connections.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.id.cmp(&b.id))
-    });
     let mut out = UsedBy::default();
-    for account in connections {
-        if account_effective(r, ws, &account.id)?.is_some_and(|e| e.persona.id == p.id) {
-            out.accounts.push(UsedAccount {
-                account_id: account.id.clone(),
-                name: if account.display_name.is_empty() {
-                    account.handle_display.clone()
-                } else {
-                    account.display_name.clone()
-                },
-            });
+    let has_acct_bots = account_settings::has_any_bot_connection(r, ws)?;
+    let has_space_bots = if viewer.ws == *ws {
+        has_acct_bots
+    } else {
+        account_settings::has_any_bot_connection(r, &viewer.ws)?
+    };
+    if !has_acct_bots && !has_space_bots {
+        return Ok(out);
+    }
+    if has_acct_bots {
+        for account in account_settings::visible_bot_accounts(r, ws, viewer)? {
+            if account_effective(r, ws, &account.account_id)?.is_some_and(|e| e.persona.id == p.id)
+            {
+                out.accounts.push(UsedAccount {
+                    account_id: account.account_id,
+                    name: if account.display_name.is_empty() {
+                        account.handle_display
+                    } else {
+                        account.display_name
+                    },
+                });
+            }
         }
     }
-    for s in rows::list(r, &viewer.ws, None, None)? {
-        if s.status != "active" {
-            continue;
-        }
-        if let Some(e) = effective(r, &s)?
-            && e.persona.id == p.id
-        {
-            out.spaces.push(UsedSpace {
-                own: !e.inherited(),
-                id: s.id,
-                name: s.name,
-            });
+    if has_space_bots {
+        for s in rows::list(r, &viewer.ws, None, None)? {
+            if s.status != "active" {
+                continue;
+            }
+            if let Some(e) = effective(r, &s)?
+                && e.persona.id == p.id
+            {
+                out.spaces.push(UsedSpace {
+                    own: !e.inherited(),
+                    id: s.id,
+                    name: s.name,
+                });
+            }
         }
     }
     Ok(out)
