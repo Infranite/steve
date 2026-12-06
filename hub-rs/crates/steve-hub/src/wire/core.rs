@@ -945,6 +945,25 @@ impl steve_core::AgentRuntime for RoutedRuntime {
             Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
         }
     }
+    fn stop_after_prompt(
+        &self,
+        turn: &steve_core::Running,
+    ) -> steve_core::Result<steve_core::Stop> {
+        match self.route(&turn.session) {
+            Backend::Node(n) => Ok(
+                if n.cancel_attempt_with_mode(
+                    &turn.session,
+                    &turn.attempt,
+                    steve_node_api::CancelMode::AfterPrompt,
+                )? {
+                    steve_core::Stop::Requested
+                } else {
+                    steve_core::Stop::NotRunning
+                },
+            ),
+            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
+        }
+    }
     /// The user's Stop: a Node may also retire a control of the session whose outcome is unknown.
     fn user_stop(&self, session_id: &str) -> steve_core::Result<steve_core::Stop> {
         match self.route(session_id) {

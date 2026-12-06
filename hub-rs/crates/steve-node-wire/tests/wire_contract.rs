@@ -100,6 +100,7 @@ pub async fn contract(n: Arc<dyn Node>, fake: &FakeNode) -> Vec<String> {
             Cancel {
                 target: op("op_t1"),
                 reason: "user".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await,

@@ -355,6 +355,11 @@ pub(crate) struct Tx<'a> {
     proc_registry_ops: RefCell<Vec<ProcRegistryOp>>,
 }
 
+/// Persistence encoding of [`CancelMode`] in `ops.cancel` (column stays unconstrained INTEGER in schema v5).
+const CANCEL_NONE: i64 = 0;
+const CANCEL_IMMEDIATE: i64 = 1;
+const CANCEL_AFTER_PROMPT: i64 = 2;
+
 const RETENTION_MS: i64 = 24 * 60 * 60_000;
 const PRUNE_BATCH: usize = 128;
 
@@ -365,7 +370,7 @@ pub(crate) struct Op {
     pub receipt: Receipt,
     pub execution: Option<ExecutionRef>,
     pub workspace: Option<WorkspaceRef>,
-    pub cancel: bool,
+    pub cancel: Option<CancelMode>,
 }
 
 pub(crate) struct WorkspaceRow {
@@ -1001,7 +1006,11 @@ impl Tx<'_> {
             receipt: from(&r.get::<_, String>(2)?)?,
             execution: execution.map(|e| from(&e)).transpose()?,
             workspace: workspace.map(|w| from(&w)).transpose()?,
-            cancel: r.get::<_, i64>(5)? != 0,
+            cancel: match r.get::<_, i64>(5)? {
+                CANCEL_NONE => None,
+                CANCEL_AFTER_PROMPT => Some(CancelMode::AfterPrompt),
+                _ => Some(CancelMode::Immediate),
+            },
         })
     }
 
@@ -1153,10 +1162,25 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    pub fn set_cancel(&self, id: &OperationId) -> ApiResult<()> {
-        self.c()
-            .execute("UPDATE ops SET cancel = 1 WHERE id = ?1", [id.as_str()])
-            .map_err(internal)?;
+    pub fn set_cancel_mode(&self, id: &OperationId, mode: CancelMode) -> ApiResult<()> {
+        match mode {
+            CancelMode::Immediate => {
+                self.c()
+                    .execute(
+                        "UPDATE ops SET cancel = ?1 WHERE id = ?2",
+                        params![CANCEL_IMMEDIATE, id.as_str()],
+                    )
+                    .map_err(internal)?;
+            }
+            CancelMode::AfterPrompt => {
+                self.c()
+                    .execute(
+                        "UPDATE ops SET cancel = ?1 WHERE id = ?2 AND cancel = ?3",
+                        params![CANCEL_AFTER_PROMPT, id.as_str(), CANCEL_NONE],
+                    )
+                    .map_err(internal)?;
+            }
+        }
         Ok(())
     }
 
@@ -1946,7 +1970,7 @@ impl Tx<'_> {
         let res = self.answer_of(op)?.ok_or_else(stale)?;
         let (attempt, _, req) = self.wait(&res.id)?.ok_or_else(stale)?;
         let run = self.op(&attempt)?.ok_or_else(stale)?;
-        if run.cancel
+        if run.cancel.is_some()
             || run.receipt.state.is_finished()
             || matches!(run.receipt.state, Observed::Unknown { .. })
             || req.expires_at.0 <= now
@@ -2047,7 +2071,7 @@ mod answer_fence_tests {
                     },
                     execution: Some(exec),
                     workspace: None,
-                    cancel: false,
+                    cancel: None,
                 },
                 Some(&session),
                 1,
@@ -2058,7 +2082,8 @@ mod answer_fence_tests {
             t.answer_for_send(&resolve, 1)
         })
         .unwrap();
-        j.tx(|t| t.set_cancel(&op)).unwrap(); // no actor Cancel message has been consumed
+        j.tx(|t| t.set_cancel_mode(&op, CancelMode::Immediate))
+            .unwrap(); // no actor Cancel message has been consumed
         assert_eq!(
             j.tx(|t| t.answer_for_send(&resolve, 1)).unwrap_err().code,
             Code::Stale
@@ -2094,7 +2119,7 @@ mod retention_tests {
                 receipt: receipt.clone(),
                 execution: execution.clone(),
                 workspace: None,
-                cancel: false,
+                cancel: None,
             },
             None,
             accepted,

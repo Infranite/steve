@@ -5158,5 +5158,115 @@ async fn reconcile_halves_snapshot_page_limit_for_legacy_200_entry_node() {
     .await;
 }
 
+#[tokio::test]
+async fn cancel_after_prompt_on_unsent_start_turn_still_delivers_both_prompts_in_order() {
+    let h = hub();
+    h.bind();
+    h.ready().await;
+    h.node.refuse(
+        "start_turn",
+        Some(Error::later(Code::Busy, "hold start_turn")),
+    );
+    h.rt.prompt(S, "one", "user", &[]).unwrap();
+    let start_op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    eventually_sync("refused before acceptance", || {
+        node_checks::command_lease_generation_by_method(&h.store, "start_turn").unwrap() >= 1
+    })
+    .await;
+
+    assert_eq!(h.rt.prompt(S, "two", "user", &[]).unwrap(), Planned::Busy);
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    assert_eq!(
+        h.cmd_state(&start_op),
+        "pending",
+        "AfterPrompt must not cancel an unsent start_turn locally"
+    );
+    assert_eq!(h.commands("cancel"), 0);
+
+    h.node.refuse("start_turn", None);
+    eventually_sync("cancel sent with AfterPrompt", || h.count("cancel") == 1).await;
+    let op_id = OperationId::try_from(start_op).unwrap();
+    assert_eq!(h.node.cancel_mode(&op_id), Some(CancelMode::AfterPrompt));
+    assert_eq!(h.turn_texts(), ["one"]);
+
+    let first = h.attempts()[0].clone();
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    h.node.finish(&first, cancelled).await.unwrap();
+    eventually_sync("second turn starts", || h.count("start_turn") == 2).await;
+    assert_eq!(h.turn_texts(), ["one", "two"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_cancel_upgrades_pending_after_prompt_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use steve_node_api::testkit::Point;
+
+    // Part 1: unsent start_turn stays pending under AfterPrompt, then Immediate settles it locally.
+    let h1 = hub();
+    h1.bind();
+    h1.ready().await;
+    h1.node
+        .refuse("start_turn", Some(Error::later(Code::Busy, "hold")));
+    h1.rt.prompt(S, "one", "user", &[]).unwrap();
+    let op_a = node_checks::command_operation_id_by_method(&h1.store, "start_turn").unwrap();
+    eventually_sync("refused once", || {
+        node_checks::command_lease_generation_by_method(&h1.store, "start_turn").unwrap() >= 1
+    })
+    .await;
+    assert!(h1.rt.cancel_after_prompt(S).unwrap());
+    assert_eq!(h1.cmd_state(&op_a), "pending");
+    assert!(h1.rt.cancel(S).unwrap());
+    assert_eq!(h1.cmd_state(&op_a), "rejected");
+    assert_eq!(h1.commands("cancel"), 0);
+    h1.node.refuse("start_turn", None);
+    eventually_sync("unsent turn ended", || !h1.ends().is_empty()).await;
+
+    // Part 2: Immediate arriving while AfterPrompt cancel r0 is unsettled triggers r1 once r0 finishes.
+    let h2 = hub();
+    h2.bind();
+    let exec = h2.running("two").await;
+    let op_b =
+        node_checks::attempt_operation_id_by_attempt(&h2.store, exec.attempt().as_str()).unwrap();
+    let op_b_id = OperationId::try_from(op_b).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate_hook = gate.clone();
+    let held_once = AtomicBool::new(false);
+    h2.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("cancel")) && !held_once.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    assert!(h2.rt.cancel_after_prompt(S).unwrap());
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // r0 is currently in BeforeAccept("cancel") so Intent::Cancel is Unsettled.
+    assert!(h2.rt.cancel(S).unwrap());
+    assert_eq!(h2.commands("cancel"), 1);
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync("upgraded Immediate cancel dispatched", || {
+        h2.commands("cancel") == 2 && h2.count("cancel") == 2
+    })
+    .await;
+    assert_eq!(h2.node.cancel_mode(&op_b_id), Some(CancelMode::Immediate));
+}
+
 #[path = "node_runtime/restart_matrix.rs"]
 mod restart_matrix;

@@ -291,6 +291,27 @@ pub fn stop_commands(c: &mut impl Read, method: &str, attempt: &str) -> Result<(
     .unwrap_or_default())
 }
 
+pub struct CancelCommandSummary {
+    pub total: i64,
+    pub immediate: bool,
+}
+
+pub fn cancel_command_summary(c: &mut impl Read, attempt: &str) -> Result<CancelCommandSummary> {
+    let d = c.db().dialect();
+    let modes = c.all(
+        Query::select()
+            .expr(d.json_path(Expr::col(("c", "request")), "$.body.mode"))
+            .from_as(TABLE, "c")
+            .and_where(Expr::col(("c", "method")).eq("cancel"))
+            .and_where(Expr::col(("c", "target_attempt")).eq(attempt)),
+        |r| r.get::<Option<String>>(0),
+    )?;
+    Ok(CancelCommandSummary {
+        total: modes.len() as i64,
+        immediate: modes.iter().any(|m| m.as_deref() != Some("after_prompt")),
+    })
+}
+
 pub fn exists(c: &mut impl Read, op: &str) -> Result<bool> {
     Ok(c.one(
         Query::select()

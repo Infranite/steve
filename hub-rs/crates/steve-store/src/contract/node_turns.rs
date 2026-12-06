@@ -56,6 +56,7 @@ pub struct OperationAttempt {
     pub session: String,
     pub state: String,
     pub cancelled: bool,
+    pub cancel_after_prompt: bool,
 }
 
 fn operation_attempt(
@@ -72,6 +73,7 @@ fn operation_attempt(
         ("t", "session_id"),
         ("a", "state"),
         ("a", "cancel_requested"),
+        ("a", "cancel_after_prompt"),
     ])
     .from_as("runtime_attempts", "a")
     .join_as(
@@ -99,6 +101,7 @@ fn operation_attempt(
             session: r.get(3)?,
             state: r.get(4)?,
             cancelled: r.get(5)?,
+            cancel_after_prompt: r.get(6)?,
         })
     })
 }

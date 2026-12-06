@@ -93,6 +93,7 @@ pub(crate) enum Msg {
     },
     Cancel {
         target: OperationId,
+        mode: CancelMode,
     },
     /// Cancel a single active subtask (e.g. ACP RFD child session) without cancelling the parent turn.
     CancelSubtask {
@@ -444,7 +445,8 @@ struct Run {
     norm: Normalizer,
     phase: Phase,
     acted: bool,
-    cancel: bool,
+    cancel: Option<CancelMode>,
+    cancel_sent: bool,
     /// Why the Node itself stopped it.
     stopped: Option<(Outcome, Error)>,
     /// The end, computed and waiting to be committed (kept while the journal fails).
@@ -612,7 +614,7 @@ impl Actor {
             }
             Msg::Open { op } => self.open(op).await,
             Msg::Start { op, spec, exec } => self.start(op, spec, exec).await,
-            Msg::Cancel { target } => self.cancel(&target),
+            Msg::Cancel { target, mode } => self.cancel(&target, mode),
             Msg::CancelSubtask { subtask, done } => self.cancel_subtask(&subtask, done),
             Msg::Answer { op } => self.answer(op),
             Msg::Bound {
@@ -1105,7 +1107,7 @@ impl Actor {
                     }
                     return;
                 }
-                if self.persisted_cancel() {
+                if self.should_abort_before_prompt() {
                     if let Ok(l) = result {
                         self.live = Some(l.into());
                     }
@@ -1247,7 +1249,8 @@ impl Actor {
             spec,
             phase: Phase::Starting,
             acted: false,
-            cancel: false,
+            cancel: None,
+            cancel_sent: false,
             stopped: None,
             ending: None,
             closing: None,
@@ -1262,7 +1265,7 @@ impl Actor {
             image_scope,
         });
         self.inner.reset_output(&self.session);
-        if self.persisted_cancel() {
+        if self.should_abort_before_prompt() {
             return self.end(cancelled());
         }
         if self.live.as_ref().is_some_and(|l| !l.conn.has_exited()) {
@@ -1273,23 +1276,35 @@ impl Actor {
         if !self.stop_process().await.gone() {
             return self.unknown_end("the session's old harness did not stop");
         }
+        if self.should_abort_before_prompt() {
+            return self.end(cancelled());
+        }
         self.opening = Some((token, Opening::Attempt(token)));
         self.spawn_open(token);
     }
 
-    fn persisted_cancel(&self) -> bool {
-        let Some(r) = &self.run else { return false };
-        if r.cancel {
-            return true;
+    fn persisted_cancel_mode(&self) -> Option<CancelMode> {
+        let r = self.run.as_ref()?;
+        if r.cancel == Some(CancelMode::Immediate) {
+            return Some(CancelMode::Immediate);
         }
-        match self.inner.j.read(|t| t.op(&r.op)) {
+        let persisted = match self.inner.j.read(|t| t.op(&r.op)) {
             Ok(Some(op)) => op.cancel,
-            Ok(None) => true,
+            Ok(None) => Some(CancelMode::Immediate),
             Err(_) => {
                 self.inner.fault();
-                true
+                Some(CancelMode::Immediate)
             }
+        };
+        match (r.cancel, persisted) {
+            (None, p) => p,
+            (Some(c), None) => Some(c),
+            (Some(c), Some(p)) => Some(CancelMode::merge(Some(c), p)),
         }
+    }
+
+    fn should_abort_before_prompt(&self) -> bool {
+        self.persisted_cancel_mode() == Some(CancelMode::Immediate)
     }
 
     /// Attachments for the prompt, fetched in a task (bounded by the attempt's deadline).
@@ -1332,7 +1347,7 @@ impl Actor {
         }
         self.stage_cancel = None;
         self.stage_task = None;
-        if self.persisted_cancel() {
+        if self.should_abort_before_prompt() {
             let completion = self
                 .run
                 .as_ref()
@@ -1346,7 +1361,7 @@ impl Actor {
             Err(e) => return self.end(failure(Outcome::Failed, e, false)),
         };
         // the last look before the prompt goes out: cancelled (here or in the journal), past due
-        if self.persisted_cancel() {
+        if self.should_abort_before_prompt() {
             return self.end(cancelled());
         }
         if self
@@ -1360,6 +1375,21 @@ impl Actor {
                 false,
             ));
         }
+        let Some(l) = self.live.as_ref() else {
+            return self.end(failure(
+                Outcome::Interrupted,
+                NodeStop::HarnessGone.error(),
+                false,
+            ));
+        };
+        let (conn, acp_id, home) = (l.conn.clone(), l.acp_id.clone(), l.usage_home.clone());
+        let r = self.run.as_ref().expect("run");
+        let prefix = r.spec.run.attempt.as_str().to_owned();
+        let meter = Epoch::new(derived_id("m", &prefix)).expect("derived epoch");
+        let mut sampler = Sampler::start_source(home, &acp_id, &prefix, meter).await;
+        if self.should_abort_before_prompt() {
+            return self.end(cancelled());
+        }
         let Some(l) = self.live.as_mut() else {
             return self.end(failure(
                 Outcome::Interrupted,
@@ -1369,14 +1399,6 @@ impl Actor {
         };
         if let Some(ctx) = l.pending_system_context.take() {
             prepend_user_context(&mut prompt, &ctx);
-        }
-        let (conn, acp_id, home) = (l.conn.clone(), l.acp_id.clone(), l.usage_home.clone());
-        let r = self.run.as_ref().expect("run");
-        let prefix = r.spec.run.attempt.as_str().to_owned();
-        let meter = Epoch::new(derived_id("m", &prefix)).expect("derived epoch");
-        let mut sampler = Sampler::start_source(home, &acp_id, &prefix, meter).await;
-        if self.persisted_cancel() {
-            return self.end(cancelled());
         }
         let (stop, mut stopped) = oneshot::channel();
         self.run.as_mut().expect("run").usage_stop = Some(stop);
@@ -1491,6 +1513,9 @@ impl Actor {
             std::task::Poll::Ready(())
         })
         .await;
+        if early.is_none() && self.persisted_cancel_mode().is_some() {
+            self.send_acp_cancel("after_prompt");
+        }
         let tx = self.tx.clone();
         self.children.spawn(async move {
             let result = match early {
@@ -1501,23 +1526,38 @@ impl Actor {
         });
     }
 
-    fn cancel(&mut self, target: &OperationId) {
+    fn send_acp_cancel(&mut self, phase: &'static str) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if !run.cancel_sent {
+            run.cancel_sent = true;
+            if let Some(l) = &self.live {
+                l.conn
+                    .notify("session/cancel", json!({"sessionId": l.acp_id}));
+            }
+            metrics::counter!("steve_node_session_cancel_sent_total", "phase" => phase)
+                .increment(1);
+        }
+        self.expire_waits();
+    }
+
+    fn cancel(&mut self, target: &OperationId, mode: CancelMode) {
         let Some(run) = self.run.as_mut().filter(|r| r.op == *target) else {
             return; // not the attempt running now: nothing to send
         };
-        run.cancel = true;
+        let effective = CancelMode::merge(run.cancel, mode);
+        run.cancel = Some(effective);
         match run.phase {
             Phase::Prompting => {
-                if let Some(l) = &self.live {
-                    l.conn
-                        .notify("session/cancel", json!({"sessionId": l.acp_id}));
-                }
-                self.expire_waits();
+                self.send_acp_cancel("prompting");
             }
             // Keep occupancy until the stage task has acknowledged cancellation. Dropping its
             // result alone cannot stop attachment writes or a concurrent spawn.
             Phase::Starting | Phase::Preparing => {
-                if let Some(cancel) = &self.stage_cancel {
+                if effective.is_immediate()
+                    && let Some(cancel) = &self.stage_cancel
+                {
                     let _ = cancel.send(true);
                 }
             }
@@ -1859,7 +1899,7 @@ impl Actor {
         else {
             return;
         };
-        if !self.attributed(generation, token) || self.persisted_cancel() {
+        if !self.attributed(generation, token) || self.persisted_cancel_mode().is_some() {
             conn.respond(rpc_id, cancelled);
             return;
         }
@@ -1964,7 +2004,10 @@ impl Actor {
             );
         };
         let live = self.run.as_ref().is_some_and(|r| {
-            r.op == attempt_op && !r.cancel && r.phase == Phase::Prompting && r.ending.is_none()
+            r.op == attempt_op
+                && r.cancel.is_none()
+                && r.phase == Phase::Prompting
+                && r.ending.is_none()
         });
         if !live || req.expires_at.0 <= now() {
             return self.answer_done(&op, Err(Error::new(Code::Stale, "that attempt is over")));
@@ -2324,7 +2367,7 @@ impl Actor {
         run.stopped = Some((outcome, error));
         let target = run.op.clone();
         let prompting = run.phase == Phase::Prompting;
-        self.cancel(&target);
+        self.cancel(&target, CancelMode::Immediate);
         if !prompting {
             return;
         }
@@ -3409,7 +3452,8 @@ mod journal_regressions {
             norm: Normalizer::new(dir, "attempt", Epoch::new("meter").unwrap()),
             phase: Phase::Starting,
             acted: false,
-            cancel: false,
+            cancel: None,
+            cancel_sent: false,
             stopped: None,
             ending: None,
             closing: None,

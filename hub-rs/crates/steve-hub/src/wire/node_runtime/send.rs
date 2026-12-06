@@ -140,7 +140,9 @@ impl NodeRuntime {
                 if !uncertain
                     && !lease.maybe_sent
                     && lease.method == "start_turn"
-                    && let Some((attempt, session)) = cancelled_start_in(tx, &lease.operation)?
+                    && let Some((attempt, session, after_prompt)) =
+                        cancelled_start_in(tx, &lease.operation)?
+                    && !after_prompt
                 {
                     self.cancel_unsent_in(tx, &session, &attempt, &lease.operation)?;
                 }
@@ -492,15 +494,41 @@ impl NodeRuntime {
             }
             ("start_turn", ReceiptState::Accepted | ReceiptState::Active) => {
                 // a cancel held back while the start_turn's send was uncertain goes now
-                if let Some((attempt, _)) = cancelled_start_in(tx, op)? {
+                if let Some((attempt, _, after_prompt)) = cancelled_start_in(tx, op)? {
                     if self
                         .attempt_row(&attempt)?
                         .ok_or_else(|| conflict("missing cancelled attempt"))?
                         .state
                         != "unknown"
                     {
-                        self.stop_command_in(tx, &attempt, op, "cancel")?;
+                        let mode = if after_prompt {
+                            CancelMode::AfterPrompt
+                        } else {
+                            CancelMode::Immediate
+                        };
+                        self.stop_command_mode_in(tx, &attempt, op, "cancel", mode)?;
                     }
+                }
+            }
+            ("cancel", ReceiptState::Finished) if success => {
+                // An Immediate cancel that arrived while the AfterPrompt cancel command was in
+                // flight upgrades once that first cancel succeeds.
+                if let Some(a) = node_turns::targeted_by(tx, op)?
+                    && a.cancelled
+                    && !a.cancel_after_prompt
+                    && !matches!(a.state.as_str(), "finished" | "unknown")
+                {
+                    let start_op = self
+                        .attempt_row(&a.id)?
+                        .ok_or_else(|| conflict("missing cancelled attempt"))?
+                        .operation;
+                    self.stop_command_mode_in(
+                        tx,
+                        &a.id,
+                        &start_op,
+                        "cancel",
+                        CancelMode::Immediate,
+                    )?;
                 }
             }
             ("start_turn", ReceiptState::Unknown) => {

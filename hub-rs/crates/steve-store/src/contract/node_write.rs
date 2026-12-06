@@ -54,7 +54,17 @@ pub fn attempt_cas_in(
 }
 
 pub fn cancel_attempt_in(w: &mut W<'_>, id: &str, revision: i64, now: i64) -> Result<bool> {
-    runtime::cancel_attempt_in(w.conn, id, revision, now)
+    cancel_attempt_with_mode_in(w, id, revision, false, now)
+}
+
+pub fn cancel_attempt_with_mode_in(
+    w: &mut W<'_>,
+    id: &str,
+    revision: i64,
+    after_prompt: bool,
+    now: i64,
+) -> Result<bool> {
+    runtime::cancel_attempt_with_mode_in(w.conn, id, revision, after_prompt, now)
 }
 
 pub fn turn_cas_in(

@@ -943,8 +943,8 @@ pub fn finish_item_dispatch_in(w: &mut crate::W<'_>, id: &str, cycle: i64) -> Re
         params![at, id, cycle],
     )?;
     w.conn.execute(
-        "UPDATE runtime_attempts SET cancel_requested=1,revision=revision+1,updated=?
-         WHERE state<>'finished' AND cancel_requested=0 AND turn_id IN (
+        "UPDATE runtime_attempts SET cancel_requested=1,cancel_after_prompt=0,revision=revision+1,updated=?
+         WHERE state<>'finished' AND (cancel_requested=0 OR cancel_after_prompt=1) AND turn_id IN (
           SELECT t.turn_id FROM runtime_turns t JOIN sessions s ON s.id=t.session_id
           WHERE s.item_id=?
          )",

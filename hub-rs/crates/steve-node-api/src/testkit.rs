@@ -66,6 +66,7 @@ struct Accepted {
     /// The session a session control (open, configure, release) is for.
     session: Option<SessionId>,
     cancel_requested: bool,
+    cancel_mode: Option<CancelMode>,
 }
 
 struct Stream {
@@ -547,6 +548,10 @@ impl FakeNode {
         self.st().inbox.get(op).is_some_and(|a| a.cancel_requested)
     }
 
+    pub fn cancel_mode(&self, op: &OperationId) -> Option<CancelMode> {
+        self.st().inbox.get(op).and_then(|a| a.cancel_mode)
+    }
+
     /// Batches the Hub failed to take (they stay for replay).
     pub fn delivery_failures(&self) -> u64 {
         self.st().delivery_failures
@@ -713,6 +718,7 @@ impl FakeNode {
                 workspace: d.workspace,
                 session: d.session,
                 cancel_requested: false,
+                cancel_mode: None,
             },
         );
         st.log.push((method, c.id.clone()));
@@ -1574,6 +1580,7 @@ impl ExecutionControl for FakeNode {
             };
             if !a.receipt.state.is_finished() {
                 a.cancel_requested = true;
+                a.cancel_mode = Some(CancelMode::merge(a.cancel_mode, c.body.mode));
             }
             Ok(Decided::done(OperationResult::Unit))
         })

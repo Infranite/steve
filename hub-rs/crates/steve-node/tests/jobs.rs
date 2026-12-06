@@ -614,6 +614,7 @@ async fn cancel_stops_the_whole_group() {
         Cancel {
             target: OperationId::new("op_j").unwrap(),
             reason: "stop".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await

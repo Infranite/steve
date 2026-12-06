@@ -494,6 +494,53 @@ fn projection_cas_terminal_and_identity_guards() {
 }
 
 #[test]
+fn cancel_attempt_with_mode_is_monotonic_and_persists_after_prompt() {
+    let t = fresh();
+    ready(&t);
+    t.store
+        .write::<_, StoreError>(|tx| {
+            claim_in(tx, "s", "t", 2)?;
+            attempt(tx)?;
+            let read_flags = |tx: &mut steve_store::W<'_>| -> Result<(i64, i64), StoreError> {
+                let row = steve_store::node_turns::started_by(tx, "op")?.unwrap();
+                Ok((i64::from(row.cancelled), i64::from(row.cancel_after_prompt)))
+            };
+            assert_eq!(read_flags(tx)?, (0, 0));
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx, "a", 0, true, 3
+            )?);
+            assert_eq!(read_flags(tx)?, (1, 1));
+            // Immediate dominates AfterPrompt.
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx, "a", 1, false, 4
+            )?);
+            assert_eq!(read_flags(tx)?, (1, 0));
+            // Later AfterPrompt never downgrades Immediate.
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx, "a", 2, true, 5
+            )?);
+            assert_eq!(read_flags(tx)?, (1, 0));
+            Ok(())
+        })
+        .unwrap();
+    t.store
+        .fixture_read(|c| {
+            let err = c
+                .execute(
+                    "UPDATE runtime_attempts SET cancel_after_prompt=2 WHERE attempt_id='a'",
+                    [],
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("CHECK"),
+                "unexpected check error: {err}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn permission_rows_replay_cas_due_and_per_attempt() {
     let t = fresh();
     ready(&t);

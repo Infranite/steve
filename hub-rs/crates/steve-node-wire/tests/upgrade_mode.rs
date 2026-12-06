@@ -437,6 +437,7 @@ async fn ordinary_calls_remain_retryable_in_both_directions_without_writing_fram
                 Cancel {
                     target: op.clone(),
                     reason: "stop".into(),
+                    mode: CancelMode::Immediate,
                 },
             ))
             .await

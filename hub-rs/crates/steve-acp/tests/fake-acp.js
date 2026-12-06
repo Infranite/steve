@@ -28,8 +28,9 @@
 // $FAKE_ACP_STUBBORN=<file> does the same with a `sleep 300` that ignores SIGTERM.
 // $FAKE_ACP_FLOOD_GATE=<file>: @flood sends chunk i only once the number in <file> is above i (the
 // test raises it as the client keeps up, so the flood never outruns it however slow the machine).
+// $FAKE_ACP_LOAD_GATE=<file>: session/load waits to answer until <file> exists.
 // $FAKE_ACP_STDOUT_CLOSED=<file>: record the pipe error when the client stops reading a flood.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { spawn } from "node:child_process"
 
 // a Node's discovery probe (its scratch sessions run in `<node home>/probe`) is none of the test's
@@ -57,6 +58,11 @@ const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }
 const update = (u) => send({ method: "session/update", params: { sessionId: sid, update: u } })
 const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
 const ask = (method, params) => new Promise((res) => { const id = ++nextId; waiting.set(id, res); send({ id, method, params }) })
+const afterGate = (envVar, fn) => {
+  const gate = process.env[envVar]
+  if (!gate || existsSync(gate)) return fn()
+  const t = setInterval(() => { if (existsSync(gate)) { clearInterval(t); fn() } }, 10)
+}
 const sleep = (ms) => new Promise((r) => { const t = setTimeout(() => r(false), ms); cancel = () => { clearTimeout(t); r(true) } })
 const options = [{ optionId: "allow", name: "Always Allow", kind: "allow_always" }, { optionId: "once", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }]
 
@@ -158,7 +164,7 @@ process.stdin.on("data", (d) => {
       send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, ...(process.env.FAKE_ACP_IMAGE ? { promptCapabilities: { image: true } } : {}), ...sysCaps } } })
     }
     else if (m.method === "session/new") { sid = "fake-" + Math.random().toString(36).slice(2); const opened = () => setTimeout(() => send({ id: m.id, result: { sessionId: sid, ...session() } }), Number(process.env.FAKE_ACP_OPEN_DELAY || 0)); if (process.env.FAKE_ACP_OPEN_PERMISSION) ask("session/request_permission", {toolCall: {toolCallId:"opening", kind:"execute"}, options:[]}).then(opened); else opened() }
-    else if (m.method === "session/load") { sid = m.params.sessionId; say("replayed history"); send({ id: m.id, result: session() }) }
+    else if (m.method === "session/load") afterGate("FAKE_ACP_LOAD_GATE", () => { sid = m.params.sessionId; say("replayed history"); send({ id: m.id, result: session() }) })
     else if (m.method === "session/prompt") turn(m.params.prompt.map((p) => p.text).join("\n")).then((result) => send({ id: m.id, result }), (e) => send({ id: m.id, error: { code: -32000, message: e.message } }))
     else if (m.method === "session/cancel") cancel?.()
     else if (m.method === "session/set_mode") { mode = m.params.modeId; send({ id: m.id, result: {} }) }
