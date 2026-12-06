@@ -358,6 +358,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/171.sql"),
     // 172: per-member away summary threshold (`awayH`) and notification read cursor (`notifySeen`).
     include_str!("../migrations/172.sql"),
+    // 173: close open legacy item-less failure notices without a causal_key (#1125).
+    include_str!("../migrations/173.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
@@ -1529,6 +1531,7 @@ fn converge_ext_ws_caps_migration_161(c: &Connection) -> Result<()> {
 /// busy timeout applies, instead of at the first write.
 fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let mut migration_173_closed: Vec<(String, u64)> = Vec::new();
     for (i, m) in MIGRATIONS.iter().enumerate().skip(cur.max(0) as usize) {
         if let Some(progress) = progress {
             progress.report((i + 1) as u32, false);
@@ -1556,6 +1559,28 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
             tx.execute_batch(m)?;
             converge_ext_ws_caps_migration_161(&tx)?;
             continue;
+        }
+        if i == 172 {
+            let mut stmt = tx.prepare(
+                "SELECT COALESCE(NULLIF(TRIM(code), ''), 'uncoded'), COUNT(*)
+                 FROM thread_notices
+                 WHERE closed_at IS NULL
+                   AND level = 'fail'
+                   AND (item_id IS NULL OR TRIM(item_id) = '')
+                   AND (causal_key IS NULL OR TRIM(causal_key) = '')
+                 GROUP BY 1",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let code: String = r.get(0)?;
+                let count: i64 = r.get(1)?;
+                Ok((code, count.max(0) as u64))
+            })?;
+            for row in rows {
+                let (code, count) = row?;
+                if count > 0 {
+                    migration_173_closed.push((code, count));
+                }
+            }
         }
         tx.execute_batch(m)?;
     }
@@ -1587,6 +1612,14 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
     tx.execute("DELETE FROM schema_compat", [])?;
     tx.execute("INSERT INTO schema_compat (min_reader) VALUES (?)", [stamp])?;
     tx.commit()?;
+    for (code, count) in migration_173_closed {
+        metrics::counter!(
+            "steve_thread_notices_total",
+            "code" => code,
+            "outcome" => "closed_migration",
+        )
+        .increment(count);
+    }
     Ok(())
 }
 

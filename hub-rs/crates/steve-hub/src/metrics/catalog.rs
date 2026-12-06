@@ -1987,6 +1987,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GET /api/summary responses that hydrated an active main-thread live snapshot.",
     ),
     MetricSpec::counter(
+        "steve_thread_notices_total",
+        Count,
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered, closed_migration).",
+    ),
+    MetricSpec::counter(
         "steve_thread_persisted_steps_total",
         Count,
         "Research and channel turn steps persisted to message metadata. Labels: space_kind (main, guest), kind (thought, plan, tool, subtask, disclosure).",

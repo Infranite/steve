@@ -575,15 +575,18 @@ async fn suspect_takeover(svc: &NodeService, node: &NodeId) -> bool {
                 );
                 let params = serde_json::json!({ "name": name });
                 tx.scope(|w| {
-                    steve_store::notify::notify_in_with_code(
+                    steve_store::notify::post_coded_in(
                         w,
                         steve_store::WS,
                         "system",
-                        "fail",
+                        steve_store::notify::NoticeClass::itemless_fail(
+                            steve_store::notify::NoticeCause::NodeTakeoverSuspected {
+                                node_id: &id,
+                            },
+                        ),
                         &text,
                         "hub.node.takeover_suspected",
                         &params,
-                        None,
                     )
                 })?;
             }

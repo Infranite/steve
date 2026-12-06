@@ -46,6 +46,7 @@ pub use contract::feishu_registration;
 pub use contract::health_watch;
 pub use contract::notifications as notification_repo;
 pub use contract::notify;
+pub use contract::notify::NoticeContractError;
 pub use contract::reply_basis;
 pub use contract::{
     Accounts, AuthSessions, ConnRow, ConnectionBrief, HealthState, MatchRule, MatchRules, NewParty,
@@ -196,6 +197,9 @@ pub enum StoreError {
     /// Typed store-level conflicts rendered in the caller's language at the Hub boundary.
     #[error("{0}")]
     TypedConflict(StoreConflict),
+    /// A notice payload violated the `thread_notices` causal-key contract.
+    #[error(transparent)]
+    InvalidNotice(#[from] NoticeContractError),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]

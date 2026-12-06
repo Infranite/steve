@@ -266,6 +266,24 @@ pub(super) fn fail(
 }
 
 pub(super) fn revive(w: &mut W<'_>, consumer: Option<&str>, now: i64) -> Result<usize> {
+    let mut revived_q = Query::select();
+    revived_q
+        .distinct()
+        .columns([("e", "workspace_id"), ("l", "consumer_id")])
+        .from_as("outbox_leases", "l")
+        .join_as(
+            JoinType::InnerJoin,
+            "outbox_events",
+            "e",
+            Expr::col(("e", "seq")).equals(("l", "event_seq")),
+        )
+        .and_where(Expr::col(("l", "dead")).eq(1_i64));
+    if let Some(consumer) = consumer {
+        revived_q.and_where(Expr::col(("l", "consumer_id")).eq(consumer));
+    }
+    let affected: Vec<(String, String)> =
+        w.all(&revived_q, |row| Ok((row.get(0)?, row.get(1)?)))?;
+
     let mut query = Query::update();
     query
         .table("outbox_leases")
@@ -281,11 +299,32 @@ pub(super) fn revive(w: &mut W<'_>, consumer: Option<&str>, now: i64) -> Result<
     let count = w.exec(&query)?;
     if count > 0 {
         w.outbox_changed();
+        for (ws, consumer_id) in affected {
+            crate::notify::close_cause_in(
+                w,
+                &ws,
+                crate::notify::NoticeCause::OutboxDead {
+                    consumer_id: &consumer_id,
+                },
+                "recovered",
+                now,
+            )?;
+        }
     }
     usize::try_from(count).map_err(|err| StoreError::Hook(err.to_string()))
 }
 
-pub(super) fn unregister(w: &mut W<'_>, id: &str) -> Result<()> {
+pub(super) fn unregister(w: &mut W<'_>, id: &str, now: i64) -> Result<()> {
+    let key = crate::notify::NoticeCause::OutboxDead { consumer_id: id }.causal_key();
+    let workspaces: Vec<String> = w.all(
+        Query::select()
+            .distinct()
+            .column("workspace_id")
+            .from("thread_notices")
+            .and_where(Expr::col("causal_key").eq(key.as_str()))
+            .and_where(Expr::col("closed_at").is_null()),
+        |row| row.get(0),
+    )?;
     for table in ["outbox_leases", "outbox_receipts"] {
         w.exec(
             Query::delete()
@@ -298,5 +337,14 @@ pub(super) fn unregister(w: &mut W<'_>, id: &str) -> Result<()> {
             .from_table("outbox_consumers")
             .and_where(Expr::col("id").eq(id)),
     )?;
+    for ws in workspaces {
+        crate::notify::close_cause_in(
+            w,
+            &ws,
+            crate::notify::NoticeCause::OutboxDead { consumer_id: id },
+            "recovered",
+            now,
+        )?;
+    }
     Ok(())
 }

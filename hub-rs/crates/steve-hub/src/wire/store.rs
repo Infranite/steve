@@ -1004,28 +1004,24 @@ impl StoreBackend {
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
-        self.notices_post_with_code(ws, kind, level, text, None, None, item, post_host_line)
+        self.notices_post_with_code(ws, kind, class, text, None, None)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn notices_post_with_code(
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
         code: Option<&str>,
         params: Option<&serde_json::Value>,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
+        let (level, item, causal_key, post_host_line) = class.decompose();
         self.0
             .write(|w| {
-                s::thread::post_notice_with_code(
+                s::thread::post_notice_with_causal_key(
                     w,
                     ws,
                     kind,
@@ -1034,6 +1030,7 @@ impl StoreBackend {
                     code,
                     params,
                     item,
+                    causal_key,
                     post_host_line,
                     steve_store::now(),
                 )
