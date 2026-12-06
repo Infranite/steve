@@ -19,8 +19,8 @@ import { dateOf, dayOf, dueWhen, handClientId, isSnoozed, parseQuick, snoozeChoi
 /** "18:00", "明天", "周五 18:00", "11-20": the deadline relative to today, red once it has passed */
 export function useDueText() {
   const t = useT()
-  return (x: Pick<Todo, "due" | "due_date">, now: number) => {
-    const w = dueWhen(x, now)
+  return (x: Pick<Todo, "due" | "due_date">, now: number, tz?: string | null) => {
+    const w = dueWhen(x, now, tz)
     if (!w) return null
     const d = dateOf(w.day)
     if (w.time) {
