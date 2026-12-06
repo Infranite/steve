@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use steve_node_api::NodeId;
 use steve_node_api::upgrade_v1::Frame as Envelope;
 use steve_node_wire::envelope::Frame;
-use steve_node_wire::handshake::{self, Admission, Admitted, Hello, NodeIntro};
+use steve_node_wire::handshake::{self, Admission, Admitted, Hello, NodeIntro, ReportOutcome};
 use steve_node_wire::testkit::pair;
 use steve_node_wire::{Identity, close};
 
@@ -22,6 +22,7 @@ struct Mem {
     broken: Mutex<bool>,
     /// What Nodes reported instead of a hello.
     reports: Mutex<Vec<(String, String)>>,
+    discard_reports: Mutex<bool>,
 }
 
 #[async_trait]
@@ -41,11 +42,15 @@ impl Admission for Mem {
         self.introductions.lock().unwrap().push(incarnation);
         Ok(())
     }
-    async fn reported(&self, node: &NodeId, error: &str) {
+    async fn reported(&self, node: &NodeId, error: &str) -> ReportOutcome {
+        if *self.discard_reports.lock().unwrap() {
+            return ReportOutcome::Discarded;
+        }
         self.reports
             .lock()
             .unwrap()
             .push((node.to_string(), error.to_string()));
+        ReportOutcome::Recorded
     }
 }
 
@@ -589,6 +594,61 @@ async fn a_node_that_cannot_link_says_why_and_nothing_links() {
         assert_eq!(n.unwrap_err().code, "denied");
     }
     assert_eq!(adm.reports.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn discarded_report_closes_without_noted() {
+    use steve_node_api::upgrade_v1::{self as upgrade, UPGRADE_PROTOCOL};
+
+    let adm = Arc::new(Mem::default());
+    let id = Identity::generate().unwrap();
+    adm.keys.lock().unwrap().insert("n1".into(), id.public());
+    *adm.discard_reports.lock().unwrap() = true;
+
+    let (hub_res, node_res) = report(adm.clone(), "n1", &id, "internal: transient fault").await;
+    assert_eq!(hub_res.unwrap_err().code, handshake::REPORTED);
+    let node_err = node_res.unwrap_err();
+    assert_eq!(node_err.code, "offline");
+    assert!(adm.reports.lock().unwrap().is_empty());
+
+    // Wire-level verification: Hub closes with FENCED and never sends `noted`.
+    let (mut h, mut n) = pair();
+    let adm_srv = adm.clone();
+    let hub_task = tokio::spawn(async move {
+        handshake::accept(&mut h.sink, &mut h.stream, "hub_1", adm_srv.as_ref()).await
+    });
+    let frame = n.stream.next().await.unwrap().unwrap();
+    let Frame::Text(challenge_text) = frame else {
+        panic!("expected challenge text frame");
+    };
+    let challenge_env = upgrade::Frame::decode(&challenge_text).unwrap();
+    assert_eq!(challenge_env.v, UPGRADE_PROTOCOL);
+    let challenge: handshake::Challenge = serde_json::from_value(challenge_env.p).unwrap();
+    let mut rep = handshake::Report {
+        node_id: "n1".into(),
+        error: "internal: transient fault".into(),
+        sig: String::new(),
+    };
+    rep.sig = hex::encode(id.sign(&handshake::report_message(&challenge, &rep)));
+    let encoded = upgrade::Frame::ctl(
+        "hs_report",
+        upgrade::REPORT,
+        0,
+        serde_json::to_value(&rep).unwrap(),
+    )
+    .encode()
+    .unwrap();
+    n.sink.send(Frame::Text(encoded)).await.unwrap();
+
+    let next_frame = n.stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        next_frame,
+        Frame::Close(close::FENCED, "report discarded".into())
+    );
+    assert_eq!(
+        hub_task.await.unwrap().unwrap_err().code,
+        handshake::REPORTED
+    );
 }
 
 #[test]

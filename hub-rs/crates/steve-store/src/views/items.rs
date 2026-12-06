@@ -43,6 +43,16 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM item_dispatch_jobs d WHERE d.item_id=items.id)"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM wf_runs r WHERE r.parent_item_id=items.id AND r.parent_cycle=items.cycle AND r.status='running' AND r.single_session_override=0)"))
         .column(Alias::new("title_fallback"))
+        .expr(Expr::exists(
+            Query::select()
+                .expr(Expr::val(1i64))
+                .from_as(Alias::new("links"), Alias::new("l"))
+                .and_where(Expr::col(("l", "workspace_id")).equals(("items", "workspace_id")))
+                .and_where(Expr::col(("l", "subject_type")).eq("item"))
+                .and_where(Expr::col(("l", "subject_id")).equals(("items", "id")))
+                .and_where(Expr::col(("l", "predicate")).eq(crate::github::ANALYSIS_RESULT_PREDICATE))
+                .take(),
+        ))
         .and_where(Expr::col(Alias::new("kind")).eq("task"));
     q
 }
@@ -120,7 +130,7 @@ fn apply_operations(v: &mut ItemView, revision: i64, ops: Vec<Operation>) {
     }
 }
 
-fn row(r: &Row<'_>) -> Result<ItemView> {
+fn row(r: &Row<'_>) -> Result<(ItemView, bool)> {
     let phase: ItemPhase = r
         .get::<String>(6)?
         .parse::<ItemPhase>()
@@ -243,9 +253,31 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         detail_stamp: stamp.finish() & ((1 << 53) - 1),
         has_branch: r.get(22)?,
         title_fallback: r.get(38)?,
+        analysis_report: None,
     };
+    let has_analysis: bool = r.get(39)?;
     apply_operations(&mut v, delivery_revision, r.get::<Json<Vec<_>>>(29)?.0);
-    Ok(v)
+    Ok((v, has_analysis))
+}
+
+fn hydrate_analysis_reports(
+    c: &mut impl Read,
+    rows: Vec<(ItemView, bool)>,
+) -> Result<Vec<ItemView>> {
+    let targets: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|(_, has_analysis)| *has_analysis)
+        .map(|(v, _)| (v.ws.as_str(), v.id.as_str()))
+        .collect();
+    let mut reports = crate::github::analysis_report_views_batch(c, &targets)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (mut v, has_analysis) in rows {
+        if has_analysis {
+            v.analysis_report = reports.remove(&(v.ws.to_string(), v.id.to_string()));
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// Full text read only when opening an item's detail.
@@ -293,14 +325,16 @@ impl<C: Read> ItemViews<'_, C> {
     }
 
     pub fn hot(&mut self) -> Result<Vec<ItemView>> {
-        self.0.all(
+        let rows = self.0.all(
             select().and_where(Expr::col(Alias::new("archived")).eq(false)),
             row,
-        )
+        )?;
+        hydrate_analysis_reports(self.0, rows)
     }
 
     pub fn of(&mut self, ws: &str, ids: &[String]) -> Result<Vec<ItemView>> {
-        read_ids(self.0, select(), ws, ids, row)
+        let rows = read_ids(self.0, select(), ws, ids, row)?;
+        hydrate_analysis_reports(self.0, rows)
     }
 
     pub fn archived(
@@ -308,14 +342,16 @@ impl<C: Read> ItemViews<'_, C> {
         ws: &str,
         options: &Page,
     ) -> Result<(Vec<ItemView>, Option<String>)> {
-        page(
+        let (rows, next) = page(
             self.0,
             select().and_where(Expr::col(Alias::new("archived")).eq(true)),
             ws,
             options,
             "updated",
             row,
-            |v| (v.updated.0, v.id.as_str()),
-        )
+            |v| (v.0.updated.0, v.0.id.as_str()),
+        )?;
+        let views = hydrate_analysis_reports(self.0, rows)?;
+        Ok((views, next))
     }
 }

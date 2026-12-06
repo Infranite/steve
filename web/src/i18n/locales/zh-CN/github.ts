@@ -187,6 +187,7 @@ export default {
     all: "全部投递",
     filter: "PR 与 Issue",
     prepareComment: "准备 GitHub 评论",
+    commentDraftPrepared: "已生成 GitHub 评论待批草案",
     openComment: "查看评论",
     runUnavailable: "这条投递已没有保留的运行记录。",
     receipt: {

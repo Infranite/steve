@@ -29,8 +29,8 @@ use crate::accept::Slot;
 use crate::effects::{self, Fail, Ran};
 use steve_store::github::RepoRow;
 
-/// `subject_type` of “may this bot post this comment” (subject = the `ghp_…` or `ghi_…`).
-pub const COMMENT: &str = "gh_comment";
+use steve_store::github::COMMENT_SUBJECT_TYPE;
+
 pub const OPTIONS: [&str; 3] = ["yes", "no", "grant_8h"];
 /// Hours of the grant `grant_8h` writes.
 pub const GRANT_HOURS: i64 = 8;
@@ -303,7 +303,7 @@ impl GitHub {
         let mut d = NewDecision {
             workspace_id: ws.clone(),
             kind: DecisionKind::Approve.code().into(),
-            subject_type: COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: t.subject.clone(),
             item_id: cx.item_id.clone(),
             session_id: cx.session_id.clone(),
@@ -325,7 +325,7 @@ impl GitHub {
                 let settled = steve_store::decision_repo::settled_count(
                     tx,
                     &ws,
-                    COMMENT,
+                    COMMENT_SUBJECT_TYPE,
                     &t.subject,
                     DecisionKind::Approve.code(),
                 )?;
@@ -352,7 +352,9 @@ impl GitHub {
             self.tell_session(&ws, item, session, DENIED).await;
             return Ran::Done(json!({}));
         }
-        if d.requested_by == crate::automation::APPROVAL_ACTOR && d.result["choice"] != "yes" {
+        if d.requested_by == steve_store::github::ANALYSIS_APPROVAL_ACTOR
+            && d.result["choice"] != "yes"
+        {
             return Ran::Failed("没有逐条批准这条分析评论".into());
         }
         let t = match self.store().read(|c| target(c, &ws, &d.subject_id)) {
@@ -383,7 +385,7 @@ impl GitHub {
             self.posted_before(&conn, &t, &body).await
         } else {
             async {
-                if d.requested_by == crate::automation::APPROVAL_ACTOR {
+                if d.requested_by == steve_store::github::ANALYSIS_APPROVAL_ACTOR {
                     crate::automation::check_before_send(self, d, &conn, &t).await?;
                 }
                 self.effect_sending(&d.id)?;
@@ -438,14 +440,14 @@ pub(crate) struct CommentDecisions(pub(crate) Slot);
 
 impl DecisionHandler for CommentDecisions {
     fn retain_on_completed_item_recovery(&self, d: &Decision) -> bool {
-        d.kind == "approve" && d.requested_by == crate::automation::APPROVAL_ACTOR
+        d.kind == "approve" && d.requested_by == steve_store::github::ANALYSIS_APPROVAL_ACTOR
     }
 
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
         let gh = self.0.need()?;
         let t = target(tx, cx.ws, &d.subject_id)?.ok_or_else(|| ApiError::not_found("PR"))?;
         let mut out = choice_result(cx);
-        if d.requested_by == crate::automation::APPROVAL_ACTOR {
+        if d.requested_by == steve_store::github::ANALYSIS_APPROVAL_ACTOR {
             if !matches!(cx.choice, "yes" | "no") {
                 return Err(ApiError::invalid("choice"));
             }

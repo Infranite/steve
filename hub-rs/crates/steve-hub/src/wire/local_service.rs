@@ -710,11 +710,11 @@ pub(crate) fn observe_local_service(
     let upgrade_only = conn.as_ref().is_some_and(|c| c.is_upgrade());
     let node_id = NodeId::new(NODE_ID).expect("constant node id");
     let remote = svc.fleet.remote(&node_id);
-    // A normal registry link is only ready once `remote.attach` has installed that exact
-    // generation and any post-restart reconciliation on `remote` has completed. Checking
-    // `remote.ready_generation() == Some(conn.generation())` closes the race window between
-    // `registry.install` and `remote.attach(..., restarted = true)` (listener.rs:534-545)
-    // where `remote.is_reconciling()` is still false.
+    // A normal registry link is only ready once `fleet.attach_link` (in `install_link`) has
+    // installed that exact generation and any post-restart reconciliation on `remote` has
+    // completed. Checking `remote.ready_generation() == Some(conn.generation())` closes the race
+    // window between `registry.install` and `fleet.attach_link` where `remote.is_reconciling()` is
+    // still false.
     let reconciling = conn
         .as_ref()
         .is_some_and(|c| !c.is_upgrade() && remote.ready_generation() != Some(c.generation()));

@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ChannelsRoute } from "../../src/channels/channels"
 import { IntegrationsRoute } from "../../src/integrations/index"
@@ -18,4 +18,4 @@ function Fixture() {
   const page = view === "space" ? <ChannelsRoute b="space" id="sp_ops" /> : view === "account" ? <ChannelsRoute b="acc" id={new URLSearchParams(location.search).get("id") ?? "conn_me"} /> : view === "integrations" ? <IntegrationsRoute /> : view === "provider" ? <IntegrationsRoute id={new URLSearchParams(location.search).get("id") ?? "mail"} /> : <ChannelsRoute />
   return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

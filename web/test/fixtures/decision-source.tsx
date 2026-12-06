@@ -1,5 +1,5 @@
 import { fixtureBot, fixtureWait, seedDecisions, seedMessages } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api } from "../../src/api"
 import { ChatView } from "../../src/chat-view"
@@ -45,4 +45,4 @@ function Fixture() {
   useStore()
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{location.search.includes("main") ? <ChatView /> : <ImPage space="chan:sp1" />}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

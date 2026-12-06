@@ -1,5 +1,5 @@
 import { fixtureItem, seedItems } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ItemCard } from "../../src/thread/parts"
 import { st, msgOf, useStore, type Item, type Bot } from "../../src/store"
@@ -25,4 +25,4 @@ function Fixture() {
   useStore()
   return <main style={{ maxWidth: 760, margin: "auto", padding: 20 }} className="flex flex-col">{cards.map((c) => <ItemCard key={c.item} c={c} />)}</main>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

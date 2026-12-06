@@ -187,9 +187,10 @@ pub async fn attach(
         svc.registry
             .install(local_service::NODE_ID, 1, hub_conn.clone())
     );
-    let remote = svc.fleet.remote(&node_id);
-    assert!(remote.attach(hub_conn.clone(), false));
-    svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+    assert!(
+        svc.fleet
+            .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+    );
 
     // Give the runtime a moment to catch up if it was started, or start it if not.
     if let Some(rt) = &w.node {

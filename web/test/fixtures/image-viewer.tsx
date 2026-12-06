@@ -1,5 +1,5 @@
 import { StrictMode, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import { Markdown } from "@/components/markdown"
@@ -112,7 +112,7 @@ function Fixture() {
   )
 }
 
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   <StrictMode>
     <Fixture />
   </StrictMode>,

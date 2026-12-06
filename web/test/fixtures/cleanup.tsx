@@ -1,5 +1,5 @@
 import { StrictMode, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { Toaster } from "@/components/ui/toaster"
 import "../../src/index.css"
 import { AccountsRoute } from "../../src/accounts/index"
@@ -29,4 +29,4 @@ function Fixture() {
       ? <DisconnectDialog title="断开插件连接" name="测试插件" leaving={[{ id: "alpha", label: "示例插件", stops: "停止同步消息" }]} previewTimeoutMs={previewTimeoutMs} onClose={() => setState("closed")} onDone={() => setState("done")} />
       : <CleanupDialog name="测试接入" target={{ connection_id: "alpha" }} previewTimeoutMs={previewTimeoutMs} onClose={() => setState("closed")} onDone={() => setState("done")} />)}</>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

@@ -2,7 +2,7 @@ import { seedItems } from "./view-data"
 /* 设置的几个窗格（工作空间、数据、通知）：真实的 SettingsView，接口由浏览器测试拦截。?theme=dark 切深色。
  * window.__land(patch) stands in for the state refresh a save starts: it puts new Hub values into the store. */
 import { StrictMode, useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import type { RWorkspace } from "../../src/api"
 import { AccountsRoute } from "../../src/accounts/index"
@@ -53,4 +53,4 @@ function Fixture() {
     <SettingsView />
   return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}>{view}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)
+void mountFixture(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)

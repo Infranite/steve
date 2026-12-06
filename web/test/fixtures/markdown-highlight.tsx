@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { Markdown } from "../../src/components/markdown"
 import "../../src/index.css"
 
@@ -11,4 +11,4 @@ function Fixture() {
     <Markdown text={"```js\n" + code + (closed ? "\n```" : "")} streaming />
   </>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

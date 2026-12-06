@@ -1,5 +1,5 @@
 import { StrictMode, useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ChannelMessageBody } from "../../src/channels/message-body"
 import type { ChanMessage } from "../../src/api/channels"
@@ -37,4 +37,4 @@ function Fixture() {
     <ChannelMessageBody message={{ ...msg("folder_generic", card1), text: "", attachments: [{ type: "file", kind: "folder", name: "通用资料", unavailable: "folder" }] }} />
   </main>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

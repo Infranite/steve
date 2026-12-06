@@ -302,7 +302,6 @@ try {
     })
     await page.goto(base + "/test/fixtures/devices.html#/devices/monitor")
     await page.locator('[data-monitor-overview][data-monitor-status="healthy"]').waitFor()
-    await page.getByText("All systems healthy").waitFor()
     const body = await page.locator("body").innerText()
     assert.match(body, /All systems healthy/)
     assert.match(body, /Golden signals/)

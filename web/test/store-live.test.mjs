@@ -14,6 +14,7 @@ import * as i18n from "../src/i18n/index.ts"
 import * as composerDraft from "../src/composer-draft.ts"
 import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
+import * as analysisReport from "../src/analysis-report.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
 import * as settingsAccess from "../src/settings-access.ts"
@@ -128,6 +129,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
+      if (id === "./analysis-report") return analysisReport
       if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
