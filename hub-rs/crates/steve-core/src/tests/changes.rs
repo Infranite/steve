@@ -456,7 +456,7 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
 
     let (ask, drafted) = k
         .core
-        .config_request(WS, "免打扰：关闭", None)
+        .config_request(WS, "飞书自动拉取的安静时段：关闭", None)
         .await
         .unwrap();
     assert!(!ask);
@@ -464,11 +464,13 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
     let proposal = drafted[0].proposal.as_ref().expect("proposal");
     assert_eq!(
         proposal["target"],
-        json!({"kind": "settings", "id": "notify"})
+        json!({"kind": "settings", "id": "myconn"})
     );
+    assert_eq!(proposal["title"], json!("设置 · 我的连接"));
+    assert_eq!(proposal["href"], json!("#/settings/myconn"));
     assert_eq!(
         proposal["changes"],
-        json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "关闭"}])
+        json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "关闭"}])
     );
 }
 
@@ -480,23 +482,24 @@ async fn prose_question_negation_or_compound_setting_request_still_uses_model_pi
     k.gw.set(move |p, _| {
         seen_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"],"ask":true}"#.into())
+            Ok(r#"{"targets":["settings:myconn"],"ask":true}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
     for req in [
-        "现在免打扰是几点",
-        "免打扰现在是关闭吗",
-        "不要把免打扰改成关闭",
+        "现在飞书自动拉取的安静时段是几点",
+        "飞书自动拉取的安静时段现在是关闭吗",
+        "不要把飞书自动拉取的安静时段改成关闭",
         "字号太大了",
         "is tz UTC",
-        "免打扰=关闭，字号=大",
+        "飞书自动拉取的安静时段=关闭，字号=大",
+        "现在免打扰是几点",
     ] {
         let picked = k.core.pick_targets(WS, req, None).await.unwrap();
         assert!(picked.ask, "request must go through model picker: {req}");
     }
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 7);
 }
 
 #[tokio::test]
@@ -1405,10 +1408,10 @@ async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner(
     let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
     k.gw.set(|p, _| {
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"]}"#.into())
+            Ok(r#"{"targets":["settings:myconn"]}"#.into())
         } else {
             assert!(
-                p.contains("Steve settings · notify"),
+                p.contains("Steve settings · myconn"),
                 "unexpected prompt: {p}"
             );
             Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
