@@ -324,6 +324,7 @@ pub struct UpgradeRow {
     /// `rolled_back` | `abandoned` | `unknown`.
     pub phase: String,
     pub error: Option<String>,
+    pub failure: Option<steve_types::devices::NodeUpgradeFailure>,
     pub created: i64,
     pub updated: i64,
 }
@@ -331,11 +332,26 @@ pub struct UpgradeRow {
 /// Phases after which nothing more happens to an upgrade.
 pub const UPGRADE_DONE: &[&str] = &["succeeded", "failed", "rolled_back", "abandoned", "unknown"];
 
-const UCOLS: &str = "operation_id,node_id,version,commit_sha,target,from_version,artifact,file,sha256,size,requested_by,force,phase,error,created,updated";
+const UCOLS: &str = "operation_id,node_id,version,commit_sha,target,from_version,artifact,file,sha256,size,requested_by,force,phase,error,created,updated,failure";
 
 fn upgrade_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UpgradeRow> {
+    let operation_id: String = r.get(0)?;
+    let raw_failure: Option<String> = r.get(16)?;
+    let failure = match raw_failure {
+        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                16,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid node_upgrades.failure JSON for operation {operation_id}: {e}"),
+                )),
+            )
+        })?),
+        None => None,
+    };
     Ok(UpgradeRow {
-        operation_id: r.get(0)?,
+        operation_id,
         node_id: r.get(1)?,
         version: r.get(2)?,
         commit_sha: r.get(3)?,
@@ -351,6 +367,7 @@ fn upgrade_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UpgradeRow> {
         error: r.get(13)?,
         created: r.get(14)?,
         updated: r.get(15)?,
+        failure,
     })
 }
 
@@ -371,8 +388,9 @@ pub fn upgrade_insert(tx: &mut W<'_>, u: &UpgradeRow) -> Result<bool> {
     if open > 0 {
         return Ok(false);
     }
+    let failure_json = u.failure.as_ref().map(serde_json::to_string).transpose()?;
     tx.conn.execute(
-        &format!("INSERT INTO node_upgrades ({UCOLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
+        &format!("INSERT INTO node_upgrades ({UCOLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
         params![
             u.operation_id,
             u.node_id,
@@ -389,7 +407,8 @@ pub fn upgrade_insert(tx: &mut W<'_>, u: &UpgradeRow) -> Result<bool> {
             u.phase,
             u.error,
             u.created,
-            u.updated
+            u.updated,
+            failure_json
         ],
     )?;
     changed(tx, &u.node_id)?;
@@ -402,14 +421,16 @@ pub fn upgrade_phase(
     operation_id: &str,
     phase: &str,
     error: Option<&str>,
+    failure: Option<&steve_types::devices::NodeUpgradeFailure>,
     now: i64,
 ) -> Result<bool> {
+    let failure_json = failure.map(serde_json::to_string).transpose()?;
     let n = tx.conn.execute(
         &format!(
-            "UPDATE node_upgrades SET phase=?2, error=?3, updated=?4 WHERE operation_id=?1 AND phase NOT IN ({})",
+            "UPDATE node_upgrades SET phase=?2, error=?3, failure=?4, updated=?5 WHERE operation_id=?1 AND phase NOT IN ({})",
             UPGRADE_DONE.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(",")
         ),
-        params![operation_id, phase, error, now],
+        params![operation_id, phase, error, failure_json, now],
     )?;
     if n == 1 {
         let node: Option<String> = tx
@@ -470,7 +491,7 @@ pub fn upgrade_reconcile_observed(
         return Ok(None);
     }
     let n = tx.conn.execute(
-        "UPDATE node_upgrades SET phase='succeeded', error=NULL, updated=?2 WHERE operation_id=?1 AND phase IN ('failed','rolled_back','abandoned','unknown')",
+        "UPDATE node_upgrades SET phase='succeeded', error=NULL, failure=NULL, updated=?2 WHERE operation_id=?1 AND phase IN ('failed','rolled_back','abandoned','unknown')",
         params![latest.operation_id, now],
     )?;
     if n == 1 {
@@ -968,4 +989,139 @@ pub fn session_tokens(
     now: i64,
 ) -> Result<std::collections::BTreeMap<String, (i64, i64)>> {
     session_tokens_on(r.connection(), workspace, today, minute_day, minute, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoPublisher, Store};
+    use steve_types::devices::{
+        NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep, NodeUpgradeTransferPath,
+    };
+
+    #[test]
+    fn upgrade_failure_column_round_trip_reconcile_and_strict_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+
+        let row = UpgradeRow {
+            operation_id: "nup_store_1".into(),
+            node_id: "n_1".into(),
+            version: "0.25.0".into(),
+            commit_sha: "b".repeat(40),
+            target: "aarch64-apple-darwin".into(),
+            from_version: Some("0.24.0".into()),
+            artifact: "node-upgrade.nup_store_1".into(),
+            file: String::new(),
+            sha256: String::new(),
+            size: 0,
+            requested_by: "usr_1".into(),
+            force: false,
+            phase: "staging".into(),
+            error: None,
+            failure: None,
+            created: 1,
+            updated: 1,
+        };
+        store
+            .write(|tx| {
+                let inserted = upgrade_insert(tx, &row)?;
+                assert!(inserted);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        let loaded = store
+            .read(|r| upgrade_get(r, "nup_store_1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.failure, None);
+
+        let mut f = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            false,
+        );
+        f.path = Some(NodeUpgradeTransferPath::Http);
+        f.done = Some(1024);
+        f.total = Some(4096);
+        f.duration_ms = Some(600_000);
+        store
+            .write(|tx| {
+                upgrade_phase(
+                    tx,
+                    "nup_store_1",
+                    "failed",
+                    Some("served 1.0 KB of 4.0 KB via HTTP; no new progress for 10 min"),
+                    Some(&f),
+                    2,
+                )
+            })
+            .unwrap();
+        let after = store
+            .read(|r| upgrade_get(r, "nup_store_1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.phase, "failed");
+        assert_eq!(
+            after.error.as_deref(),
+            Some("served 1.0 KB of 4.0 KB via HTTP; no new progress for 10 min")
+        );
+        assert_eq!(after.failure, Some(f));
+
+        // Reconcile clears both error and structured failure.
+        store
+            .write(|tx| upgrade_reconcile_observed(tx, "n_1", "0.25.0", &"b".repeat(40), 3))
+            .unwrap();
+        let reconciled = store
+            .read(|r| upgrade_get(r, "nup_store_1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reconciled.phase, "succeeded");
+        assert_eq!(reconciled.error, None);
+        assert_eq!(reconciled.failure, None);
+
+        // CHECK constraint rejects non-JSON failure text.
+        assert!(
+            store
+                .write_locked(|c| {
+                    Ok(c.execute(
+                        "UPDATE node_upgrades SET failure='not json' WHERE operation_id='nup_store_1'",
+                        [],
+                    )?)
+                })
+                .is_err()
+        );
+
+        // Unknown enum variants decode via `#[serde(other)] Unknown`.
+        store
+            .write_locked(|c| {
+                Ok(c.execute(
+                    r#"UPDATE node_upgrades SET failure='{"step":"staging","code":"future_code","switched":false}' WHERE operation_id='nup_store_1'"#,
+                    [],
+                )?)
+            })
+            .unwrap();
+        let future = store
+            .read(|r| upgrade_get(r, "nup_store_1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            future.failure.unwrap().code,
+            NodeUpgradeFailureCode::Unknown
+        );
+
+        // Valid JSON with wrong shape fails loudly on read (no silent fallback to None).
+        store
+            .write_locked(|c| {
+                Ok(c.execute(
+                    r#"UPDATE node_upgrades SET failure='{"wrong":true}' WHERE operation_id='nup_store_1'"#,
+                    [],
+                )?)
+            })
+            .unwrap();
+        let err = store.read(|r| upgrade_get(r, "nup_store_1")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("node_upgrades.failure"), "err: {msg}");
+        assert!(msg.contains("nup_store_1"), "err: {msg}");
+    }
 }
