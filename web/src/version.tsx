@@ -1,7 +1,7 @@
 import { HubError, Unauthenticated } from "@/api"
 import { HubHealthSection } from "@/health-settings"
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { formatBuildVersion, formatBuildVersionTitle, isPreOnlineBuild, readableVersion, PRE_ONLINE_CHANNEL, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type BuildMeta, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
+import { formatBuildVersion, formatBuildVersionTitle, isPreOnlineBuild, PRE_ONLINE_CHANNEL, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type BuildMeta, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
 import { downloadPercent, enableOneClick, installLabel, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade, type Health, type Install } from "@/upgrade-guide"
 import { CheckIcon, CircleAlertIcon, CopyIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
 import { Markdown } from "@/components/markdown"
@@ -21,13 +21,12 @@ import { clockDur, date, num } from "@/i18n/format"
 function VersionValue({ v, label, build }: { v: string; label: string; build?: BuildMeta }) {
   const t = useT()
   if (!v) return <span className="type-callout text-muted-foreground">{t("pages:version.fetching")}</span>
-  const r = readableVersion(v)
-  const display = r.when ? undefined : formatBuildVersion(r.raw, build)
-  const titleValue = formatBuildVersionTitle(r.raw, build)
+  const display = formatBuildVersion(v, build)
+  const titleValue = formatBuildVersionTitle(v, build)
   const copyValue = titleValue
   return <span className="flex min-w-0 items-center gap-1">
     <span className="type-callout tabular-nums text-muted-foreground" title={titleValue} data-version-value data-build-channel={isPreOnlineBuild(build) ? PRE_ONLINE_CHANNEL : undefined}>
-      {r.when ? <>{r.when}<span className="mx-1.5 text-tertiary">·</span><span className="type-code">{formatBuildVersion(r.commit!, build)}</span></> : <span className="type-code">{display}</span>}
+      <span className="type-code">{display}</span>
     </span>
     <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("pages:version.copyAria", { label })} className="text-muted-foreground" onClick={async () => { const res = await copyText(copyValue); if (!res.ok) { console.warn("version copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("pages:version.copiedValue", { value: copyValue })) }} />}><CopyIcon /></TooltipTrigger><TooltipContent>{t("pages:version.copyFull")}</TooltipContent></Tooltip>
   </span>

@@ -204,21 +204,10 @@ export function imMine(r: Pick<ConvRecord, "direction" | "on_behalf" | "sender">
 const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length && !r.content_v2?.blocks?.length)
 const senderKey = (r: ConvRecord, mine: boolean) => mine ? "me" : r.sender.party_id || (r.direction === "out" ? "out:" + (r.persona_id ?? r.sender.name) : "name:" + r.sender.name)
 
-/** True when a channel record renders as a centered system notice without a sender header:
- *  native `kind === "system_notice"` rows, plus legacy `kind === "message"` rows whose sole
- *  content is an untitled `UnsupportedCategory::System` block (no text matching). */
-export function isSystemNoticeRecord(r: {
-  kind?: string | null
-  content_v2?: ConvRecord["content_v2"]
-  attachments?: readonly unknown[] | null
-}): boolean {
-  if (r.kind === "system_notice") return true
-  if (r.kind && r.kind !== "message") return false
-  if (r.attachments?.length) return false
-  const blocks = r.content_v2?.blocks
-  if (!blocks || blocks.length !== 1) return false
-  const only = blocks[0]
-  return only.type === "unsupported" && only.unsupported.category === "system" && !only.unsupported.title?.trim()
+/** True when a channel record renders as a centered system notice without a sender header
+ *  (`kind === "system_notice"`, which plugins must use for system timeline notices). */
+export function isSystemNoticeRecord(r: { kind?: string | null }): boolean {
+  return r.kind === "system_notice"
 }
 
 /** the record (oldest first) as the IM reads: `me` is your party id */
