@@ -6,13 +6,28 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Badge } from "@/components/ui/badge"
 import { CodeBlock } from "@/components/ui/code-block"
+import { Progress } from "@/components/ui/progress"
 import { Select } from "@/view-shared"
 import type { RNodeUpgradeRun } from "@/api"
 import { toast } from "@/store"
 import { useT } from "@/i18n"
 import { date, longDur, span } from "@/i18n/format"
 import { useNow } from "@/lib/use-now"
-import { agoText, isUpgradeOnlyLink, localDrainLongWait, manualUpdateCommand, manualUpdateTarget, upgradeCard, UPGRADE_STEPS, type NodeView, type StepState } from "@/device-model"
+import {
+  agoText,
+  isUpgradeOnlyLink,
+  localDrainLongWait,
+  manualUpdateCommand,
+  manualUpdateTarget,
+  upgradeCard,
+  upgradeFailureReason,
+  upgradeFailureTitle,
+  upgradeInitiatorText,
+  upgradeTransferSummary,
+  UPGRADE_STEPS,
+  type NodeView,
+  type StepState,
+} from "@/device-model"
 import { useDevices } from "@/devices-data"
 import { DCard, DRow } from "@/devices-ui"
 import type { NodeActions } from "@/devices-node-actions"
@@ -29,7 +44,7 @@ export function UpgradeSteps({ steps, from, className }: { steps: StepState[]; f
       {UPGRADE_STEPS.map((k, i) => (
         <li key={k} className="flex min-w-0 flex-col gap-1.5" data-step={k} data-step-state={steps[i]}>
           <span className={cn("h-1 rounded-full", BAR[steps[i]])} aria-hidden />
-          <span className={cn("type-footnote [overflow-wrap:anywhere]", WORD[steps[i]])}>
+          <span className={cn("type-footnote break-keep leading-tight text-balance", WORD[steps[i]])}>
             {steps[i] === "back" ? t("devices:upgrade.back", { version: from ?? "?" }) : t(`devices:upgrade.step.${k}`)}
           </span>
         </li>
@@ -38,12 +53,11 @@ export function UpgradeSteps({ steps, from, className }: { steps: StepState[]; f
   )
 }
 
-/** "6 分钟前 · 由 owner 发起" */
+/** Relative time and resolved initiator, e.g. "6 min ago · started by you". */
 function RunLine({ run }: { run: RNodeUpgradeRun }) {
-  const t = useT()
   return (
-    <span title={date(run.updated, { dateStyle: "medium", timeStyle: "medium" })}>
-      {agoText(run.updated)} · {t("devices:upgrade.by", { who: run.requested_by === "hub" ? t("devices:upgrade.byHub") : run.requested_by })}
+    <span title={date(run.updated, { dateStyle: "medium", timeStyle: "medium" })} data-node-upgrade-initiator>
+      {agoText(run.updated)} · {upgradeInitiatorText(run)}
     </span>
   )
 }
@@ -128,7 +142,12 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
   const badge = c.kind === "current" ? <Badge tone="success" size="sm" dot>{t("devices:upgrade.same")}</Badge>
     : c.kind === "outdated" ? <Badge tone="warning" size="sm" icon={<ArrowUpCircleIcon />}>{t("devices:upgrade.can")}</Badge>
     : c.kind === "running" ? <Badge tone="info" size="sm" dot live>{t("devices:upgrade.upgrading")}</Badge>
-    : c.kind === "failed" ? <Badge tone="danger" size="sm" icon={<RotateCcwIcon />}>{t("devices:upgrade.rolledBack")}</Badge>
+    : c.kind === "failed"
+      ? (
+        <Badge tone="danger" size="sm" icon={c.rolledBack ? <RotateCcwIcon /> : <TriangleAlertIcon />}>
+          {t(c.rolledBack ? "devices:upgrade.rolledBack" : c.run.phase === "unknown" ? "devices:upgrade.failedUnknown" : "devices:upgrade.failedNotSwitched")}
+        </Badge>
+      )
     : c.kind === "manual" && c.behind ? <Badge tone="danger" size="sm">{t("devices:upgrade.manualBadge")}</Badge>
     : c.kind === "offline" ? <Badge tone="neutral" size="sm">{t("devices:upgrade.unknownBadge")}</Badge> : null
   const running = node.running ?? 0
@@ -145,26 +164,59 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
         {(c.kind === "running" || (c.kind === "failed" && c.steps)) && (
           <UpgradeSteps className="px-5" steps={c.kind === "running" ? c.steps : c.steps!} from={c.kind === "failed" ? c.run.from_version : null} />
         )}
-        {c.kind === "running" && (
-          <div className="mx-5 flex gap-2.5 rounded-lg bg-blue/8 px-3.5 py-2.5 type-callout text-foreground" data-upgrade-drain>
-            <ActivityIcon className="mt-0.5 size-4 shrink-0 text-blue" aria-hidden />
-            <span className="flex flex-col gap-0.5">
-              <span>{["staged", "draining"].includes(c.run.phase) && running > 0 ? t("devices:upgrade.drainNote", { count: running }) : t(`device:upgrade.phase.${c.run.phase as "draining"}`, { defaultValue: c.run.phase })}</span>
-              {health ? <span className="type-footnote text-muted-foreground">{t("devices:upgrade.healthNote", { health: span(health * 1000), from: c.run.from_version ?? "?" })}</span> : null}
-              {c.run.phase === "draining" && drain ? <span className="type-footnote text-muted-foreground">{t("devices:upgrade.drainLimit", { drain: span(drain * 1000) })}</span> : null}
-            </span>
-          </div>
-        )}
-        {c.kind === "failed" && (
-          <div className="mx-5 flex gap-2.5 rounded-lg bg-destructive/8 px-3.5 py-3 type-callout" role="alert" data-upgrade-failed>
-            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
-            <span className="flex min-w-0 flex-col gap-1.5">
-              <strong className="font-semibold text-foreground">{t("devices:upgrade.failedTitle", { to: c.run.version, from: c.run.from_version ?? "?" })}</strong>
-              {c.run.error && <code className="type-code whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]" data-node-upgrade-error>{c.run.error}</code>}
-              <span className="type-footnote text-muted-foreground"><RunLine run={c.run} /> · {t("devices:upgrade.noRetry")}</span>
-            </span>
-          </div>
-        )}
+        {c.kind === "running" && (() => {
+          const xfer = c.run.phase === "staging" ? upgradeTransferSummary(u.transfer) : null
+          const meta = xfer
+            ? [
+                xfer.percent != null ? `${xfer.percent}%` : null,
+                xfer.via ?? null,
+                xfer.restarts > 0 ? t("devices:upgrade.transferRestarts", { count: xfer.restarts }) : null,
+              ].filter((x): x is string => Boolean(x))
+            : []
+          return (
+            <div className="mx-5 flex gap-2.5 rounded-lg bg-blue/8 px-3.5 py-2.5 type-callout text-foreground" data-upgrade-drain>
+              <ActivityIcon className="mt-0.5 size-4 shrink-0 text-blue" aria-hidden />
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <span>{["staged", "draining"].includes(c.run.phase) && running > 0 ? t("devices:upgrade.drainNote", { count: running }) : t(`device:upgrade.phase.${c.run.phase as "draining"}`, { defaultValue: c.run.phase })}</span>
+                {xfer && (
+                  <div className="mt-1 flex flex-col gap-1.5" data-upgrade-transfer>
+                    <Progress value={xfer.percent ?? null} aria-label={t("devices:upgrade.transferLabel")} />
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 type-footnote text-muted-foreground tabular-nums">
+                      <span data-upgrade-transfer-bytes>
+                        {xfer.unpacking ? `${xfer.line} · ${t("devices:upgrade.transferUnpacking")}` : xfer.line}
+                      </span>
+                      {meta.length > 0 && <span data-upgrade-transfer-meta>{meta.join(" · ")}</span>}
+                    </div>
+                  </div>
+                )}
+                {health ? <span className="type-footnote text-muted-foreground">{t("devices:upgrade.healthNote", { health: span(health * 1000), from: c.run.from_version ?? "?" })}</span> : null}
+                {c.run.phase === "draining" && drain ? <span className="type-footnote text-muted-foreground">{t("devices:upgrade.drainLimit", { drain: span(drain * 1000) })}</span> : null}
+              </div>
+            </div>
+          )
+        })()}
+        {c.kind === "failed" && (() => {
+          const reason = upgradeFailureReason(c.run.failure)
+          return (
+            <div
+              className="mx-5 flex gap-2.5 rounded-lg bg-destructive/8 px-3.5 py-3 type-callout"
+              role="alert"
+              data-upgrade-failed
+              data-upgrade-failed-kind={c.rolledBack ? "rolled_back" : c.run.phase === "unknown" ? "unknown" : "pre_switch"}
+            >
+              <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+              <span className="flex min-w-0 flex-col gap-1.5">
+                <strong className="font-semibold text-foreground">{upgradeFailureTitle(c.run, v.version)}</strong>
+                {reason ? (
+                  <p className="text-muted-foreground text-pretty [overflow-wrap:anywhere]" data-node-upgrade-error>{reason}</p>
+                ) : c.run.error ? (
+                  <code className="type-code whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]" data-node-upgrade-error>{c.run.error}</code>
+                ) : null}
+                <span className="type-footnote text-muted-foreground"><RunLine run={c.run} /> · {t("devices:upgrade.noRetry")}</span>
+              </span>
+            </div>
+          )
+        })()}
         {c.kind === "manual" && (
           <div className="mx-5 flex flex-col gap-2.5 rounded-lg bg-muted/70 px-3.5 py-3 type-callout" data-upgrade-manual>
             <div className="flex gap-2.5">
@@ -231,6 +283,7 @@ const PHASE_TONE: Record<string, "success" | "danger" | "info" | "warning" | "ne
 export function NodeUpgradeHistory({ v }: { v: NodeView }) {
   const t = useT()
   const latest = v.node?.upgrade?.latest ?? null
+  const historyReason = upgradeFailureReason(latest?.failure)
   return (
     <DCard icon={<HistoryIcon />} title={t("devices:upgradeHistory.title")} sub={t("devices:upgradeHistory.sub")} data-node-upgrade-history>
       {v.local ? (
@@ -256,11 +309,15 @@ export function NodeUpgradeHistory({ v }: { v: NodeView }) {
               </>
             }
           />
-          {latest.phase === "rolled_back" && (
+          {historyReason ? (
+            <p className="px-5 pb-3 type-footnote text-muted-foreground text-pretty [overflow-wrap:anywhere]" data-node-upgrade-history-reason>
+              {historyReason}
+            </p>
+          ) : latest.phase === "rolled_back" ? (
             <p className="px-5 pb-3 type-footnote text-muted-foreground">
               {t("devices:upgradeHistory.rollbackHint", { from: latest.from_version ?? "?" })}
             </p>
-          )}
+          ) : null}
           {latest.error && (
             <details className="px-5 pb-4 type-footnote text-muted-foreground">
               <summary className="cursor-pointer hover:text-foreground">{t("devices:upgradeHistory.rawError")}</summary>

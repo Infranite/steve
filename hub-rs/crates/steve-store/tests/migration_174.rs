@@ -1,4 +1,4 @@
-//! 173: close open legacy item-less failure notices without a causal_key (#1125).
+//! 174: close open legacy item-less failure notices without a causal_key (#1125).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -79,7 +79,7 @@ impl metrics::Recorder for LocalRecorder {
 }
 
 #[test]
-fn migration_173_closes_legacy_unkeyed_itemless_failures_idempotently() {
+fn migration_174_closes_legacy_unkeyed_itemless_failures_idempotently() {
     let matches: Vec<usize> = db::MIGRATIONS
         .iter()
         .enumerate()
@@ -95,10 +95,10 @@ fn migration_173_closes_legacy_unkeyed_itemless_failures_idempotently() {
     assert_eq!(
         before,
         db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX,
-        "update db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX when renumbering migration 173"
+        "update db::LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX when renumbering migration 174"
     );
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_173.sqlite3");
+    let path = dir.path().join("steve_174.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
     {

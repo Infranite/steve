@@ -7,14 +7,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 
 use crate::{Result, StoreError};
 
-/// The migrations, in order. Index `i` brings the schema from version `i` to `i + 1`. A released one is
-/// frozen (`migrations/LOCK`); a change goes into a new migration, with its columns added to the row
-/// types (`row_types_follow_column_order` fails until they match).
-/// Index in [`MIGRATIONS`] of the one-time legacy item-less failure cleanup migration (#1125).
-pub const LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX: usize = 172;
+/// 0-based index in [`MIGRATIONS`] of the one-time legacy item-less failure cleanup migration (#1125).
+pub const LEGACY_ITEMLESS_FAIL_CLEANUP_INDEX: usize = 173;
 const LEGACY_ITEMLESS_FAIL_CLEANUP_MARKER: &str = "closed_by = 'cleanup'";
 const LEGACY_ITEMLESS_FAIL_CLEANUP_RETURNING: &str = "RETURNING";
 
+/// The migrations, in order. Index `i` brings the schema from version `i` to `i + 1`. A released one is
+/// frozen (`migrations/LOCK`); a change goes into a new migration, with its columns added to the row
+/// types (`row_types_follow_column_order` fails until they match).
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
@@ -363,8 +363,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/171.sql"),
     // 172: per-member away summary threshold (`awayH`) and notification read cursor (`notifySeen`).
     include_str!("../migrations/172.sql"),
-    // 173: close open legacy item-less failure notices without a causal_key (#1125).
+    // 173: typed failure facts of Hub-run Node upgrades; `error` stays the plain English diagnostic.
     include_str!("../migrations/173.sql"),
+    // 174: close open legacy item-less failure notices without a causal_key (#1125).
+    include_str!("../migrations/174.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
