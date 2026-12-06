@@ -128,7 +128,6 @@ export type FeishuRegistrationVerifyKind =
   | "verify_upsert_rejected"
   | "verify_missing_credentials"
   | "verify_vault_unavailable"
-  | "verify_failed"
 
 export type FeishuRegistration = {
   id: string; brand: "feishu" | "lark"
