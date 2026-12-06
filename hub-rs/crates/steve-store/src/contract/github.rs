@@ -9,6 +9,27 @@ use serde_json::Value;
 mod repo;
 pub use repo::*;
 
+/// Structured link predicate (`links.predicate`) marking an item as a GitHub analysis report.
+pub const ANALYSIS_RESULT_PREDICATE: &str = "github_analysis";
+
+/// SQL `EXISTS` predicate matching `items` rows (aliased as `item_alias`) that carry a
+/// structured `github_analysis` report link in the same workspace.
+///
+/// Matches the leading primary-key prefix `(workspace_id, subject_type, subject_id, predicate)`
+/// of `links`.
+pub(crate) fn has_analysis_report_link(item_alias: &'static str) -> Expr {
+    Expr::exists(
+        Query::select()
+            .expr(Expr::val(1_i64))
+            .from_as("links", "al")
+            .and_where(Expr::col(("al", "workspace_id")).equals((item_alias, "workspace_id")))
+            .and_where(Expr::col(("al", "subject_type")).eq("item"))
+            .and_where(Expr::col(("al", "subject_id")).equals((item_alias, "id")))
+            .and_where(Expr::col(("al", "predicate")).eq(ANALYSIS_RESULT_PREDICATE))
+            .take(),
+    )
+}
+
 pub struct Repositories<'a, C>(&'a mut C);
 
 pub struct PollTarget {

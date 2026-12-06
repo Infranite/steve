@@ -729,6 +729,7 @@ pub struct Throughput {
     pub created: i64,
     /// T1 by `items.source[1]` (chat, manual, signal…).
     pub created_by_source: BTreeMap<String, i64>,
+    /// Distinct items with a status mark to completed in the range, excluding GitHub analysis report items.
     pub done: i64,
     pub dropped: i64,
     /// T3 rate: dropped ÷ (done + dropped).
@@ -968,18 +969,22 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         *th.created_by_source.entry(key).or_default() += 1;
     }
     let status = MarkReads(c).changes(scope, "status")?;
-    let distinct = |to: &str| {
-        let mut ids: Vec<&str> = status
-            .iter()
-            .filter(|m| m.3.as_deref() == Some(to))
-            .map(|m| m.0.as_str())
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.len() as i64
-    };
-    th.done = distinct("completed");
-    th.dropped = distinct("cancelled");
+    let mut done_ids: Vec<String> = MarkReads(c)
+        .completed_at(scope)?
+        .into_iter()
+        .map(|(id, _, _, _)| id)
+        .collect();
+    done_ids.sort_unstable();
+    done_ids.dedup();
+    th.done = done_ids.len() as i64;
+    let mut dropped_ids: Vec<&str> = status
+        .iter()
+        .filter(|m| m.3.as_deref() == Some("cancelled"))
+        .map(|m| m.0.as_str())
+        .collect();
+    dropped_ids.sort_unstable();
+    dropped_ids.dedup();
+    th.dropped = dropped_ids.len() as i64;
     th.drop_rate = ratio(th.dropped, th.done + th.dropped);
     th.net = th.created - th.done - th.dropped;
     th.wip = ItemHistory(c).open_tasks(scope, WIP)?;

@@ -15,7 +15,7 @@ use steve_modules::outbound::quote_untrusted;
 use steve_modules::{ApiError, ApiResult};
 use steve_store::base::{ObjRef, links};
 use steve_store::decision_repo::DecisionChange;
-use steve_store::github::{IssueRow, RepoRow};
+use steve_store::github::{ANALYSIS_RESULT_PREDICATE as RESULT, IssueRow, RepoRow};
 use steve_store::{DecisionRows, NewItem, uid};
 
 use crate::GitHub;
@@ -33,7 +33,6 @@ pub const ISSUE_TYPE: &str = "github.issue_triage";
 pub const PR_FLOW: &str = "template:github-pr-review";
 pub const ISSUE_FLOW: &str = "template:github-issue-triage";
 const ACTION: &str = "github.analyze";
-const RESULT: &str = "github_analysis";
 const PR_CARRIER: &str = "github_pr_review_carrier";
 const PR_CARRIER_OBJ_KIND: &str = "gh_pr_review";
 pub(crate) const APPROVAL_ACTOR: &str = "github_analysis";

@@ -75,6 +75,11 @@ pub(super) fn join_items(q: &mut SelectStatement, table: &'static str, scope: Re
     dimensions(q, "i", scope);
 }
 
+/// Excludes items carrying a structured `github_analysis` link from completed-work statistics.
+pub(super) fn exclude_analysis_reports(q: &mut SelectStatement) {
+    q.and_where(crate::github::has_analysis_report_link("i").not());
+}
+
 pub(super) fn token_sum(table: &'static str) -> Expr {
     Expr::col((table, "input"))
         .add(Expr::col((table, "output")))
@@ -140,6 +145,7 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(Expr::col(("s", "workspace_id")).eq(scope.ws))
             .and_where(range(Expr::col(("s", "done_at")), scope));
         join_items(&mut q, "s", scope);
+        exclude_analysis_reports(&mut q);
         self.0.all(&q, |r| {
             Ok(CompletedItem {
                 id: r.get(0)?,
@@ -318,5 +324,73 @@ impl<C: Read> SessionReads<'_, C> {
                 |r| r.get(0),
             )?
             .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoPublisher, Store, WS};
+    use sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
+
+    fn dummy_done_query() -> SelectStatement {
+        let scope = ReportScope {
+            ws: WS,
+            lo: 0,
+            hi: i64::MAX,
+            project: None,
+            bot: None,
+        };
+        let mut q = Query::select();
+        q.columns([("m", "item_id"), ("m", "ts")])
+            .from_as("item_marks", "m")
+            .and_where(Expr::col(("m", "workspace_id")).eq(scope.ws))
+            .and_where(Expr::col(("m", "kind")).eq("status"))
+            .and_where(Expr::col(("m", "to_v")).eq("completed"));
+        join_items(&mut q, "m", scope);
+        exclude_analysis_reports(&mut q);
+        q
+    }
+
+    #[test]
+    fn analysis_report_exclusion_uses_links_covering_index_and_renders_both_dialects() {
+        let q = dummy_done_query();
+        let (sqlite_sql, sqlite_vals) = q.build(SqliteQueryBuilder);
+        let (pg_sql, _pg_vals) = q.build(PostgresQueryBuilder);
+        assert!(sqlite_sql.contains("NOT (EXISTS"), "{sqlite_sql}");
+        assert!(pg_sql.contains("NOT (EXISTS"), "{pg_sql}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("plan.sqlite3"), NoPublisher).unwrap();
+        let plan: Vec<String> = store
+            .sqlite_read::<_, crate::StoreError>(|conn| {
+                let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sqlite_sql}"))?;
+                let mut params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(sqlite_vals.0.len());
+                for v in &sqlite_vals.0 {
+                    let sql_val = match v {
+                        sea_query::Value::String(Some(s)) => {
+                            rusqlite::types::Value::Text(s.clone())
+                        }
+                        sea_query::Value::BigInt(Some(n)) => rusqlite::types::Value::Integer(*n),
+                        other => panic!("unexpected sea_query param: {other:?}"),
+                    };
+                    params.push(sql_val);
+                }
+                let rows = explain.query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(3)
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("SEARCH al USING COVERING INDEX sqlite_autoindex_links_1"),
+            "expected covering index lookup on links, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN al"),
+            "unexpected table scan on links:\n{joined}"
+        );
     }
 }
