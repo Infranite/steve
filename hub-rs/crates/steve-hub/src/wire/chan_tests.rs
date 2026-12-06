@@ -1690,7 +1690,11 @@ struct PausedThread {
 }
 
 impl steve_channels::conversations::Thread for PausedThread {
-    fn say(&self, ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        ws: &str,
+        turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.entered
             .store(true, std::sync::atomic::Ordering::Release);
         let rt = tokio::runtime::Handle::current();
@@ -2584,4 +2588,516 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
         get_record(&h, caller(WS2, OTHER), "chan%3Aspc_http_old", &foreign_q).await;
     assert_eq!(st_foreign, axum::http::StatusCode::NOT_FOUND);
     assert_eq!(drv.history_call_count(), calls_before_foreign);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn im_inflight_dedup_clears_ack_records_event_and_alerts_only_bot_mode() {
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let saw_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(h.core.set_researcher(Arc::new(GatedBlockingResearcher {
+        calls: calls.clone(),
+        entered: entered.clone(),
+        release_first: release_first.clone(),
+        saw_stop: saw_stop.clone(),
+    })));
+    let (bot, _) =
+        FakeChannel::seed_bot_connection(&h.store, &caller(WS, ME), "uoncall", "值班小运").unwrap();
+    h.fake.space(
+        "C_BOT_DEDUP",
+        "Bot 去重群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("ulilei", "李雷")],
+    );
+    h.fake.space(
+        "C_OWN_DEDUP",
+        "个人 /a 去重群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    h.fake.space(
+        "C_BOT_DRAFT",
+        "起草 Bot 去重群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            let now = h.channels.now();
+            steve_channels::spaces::set_account_rules(
+                tx,
+                &steve_store::base::Viewer::bare(WS, ME),
+                &bot,
+                &json!([{"when": {"kind": "mention_or_dm"}, "act": "reply"}]),
+                now,
+            )?;
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            steve_channels::spaces::locate_or_create(
+                tx,
+                &steve_channels::spaces::NewSpace {
+                    ws: WS,
+                    system_id: FakeChannel::SYSTEM,
+                    connection_id: &bot,
+                    kind: SpaceKind::Group,
+                    external_id: "C_BOT_DEDUP",
+                    name: "Bot 去重群",
+                    member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
+                    has_external: false,
+                    muted: false,
+                    now,
+                    platform: Some(FakeChannel::SYSTEM),
+                },
+            )?;
+            steve_channels::spaces::locate_or_create(
+                tx,
+                &steve_channels::spaces::NewSpace {
+                    ws: WS,
+                    system_id: FakeChannel::SYSTEM,
+                    connection_id: &bot,
+                    kind: SpaceKind::Group,
+                    external_id: "C_BOT_DRAFT",
+                    name: "起草 Bot 去重群",
+                    member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
+                    has_external: false,
+                    muted: false,
+                    now,
+                    platform: Some(FakeChannel::SYSTEM),
+                },
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+
+    // 1. Bot mode (`Act::Reply`, unmuted, non-streaming FakeChannel -> places 👀 ack first):
+    let mut b1 = FakeChannel::message("C_BOT_DEDUP", "bd-1", "ulilei", "总结昨晚的部署讨论");
+    b1.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in_b1 = h.channels.on_message(WS, &bot, b1).await.unwrap();
+    let conv_bot = steve_channels::conversations::conv_space(&in_b1.space_id);
+    eventually_sync("bot turn 1 active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            && record_of(&h, &conv_bot, &in_b1.message_id)["turn"].is_string()
+    })
+    .await;
+    let bot_turn1 = record_of(&h, &conv_bot, &in_b1.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut b2 = FakeChannel::message("C_BOT_DEDUP", "bd-2", "ulilei", "总结昨晚的部署讨论");
+    b2.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in_b2 = h.channels.on_message(WS, &bot, b2).await.unwrap();
+    assert_eq!(
+        in_b2.response.as_ref().map(|r| &r.act),
+        Some(&steve_channels::rules::Act::Record),
+        "dedupped Bot turn must return Act::Record"
+    );
+    let b2_rx = h
+        .store
+        .read(|r| steve_store::channel_message_repo::reactions::get(r, &in_b2.message_id))
+        .unwrap()
+        .expect("b2 reaction row");
+    assert_eq!(
+        b2_rx.state, "cleared",
+        "in-flight dedupped Bot message must clear its ack reaction, got {b2_rx:?}"
+    );
+    let b1_rx = h
+        .store
+        .read(|r| steve_store::channel_message_repo::reactions::get(r, &in_b1.message_id))
+        .unwrap()
+        .expect("b1 reaction row");
+    assert_eq!(
+        b1_rx.state, "ack",
+        "origin message must keep its ack reaction"
+    );
+    let rec_b2 = record_of(&h, &conv_bot, &in_b2.message_id);
+    assert_eq!(rec_b2["handling"]["state"], "skipped", "{rec_b2}");
+    assert_eq!(
+        rec_b2["handling"]["label"], "已合并到处理中的相同消息",
+        "{rec_b2}"
+    );
+    assert!(
+        rec_b2["handling"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains(&bot_turn1)),
+        "dedup event reason must mention origin turn {bot_turn1}, got {rec_b2}"
+    );
+    assert!(
+        h.fake
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(target, content, _)| {
+                matches!(
+                    target,
+                    steve_channels::channel::SendTarget::Reply { ext_msg_id, .. }
+                        if ext_msg_id == "bd-2"
+                ) && content.text == "上一条相同消息仍在处理中"
+            }),
+        "Bot mode should send light duplicate notice replying to bd-2; sent={:?}",
+        *h.fake.sent.lock().unwrap()
+    );
+
+    // 2. `/a` mode (`Mode::Own`, owner trigger command -> must clear 👀 & write event, MUST stay silent #49):
+    let o1 = FakeChannel::message("C_OWN_DEDUP", "od-1", "upx", "/ai 总结昨晚的部署讨论");
+    let in_o1 = h.channels.on_message(WS, &h.me, o1).await.unwrap();
+    let conv_own = steve_channels::conversations::conv_space(&in_o1.space_id);
+    eventually_sync("own /a turn 1 active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2
+            && record_of(&h, &conv_own, &in_o1.message_id)["turn"].is_string()
+    })
+    .await;
+    let own_turn1 = record_of(&h, &conv_own, &in_o1.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sent_before_own_dedup = h.fake.sent.lock().unwrap().len();
+    let o2 = FakeChannel::message("C_OWN_DEDUP", "od-2", "upx", "/ai 总结昨晚的部署讨论");
+    let in_o2 = h.channels.on_message(WS, &h.me, o2).await.unwrap();
+    assert_eq!(
+        in_o2.response.as_ref().map(|r| &r.act),
+        Some(&steve_channels::rules::Act::Record),
+        "dedupped /a turn must return Act::Record"
+    );
+    let o2_rx = h
+        .store
+        .read(|r| steve_store::channel_message_repo::reactions::get(r, &in_o2.message_id))
+        .unwrap()
+        .expect("o2 reaction row");
+    assert_eq!(
+        o2_rx.state, "cleared",
+        "in-flight dedupped /a message must clear its ack reaction, got {o2_rx:?}"
+    );
+    let rec_o2 = record_of(&h, &conv_own, &in_o2.message_id);
+    assert_eq!(rec_o2["handling"]["state"], "skipped", "{rec_o2}");
+    assert_eq!(
+        rec_o2["handling"]["label"], "已合并到处理中的相同消息",
+        "{rec_o2}"
+    );
+    assert!(
+        rec_o2["handling"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains(&own_turn1)),
+        "/a dedup event reason must mention origin turn {own_turn1}, got {rec_o2}"
+    );
+    assert_eq!(
+        h.fake.sent.lock().unwrap().len(),
+        sent_before_own_dedup,
+        "/a mode must NEVER send an outbound notice on the owner's behalf (#49)"
+    );
+
+    // 3. Bot Act::Draft rule -> clears 👀 & records audit event, sends 0 IM notices, opens 0 drafts.
+    h.store
+        .write(|tx| {
+            steve_channels::spaces::set_account_rules(
+                tx,
+                &steve_store::base::Viewer::bare(WS, ME),
+                &bot,
+                &json!([{"when": {"kind": "mention_or_dm"}, "act": "draft"}]),
+                h.channels.now(),
+            )
+        })
+        .unwrap();
+    let mut bm1 = FakeChannel::message("C_BOT_DRAFT", "bm-1", "ulilei", "总结昨晚的部署讨论");
+    bm1.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in_bm1 = h.channels.on_message(WS, &bot, bm1).await.unwrap();
+    let conv_draft = steve_channels::conversations::conv_space(&in_bm1.space_id);
+    eventually_sync("draft bot turn 1 active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 3
+            && record_of(&h, &conv_draft, &in_bm1.message_id)["turn"].is_string()
+    })
+    .await;
+    let draft_turn1 = record_of(&h, &conv_draft, &in_bm1.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sent_before_draft = h.fake.sent.lock().unwrap().len();
+    let mut bm2 = FakeChannel::message("C_BOT_DRAFT", "bm-2", "ulilei", "总结昨晚的部署讨论");
+    bm2.mentions.push(steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    });
+    let in_bm2 = h.channels.on_message(WS, &bot, bm2).await.unwrap();
+    assert_eq!(
+        in_bm2.response.as_ref().map(|r| &r.act),
+        Some(&steve_channels::rules::Act::Record)
+    );
+    let bm2_rx = h
+        .store
+        .read(|r| steve_store::channel_message_repo::reactions::get(r, &in_bm2.message_id))
+        .unwrap()
+        .expect("bm2 reaction row");
+    assert_eq!(bm2_rx.state, "cleared");
+    let rec_bm2 = record_of(&h, &conv_draft, &in_bm2.message_id);
+    assert_eq!(rec_bm2["handling"]["state"], "skipped", "{rec_bm2}");
+    assert_eq!(
+        rec_bm2["handling"]["label"], "已合并到处理中的相同消息",
+        "{rec_bm2}"
+    );
+    assert!(
+        rec_bm2["handling"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains(&draft_turn1)),
+        "draft bot dedup event must mention origin {draft_turn1}: {rec_bm2}"
+    );
+    assert_eq!(
+        h.fake.sent.lock().unwrap().len(),
+        sent_before_draft,
+        "Act::Draft bot space must suppress IM light duplicate notice"
+    );
+    assert!(
+        h.store.decisions().open(WS).unwrap().is_empty(),
+        "in-flight dedup must never open approval drafts"
+    );
+
+    let _ = post_stop(&h, caller(WS, ME), &conv_bot, None).await;
+    let _ = post_stop(&h, caller(WS, ME), &conv_own, None).await;
+    let _ = post_stop(&h, caller(WS, ME), &conv_draft, None).await;
+    release_first.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn im_inflight_dedup_skips_attachments_and_reply_to() {
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let saw_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(h.core.set_researcher(Arc::new(GatedBlockingResearcher {
+        calls: calls.clone(),
+        entered: entered.clone(),
+        release_first: release_first.clone(),
+        saw_stop: saw_stop.clone(),
+    })));
+    let (bot, _) =
+        FakeChannel::seed_bot_connection(&h.store, &caller(WS, ME), "uoncall", "值班小运").unwrap();
+    h.fake.space(
+        "C_BOT_RICH",
+        "富媒体与引用群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            let now = h.channels.now();
+            steve_channels::spaces::set_account_rules(
+                tx,
+                &steve_store::base::Viewer::bare(WS, ME),
+                &bot,
+                &json!([{"when": {"kind": "mention_or_dm"}, "act": "reply"}]),
+                now,
+            )?;
+            steve_channels::spaces::locate_or_create(
+                tx,
+                &steve_channels::spaces::NewSpace {
+                    ws: WS,
+                    system_id: FakeChannel::SYSTEM,
+                    connection_id: &bot,
+                    kind: SpaceKind::Group,
+                    external_id: "C_BOT_RICH",
+                    name: "富媒体与引用群",
+                    member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
+                    has_external: false,
+                    muted: false,
+                    now,
+                    platform: Some(FakeChannel::SYSTEM),
+                },
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+
+    let mention_bot = steve_channels::Mention {
+        handle: None,
+        name: "值班小运".into(),
+        is_connection: true,
+    };
+    let mut blocker = FakeChannel::message("C_BOT_RICH", "r-block", "upx", "先占住队列");
+    blocker.mentions.push(mention_bot.clone());
+    let in_block = h.channels.on_message(WS, &bot, blocker).await.unwrap();
+    let conv = steve_channels::conversations::conv_space(&in_block.space_id);
+    eventually_sync("blocker turn active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    // 1. Two distinct pure-image messages (`text = ""` -> `"[消息]"`) must NOT dedup!
+    let mut img1 = FakeChannel::message("C_BOT_RICH", "r-img-1", "ulilei", "");
+    img1.attachments = vec![json!({"type": "image", "key": "img_key_1"})];
+    img1.mentions.push(mention_bot.clone());
+    let in_img1 = h.channels.on_message(WS, &bot, img1).await.unwrap();
+    let turn_img1 = record_of(&h, &conv, &in_img1.message_id)["turn"]
+        .as_str()
+        .expect("img1 turn")
+        .to_string();
+
+    let mut img2 = FakeChannel::message("C_BOT_RICH", "r-img-2", "ulilei", "");
+    img2.attachments = vec![json!({"type": "image", "key": "img_key_2"})];
+    img2.mentions.push(mention_bot.clone());
+    let in_img2 = h.channels.on_message(WS, &bot, img2).await.unwrap();
+    let turn_img2 = record_of(&h, &conv, &in_img2.message_id)["turn"]
+        .as_str()
+        .expect("img2 turn")
+        .to_string();
+    assert_ne!(
+        turn_img2, turn_img1,
+        "two pure-image messages with placeholder [消息] must NOT dedup"
+    );
+
+    // 2. Two quote-replies with identical text "同意" against different `reply_to` parents must NOT dedup!
+    let mut rep1 = FakeChannel::message("C_BOT_RICH", "r-rep-1", "ulilei", "同意");
+    rep1.reply_to = Some("om_parent_1".into());
+    rep1.mentions.push(mention_bot.clone());
+    let in_rep1 = h.channels.on_message(WS, &bot, rep1).await.unwrap();
+    let turn_rep1 = record_of(&h, &conv, &in_rep1.message_id)["turn"]
+        .as_str()
+        .expect("rep1 turn")
+        .to_string();
+
+    let mut rep2 = FakeChannel::message("C_BOT_RICH", "r-rep-2", "ulilei", "同意");
+    rep2.reply_to = Some("om_parent_2".into());
+    rep2.mentions.push(mention_bot.clone());
+    let in_rep2 = h.channels.on_message(WS, &bot, rep2).await.unwrap();
+    let turn_rep2 = record_of(&h, &conv, &in_rep2.message_id)["turn"]
+        .as_str()
+        .expect("rep2 turn")
+        .to_string();
+    assert_ne!(
+        turn_rep2, turn_rep1,
+        "two quote-replies with different reply_to targets must NOT dedup"
+    );
+
+    // 3. Unkeyed attachments (even without `key`) must NOT dedup.
+    let mut uk1 = FakeChannel::message("C_BOT_RICH", "r-uk-1", "ulilei", "");
+    uk1.attachments = vec![json!({"type": "image"})];
+    uk1.mentions.push(mention_bot.clone());
+    let in_uk1 = h.channels.on_message(WS, &bot, uk1).await.unwrap();
+    let turn_uk1 = record_of(&h, &conv, &in_uk1.message_id)["turn"]
+        .as_str()
+        .expect("uk1 turn")
+        .to_string();
+
+    let mut uk2 = FakeChannel::message("C_BOT_RICH", "r-uk-2", "ulilei", "");
+    uk2.attachments = vec![json!({"type": "image"})];
+    uk2.mentions.push(mention_bot.clone());
+    let in_uk2 = h.channels.on_message(WS, &bot, uk2).await.unwrap();
+    let turn_uk2 = record_of(&h, &conv, &in_uk2.message_id)["turn"]
+        .as_str()
+        .expect("uk2 turn")
+        .to_string();
+    assert_ne!(turn_uk2, turn_uk1, "unkeyed attachments must fail open");
+
+    // 4. Captioned image turns (`text = "看这个"` + attachments) must NOT dedup.
+    let mut cap1 = FakeChannel::message("C_BOT_RICH", "r-cap-1", "ulilei", "看这个");
+    cap1.attachments = vec![json!({"type": "image", "key": "cap_1"})];
+    cap1.mentions.push(mention_bot.clone());
+    let in_cap1 = h.channels.on_message(WS, &bot, cap1).await.unwrap();
+    let turn_cap1 = record_of(&h, &conv, &in_cap1.message_id)["turn"]
+        .as_str()
+        .expect("cap1 turn")
+        .to_string();
+
+    let mut cap2 = FakeChannel::message("C_BOT_RICH", "r-cap-2", "ulilei", "看这个");
+    cap2.attachments = vec![json!({"type": "image", "key": "cap_2"})];
+    cap2.mentions.push(mention_bot.clone());
+    let in_cap2 = h.channels.on_message(WS, &bot, cap2).await.unwrap();
+    let turn_cap2 = record_of(&h, &conv, &in_cap2.message_id)["turn"]
+        .as_str()
+        .expect("cap2 turn")
+        .to_string();
+    assert_ne!(
+        turn_cap2, turn_cap1,
+        "captioned images must not be dedupped without digesting attachments"
+    );
+
+    // 5. Literal text `"[消息]"` WITHOUT attachments or `reply_to` MUST still dedup (zero text heuristics #55).
+    let mut lit1 = FakeChannel::message("C_BOT_RICH", "r-lit-1", "ulilei", "[消息]");
+    lit1.mentions.push(mention_bot.clone());
+    let in_lit1 = h.channels.on_message(WS, &bot, lit1).await.unwrap();
+    let turn_lit1 = record_of(&h, &conv, &in_lit1.message_id)["turn"]
+        .as_str()
+        .expect("lit1 turn")
+        .to_string();
+
+    let mut lit2 = FakeChannel::message("C_BOT_RICH", "r-lit-2", "ulilei", "[消息]");
+    lit2.mentions.push(mention_bot);
+    let in_lit2 = h.channels.on_message(WS, &bot, lit2).await.unwrap();
+    let rec_lit2 = record_of(&h, &conv, &in_lit2.message_id);
+    assert!(
+        rec_lit2["turn"].is_null(),
+        "plain text [消息] without attachments/reply_to must still in-flight dedup: {rec_lit2}"
+    );
+    assert_eq!(rec_lit2["handling"]["state"], "skipped", "{rec_lit2}");
+    assert_eq!(
+        rec_lit2["handling"]["label"], "已合并到处理中的相同消息",
+        "{rec_lit2}"
+    );
+    assert!(
+        rec_lit2["handling"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains(&turn_lit1)),
+        "{rec_lit2}"
+    );
+
+    let _ = post_stop(&h, caller(WS, ME), &conv, None).await;
+    release_first.notify_waiters();
 }

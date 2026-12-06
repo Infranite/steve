@@ -1329,7 +1329,21 @@ export async function chatSend(v: string, files: string[] = [], refs: RFile[] = 
   updateChat({ sending: [...chatLive().sending, sending] })
   emit()
   try {
-    await api.say(v, files, mentions, to)
+    const res = await api.say(v, files, mentions, to)
+    if (res?.in_flight) {
+      toast(t("core:toast.duplicateInFlight"))
+      if (typeof document !== "undefined") {
+        const scrollLive = () => {
+          const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+          document.querySelector<HTMLElement>("[data-live-steps]")?.scrollIntoView({
+            behavior: reduce ? "auto" : "smooth",
+            block: "nearest",
+          })
+        }
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollLive)
+        else scrollLive()
+      }
+    }
     return true
   } catch (e) {
     fail(e); cue("failure"); return false

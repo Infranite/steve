@@ -34,6 +34,12 @@ export default {
     changes_other: "{{count}} 项改动",
     phase: {
       start: "正在理解",
+      route: "正在理解",
+      research: "正在查阅",
+      answer: "正在思考",
+      supplement: "正在送到事项",
+      config: "正在起草配置",
+      item: "正在建事项",
     },
     allNotices: "所有通知",
     goItem: "去 {{item}}",

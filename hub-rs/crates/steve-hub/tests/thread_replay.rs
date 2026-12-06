@@ -275,6 +275,7 @@ impl Env {
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
