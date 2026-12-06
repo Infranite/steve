@@ -87,11 +87,19 @@ export type PriceSource = "table" | "models_dev"
 export type SyncState = { synced: number | null; tried: number | null; error: string | null; models: number }
 /** a model's price today: `match` is the table row, or `provider/model` of the catalog; `since` 0 = first sync */
 export type Quote = Price & { source: PriceSource; via: string | null; since: number }
+export type StatsTimezone = {
+  explicit: string | null
+  effective: string
+  hub: string
+  source: "workspace" | "hub"
+  can_edit?: boolean
+  rebuilding?: boolean
+}
 export type Prices = {
   prices: Price[]; custom: boolean; defaults: Price[]; unpriced: { model: string; tokens: number }[]
   models: { model: string; tokens: number; match: string | null; via: string | null; price?: Quote | null }[]
   catalog?: SyncState & { source: string; url: string; enabled: boolean }
-  tz: string | null; hub_tz: string | null; tz_follows_me?: boolean
+  tz: string | null; tz_explicit?: string | null; tz_source?: "workspace" | "hub"; hub_tz: string | null; can_edit_tz?: boolean
 }
 
 const f = (x: Filter) => qs({ range: x.range, from: x.range === "custom" ? x.from : undefined, to: x.range === "custom" ? x.to : undefined, project: x.project, bot: x.bot, model: x.model, source: x.source, node: x.node, hour: x.hour })
@@ -133,5 +141,7 @@ export const stats = {
   prices: () => req<Prices>("GET", "/stats/prices"),
   setPrices: (prices: Price[] | null) => req<{ ok: true; prices: Price[] }>("PUT", "/stats/prices", { prices }),
   syncPrices: () => req<{ ok: true; models?: number; changed?: number; unchanged?: boolean }>("POST", "/stats/prices/sync", {}),
+  timezone: () => req<StatsTimezone>("GET", "/stats/timezone"),
+  setTimezone: (timezone: string | null) => req<StatsTimezone>("PUT", "/stats/timezone", { timezone }),
   rebuild: () => req<{ ok: true }>("POST", "/stats/rebuild", {}),
 }

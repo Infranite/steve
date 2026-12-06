@@ -18,7 +18,7 @@ import {
   type ModelsSettingsView as View,
   type ModelUsedRow as UsedRow,
 } from "@/api/models"
-import { st, toast, useStore, useRuntimes } from "@/store"
+import { isWorkspaceOwner, st, toast, useStore, useRuntimes } from "@/store"
 import { Row, Segmented, Panel, Section, Card, Blank, Notice, Pill, Chevron, Loading, Reveal, Turn } from "@/ui"
 import { Robot } from "@/robot"
 import { ModelPicker, harnessName } from "@/model-picker"
@@ -87,6 +87,8 @@ export function ModelsSettingsPane() {
   const b = st.bots.steve
   const stamp = JSON.stringify([lang(), Object.entries(st.settings ?? {}).filter(([k]) => k.startsWith("models.")), b?.harness, b?.model, b?.reasoningEffort, st.workspace?.id, runtimes.map(r => [r.id, r.ok, r.version, r.adapter_version])])
   useEffect(() => { let active = true; api.get().then((x) => { if (active) { setV(x); setErr(null) } }, (e) => { if (active) setErr(e instanceof Error ? e.message : String(e)) }); return () => { active = false } }, [stamp])
+  const wsOwner = isWorkspaceOwner()
+  useEffect(() => { if (!wsOwner) setEdit(null) }, [wsOwner])
   if (err) return <Notice tone="destructive" role="alert">{err}</Notice>
   if (!v) return <Loading />
   const save = async (body: Parameters<typeof api.patch>[0], ok: string) => {
@@ -103,6 +105,7 @@ export function ModelsSettingsPane() {
   const showLog = () => { setLog(true); requestAnimationFrame(() => logRef.current?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" })) }
   return (
     <div className="flex flex-col gap-8" data-models-settings>
+      {!wsOwner && <Notice tone="neutral" data-models-owner-only>{t("pages:models.ownerOnly")}</Notice>}
       <Section data-models-default label={t("pages:models.roles.primary")} note={t("pages:models.roles.primaryUses")}>
         <Card className="flex flex-col gap-3">
           <div className="flex items-center gap-3.5">
@@ -125,15 +128,15 @@ export function ModelsSettingsPane() {
         <Panel className="mt-3">{v.purposes.map((p) => <Row key={p.key} data-actual-purpose={p.key} title={p.label} sub={<Brief c={p.effective} />}><span className="shrink-0 type-footnote text-muted-foreground">{t(p.source === "override" || !p.follows ? "pages:models.roles.override" : p.source === "chat" ? "pages:models.roles.chat" : p.source === "lightweight" ? "pages:models.roles.lightweight" : "pages:models.roles.primary")}</span></Row>)}</Panel>
       </Reveal></div>
       <div data-models-advanced><button type="button" className="flex items-center gap-2 type-callout text-muted-foreground" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)} data-models-advanced-toggle><Turn open={advanced} />{t("pages:models.roles.advanced")}</button><Reveal open={advanced}><div className="mt-4 flex flex-col gap-5">
-      <Section data-models-overrides label={t("pages:models.overrides")} right={rest.length > 0 && (
+      <Section data-models-overrides label={t("pages:models.overrides")} right={wsOwner && rest.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button size="xs" variant="ghost" className="text-muted-foreground" data-add-override />}><PlusIcon />{t("pages:models.addOverride")}</DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-40">{rest.map((p) => <DropdownMenuItem key={p.key} onClick={() => setEdit({ key: p.key, own: true })} data-add-purpose={p.key}>{p.label}</DropdownMenuItem>)}</DropdownMenuContent>
           </DropdownMenu>
         )}>
         {own.length ? <Panel>{own.map((p) => (
-          <Row key={p.key} data-purpose={p.key} data-custom title={p.label} sub={<Brief c={p.effective} />} onClick={() => setEdit({ key: p.key, own: true })} aria-label={t("pages:models.editAria", { label: p.label })}>
-            <Chevron />
+          <Row key={p.key} data-purpose={p.key} data-custom title={p.label} sub={<Brief c={p.effective} />} onClick={wsOwner ? () => setEdit({ key: p.key, own: true }) : undefined} aria-label={wsOwner ? t("pages:models.editAria", { label: p.label }) : undefined}>
+            {wsOwner && <Chevron />}
           </Row>
         ))}</Panel> : <Blank data-no-overrides>{t("pages:models.noOverrides")}</Blank>}
         {rest.length > 0 && <div className="mt-2" data-models-follows={more ? "open" : "closed"}>
@@ -142,8 +145,8 @@ export function ModelsSettingsPane() {
             <span className="min-w-0 flex-1">{t("pages:models.restFollow", { count: rest.length })}</span>
           </button>
           <Reveal open={more}><Panel className="mb-1 mt-1">{rest.map((p) => (
-            <Row key={p.key} data-purpose={p.key} data-follows title={p.label} sub={p.desc} onClick={() => setEdit({ key: p.key, own: false })} aria-label={t("pages:models.configureAria", { label: p.label })}>
-              <span className="type-footnote text-muted-foreground">{t("pages:models.followDefault")}</span><Chevron />
+            <Row key={p.key} data-purpose={p.key} data-follows title={p.label} sub={p.desc} onClick={wsOwner ? () => setEdit({ key: p.key, own: false }) : undefined} aria-label={wsOwner ? t("pages:models.configureAria", { label: p.label }) : undefined}>
+              <span className="type-footnote text-muted-foreground">{t("pages:models.followDefault")}</span>{wsOwner && <Chevron />}
             </Row>
           ))}</Panel></Reveal>
         </div>}
@@ -158,7 +161,7 @@ export function ModelsSettingsPane() {
         <Panel>{v.agents.map((a) => (
           <div key={a.harness} data-agent={a.harness}>
             <Row icon={<HarnessMark harness={a.harness} className="size-5" />} title={a.name} sub={a.value ? t("pages:models.agentChanged") : t("pages:models.agentFollowsHub")}>
-              <div className="w-[min(240px,52vw)]"><ModelPicker harness={a.harness} value={a.value ?? ""} allowDefault defaultLabel={a.default ? t("pages:models.defaultWith", { model: a.default }) : undefined} testId={`agent-${a.harness}`}
+              <div className="w-[min(240px,52vw)]"><ModelPicker harness={a.harness} disabled={!wsOwner} value={a.value ?? ""} allowDefault defaultLabel={a.default ? t("pages:models.defaultWith", { model: a.default }) : undefined} testId={`agent-${a.harness}`}
                 onChange={(m) => void save({ agents: { [a.harness]: m || null } }, m ? t("pages:models.agentSet", { name: a.name, model: m }) : t("pages:models.agentReset", { name: a.name }))} /></div>
             </Row>
           </div>

@@ -264,6 +264,27 @@ impl Workspaces<'_> {
                 "INSERT INTO workspace_members (workspace_id, user_id, role, created) VALUES (?, ?, 'owner', ?)",
                 params![id, owner_id, t],
             )?;
+            let creator_tz: Option<Option<String>> = one(
+                w.c,
+                "SELECT timezone FROM users WHERE id = ?",
+                [owner_id],
+                |r| r.get(0),
+            )?;
+            if let Some(tz) = creator_tz
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                w.c.run(
+                    "INSERT INTO settings (workspace_id, key, value, updated) VALUES (?, ?, ?, ?) ON CONFLICT(workspace_id, key) DO UPDATE SET value = excluded.value, updated = excluded.updated",
+                    params![
+                        id,
+                        crate::statistics::STATS_TIMEZONE_KEY,
+                        to_json(&Value::String(tz))?,
+                        t
+                    ],
+                )?;
+            }
             ensure_member_party(w.c, &id, owner_id, None, t)?;
             init_member_notice_cursor(w.c, &id, owner_id, t)?;
             super::kinds::ensure(w, &id)?;

@@ -1,5 +1,5 @@
 /* Single user-timezone UI: edited ONLY in "我" (#/contacts/me), displayed as "跟随你的时区"
- * with a direct link everywhere else (Notifications, Stats, Automations, Calendar). */
+ * with a direct link everywhere else (Notifications, Automations, Calendar). */
 import { useState } from "react"
 import { CheckIcon, GlobeIcon } from "lucide-react"
 import { Button as AffectButton } from "@/components/affect/button-clean"
@@ -15,13 +15,13 @@ import {
   timezoneSelectOptions,
 } from "@/timezone-model"
 
-export const ME_TIMEZONE_HREF = "#/contacts/me?focus=timezone"
+export const ME_TIMEZONE_HREF = "#/settings/profile?focus=timezone"
 
 const FOLLOW_HUB = "__hub__"
 const CUSTOM_ZONE = "__custom__"
 
-/** The ONE place where the user configures their time zone (inside #/contacts/me → Preferences). */
-export function UserTimezoneControl() {
+/** The ONE place where the user configures their time zone (inside #/settings/profile and #/contacts/me). */
+export function UserTimezoneControl({ hideScopeNote = false }: { hideScopeNote?: boolean } = {}) {
   const t = useT()
   const tz = useUserTimezone()
   const browserTz = browserTimezone()
@@ -143,9 +143,11 @@ export function UserTimezoneControl() {
         </p>
       )}
 
-      <p className="type-footnote text-muted-foreground" data-me-timezone-scope>
-        {t("people:me.timezone.scope")}
-      </p>
+      {!hideScopeNote && (
+        <p className="type-footnote text-muted-foreground" data-me-timezone-scope>
+          {t("people:me.timezone.scope")}
+        </p>
+      )}
 
       {suggestedBrowser && (
         <div
@@ -171,7 +173,7 @@ export function UserTimezoneControl() {
   )
 }
 
-/** Inline read-only indicator shown on other pages (Notifications, Stats, Morning Brief)
+/** Inline read-only indicator shown on personal/module pages (Notifications, Morning Brief)
  *  pointing back to the single timezone setting in "我". */
 export function TimezoneFollowInline({
   tzOverride,

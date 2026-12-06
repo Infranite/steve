@@ -47,14 +47,14 @@ const run = async ({ width, height, scheme }) => {
   await page.addInitScript(() => { localStorage.setItem('steve-lang', 'zh-CN') })
   await page.goto(base + '/#/')
 
-  /* the sidebar has 能力 with the Bots (a phone reaches it from 我的) */
+  /* 能力 lives under 设置 (and legacy #/capabilities redirects to #/settings/caps) */
   if (width >= 768) {
-    await page.locator('[data-nav=capabilities]').click()
+    await page.locator('[data-nav=settings]').click()
+    await page.locator('[data-settings-cat=caps]').click()
   } else {
-    await page.goto(base + '/#/more')
-    await page.locator('text=MCP 服务器、技能和远程 Agent').click()
+    await page.goto(base + '/#/capabilities')
   }
-  await page.waitForFunction(() => location.hash === '#/capabilities')
+  await page.waitForFunction(() => location.hash === '#/settings/caps')
   await page.locator('[data-caps-page=mcp]').waitFor()
 
   /* Steve · 内置: always on, its tools inside the fold */
@@ -107,7 +107,7 @@ const run = async ({ width, height, scheme }) => {
 
   /* 技能 */
   await page.locator('[data-seg=skills]').click()
-  await page.waitForFunction(() => location.hash === '#/capabilities/skills')
+  await page.waitForFunction(() => location.hash === '#/settings/caps/skills')
   await page.locator('[data-bot-skill=code-review]').waitFor()
   assert.equal(await page.locator('[data-bot-skill=code-review] [data-used-by]').getAttribute('data-used-by'), 'dev')
   await fits(); await shot('skills')

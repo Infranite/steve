@@ -50,7 +50,7 @@ export function PlatformIdentityRow({
   const showDrawer = identity.opaque || identity.handles.length > 1 || identity.accounts.length > 1
   const open = () => {
     if (showDrawer) onInspect(identity)
-    else go("#/accounts/" + identity.primaryAccountId)
+    else go("#/settings/connections/accounts/" + identity.primaryAccountId)
   }
   const showStatus = identity.connected || identity.statusCode === "disconnected"
   const sub = identity.opaque
@@ -189,7 +189,7 @@ export function IdentityDetailSheet({
                       <Button
                         size="xs"
                         variant="ghost"
-                        onClick={() => { onClose(); go("#/accounts/" + account.id) }}
+                        onClick={() => { onClose(); go("#/settings/connections/accounts/" + account.id) }}
                         data-open-account={account.id}
                       >
                         {t("people:identity.openAccount")}

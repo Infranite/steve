@@ -573,7 +573,7 @@ try {
     assert.equal(await page.locator("[data-nav-next]").count(), 0)
     await shot(page, `calendar-none-${width}-light`)
     await page.locator("[data-calendar-connect]").click()
-    await page.waitForURL(/#\/integrations\/ics$/)
+    await page.waitForFunction(() => location.hash === "#/settings/connections/ics")
     await page.close()
   }
   {

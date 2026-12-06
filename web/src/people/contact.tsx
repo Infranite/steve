@@ -332,7 +332,7 @@ function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact
               </span>
             </button>
           ) : (
-            <a className="break-all type-body hover:underline" href={"#/accounts/" + identity.primaryAccountId}>{identityPrimaryTitle(identity, t)}</a>
+            <a className="break-all type-body hover:underline" href={"#/settings/connections/accounts/" + identity.primaryAccountId}>{identityPrimaryTitle(identity, t)}</a>
           )}
         </Fact>
       ))}
@@ -390,7 +390,7 @@ function AttrFact({ a, scopeLabel, accounts, onChanged }: { a: Attr; scopeLabel?
   if (a.key === "call_ext_scope") { try { scoped = JSON.parse(a.value) } catch { /* malformed historical facts stay readable */ } }
   const shown = scoped?.name ?? a.value
   return (
-    <Fact label={scoped ? t("people:me.fields.call_external") : a.label} sub={scoped?.id ? `${scoped.kind === "space" ? t("people:me.space") : t("people:me.persona")} · ${scopeLabel ?? scoped.id}` : accounts?.length ? <span className="flex flex-wrap gap-2">{accounts.map(account => <a key={account.id} className="hover:underline" href={"#/accounts/" + account.id} data-platform-account={account.id}>{t("people:contact.linked")} · {account.system.name}</a>)}</span> : undefined} data-attr={a.label} onDelete={async () => { if (await act(people.deleteAttr(a.id))) onChanged() }} deleteLabel={t("people:attr.del", { label: a.label })}
+    <Fact label={scoped ? t("people:me.fields.call_external") : a.label} sub={scoped?.id ? `${scoped.kind === "space" ? t("people:me.space") : t("people:me.persona")} · ${scopeLabel ?? scoped.id}` : accounts?.length ? <span className="flex flex-wrap gap-2">{accounts.map(account => <a key={account.id} className="hover:underline" href={"#/settings/connections/accounts/" + account.id} data-platform-account={account.id}>{t("people:contact.linked")} · {account.system.name}</a>)}</span> : undefined} data-attr={a.label} onDelete={async () => { if (await act(people.deleteAttr(a.id))) onChanged() }} deleteLabel={t("people:attr.del", { label: a.label })}
       extra={<><Badge variant="secondary" size="sm" data-fact-source>{a.status === "candidate" ? t("people:shared.inferred") : a.source === "profile" ? t("people:me.accountProfile") : a.source_label}</Badge>{a.status === "candidate" && <Badge variant="secondary" className="bg-attention/12 text-attention">{t("people:shared.pending")}</Badge>}{a.status === "stale" && <Badge variant="secondary" className="text-muted-foreground">{t("people:shared.stale")}</Badge>}</>}
       level={<LevelSel v={a.level} on={(l) => void act(people.patchAttr(a.id, { level: l }))} testId={"level-" + a.key} />}>
       {a.status === "candidate" && <div className="mb-1 flex flex-wrap items-center gap-1">

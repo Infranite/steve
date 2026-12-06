@@ -4,6 +4,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
+import { RunningNowPill } from "@/running-pill"
 import { buildItemHierarchy, type ItemHierarchyRow } from "@/items-hierarchy"
 import { laneOf } from "@/item-lanes"
 import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
@@ -77,8 +78,8 @@ export function ItemsView() {
   const subText = arch ? t("views:items.subArch") : t("views:items.sub", { run: runCount, wait: waitCount })
   return (
     <Page scrollRef={scroll} virtual={itemsView === "list"} title={t("views:items.title")} sub={subText} max={1080}
-      actions={<>{itemsView === "list" && !arch && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => { selecting = !selecting; selected.clear(); r() }} data-select-mode>{selecting ? t("views:items.selectDone") : t("views:items.select")}</Button>}<Button size="sm" onClick={() => openSheet("newItem")} data-new-item><PlusIcon />{t("views:items.newItem")}</Button></>}
-      toolbar={<span className="hidden sm:block">{seg}</span>}>
+      actions={<><span className="sm:hidden" data-items-activity-mobile><RunningNowPill className="steve-rn-head" align="end" quiet /></span>{itemsView === "list" && !arch && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => { selecting = !selecting; selected.clear(); r() }} data-select-mode>{selecting ? t("views:items.selectDone") : t("views:items.select")}</Button>}<Button size="sm" onClick={() => openSheet("newItem")} data-new-item><PlusIcon />{t("views:items.newItem")}</Button></>}
+      toolbar={<><span className="hidden sm:inline-flex" data-items-activity><RunningNowPill align="end" /></span><span className="hidden sm:block">{seg}</span></>}>
       <AlertDialog open={!!confirmDel} onOpenChange={(o) => !o && setConfirmDel(null)}>
         <AlertDialogContent>
           <AlertDialogHeader><AlertDialogTitle>{t("views:items.deleteTitle", { id: confirmDel })}</AlertDialogTitle><AlertDialogDescription>{t("views:items.deleteDesc")}</AlertDialogDescription></AlertDialogHeader>

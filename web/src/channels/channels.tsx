@@ -65,7 +65,7 @@ function ChannelsView() {
       </div>}>
       <div className="flex flex-col gap-8" data-channels-page>
         {!all.length ? <ConnectPrompt icon={<MessagesSquareIcon />} title={t("channels:list.emptyTitle")} sub={t("channels:list.emptySub")} data-channels-empty
-          action={<Button onClick={() => go("#/integrations")} data-goto-integrations><PlugIcon />{t("channels:list.goConnect")}</Button>} />
+          action={<Button onClick={() => go("#/settings/connections")} data-goto-integrations><PlugIcon />{t("channels:list.goConnect")}</Button>} />
           : <>
             {(broken.length > 0 || fresh.length > 0) && <Notice tone="attention" data-channels-attention>
               <ul className="flex flex-col gap-1">
@@ -85,7 +85,7 @@ function ChannelsView() {
                     {s.last_message ? <span className="type-footnote tabular-nums text-muted-foreground" title={t("channels:list.recent", { time: tm(s.last_message) })}>{tm(s.last_message)}</span> : null}</Row>
                   <AttentionMenu s={s} disabled={busy} onPick={(x) => pick(s, x)} /></div>))}</Group>
                 : <Blank>{t(showBlocked ? "channels:list.noBlocked" : acc !== ALL ? "channels:list.noMatch" : "channels:list.noSpaces")}</Blank>}</section>
-            <Section label={t("channels:list.accountsLabel", { n: all.length })} note={<Trans t={t} i18nKey="channels:list.connectMore" components={{ link: <button type="button" className="steve-link" onClick={() => go("#/integrations")} /> }} />}>
+            <Section label={t("channels:list.accountsLabel", { n: all.length })} note={<Trans t={t} i18nKey="channels:list.connectMore" components={{ link: <button type="button" className="steve-link" onClick={() => go("#/settings/connections")} /> }} />}>
               <Group>{all.map((a) => <AccountRow key={a.connection.id} a={a} />)}</Group></Section>
           </>}
         <PersonasSection />

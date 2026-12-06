@@ -238,7 +238,7 @@ function PriceNote({ spend }: { spend: Summary["spend"] }) {
       )}
       <div data-price-source>
         {from}
-        <a href="#/settings/stats" className="steve-link">{t("stats:page.priceNote.manage")}</a>
+        <a href="#/settings/models" className="steve-link">{t("stats:page.priceNote.manage")}</a>
       </div>
     </div>
   )

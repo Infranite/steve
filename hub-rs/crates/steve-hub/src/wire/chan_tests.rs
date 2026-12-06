@@ -1124,6 +1124,178 @@ fn record_of(h: &ChannelFixture, conv: &str, message_id: &str) -> serde_json::Va
         .unwrap_or_else(|| panic!("record {message_id} not found in {page}"))
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn command_turn_external_steps_persist_tool_and_boundary_without_text() {
+    use steve_channels::conversations::{CommandToolAudit, NewToolKnowledge};
+    use steve_core::thread::{GuestStepKind, RunEnd};
+    use steve_store::base::{Level, Visibility};
+
+    struct ExternalAuditResearcher {
+        channels: Channels,
+    }
+
+    #[async_trait::async_trait]
+    impl steve_core::thread::Researcher for ExternalAuditResearcher {
+        async fn research(
+            &self,
+            req: steve_core::thread::ResearchRequest,
+            _sink: &dyn steve_core::thread::ResearchSink,
+        ) -> steve_core::thread::ResearchOutcome {
+            self.channels
+                .record_command_tool_use(
+                    WS,
+                    &req.mid,
+                    &req.run,
+                    CommandToolAudit {
+                        tool: "steve_calendar_agenda".into(),
+                        source: "calendar".into(),
+                        boundary: "external".into(),
+                        outcome: "ok".into(),
+                        ms: 12,
+                        via_registry: false,
+                    },
+                    Some(NewToolKnowledge {
+                        tool: "steve_calendar_agenda".into(),
+                        source: "calendar".into(),
+                        source_label: "日程".into(),
+                        level: Level::Reasoning,
+                        visibility: Visibility::Private,
+                        text: "SECRET_CALENDAR_MEETING_TEXT".into(),
+                    }),
+                )
+                .unwrap();
+            self.channels
+                .record_command_tool_use(
+                    WS,
+                    &req.mid,
+                    &req.run,
+                    CommandToolAudit {
+                        tool: "connector:fixture/con_1/search".into(),
+                        source: "connector".into(),
+                        boundary: "external".into(),
+                        outcome: "ok".into(),
+                        ms: 19,
+                        via_registry: true,
+                    },
+                    Some(NewToolKnowledge {
+                        tool: "connector:fixture/con_1/search".into(),
+                        source: "connector".into(),
+                        source_label: "连接器".into(),
+                        level: Level::Reasoning,
+                        visibility: Visibility::Private,
+                        text: "SECRET_CONNECTOR_ARGS_AND_OUTPUT".into(),
+                    }),
+                )
+                .unwrap();
+            steve_core::thread::ResearchOutcome {
+                text: "已整理结论。".into(),
+                end: RunEnd::Done,
+                model: Some("scripted-research".into()),
+                turns: 1,
+                ..Default::default()
+            }
+        }
+    }
+
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        check: None,
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    assert!(h.core.set_researcher(Arc::new(ExternalAuditResearcher {
+        channels: h.channels.clone(),
+    })));
+    h.fake.space(
+        "C_EXT_AUDIT",
+        "外部审计测试群",
+        SpaceKind::Group,
+        true,
+        &[("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+
+    let inbound = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_EXT_AUDIT", "ext-cmd-1", "upx", "/ai 看下今天日程"),
+        )
+        .await
+        .unwrap();
+    let conv = steve_channels::conversations::conv_space(&inbound.space_id);
+    let mut reply = None;
+    let diag = on_timeout(|| async {
+        format!(
+            "external audit reply never settled: {:?}",
+            h.store.messages().list(WS, &conv, 20)
+        )
+    });
+    eventually_sync(diag, || {
+        reply = h
+            .store
+            .messages()
+            .list(WS, &conv, 20)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.author == "steve" && m.meta.get("chan_out").is_some());
+        reply.is_some()
+    })
+    .await;
+    let m = reply.unwrap();
+    let tools = m.meta["steps"]["tools"].as_array().expect("tools steps");
+    assert!(
+        tools.iter().any(|t| {
+            t["name"] == "steve_calendar_agenda"
+                && t["result"]["tool"] == "steve_calendar_agenda"
+                && t["result"]["source"] == "calendar"
+                && t["result"]["boundary"] == "external"
+                && t["result"]["outcome"] == "ok"
+                && t["kind"] == GuestStepKind::Read.as_str()
+        }),
+        "expected external calendar audit step: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|t| {
+            t["name"] == "connector:fixture/con_1/search"
+                && t["result"]["tool"] == "connector:fixture/con_1/search"
+                && t["result"]["boundary"] == "external"
+                && t["result"]["source"] == "connector"
+                && t["result"]["outcome"] == "ok"
+                && t["kind"] == GuestStepKind::Read.as_str()
+        }),
+        "expected connector registry audit step: {tools:?}"
+    );
+    let serialized = serde_json::to_string(tools).unwrap();
+    assert!(!serialized.contains("SECRET_CALENDAR_MEETING_TEXT"));
+    assert!(!serialized.contains("SECRET_CONNECTOR_ARGS_AND_OUTPUT"));
+}
+
 async fn blocking_research_fixture() -> (ChannelFixture, Arc<std::sync::atomic::AtomicUsize>) {
     let models = Arc::new(Models {
         research: true,

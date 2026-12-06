@@ -278,6 +278,25 @@ pub trait Service: Send + Sync {
         let _ = (run, name, args);
         Err(super::research_mcp::REFUSED.into())
     }
+    /// Re-authorizes reading a cached ledger result for a research tool whose live grant can be
+    /// revoked mid-run (`steve_calendar_*`, registry/connector tools, `steve_im_read`, or any tool
+    /// when a space flips to `SpaceOnly`).
+    async fn authorize_cached_research(
+        &self,
+        run: &ThreadTask,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> bool {
+        let _ = (run, args);
+        !(steve_calendar::tools::handles(name)
+            || matches!(
+                name,
+                steve_modules::caps::tools::SEARCH
+                    | steve_modules::caps::tools::CALL
+                    | steve_channels::im_mcp::READ
+            )
+            || steve_channels::im_conv_mcp::handles(name))
+    }
     /// The tools an async Bot-dispatch think job sees: only `steve_bots_list` and `steve_nodes_list`.
     async fn dispatch_catalog(&self) -> Vec<ToolDescriptor> {
         vec![]
@@ -322,6 +341,14 @@ impl Service for ToolService {
         args: serde_json::Value,
     ) -> Result<String, String> {
         super::research_mcp::call_tool(&self.extra, run, name, args).await
+    }
+    async fn authorize_cached_research(
+        &self,
+        run: &ThreadTask,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> bool {
+        super::research_mcp::authorize_cached_tool(&self.extra, run, name, args).await
     }
     async fn dispatch_catalog(&self) -> Vec<ToolDescriptor> {
         super::research_mcp::dispatch_descriptors()
@@ -402,24 +429,70 @@ impl NodeTools {
         let (store, node, exec) = (self.store.clone(), self.node.clone(), exec.clone());
         blocking(move || caller(&store, &node, &exec, active)).await
     }
+    async fn authorize_cached_row(
+        &self,
+        current: &Caller,
+        name: &str,
+        args: Option<&serde_json::Value>,
+    ) -> ApiResult<()> {
+        if let Caller::Research(run) = current
+            && !self
+                .service()?
+                .authorize_cached_research(run, name, args)
+                .await
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
     /// What the ledger holds for `key`, for an execution authorized historically.
-    async fn saved(&self, key: &ToolKey, digest: Option<Digest>) -> ApiResult<Option<ToolResult>> {
+    async fn saved(
+        &self,
+        key: &ToolKey,
+        digest: Option<Digest>,
+        args: Option<&serde_json::Value>,
+    ) -> ApiResult<Option<ToolResult>> {
         let (store, node, ledger) = (self.store.clone(), self.node.clone(), self.ledger.clone());
-        let (exec, encoded) = (key.execution.clone(), Self::key(key)?);
-        blocking(move || {
+        let (exec, encoded, diag_args) = (key.execution.clone(), Self::key(key)?, args.cloned());
+        let found = blocking(move || {
             let current = caller(&store, &node, &exec, false)?;
             let Some(row) = ledger.read(&encoded, digest.as_ref())? else {
                 return Ok(None);
             };
-            if row.name == super::diagnostics::TOOL {
+            if requires_diagnostics_recheck(&row.name, diag_args.as_ref(), &row.result) {
                 super::diagnostics::authorize_cached(&store, &current, &row.result)
                     .map_err(|_| denied())?;
             }
-            Ok(Some(row.result))
+            Ok(Some((current, row)))
         })
-        .await
+        .await?;
+        let Some((current, row)) = found else {
+            return Ok(None);
+        };
+        self.authorize_cached_row(&current, &row.name, args).await?;
+        Ok(Some(row.result))
     }
 }
+fn is_wrapped_diagnostics_call(name: &str, args: Option<&serde_json::Value>) -> bool {
+    name == steve_modules::caps::tools::CALL
+        && args
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            == Some(super::diagnostics::TOOL)
+}
+
+fn requires_diagnostics_recheck(
+    name: &str,
+    args: Option<&serde_json::Value>,
+    result: &ToolResult,
+) -> bool {
+    name == super::diagnostics::TOOL
+        || is_wrapped_diagnostics_call(name, args)
+        || (name == steve_modules::caps::tools::CALL
+            && super::diagnostics::is_cached_receipt(result))
+}
+
 /// [`authorize`] for a turn, [`authorize_job`] for a research or dispatch job.
 fn caller(store: &Store, node: &NodeId, exec: &ExecutionRef, active: bool) -> ApiResult<Caller> {
     match exec {
@@ -450,7 +523,10 @@ impl HubTools for NodeTools {
     async fn call(&self, q: ToolCall) -> ApiResult<ToolResult> {
         let key = q.key();
         let digest = q.args_digest()?;
-        if let Some(r) = self.saved(&key, Some(digest.clone())).await? {
+        if let Some(r) = self
+            .saved(&key, Some(digest.clone()), Some(&q.args))
+            .await?
+        {
             return Ok(r);
         }
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
@@ -488,6 +564,7 @@ impl HubTools for NodeTools {
         let encoded = Self::key(&key)?;
         let operation = OperationId::new(derived_id("tool", &encoded)).map_err(internal)?;
         let status_key = encoded.clone();
+        let fenced_digest = digest.clone();
         let fenced = {
             let (ledger, encoded, operation) =
                 (self.ledger.clone(), encoded.clone(), operation.clone());
@@ -516,11 +593,13 @@ impl HubTools for NodeTools {
             .await?
         };
         if let Some(r) = fenced {
-            if q.name == super::diagnostics::TOOL {
+            if requires_diagnostics_recheck(&q.name, Some(&q.args), &r)
+                || matches!(session, Caller::Research(_))
+            {
                 return self
-                    .saved(&key, None)
+                    .saved(&key, Some(fenced_digest), Some(&q.args))
                     .await?
-                    .ok_or_else(|| Error::new(Code::Invalid, "diagnostic receipt disappeared"));
+                    .ok_or_else(|| Error::new(Code::Invalid, "cached receipt disappeared"));
             }
             return Ok(r);
         }
@@ -653,27 +732,34 @@ impl HubTools for NodeTools {
         }
     }
     async fn call_status(&self, key: ToolKey) -> ApiResult<ToolResult> {
-        self.saved(&key, None)
+        self.saved(&key, None, None)
             .await?
             .ok_or_else(|| Error::new(Code::Invalid, "unknown ToolKey"))
     }
     async fn cancel_call(&self, key: ToolKey) -> ApiResult<ToolResult> {
         let (store, node, ledger) = (self.store.clone(), self.node.clone(), self.ledger.clone());
         let encoded = Self::key(&key)?;
-        let result = blocking(move || {
-            let current = caller(&store, &node, &key.execution, false)?;
-            let row = ledger
-                .read(&encoded, None)?
+        let exec = key.execution.clone();
+        let (store2, ledger2, encoded2) = (store.clone(), ledger.clone(), encoded.clone());
+        let (current, row) = blocking(move || {
+            let current = caller(&store2, &node, &exec, false)?;
+            let row = ledger2
+                .read(&encoded2, None)?
                 .ok_or_else(|| Error::new(Code::Invalid, "unknown ToolKey"))?;
-            if row.name == super::diagnostics::TOOL {
-                super::diagnostics::authorize_cached(&store, &current, &row.result)
+            if requires_diagnostics_recheck(&row.name, None, &row.result) {
+                super::diagnostics::authorize_cached(&store2, &current, &row.result)
                     .map_err(|_| denied())?;
             }
-            ledger.cancel(&encoded, steve_store::now())?;
-            Ok(row.result)
+            Ok((current, row))
         })
         .await?;
-        match result {
+        self.authorize_cached_row(&current, &row.name, None).await?;
+        blocking(move || {
+            ledger.cancel(&encoded, steve_store::now())?;
+            Ok(())
+        })
+        .await?;
+        match row.result {
             ToolResult::Running { operation } => Ok(ToolResult::Unknown { operation }),
             r => Ok(r),
         }
@@ -1757,5 +1843,1587 @@ pub(crate) mod tests {
         assert_eq!(e.code, Code::Forbidden, "{e:?}");
         let now: String = steve_store::testkit::hub::node_fixtures::item_progress(&store).unwrap();
         assert_eq!(now, before_end, "nothing ran for an ended session");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn research_calendar_cached_toolkey_rechecks_cal_read_on_replay_and_cancel() {
+        use steve_channel_api::ExternalBoundary;
+        use steve_store::channel_spaces::{account_settings, registration, v2 as space_v2};
+        use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            ))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = Store::open(cfg.db_path(), steve_store::FnPublisher(|_| {})).unwrap();
+        let home = cfg.data_dir.join("test-cal-replay-bridge");
+        let host = fixture_on(dir, store.clone(), vec![]).await;
+        let tools = NodeTools::open(store.clone(), NodeId::new("local").unwrap(), &home).unwrap();
+        tools.install(w.tool_service.clone()).unwrap();
+
+        let now = steve_store::now();
+        let me_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let (conn_id, me_party_id, dm_id) = store
+            .write(|tx| -> steve_store::Result<(String, String, String)> {
+                let me_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &me_id)?
+                    .expect("owner party from Users::create");
+                let acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: "realm-cal-replay:id:owner".into(),
+                        handle_display: "realm-cal-replay:id:owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let conn_id = steve_store::uid("con");
+                steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: steve_store::WS.into(),
+                    account_id: acc.id,
+                    adapter: "ext_ws".into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec![
+                        "msg.receive".into(),
+                        "msg.send_as_user".into(),
+                        "cal.read".into(),
+                    ],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({
+                        "channel_messaging": true,
+                        "connector": {
+                            "version": 2,
+                            "id": "cal_replay_ext",
+                            "profiles": [
+                                { "id": "calendar.v1", "caps": ["cal.read"] }
+                            ]
+                        }
+                    }),
+                    last_sync: None,
+                    created_by: me_id.clone(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                account_settings::initialize(
+                    tx,
+                    steve_store::WS,
+                    &conn_id,
+                    "self",
+                    &serde_json::json!([]),
+                    now,
+                )?;
+                registration::create(
+                    tx,
+                    &registration::Space {
+                        ws: steve_store::WS,
+                        system: "ext_ws",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: "oc_cal_replay_dm",
+                        name: "",
+                        member_count: 0,
+                        bot_count: None,
+                        membership_verified_conn: None,
+                        has_external: false,
+                        disclosure: "internal",
+                        muted: false,
+                        platform: Some("feishu"),
+                        now,
+                    },
+                )?;
+                let dm_id = steve_store::channel_spaces::rows::by_chat(
+                    tx,
+                    steve_store::WS,
+                    "oc_cal_replay_dm",
+                )?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &dm_id,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::Unknown,
+                        members_complete: false,
+                        member_count: None,
+                        human_member_count: None,
+                        bot_member_count: None,
+                        verified_conn: None,
+                    },
+                    now,
+                )?;
+                Ok((conn_id, me_party.id, dm_id))
+            })
+            .unwrap();
+
+        let conv = format!("chan:{dm_id}");
+        let meta = json!({
+            "chan": {
+                "message": "cm_cal_replay",
+                "space": dm_id,
+                "connection": conn_id,
+                "mode": "self",
+                "party": me_party_id,
+                "command": true,
+                "owner_only": false,
+                "start": true,
+            }
+        });
+        let origin_id = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "/a 看下我今天的日程",
+                None,
+                &meta,
+                &conv,
+            )
+            .unwrap();
+        let exec_research = store
+            .write(|tx| -> steve_store::Result<ExecutionRef> {
+                let _ = steve_store::thread::enqueue_revision(
+                    tx,
+                    &steve_store::NewRevisionTask {
+                        ws: steve_store::WS,
+                        space: &conv,
+                        origin_message_id: &origin_id,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let claimed = steve_store::thread::claim_head(
+                    tx,
+                    steve_store::WS,
+                    &conv,
+                    "lease_cal_replay",
+                    now,
+                )?
+                .expect("claimed research task");
+                let job_id = JobId::new("job_cal_replay").unwrap();
+                let attempt_id = AttemptId::new("att_cal_replay").unwrap();
+                let exec = ExecutionRef::Job {
+                    job: job_id.clone(),
+                    attempt: attempt_id.clone(),
+                };
+                let spec = JobSpec {
+                    job: job_id.clone(),
+                    run: RunSpec {
+                        attempt: attempt_id.clone(),
+                        choice: HarnessChoice {
+                            harness: "claude-code".into(),
+                            model: None,
+                            effort: None,
+                        },
+                        directory: RunDirectory::Scratch,
+                        prompt: vec![steve_node_api::Part::Text {
+                            text: "看下今天日程".into(),
+                        }],
+                        policy: ExecutionPolicy {
+                            revision: Revision::new("research").unwrap(),
+                            permissions: PermissionMode::Plan,
+                            sandbox: SandboxRequirement::None,
+                            readable: vec![],
+                            network: NetworkScope::Unrestricted,
+                            tools: GrantId::new(RESEARCH_GRANT).unwrap(),
+                        },
+                        limits: Limits {
+                            deadline: Timestamp(now + 60_000),
+                            offline_until: Timestamp(now + 60_000),
+                            max_output_bytes: 1 << 20,
+                            max_tokens: None,
+                            max_cost: None,
+                        },
+                        continuation: None,
+                    },
+                    work: JobWork::Research(ResearchJob {
+                        cwd: None,
+                        readable: vec![],
+                        budget: ResearchBudget {
+                            max_turns: None,
+                            max_tools: None,
+                            idle_ms: 30_000,
+                        },
+                        steve_tools: true,
+                        earlier: vec![],
+                    }),
+                };
+                steve_store::node_jobs::create_job_in(
+                    tx,
+                    &NewJob {
+                        id: job_id.as_str(),
+                        kind: JobKind::Research,
+                        purpose: "research",
+                        workspace: steve_store::WS,
+                        node: "local",
+                        thread_run: Some(&claimed.id),
+                    },
+                    &NewJobAttempt {
+                        id: attempt_id.as_str(),
+                        ordinal: 0,
+                        model: "m1",
+                        operation: "op_cal_replay",
+                        execution: &serde_json::to_value(&exec).unwrap(),
+                        spec: &serde_json::to_value(&spec).unwrap(),
+                        digest: "dig_cal_replay",
+                    },
+                    &StartJob {
+                        request: &json!({}),
+                        digest: "dig_cal_replay",
+                    },
+                    now,
+                )?;
+                Ok(exec)
+            })
+            .unwrap();
+
+        let research_catalog = tools.catalog(exec_research.clone()).await.unwrap();
+        assert!(
+            research_catalog
+                .tools
+                .iter()
+                .any(|t| t.name == steve_calendar::tools::AGENDA)
+        );
+        let research_cal_call = ToolCall {
+            id: CallId::new("cal_replay_research").unwrap(),
+            catalog: research_catalog.revision.clone(),
+            execution: exec_research.clone(),
+            name: steve_calendar::tools::AGENDA.into(),
+            args: json!({}),
+            deadline: Timestamp(now + 60_000),
+        };
+        assert!(matches!(
+            tools.call(research_cal_call.clone()).await.unwrap(),
+            ToolResult::Completed { .. }
+        ));
+
+        let session_catalog = tools.catalog(host.exec.clone()).await.unwrap();
+        let session_cal_call = ToolCall {
+            id: CallId::new("cal_replay_session").unwrap(),
+            catalog: session_catalog.revision.clone(),
+            execution: host.exec.clone(),
+            name: steve_calendar::tools::AGENDA.into(),
+            args: json!({}),
+            deadline: Timestamp(now + 60_000),
+        };
+        assert!(matches!(
+            tools.call(session_cal_call.clone()).await.unwrap(),
+            ToolResult::Completed { .. }
+        ));
+
+        // Revoke `cal.read`: cached ToolKey replay/status/cancel for Caller::Research must fail
+        // closed with Code::Forbidden while Caller::Session cached read stays unaffected.
+        w.tools
+            .channels
+            .connections()
+            .patch(
+                &steve_modules::Caller {
+                    ws: steve_store::WS.into(),
+                    me: me_id,
+                },
+                &conn_id,
+                None,
+                Some(vec!["msg.receive".into()]),
+            )
+            .unwrap();
+        let after_catalog = tools.catalog(exec_research).await.unwrap();
+        assert!(
+            !after_catalog
+                .tools
+                .iter()
+                .any(|t| steve_calendar::tools::handles(&t.name))
+        );
+        assert_eq!(
+            tools
+                .call(research_cal_call.clone())
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            tools
+                .call_status(research_cal_call.key())
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            tools
+                .cancel_call(research_cal_call.key())
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+
+        assert!(matches!(
+            tools.call(session_cal_call.clone()).await.unwrap(),
+            ToolResult::Completed { .. }
+        ));
+        assert!(matches!(
+            tools.call_status(session_cal_call.key()).await.unwrap(),
+            ToolResult::Completed { .. }
+        ));
+        w.domain.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn research_command_cached_toolkey_rechecks_tier_c_switch_on_replay_and_cancel() {
+        use steve_channel_api::ExternalBoundary;
+        use steve_store::channel_spaces::{registration, v2 as space_v2};
+        use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            ))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = Store::open(cfg.db_path(), steve_store::FnPublisher(|_| {})).unwrap();
+        let home = cfg.data_dir.join("test-tierc-replay-bridge");
+        let _host = fixture_on(dir, store.clone(), vec![]).await;
+        let tools = NodeTools::open(store.clone(), NodeId::new("local").unwrap(), &home).unwrap();
+        tools.install(w.tool_service.clone()).unwrap();
+
+        let now = steve_store::now();
+        let me_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let (conn_id, me_party_id, sp) = store
+            .write(|tx| -> steve_store::Result<(String, String, String)> {
+                let me_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &me_id)?
+                    .expect("owner party");
+                let acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: "realm-tierc-replay:id:owner".into(),
+                        handle_display: "realm-tierc-replay:id:owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let conn_id = steve_store::uid("con");
+                steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: steve_store::WS.into(),
+                    account_id: acc.id,
+                    adapter: "ext_ws".into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({"channel_messaging": true}),
+                    last_sync: None,
+                    created_by: me_id.clone(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                registration::create(
+                    tx,
+                    &registration::Space {
+                        ws: steve_store::WS,
+                        system: "ext_ws",
+                        connection: &conn_id,
+                        kind: "group",
+                        external: "oc_tierc_ext",
+                        name: "Ext Group",
+                        member_count: 3,
+                        bot_count: Some(0),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: true,
+                        disclosure: "public",
+                        muted: false,
+                        platform: Some("feishu"),
+                        now,
+                    },
+                )?;
+                let sp = steve_store::channel_spaces::rows::by_chat(
+                    tx,
+                    steve_store::WS,
+                    "oc_tierc_ext",
+                )?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::HasExternal,
+                        members_complete: true,
+                        member_count: Some(3),
+                        human_member_count: Some(3),
+                        bot_member_count: Some(0),
+                        verified_conn: None,
+                    },
+                    now,
+                )?;
+                Ok((conn_id, me_party.id, sp))
+            })
+            .unwrap();
+
+        let conv = format!("chan:{sp}");
+        let origin = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "/a 查最近消息",
+                None,
+                &json!({
+                    "chan": {
+                        "message": "cm_tierc_replay",
+                        "space": sp,
+                        "connection": conn_id,
+                        "mode": "self",
+                        "party": me_party_id,
+                        "act": "reply",
+                        "command": true,
+                        "owner_only": false,
+                        "start": true
+                    }
+                }),
+                &conv,
+            )
+            .unwrap();
+        let exec_research = store
+            .write(|tx| -> steve_store::Result<ExecutionRef> {
+                let _ = steve_store::thread::enqueue_revision(
+                    tx,
+                    &steve_store::NewRevisionTask {
+                        ws: steve_store::WS,
+                        space: &conv,
+                        origin_message_id: &origin,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let claimed = steve_store::thread::claim_head(
+                    tx,
+                    steve_store::WS,
+                    &conv,
+                    "lease_tierc_replay",
+                    now,
+                )?
+                .expect("claimed research");
+                let job_id = JobId::new("job_tierc_replay").unwrap();
+                let attempt_id = AttemptId::new("att_tierc_replay").unwrap();
+                let exec = ExecutionRef::Job {
+                    job: job_id.clone(),
+                    attempt: attempt_id.clone(),
+                };
+                let spec = JobSpec {
+                    job: job_id.clone(),
+                    run: RunSpec {
+                        attempt: attempt_id.clone(),
+                        choice: HarnessChoice {
+                            harness: "claude-code".into(),
+                            model: None,
+                            effort: None,
+                        },
+                        directory: RunDirectory::Scratch,
+                        prompt: vec![steve_node_api::Part::Text {
+                            text: "查最近消息".into(),
+                        }],
+                        policy: ExecutionPolicy {
+                            revision: Revision::new("research").unwrap(),
+                            permissions: PermissionMode::Plan,
+                            sandbox: SandboxRequirement::None,
+                            readable: vec![],
+                            network: NetworkScope::Unrestricted,
+                            tools: GrantId::new(RESEARCH_GRANT).unwrap(),
+                        },
+                        limits: Limits {
+                            deadline: Timestamp(now + 60_000),
+                            offline_until: Timestamp(now + 60_000),
+                            max_output_bytes: 1 << 20,
+                            max_tokens: None,
+                            max_cost: None,
+                        },
+                        continuation: None,
+                    },
+                    work: JobWork::Research(ResearchJob {
+                        cwd: None,
+                        readable: vec![],
+                        budget: ResearchBudget {
+                            max_turns: None,
+                            max_tools: None,
+                            idle_ms: 30_000,
+                        },
+                        steve_tools: true,
+                        earlier: vec![],
+                    }),
+                };
+                steve_store::node_jobs::create_job_in(
+                    tx,
+                    &NewJob {
+                        id: job_id.as_str(),
+                        kind: JobKind::Research,
+                        purpose: "research",
+                        workspace: steve_store::WS,
+                        node: "local",
+                        thread_run: Some(&claimed.id),
+                    },
+                    &NewJobAttempt {
+                        id: attempt_id.as_str(),
+                        ordinal: 0,
+                        model: "m1",
+                        operation: "op_tierc_replay",
+                        execution: &serde_json::to_value(&exec).unwrap(),
+                        spec: &serde_json::to_value(&spec).unwrap(),
+                        digest: "dig_tierc_replay",
+                    },
+                    &StartJob {
+                        request: &json!({}),
+                        digest: "dig_tierc_replay",
+                    },
+                    now,
+                )?;
+                Ok(exec)
+            })
+            .unwrap();
+
+        let cat_on = tools.catalog(exec_research.clone()).await.unwrap();
+        assert!(cat_on.tools.iter().any(|t| t.name == "steve_im_read"));
+        assert!(cat_on.tools.iter().any(|t| t.name == "steve_im_history"));
+        let cross_call = ToolCall {
+            id: CallId::new("tierc_im_read").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_im_read".into(),
+            args: json!({"space": &sp, "limit": 5}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let first_res = tools.call(cross_call.clone()).await.unwrap();
+        assert!(
+            matches!(first_res, ToolResult::Completed { .. }),
+            "expected Completed, got {first_res:?}"
+        );
+
+        // Flip Tier C switch OFF mid-run: cached cross-source `steve_im_read` replay/status/cancel
+        // must immediately fail with `Code::Forbidden`, while Tier A `steve_im_history` stays allowed.
+        w.tools
+            .channels
+            .set_allow_external_command_cross_source_tools(false);
+        let cat_off = tools.catalog(exec_research.clone()).await.unwrap();
+        assert!(!cat_off.tools.iter().any(|t| t.name == "steve_im_read"));
+        assert!(cat_off.tools.iter().any(|t| t.name == "steve_im_history"));
+        assert_eq!(
+            tools.call(cross_call.clone()).await.unwrap_err().code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            tools.call_status(cross_call.key()).await.unwrap_err().code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            tools.cancel_call(cross_call.key()).await.unwrap_err().code,
+            Code::Forbidden
+        );
+        w.domain.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn research_dm_cached_toolkey_rechecks_owner_only_on_member_join() {
+        use steve_channel_api::ExternalBoundary;
+        use steve_store::channel_spaces::{members, registration, v2 as space_v2};
+        use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            ))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = Store::open(cfg.db_path(), steve_store::FnPublisher(|_| {})).unwrap();
+        let home = cfg.data_dir.join("test-sf1-dm-downgrade");
+        let _host = fixture_on(dir, store.clone(), vec![]).await;
+        let tools = NodeTools::open(store.clone(), NodeId::new("local").unwrap(), &home).unwrap();
+        tools.install(w.tool_service.clone()).unwrap();
+
+        let now = steve_store::now();
+        let me_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let (conn_id, me_party_id, sp) = store
+            .write(|tx| -> steve_store::Result<(String, String, String)> {
+                let me_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &me_id)?
+                    .expect("owner party");
+                let acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: "realm-sf1:id:owner".into(),
+                        handle_display: "realm-sf1:id:owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let conn_id = steve_store::uid("con");
+                steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: steve_store::WS.into(),
+                    account_id: acc.id.clone(),
+                    adapter: "ext_ws".into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({"channel_messaging": true}),
+                    last_sync: None,
+                    created_by: me_id.clone(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                registration::create(
+                    tx,
+                    &registration::Space {
+                        ws: steve_store::WS,
+                        system: "ext_ws",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: "oc_sf1_priv_dm",
+                        name: "Owner DM",
+                        member_count: 1,
+                        bot_count: Some(0),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: false,
+                        disclosure: "internal",
+                        muted: false,
+                        platform: Some("feishu"),
+                        now,
+                    },
+                )?;
+                let sp = steve_store::channel_spaces::rows::by_chat(
+                    tx,
+                    steve_store::WS,
+                    "oc_sf1_priv_dm",
+                )?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+                members::add(tx, steve_store::WS, &sp, &acc.id, "member", now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&conn_id),
+                    },
+                    now,
+                )?;
+                Ok((conn_id, me_party.id, sp))
+            })
+            .unwrap();
+
+        let conv = format!("chan:{sp}");
+        let origin = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "/a 查我的秘钥和机器人",
+                None,
+                &json!({
+                    "chan": {
+                        "message": "cm_sf1_dm",
+                        "space": sp,
+                        "connection": conn_id,
+                        "mode": "self",
+                        "party": me_party_id,
+                        "act": "reply",
+                        "command": true,
+                        "owner_only": true,
+                        "start": true
+                    }
+                }),
+                &conv,
+            )
+            .unwrap();
+        let exec_research = store
+            .write(|tx| -> steve_store::Result<ExecutionRef> {
+                let _ = steve_store::thread::enqueue_revision(
+                    tx,
+                    &steve_store::NewRevisionTask {
+                        ws: steve_store::WS,
+                        space: &conv,
+                        origin_message_id: &origin,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let claimed = steve_store::thread::claim_head(
+                    tx,
+                    steve_store::WS,
+                    &conv,
+                    "lease_sf1_dm",
+                    now,
+                )?
+                .expect("claimed research");
+                let job_id = JobId::new("job_sf1_dm").unwrap();
+                let attempt_id = AttemptId::new("att_sf1_dm").unwrap();
+                let exec = ExecutionRef::Job {
+                    job: job_id.clone(),
+                    attempt: attempt_id.clone(),
+                };
+                let spec = JobSpec {
+                    job: job_id.clone(),
+                    run: RunSpec {
+                        attempt: attempt_id.clone(),
+                        choice: HarnessChoice {
+                            harness: "claude-code".into(),
+                            model: None,
+                            effort: None,
+                        },
+                        directory: RunDirectory::Scratch,
+                        prompt: vec![steve_node_api::Part::Text {
+                            text: "查秘钥和机器人".into(),
+                        }],
+                        policy: ExecutionPolicy {
+                            revision: Revision::new("research").unwrap(),
+                            permissions: PermissionMode::Plan,
+                            sandbox: SandboxRequirement::None,
+                            readable: vec![],
+                            network: NetworkScope::Unrestricted,
+                            tools: GrantId::new(RESEARCH_GRANT).unwrap(),
+                        },
+                        limits: Limits {
+                            deadline: Timestamp(now + 60_000),
+                            offline_until: Timestamp(now + 60_000),
+                            max_output_bytes: 1 << 20,
+                            max_tokens: None,
+                            max_cost: None,
+                        },
+                        continuation: None,
+                    },
+                    work: JobWork::Research(ResearchJob {
+                        cwd: None,
+                        readable: vec![],
+                        budget: ResearchBudget {
+                            max_turns: None,
+                            max_tools: None,
+                            idle_ms: 30_000,
+                        },
+                        steve_tools: true,
+                        earlier: vec![],
+                    }),
+                };
+                steve_store::node_jobs::create_job_in(
+                    tx,
+                    &NewJob {
+                        id: job_id.as_str(),
+                        kind: JobKind::Research,
+                        purpose: "research",
+                        workspace: steve_store::WS,
+                        node: "local",
+                        thread_run: Some(&claimed.id),
+                    },
+                    &NewJobAttempt {
+                        id: attempt_id.as_str(),
+                        ordinal: 0,
+                        model: "m1",
+                        operation: "op_sf1_dm",
+                        execution: &serde_json::to_value(&exec).unwrap(),
+                        spec: &serde_json::to_value(&spec).unwrap(),
+                        digest: "dig_sf1_dm",
+                    },
+                    &StartJob {
+                        request: &json!({}),
+                        digest: "dig_sf1_dm",
+                    },
+                    now,
+                )?;
+                Ok(exec)
+            })
+            .unwrap();
+
+        let cat_on = tools.catalog(exec_research.clone()).await.unwrap();
+        let secret_call = ToolCall {
+            id: CallId::new("sf1_secret").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_tool_call".into(),
+            args: json!({"name": "steve_secret_list", "arguments": {}}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let bots_call = ToolCall {
+            id: CallId::new("sf1_bots").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_bots_list".into(),
+            args: json!({}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let kb_call = ToolCall {
+            id: CallId::new("sf1_kb").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: "steve_knowledge_search".into(),
+            args: json!({"query": "test"}),
+            deadline: Timestamp(now + 60_000),
+        };
+        for c in [&secret_call, &bots_call, &kb_call] {
+            let res = tools.call(c.clone()).await.unwrap();
+            assert!(
+                matches!(res, ToolResult::Completed { .. }),
+                "expected Completed for {} before downgrade, got {res:?}",
+                c.name
+            );
+        }
+
+        // Mid-run, a third external member joins: Tier C remains ON (`FullReadOnly`), so `space_only`
+        // stays false, but `owner_only` flips `true -> false`. Cached owner-only ToolKeys MUST fail
+        // with `Code::Forbidden` on replay, status, and cancel.
+        store
+            .write(|tx| {
+                registration::describe(tx, &sp, "", 3, Some(0), true, None, now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::HasExternal,
+                        members_complete: true,
+                        member_count: Some(3),
+                        human_member_count: Some(3),
+                        bot_member_count: Some(0),
+                        verified_conn: None,
+                    },
+                    now,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+
+        for c in [&secret_call, &bots_call, &kb_call] {
+            assert_eq!(
+                tools.call(c.clone()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 replay must forbid {} after owner_only drops",
+                c.name
+            );
+            assert_eq!(
+                tools.call_status(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 status must forbid {} after owner_only drops",
+                c.name
+            );
+            assert_eq!(
+                tools.cancel_call(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "SF-1 cancel must forbid {} after owner_only drops",
+                c.name
+            );
+        }
+        w.domain.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn research_tools_call_steve_debug_refused_and_cached_receipt_rechecked() {
+        use steve_channel_api::ExternalBoundary;
+        use steve_store::channel_spaces::{members, registration, v2 as space_v2};
+        use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            ))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = Store::open(cfg.db_path(), steve_store::FnPublisher(|_| {})).unwrap();
+        let home = cfg.data_dir.join("test-fix1-debug");
+        let _host = fixture_on(dir, store.clone(), vec![]).await;
+        let tools = NodeTools::open(store.clone(), NodeId::new("local").unwrap(), &home).unwrap();
+        tools.install(w.tool_service.clone()).unwrap();
+
+        let now = steve_store::now();
+        let me_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let (conn_id, me_party_id, sp) = store
+            .write(|tx| -> steve_store::Result<(String, String, String)> {
+                let me_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &me_id)?
+                    .expect("owner party");
+                let acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: "realm-fix1:id:owner".into(),
+                        handle_display: "realm-fix1:id:owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let conn_id = steve_store::uid("con");
+                steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: steve_store::WS.into(),
+                    account_id: acc.id.clone(),
+                    adapter: "ext_ws".into(),
+                    auth: "credential".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({"channel_messaging": true}),
+                    last_sync: None,
+                    created_by: me_id.clone(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                registration::create(
+                    tx,
+                    &registration::Space {
+                        ws: steve_store::WS,
+                        system: "ext_ws",
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: "oc_fix1_priv_dm",
+                        name: "Owner DM",
+                        member_count: 1,
+                        bot_count: Some(0),
+                        membership_verified_conn: Some(&conn_id),
+                        has_external: false,
+                        disclosure: "internal",
+                        muted: false,
+                        platform: Some("feishu"),
+                        now,
+                    },
+                )?;
+                let sp = steve_store::channel_spaces::rows::by_chat(
+                    tx,
+                    steve_store::WS,
+                    "oc_fix1_priv_dm",
+                )?
+                .into_iter()
+                .find(|s| s.connection_id == conn_id)
+                .unwrap()
+                .id;
+                members::add(tx, steve_store::WS, &sp, &acc.id, "member", now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&conn_id),
+                    },
+                    now,
+                )?;
+                Ok((conn_id, me_party.id, sp))
+            })
+            .unwrap();
+
+        let conv = format!("chan:{sp}");
+        let origin = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "/a 检查诊断接口权限",
+                None,
+                &json!({
+                    "chan": {
+                        "message": "cm_fix1_dm",
+                        "space": sp,
+                        "connection": conn_id,
+                        "mode": "self",
+                        "party": me_party_id,
+                        "act": "reply",
+                        "command": true,
+                        "owner_only": true,
+                        "start": true
+                    }
+                }),
+                &conv,
+            )
+            .unwrap();
+        let (exec_research, run_id) = store
+            .write(|tx| -> steve_store::Result<(ExecutionRef, String)> {
+                let _ = steve_store::thread::enqueue_revision(
+                    tx,
+                    &steve_store::NewRevisionTask {
+                        ws: steve_store::WS,
+                        space: &conv,
+                        origin_message_id: &origin,
+                        user_id: Some(&me_id),
+                        project_id: None,
+                        conv_json: None,
+                        to_item: None,
+                        to_reply_to: None,
+                        files_json: None,
+                        mentions_json: None,
+                        reply_to_message_id: None,
+                        forced_kind: Some("research"),
+                        route_json: None,
+                        offer_json: None,
+                        prev_receipt_id: None,
+                        read_task_intent_key: None,
+                    },
+                )?;
+                let claimed = steve_store::thread::claim_head(
+                    tx,
+                    steve_store::WS,
+                    &conv,
+                    "lease_fix1_dm",
+                    now,
+                )?
+                .expect("claimed research");
+                let job_id = JobId::new("job_fix1_dm").unwrap();
+                let attempt_id = AttemptId::new("att_fix1_dm").unwrap();
+                let exec = ExecutionRef::Job {
+                    job: job_id.clone(),
+                    attempt: attempt_id.clone(),
+                };
+                let spec = JobSpec {
+                    job: job_id.clone(),
+                    run: RunSpec {
+                        attempt: attempt_id.clone(),
+                        choice: HarnessChoice {
+                            harness: "claude-code".into(),
+                            model: None,
+                            effort: None,
+                        },
+                        directory: RunDirectory::Scratch,
+                        prompt: vec![steve_node_api::Part::Text {
+                            text: "查诊断信息".into(),
+                        }],
+                        policy: ExecutionPolicy {
+                            revision: Revision::new("research").unwrap(),
+                            permissions: PermissionMode::Plan,
+                            sandbox: SandboxRequirement::None,
+                            readable: vec![],
+                            network: NetworkScope::Unrestricted,
+                            tools: GrantId::new(RESEARCH_GRANT).unwrap(),
+                        },
+                        limits: Limits {
+                            deadline: Timestamp(now + 60_000),
+                            offline_until: Timestamp(now + 60_000),
+                            max_output_bytes: 1 << 20,
+                            max_tokens: None,
+                            max_cost: None,
+                        },
+                        continuation: None,
+                    },
+                    work: JobWork::Research(ResearchJob {
+                        cwd: None,
+                        readable: vec![],
+                        budget: ResearchBudget {
+                            max_turns: None,
+                            max_tools: None,
+                            idle_ms: 30_000,
+                        },
+                        steve_tools: true,
+                        earlier: vec![],
+                    }),
+                };
+                steve_store::node_jobs::create_job_in(
+                    tx,
+                    &NewJob {
+                        id: job_id.as_str(),
+                        kind: JobKind::Research,
+                        purpose: "research",
+                        workspace: steve_store::WS,
+                        node: "local",
+                        thread_run: Some(&claimed.id),
+                    },
+                    &NewJobAttempt {
+                        id: attempt_id.as_str(),
+                        ordinal: 0,
+                        model: "m1",
+                        operation: "op_fix1_dm",
+                        execution: &serde_json::to_value(&exec).unwrap(),
+                        spec: &serde_json::to_value(&spec).unwrap(),
+                        digest: "dig_fix1_dm",
+                    },
+                    &StartJob {
+                        request: &json!({}),
+                        digest: "dig_fix1_dm",
+                    },
+                    now,
+                )?;
+                Ok((exec, claimed.id))
+            })
+            .unwrap();
+
+        let cat_on = tools.catalog(exec_research.clone()).await.unwrap();
+
+        // 1) `steve_tools_search` must NOT surface `steve_debug`, live indirect `steve_tool_call`
+        //    on `steve_debug` must be refused, while direct `steve_debug` still succeeds.
+        let search_res = tools
+            .call(ToolCall {
+                id: CallId::new("fix1_search_debug").unwrap(),
+                catalog: cat_on.revision.clone(),
+                execution: exec_research.clone(),
+                name: steve_modules::caps::tools::SEARCH.into(),
+                args: json!({"query": "steve_debug"}),
+                deadline: Timestamp(now + 60_000),
+            })
+            .await
+            .unwrap();
+        let ToolResult::Completed { ref parts, .. } = search_res else {
+            panic!("expected Completed from steve_tools_search, got {search_res:?}");
+        };
+        let Part::Text { text: search_text } = &parts[0] else {
+            panic!("expected text search answer");
+        };
+        assert!(
+            !search_text.contains("\"steve_debug\""),
+            "research registry must not advertise steve_debug for steve_tool_call: {search_text}"
+        );
+
+        let direct_debug_call = ToolCall {
+            id: CallId::new("fix1_direct_debug").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: super::super::diagnostics::TOOL.into(),
+            args: json!({"action": "explain", "item_id": "i1"}),
+            deadline: Timestamp(now + 60_000),
+        };
+        let direct_res = tools.call(direct_debug_call.clone()).await.unwrap();
+        let ToolResult::Completed { ref parts, .. } = direct_res else {
+            panic!("expected Completed for direct steve_debug, got {direct_res:?}");
+        };
+        let Part::Text { text: direct_text } = &parts[0] else {
+            panic!("expected diagnostic text");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(direct_text).unwrap()["access"],
+            "full"
+        );
+
+        let indirect_live = tools
+            .call(ToolCall {
+                id: CallId::new("fix1_live_indirect_debug").unwrap(),
+                catalog: cat_on.revision.clone(),
+                execution: exec_research.clone(),
+                name: steve_modules::caps::tools::CALL.into(),
+                args: json!({
+                    "name": "steve_debug",
+                    "arguments": {"action": "explain", "item_id": "i1"}
+                }),
+                deadline: Timestamp(now + 60_000),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &indirect_live,
+                ToolResult::Failed { error } if error.safe_detail.contains("directly")
+            ),
+            "indirect steve_tool_call(steve_debug) must be refused, got {indirect_live:?}"
+        );
+
+        // Seed a historical cached indirect `steve_tool_call("steve_debug")` ledger receipt (channel
+        // audit only saw `outcome = "refused"` from `indirect_live` above) to simulate a cached
+        // ToolKey captured prior to FIX-1.
+        let cached_debug_call = ToolCall {
+            id: CallId::new("fix1_cached_indirect_debug").unwrap(),
+            catalog: cat_on.revision.clone(),
+            execution: exec_research.clone(),
+            name: steve_modules::caps::tools::CALL.into(),
+            args: json!({
+                "name": "steve_debug",
+                "arguments": {"action": "explain", "item_id": "i1"}
+            }),
+            deadline: Timestamp(now + 60_000),
+        };
+        let encoded_cached = NodeTools::key(&cached_debug_call.key()).unwrap();
+        let digest_cached = cached_debug_call.args_digest().unwrap();
+        let op_cached = OperationId::new(derived_id("tool", &encoded_cached)).unwrap();
+        let receipt_payload = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "observed_at": now,
+                    "item": {"id": "i1", "phase": "active"},
+                    "can_capture": true,
+                    "access": "full"
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        tools
+            .ledger
+            .reserve(Intent {
+                key: &encoded_cached,
+                digest: &digest_cached,
+                operation: &op_cached,
+                node: &tools.node,
+                holder: &run_id,
+                workspace: steve_store::WS,
+                name: &cached_debug_call.name,
+                catalog: &cached_debug_call.catalog,
+                deadline: cached_debug_call.deadline.0,
+                at: now,
+            })
+            .unwrap();
+        tools
+            .ledger
+            .complete(&encoded_cached, &receipt_payload, now)
+            .unwrap();
+
+        // 2) Add an internal workspace member so Tier B `FullReadOnly` stays ON
+        //    (`space_only == false`, `has_external == false`), while `owner_only` drops
+        //    `true -> false` (`cancel_requested_at` still NULL): indirect cached receipt MUST fail.
+        let peer_id = store
+            .users()
+            .create("peer", "Peer", None, "member")
+            .unwrap();
+        let other_acc_id = store
+            .write(|tx| {
+                let other_party = tx
+                    .contacts()
+                    .me(steve_store::WS, &peer_id)?
+                    .expect("peer party");
+                let other_acc = steve_store::Accounts(tx).insert(
+                    steve_store::WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "ext_ws".into(),
+                        family: "ext_ws_user".into(),
+                        party_id: other_party.id,
+                        kind: "personal".into(),
+                        handle: "realm-fix1:id:peer".into(),
+                        handle_display: "realm-fix1:id:peer".into(),
+                        display_name: "Peer".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "sync".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                members::add(tx, steve_store::WS, &sp, &other_acc.id, "member", now)?;
+                registration::describe(tx, &sp, "", 2, Some(0), false, None, now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(2),
+                        human_member_count: Some(2),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&conn_id),
+                    },
+                    now,
+                )?;
+                Ok::<_, steve_store::StoreError>(other_acc.id)
+            })
+            .unwrap();
+
+        for c in [&direct_debug_call, &cached_debug_call] {
+            assert_eq!(
+                tools.call(c.clone()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 call replay must fail after internal member joins: {}",
+                c.name
+            );
+            assert_eq!(
+                tools.call_status(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 call_status must fail after internal member joins: {}",
+                c.name
+            );
+            assert_eq!(
+                tools.cancel_call(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 cancel_call must fail after internal member joins: {}",
+                c.name
+            );
+        }
+
+        // 3) Restore owner-only DM (remove internal peer), verify both receipts are accessible again,
+        //    then request stop while `owner_only == true` (empty audit): both direct and indirect
+        //    cached receipts MUST fail diagnostics::authorize_cached.
+        store
+            .write(|tx| {
+                assert!(members::remove(tx, &sp, &other_acc_id)?);
+                registration::describe(tx, &sp, "", 1, Some(0), false, None, now)?;
+                space_v2::update_meta(
+                    tx,
+                    steve_store::WS,
+                    &sp,
+                    &space_v2::SpaceV2MetaUpdate {
+                        avatar_asset_id: None,
+                        native_url: None,
+                        external_boundary: ExternalBoundary::InternalOnly,
+                        members_complete: true,
+                        member_count: Some(1),
+                        human_member_count: Some(1),
+                        bot_member_count: Some(0),
+                        verified_conn: Some(&conn_id),
+                    },
+                    now,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        assert!(tools.call_status(direct_debug_call.key()).await.is_ok());
+        assert!(tools.call_status(cached_debug_call.key()).await.is_ok());
+
+        store
+            .write(|tx| {
+                steve_store::thread::request_stop_task(
+                    tx,
+                    steve_store::WS,
+                    &run_id,
+                    "test cancel",
+                    "stopped",
+                    now,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        for c in [&direct_debug_call, &cached_debug_call] {
+            assert_eq!(
+                tools.call(c.clone()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 call replay must fail once research run has cancel_requested_at: {}",
+                c.name
+            );
+            assert_eq!(
+                tools.call_status(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 call_status must fail once research run has cancel_requested_at: {}",
+                c.name
+            );
+            assert_eq!(
+                tools.cancel_call(c.key()).await.unwrap_err().code,
+                Code::Forbidden,
+                "FIX-1 cancel_call must fail once research run has cancel_requested_at: {}",
+                c.name
+            );
+        }
+
+        w.domain.shutdown().await;
     }
 }

@@ -260,16 +260,10 @@ pub async fn me_timezone_put(
         ),
     };
     let mode_label = if canonical.is_some() { "user" } else { "hub" };
-    let (tz, owned, raw_store) = st
-        .write(move |r| {
-            let (tz, owned) = r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?;
-            Ok((tz, owned, r.raw_store()))
-        })
+    let tz = st
+        .write(move |r| Ok(r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?))
         .await?;
     metrics::counter!("steve_user_timezone_updates_total", "source" => mode_label).increment(1);
-    for ws_id in owned {
-        super::stats::spawn_rebuild(raw_store.clone(), ws_id);
-    }
     ok(serde_json::to_value(tz).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 
@@ -1325,6 +1319,29 @@ pub async fn settings_patch(
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
+    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting(&p) {
+        let msg = steve_i18n::t!("hub.settings.owner_only");
+        let (ws, me) = (c.ws.clone(), c.me.clone());
+        let owner = st
+            .read(move |r| {
+                r.raw_store()
+                    .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+        if !owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_settings",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(403, msg));
+        }
+        Some(msg)
+    } else {
+        None
+    };
     let mut workspace_values = Obj::new();
     let mut away_hours: Option<String> = None;
     for (key, val) in &p {
@@ -1349,18 +1366,25 @@ pub async fn settings_patch(
             workspace_values.insert(key.clone(), json!(s));
         }
     }
-    let owner_only_msg = workspace_values
-        .contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING)
-        .then(|| steve_i18n::t!("hub.dispatch.owner_only"));
     let updated_away = away_hours.is_some();
     st.write(move |r| {
-        r.patch_settings(
+        if let Err(err) = r.patch_settings(
             &c.ws,
             &c.me,
             away_hours.as_deref(),
             &workspace_values,
             owner_only_msg.as_deref(),
-        )?;
+        ) {
+            if err.status == 403 && owner_only_msg.is_some() {
+                metrics::counter!(
+                    "steve_security_refusals_total",
+                    "boundary" => "workspace_settings",
+                    "reason" => "workspace_owner_required"
+                )
+                .increment(1);
+            }
+            return Err(err.into());
+        }
         ok_true()
     })
     .await?;
@@ -1380,6 +1404,27 @@ pub async fn models_get(State(st): State<AppState>, Extension(c): Extension<Ctx>
     ok(st.domain.models_view(&c.ws).await?)
 }
 
+async fn require_models_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = st
+        .read(move |r| {
+            r.raw_store()
+                .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if owner {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")))
+}
+
 /// `{"purposes": {"route": {"models": [...], "effort": "high"} | null}, "agents": {"codex": "id" | null}}`;
 /// answers the new view. Takes effect on the next call.
 pub async fn models_patch(
@@ -1387,10 +1432,23 @@ pub async fn models_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    require_models_workspace_owner(&st, &c).await?;
     let v = body(&b)?;
     let harnesses = st.domain.harnesses(false).await?;
     let values = steve_core::models::validate(&v, &harnesses).map_err(ApiError::bad_request)?;
-    st.domain.models_write(&c.ws, &values, &c.me).await?;
+    if !st
+        .domain
+        .models_write_if_owner(&c.ws, &values, &c.me)
+        .await?
+    {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "models_settings",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")));
+    }
     ok(st.domain.models_view(&c.ws).await?)
 }
 
@@ -1711,7 +1769,7 @@ fn instance_owner(c: &Ctx) -> Result<(), ApiError> {
     owner_or(c, || steve_i18n::t!("hub.workspaces.owner_only"))
 }
 
-fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
+pub(super) fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
     if c.user.get("role").and_then(Value::as_str) == Some("owner") {
         Ok(())
     } else {

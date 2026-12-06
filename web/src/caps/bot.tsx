@@ -89,7 +89,7 @@ export function BotCaps({ k, permName, permSub, onPerm }: { k: string; permName:
       <Section label={t("caps:bot.perm")} note={t("caps:bot.permNote")}>
         <Panel><Row title={permName} sub={permSub} data-caps-perm={b.permMode}><Button size="xs" variant="ghost" className="text-muted-foreground" onClick={onPerm}>{t("caps:bot.change")}</Button></Row></Panel>
       </Section>
-      <p className="type-footnote text-muted-foreground" data-caps-library-link>{t("caps:bot.libraryLead")} <a className="steve-link" href="#/capabilities">{t("caps:bot.library")}</a></p>
+      <p className="type-footnote text-muted-foreground" data-caps-library-link>{t("caps:bot.libraryLead")} <a className="steve-link" href="#/settings/caps">{t("caps:bot.library")}</a></p>
 
       {mcpEdit && <McpServerDialog x={mcpEdit === "new" ? null : mcpEdit} bot={k} onClose={() => setMcpEdit(null)} onSaved={() => { setMcpEdit(null); void load() }} />}
       {skillEdit && <SkillDialog e={skillEdit} bot={k} onClose={() => setSkillEdit(null)} onSaved={() => { setSkillEdit(null); void load() }} />}

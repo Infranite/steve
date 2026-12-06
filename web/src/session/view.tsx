@@ -399,7 +399,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
                 {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
                 {device
-                  ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
+                  ? <a href={"#/settings/mydevices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
                   : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
                 <SessionPermission id={k} showApplied={false} />
                 {!s.ro && (

@@ -918,3 +918,379 @@ async fn guest_route_and_researcher_failures_omit_owner_config_details() {
     );
     assert!(!ms[3].text.contains("本机 Node"), "{}", ms[3].text);
 }
+
+#[tokio::test]
+async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_research() {
+    use crate::testkit::{FakeResearch, Step};
+
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host.clone()));
+    let res = FakeResearch::new(vec![Step::Text("今天 14:00 有评审会")]);
+    assert!(k.core.set_researcher(res.clone()));
+
+    let routed = Arc::new(Mutex::new(Vec::new()));
+    router(&k, routed.clone(), |msg| {
+        if msg == "看下我今天的日程" {
+            json!({"kind": "research", "confidence": 0.9, "signals": ["lookup"], "title": "看日程", "goal": "", "bot": "steve"})
+        } else if msg == "Am I free Thursday afternoon?" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup", "question"], "title": "Check Thursday availability", "goal": "", "bot": "steve"})
+        } else if msg == "帮我改一下明天的日程" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup", "change"], "title": "改日程", "goal": "", "bot": "steve"})
+        } else if msg == "今天天气怎么样？" {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["question"], "title": "", "goal": "", "bot": "steve"})
+        } else if msg == "帮我把明天的会议改到周五" {
+            json!({"kind": "item", "confidence": 0.95, "signals": ["change"], "title": "改会议时间", "goal": "把明天的会议改到周五", "bot": "steve"})
+        } else {
+            json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup"], "title": "查上下文", "goal": "", "bot": "steve"})
+        }
+    });
+
+    // Even when `owner_only == false` (e.g. unverified v2 DM or shared internal chat), an owner
+    // `/a` lookup/calendar query with `research: true, hands_on: true` must invoke the router
+    // (never short-circuiting to tool-less `without_router`) and run research.
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    let m1 = turn(&k, "看下我今天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 2).await;
+    assert_eq!(ms[1].meta["origin"], json!(m1));
+    assert_eq!(
+        ms[1].meta["research_result"],
+        json!("今天 14:00 有评审会"),
+        "{:?}",
+        ms[1].meta
+    );
+    assert!(
+        host.answered.lock().unwrap().is_empty(),
+        "calendar lookup should run research rather than tool-less answer: {:?}",
+        host.answered.lock().unwrap()
+    );
+    assert_eq!(
+        routed.lock().unwrap().len(),
+        1,
+        "short owner `/a` lookup must consult router rather than without_router"
+    );
+
+    // Non-pure-question phrasing routed as `"answer"` with `"lookup"` signal (and no work
+    // signal) still upgrades from `"answer"` to `"research"`.
+    *res.script.lock().unwrap() = vec![Step::Text("今天只有一场会")];
+    let m2 = turn(&k, "帮我看下今天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 4).await;
+    assert_eq!(ms[3].meta["origin"], json!(m2));
+    assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
+
+    // Machine-tool requests still preflight deterministically to `needs_tools` (0 router calls).
+    let before_machine = routed.lock().unwrap().len();
+    turn(&k, "看下我现在磁盘情况", conv.clone());
+    let ms = settle(&k, SPACE, 6).await;
+    assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
+    assert_eq!(ms[5].meta["error"], json!(true));
+    assert_eq!(routed.lock().unwrap().len(), before_machine);
+
+    // Plain short question (`signals: ["question"]`, no `"lookup"`) in a non-owner-only
+    // space must stay on the lightweight `answer` path rather than escalating to `research`.
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research")];
+    let m4 = turn(&k, "今天天气怎么样？", conv.clone());
+    let ms = settle(&k, SPACE, 8).await;
+    assert_eq!(ms[7].meta["origin"], json!(m4));
+    assert!(
+        ms[7].meta.get("research_result").is_none(),
+        "plain short question in non-owner-only space must not run research: {:?}",
+        ms[7].meta
+    );
+    assert_eq!(
+        host.answered.lock().unwrap().as_slice(),
+        std::slice::from_ref(&m4),
+        "plain short question should use lightweight host.answer"
+    );
+
+    // Requests carrying a `"change"` work signal alongside `"lookup"` must NOT upgrade to research,
+    // and `kind: "item"` with `items: true` continues creating an item.
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research on change")];
+    let m5 = turn(&k, "帮我改一下明天的日程", conv.clone());
+    let ms = settle(&k, SPACE, 10).await;
+    assert_eq!(ms[9].meta["origin"], json!(m5));
+    assert!(
+        ms[9].meta.get("research_result").is_none(),
+        "change signal must prevent lookup research upgrade: {:?}",
+        ms[9].meta
+    );
+    assert_eq!(host.answered.lock().unwrap().as_slice(), &[m4, m5]);
+
+    // Owner `/a` summary & doc lookup queries MUST route to research when router emits `"lookup"`.
+    for (idx, q) in [
+        "总结一下这个群里最近1000条消息",
+        "回顾今天群里聊了什么",
+        "查下飞书文档里的发布方案",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let expected_msgs = 12 + idx * 2;
+        *res.script.lock().unwrap() = vec![Step::Text("已汇总")];
+        let mid = turn(&k, q, conv.clone());
+        let ms = settle(&k, SPACE, expected_msgs).await;
+        assert_eq!(ms[expected_msgs - 1].meta["origin"], json!(mid));
+        assert_eq!(
+            ms[expected_msgs - 1].meta["research_result"],
+            json!("已汇总"),
+            "expected research route for {q:?}: {:?}",
+            ms[expected_msgs - 1].meta
+        );
+    }
+
+    // Obvious greeting stays lightweight with 0 router calls.
+    let before_obvious = routed.lock().unwrap().len();
+    let m_bye = turn(&k, "谢谢", conv.clone());
+    let ms = settle(&k, SPACE, 18).await;
+    assert_eq!(ms[17].meta["origin"], json!(m_bye));
+    assert_eq!(routed.lock().unwrap().len(), before_obvious);
+    assert_eq!(host.answered.lock().unwrap().len(), 3);
+
+    // Explicit `kind: "item"` when `items: true` still creates an item.
+    let items_before = k.db().items(WS).unwrap().len();
+    let m_item = turn(
+        &k,
+        "帮我把明天的会议改到周五",
+        Conv {
+            items: true,
+            ..conv.clone()
+        },
+    );
+    let ms = settle(&k, SPACE, 20).await;
+    assert_eq!(ms[19].meta["origin"], json!(m_item));
+    assert_eq!(k.db().items(WS).unwrap().len(), items_before + 1);
+
+    // Reverse assertion (`owner_only: true`): short question still skips the router (`routed.len()`
+    // unchanged) while `for_owner` upgrades the deterministic answer to research.
+    let before_owner_only = routed.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("私聊日程")];
+    let m_owner_only = turn(
+        &k,
+        "看下我今天的日程",
+        Conv {
+            owner_only: true,
+            ..conv.clone()
+        },
+    );
+    let ms = settle(&k, SPACE, 22).await;
+    assert_eq!(routed.lock().unwrap().len(), before_owner_only);
+    assert_eq!(ms[21].meta["origin"], json!(m_owner_only));
+    assert_eq!(ms[21].meta["research_result"], json!("私聊日程"));
+
+    // Reverse assertion (`hands_on: false`): short question skips the router (`routed.len()`
+    // unchanged) and stays on lightweight tool-less `answer`.
+    let before_non_hands_on = routed.lock().unwrap().len();
+    let answered_before_hands_off = host.answered.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("should not run research when hands_on=false")];
+    let m_non_hands_on = turn(
+        &k,
+        "看下我今天的日程",
+        Conv {
+            hands_on: false,
+            ..conv.clone()
+        },
+    );
+    let ms = settle(&k, SPACE, 24).await;
+    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on);
+    assert_eq!(ms[23].meta["origin"], json!(m_non_hands_on));
+    assert!(ms[23].meta.get("research_result").is_none());
+    assert_eq!(
+        host.answered.lock().unwrap().len(),
+        answered_before_hands_off + 1
+    );
+    assert_eq!(host.answered.lock().unwrap().last(), Some(&m_non_hands_on));
+
+    // English `lookup` query: short pure English question (`<= GUEST_SHORT`) in `owner_only: false,
+    // hands_on: true` skips `without_router`, calls the router (`routed.len() + 1`), and upgrades
+    // `kind: "answer"` + `signals: ["lookup", "question"]` to research.
+    let before_en = routed.lock().unwrap().len();
+    let answered_before_en = host.answered.lock().unwrap().len();
+    *res.script.lock().unwrap() = vec![Step::Text("Free after 15:00")];
+    let m_en = turn(&k, "Am I free Thursday afternoon?", conv);
+    let ms = settle(&k, SPACE, 26).await;
+    assert_eq!(routed.lock().unwrap().len(), before_en + 1);
+    assert_eq!(ms[25].meta["origin"], json!(m_en));
+    assert_eq!(ms[25].meta["research_result"], json!("Free after 15:00"));
+    assert_eq!(host.answered.lock().unwrap().len(), answered_before_en);
+}
+
+#[tokio::test]
+async fn skip_workspace_context_omits_hub_chat_context_for_space_only_research() {
+    use crate::testkit::{FakeResearch, Step};
+
+    #[derive(Default)]
+    struct SpaceOnlyHost {
+        skip: Mutex<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConvHost for SpaceOnlyHost {
+        async fn answer(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
+            Ok("inline".into())
+        }
+        fn research_context(&self, _: &str, _: &str, _: &str) -> String {
+            "<steve_im_context>SPACE_ONLY_HOST_CTX</steve_im_context>".into()
+        }
+        fn skip_workspace_context(&self, _: &str, _: &str, _: &str) -> bool {
+            *self.skip.lock().unwrap()
+        }
+        fn said(&self, _: &str, _: &str, _: &str) {}
+    }
+
+    struct WorkspaceChatCtx;
+    impl steve_modules::context::PromptContext for WorkspaceChatCtx {
+        fn session(
+            &self,
+            _: &steve_store::Store,
+            _: &str,
+            _: &crate::repo::Item,
+        ) -> Option<steve_modules::context::SessionPrompt> {
+            None
+        }
+        fn chat(
+            &self,
+            _: &steve_store::Store,
+            _: &str,
+            _: &steve_store::base::Viewer,
+            _: &str,
+        ) -> Option<steve_modules::context::ChatCtx> {
+            Some(steve_modules::context::ChatCtx {
+                text: "WORKSPACE_SECRET_CHAT_CONTEXT".into(),
+                cites: vec![],
+            })
+        }
+    }
+
+    let k = Kit::new();
+    let mut reg = steve_modules::Registry::new();
+    reg.prompt_context(Box::new(WorkspaceChatCtx));
+    k.core.attach_modules(steve_modules::Modules::new(
+        k.db().store().clone(),
+        k.core.module_gateway(),
+        reg,
+    ));
+    let host = Arc::new(SpaceOnlyHost {
+        skip: Mutex::new(true),
+    });
+    assert!(k.core.set_conv_host(host.clone()));
+    let res = FakeResearch::new(vec![Step::Text("ok1")]);
+    assert!(k.core.set_researcher(res.clone()));
+    router(
+        &k,
+        Arc::new(Mutex::new(vec![])),
+        |_| json!({"kind": "answer", "confidence": 0.9, "signals": ["lookup"], "title": "总结", "goal": "", "bot": "steve"}),
+    );
+
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    turn(&k, "总结一下这个群里最近1000条消息", conv.clone());
+    let _ = settle(&k, SPACE, 2).await;
+
+    *host.skip.lock().unwrap() = false;
+    *res.script.lock().unwrap() = vec![Step::Text("ok2")];
+    turn(&k, "总结一下这个群里最近1000条消息", conv);
+    let _ = settle(&k, SPACE, 4).await;
+
+    let seen = res.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].context.trim(),
+        "<steve_im_context>SPACE_ONLY_HOST_CTX</steve_im_context>",
+        "skip_workspace_context=true must omit workspace bot/project chat_context: {}",
+        seen[0].context
+    );
+    assert!(!seen[0].context.contains("WORKSPACE_SECRET_CHAT_CONTEXT"));
+    assert!(seen[1].context.contains("SPACE_ONLY_HOST_CTX"));
+    assert!(
+        seen[1].context.contains("WORKSPACE_SECRET_CHAT_CONTEXT"),
+        "skip_workspace_context=false must include workspace chat_context: {}",
+        seen[1].context
+    );
+}
+
+#[tokio::test]
+async fn must_2_non_owner_channel_space_does_not_reuse_or_persist_resume_session() {
+    use crate::testkit::{FakeResearch, Step};
+
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host));
+    let res = FakeResearch::new(vec![Step::Text("第一轮结论")]);
+    assert!(k.core.set_researcher(res.clone()));
+    router(
+        &k,
+        Arc::new(Mutex::new(vec![])),
+        |_| json!({"kind": "research", "confidence": 0.95, "signals": ["lookup"]}),
+    );
+
+    let conv = Conv {
+        space: SPACE.into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: true,
+        hands_on: true,
+    };
+    let _m1 = turn(&k, "总结一下这个群里最近1000条消息", conv.clone());
+    let _ = settle(&k, SPACE, 2).await;
+
+    let receipt = k
+        .db()
+        .store()
+        .read(|rd| steve_store::thread::last_resumable_receipt(rd, WS, SPACE))
+        .unwrap();
+    assert!(
+        receipt.is_none(),
+        "MUST-2: non-owner channel space must not persist resumable harness session: {receipt:?}"
+    );
+
+    *res.script.lock().unwrap() = vec![Step::Text("第二轮结论")];
+    let m2 = turn(&k, "总结一下昨天的群聊", conv);
+    let _ = settle(&k, SPACE, 4).await;
+
+    // Main conversation still supports resume_for follow-ups.
+    *res.script.lock().unwrap() = vec![Step::Text("主线第一轮")];
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({"kind": "research", "confidence": 0.95}).to_string())
+        } else {
+            Ok(r#"{"thought":"想","answer":"ok","offers":null}"#.into())
+        }
+    });
+    let _q1 = k.core.say(WS, "主线分析系统架构", &[]).unwrap();
+    let _ = settle(&k, crate::thread::MAIN, 2).await;
+    *res.script.lock().unwrap() = vec![Step::Text("主线第二轮")];
+    let q2 = k.core.say(WS, "继续分析检索模块", &[]).unwrap();
+    let _ = settle(&k, crate::thread::MAIN, 4).await;
+
+    let seen = res.seen.lock().unwrap();
+    let m2_req = seen.iter().find(|r| r.mid == m2).expect("m2 research req");
+    assert!(
+        m2_req.resume.is_none(),
+        "MUST-2: follow-up in non-owner channel space must never resume previous harness session: {:?}",
+        m2_req.resume
+    );
+    let q2_req = seen.iter().find(|r| r.mid == q2).expect("q2 main req");
+    assert!(
+        q2_req.resume.is_some(),
+        "MAIN space follow-up must still resume within window"
+    );
+}

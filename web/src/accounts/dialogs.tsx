@@ -91,7 +91,7 @@ export function ConnectDialog({ adapter, onClose, done }: { adapter: RAdapter; o
   if (device) return <DeviceDialog adapter={adapter} d={device} onClose={onClose} done={done} />
   if (noVault) return (
     <Modal title={t("accounts:connect.title", { name: adapter.name })} desc={t("accounts:connect.noVault")} onClose={onClose} w={440}
-      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/vault") }} data-go-enable-vault>{t("accounts:connect.enableVault")}</Button></>}><span hidden /></Modal>
+      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/settings/vault") }} data-go-enable-vault>{t("accounts:connect.enableVault")}</Button></>}><span hidden /></Modal>
   )
   return (
     <Modal title={t("accounts:connect.title", { name: adapter.name })} onClose={onClose}

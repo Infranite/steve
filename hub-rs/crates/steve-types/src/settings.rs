@@ -107,7 +107,7 @@ impl SettingSpec {
 pub struct WorkspaceSettingsSchema {
     pub general: Vec<SettingSpec>,
     pub items: Vec<SettingSpec>,
-    pub notify: Vec<SettingSpec>,
+    pub myconn: Vec<SettingSpec>,
     pub look: Vec<SettingSpec>,
     pub data: Vec<SettingSpec>,
 }
@@ -117,7 +117,7 @@ impl WorkspaceSettingsSchema {
         [
             ("general", &self.general),
             ("items", &self.items),
-            ("notify", &self.notify),
+            ("myconn", &self.myconn),
             ("look", &self.look),
             ("data", &self.data),
         ]
@@ -127,7 +127,7 @@ impl WorkspaceSettingsSchema {
         match name {
             "general" => Some(&self.general),
             "items" => Some(&self.items),
-            "notify" => Some(&self.notify),
+            "myconn" => Some(&self.myconn),
             "look" => Some(&self.look),
             "data" => Some(&self.data),
             _ => None,
@@ -165,7 +165,7 @@ pub fn specs() -> &'static [SettingSpec] {
     &ALL_SPECS
 }
 
-/// Specs of one category (`general | items | notify | look | data`).
+/// Specs of one category (`general | items | myconn | look | data`).
 pub fn category(name: &str) -> Option<&'static [SettingSpec]> {
     SCHEMA.category(name)
 }
@@ -200,7 +200,8 @@ mod tests {
 
     #[test]
     fn schema_is_well_formed_and_round_trips() {
-        assert_eq!(specs().len(), 14);
+        assert_eq!(specs().len(), 11);
+        assert_eq!(category("look"), Some(&[][..]));
         let mut keys = BTreeSet::new();
         for spec in specs() {
             assert!(keys.insert(&spec.key), "duplicate setting key {}", spec.key);
@@ -212,6 +213,16 @@ mod tests {
                 spec.values
             );
         }
+        assert!(find("reduceMotion").is_none());
+        assert!(!allowed("reduceMotion", "开"));
+        assert!(!allowed("reduceMotion", "关"));
+        assert!(find("lang").is_none());
+        assert!(find("home").is_none());
+        assert!(!allowed("lang", "简体中文"));
+        assert!(!allowed("lang", "English"));
+        assert!(!allowed("home", "对话"));
+        assert!(!allowed("home", "待处理"));
+        assert!(!allowed("home", "事项"));
         assert!(!allowed("tz", "UTC"));
         assert!(!allowed("tz", "Mars/Base"));
         assert!(allowed("noExecutor", "ask"));
@@ -235,6 +246,12 @@ mod tests {
             find(AWAY_HOURS_KEY).map(|spec| spec.def.as_str()),
             Some(AWAY_HOURS_DEFAULT)
         );
+
+        assert!(category("notify").is_none());
+        let myconn = category("myconn").expect("myconn category");
+        assert_eq!(myconn.len(), 1);
+        assert_eq!(myconn[0].key, "quiet");
+        assert_eq!(myconn[0].label, "飞书自动拉取的安静时段");
 
         let parsed: WorkspaceSettingsSchema =
             serde_json::from_str(schema_json()).expect("reparse schema_json");

@@ -39,7 +39,12 @@ async fn bot_card_apply_rechecks_current_catalogue_and_keeps_rejected_draft_retr
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"},{"key":"role","value":"changed"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型和职责", None)
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "换模型和职责",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     let before = serde_json::to_value(k.db().bot("dev").unwrap()).unwrap();
@@ -73,7 +78,12 @@ async fn new_bot_card_cannot_create_an_unsupported_model() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"not-offered"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:Selection")), "创建 Bot", None)
+        .draft(
+            WS,
+            target("bot", Some("new:Selection")),
+            "创建 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     let before = k.db().bots(WS).unwrap().len();
@@ -88,7 +98,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "提高强度", None)
+        .draft(WS, target("bot", Some("dev")), "提高强度", Some("usr_dev"))
         .await
         .unwrap();
     // Canonical effort stays valid even when a harness only offers a subset (adapter maps it).
@@ -108,7 +118,7 @@ async fn bot_card_apply_accepts_canonical_effort_and_notes_preserve_stored_selec
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"role","value":"a note"}]}"#.into()));
     let note = k
         .core
-        .draft(WS, target("bot", Some("dev")), "改备注", None)
+        .draft(WS, target("bot", Some("dev")), "改备注", Some("usr_dev"))
         .await
         .unwrap();
     k.core.apply(&note.id, "me", WS).unwrap();
@@ -133,11 +143,12 @@ async fn a_bot_draft_encodes_labels_and_undo_restores() {
             WS,
             target("bot", Some("dev")),
             "以后自动验收，积极一点",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap();
     assert_eq!(p.title, "Steve 开发 Bot 的设置");
+    assert_eq!(p.created_by.as_deref(), Some("usr_dev"));
     assert_eq!(p.href, "#/bots/dev");
     assert_eq!(
         p.patch,
@@ -183,7 +194,14 @@ async fn a_bot_text_draft_starts_from_the_editor_and_carries_the_whole_text() {
     });
     let p = k
         .core
-        .draft_bot_text(WS, "dev", "prompt", Some("你是开发助手"), "回答先给结论")
+        .draft_bot_text(
+            WS,
+            "usr_dev",
+            "dev",
+            "prompt",
+            Some("你是开发助手"),
+            "回答先给结论",
+        )
         .await
         .unwrap();
     assert_eq!(p.href, "#/bots/dev");
@@ -200,19 +218,19 @@ async fn a_bot_text_draft_starts_from_the_editor_and_carries_the_whole_text() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"rules","value":"先跑测试"}]}"#.into()));
     let same = k
         .core
-        .draft_bot_text(WS, "dev", "rules", Some("先跑测试"), "测试先跑")
+        .draft_bot_text(WS, "usr_dev", "dev", "rules", Some("先跑测试"), "测试先跑")
         .await
         .unwrap();
     assert!(same.changes.is_empty() && same.patch.as_ref().is_none_or(serde_json::Map::is_empty));
     assert!(
         k.core
-            .draft_bot_text(WS, "dev", "name", None, "x")
+            .draft_bot_text(WS, "usr_dev", "dev", "name", None, "x")
             .await
             .is_err()
     );
     assert!(
         k.core
-            .draft_bot_text("other", "dev", "rules", None, "x")
+            .draft_bot_text("other", "usr_dev", "dev", "rules", None, "x")
             .await
             .is_err()
     );
@@ -228,7 +246,12 @@ async fn a_new_bot_is_drafted_made_and_undone() {
     });
     let p = k
         .core
-        .draft(WS, target("bot", Some("new:验收")), "加一个验收 Bot", None)
+        .draft(
+            WS,
+            target("bot", Some("new:验收")),
+            "加一个验收 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -280,14 +303,19 @@ async fn a_new_bot_needs_a_name_nobody_has() {
             WS,
             target("bot", Some("new:Steve 开发")),
             "再加一个开发",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "已经有叫「Steve 开发」的 Bot，改它就行");
     let e = k
         .core
-        .draft(WS, target("bot", Some("new")), "加一个 Bot", None)
+        .draft(
+            WS,
+            target("bot", Some("new")),
+            "加一个 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap_err();
     assert_eq!(e.to_string(), "新 Bot 要有个名字");
@@ -299,13 +327,13 @@ async fn a_draft_of_another_workspace_cannot_be_applied() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"persona","value":"热情"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("steve")), "热情点", None)
+        .draft(WS, target("bot", Some("steve")), "热情点", Some("usr_dev"))
         .await
         .unwrap();
     assert!(k.core.apply(&p.id, "me", "other").is_err());
     assert!(
         k.core
-            .draft(WS, target("bot", Some("ghost")), "x", None)
+            .draft(WS, target("bot", Some("ghost")), "x", Some("usr_dev"))
             .await
             .is_err()
     );
@@ -325,7 +353,7 @@ async fn a_project_draft() {
             WS,
             target("project", Some(&pr.id)),
             "默认交给开发，开 worktree",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -361,7 +389,7 @@ async fn a_settings_draft_with_the_item_prefix() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x", None)
+        .draft(WS, target("settings", Some("items")), "x", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(
@@ -392,7 +420,7 @@ async fn tags_are_created_and_described_then_undone() {
     k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"domain","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"domain","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("tags", None), "加个健康标签", None)
+        .draft(WS, target("tags", None), "加个健康标签", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(
@@ -420,7 +448,7 @@ async fn global_requests_pick_a_target_and_fall_back_to_general() {
     });
     let p = k
         .core
-        .draft(WS, target("global", None), "随便", None)
+        .draft(WS, target("global", None), "随便", Some("usr_dev"))
         .await
         .unwrap();
     assert_eq!(p.title, "设置 · 通用");
@@ -438,7 +466,7 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
 
     let (ask, drafted) = k
         .core
-        .config_request(WS, "免打扰：关闭", None)
+        .config_request(WS, "飞书自动拉取的安静时段：关闭", None)
         .await
         .unwrap();
     assert!(!ask);
@@ -446,11 +474,13 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
     let proposal = drafted[0].proposal.as_ref().expect("proposal");
     assert_eq!(
         proposal["target"],
-        json!({"kind": "settings", "id": "notify"})
+        json!({"kind": "settings", "id": "myconn"})
     );
+    assert_eq!(proposal["title"], json!("设置 · 我的连接"));
+    assert_eq!(proposal["href"], json!("#/settings/myconn"));
     assert_eq!(
         proposal["changes"],
-        json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "关闭"}])
+        json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "关闭"}])
     );
 }
 
@@ -462,23 +492,24 @@ async fn prose_question_negation_or_compound_setting_request_still_uses_model_pi
     k.gw.set(move |p, _| {
         seen_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"],"ask":true}"#.into())
+            Ok(r#"{"targets":["settings:myconn"],"ask":true}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
     for req in [
-        "现在免打扰是几点",
-        "免打扰现在是关闭吗",
-        "不要把免打扰改成关闭",
+        "现在飞书自动拉取的安静时段是几点",
+        "飞书自动拉取的安静时段现在是关闭吗",
+        "不要把飞书自动拉取的安静时段改成关闭",
         "字号太大了",
         "is tz UTC",
-        "免打扰=关闭，字号=大",
+        "飞书自动拉取的安静时段=关闭，字号=大",
+        "现在免打扰是几点",
     ] {
         let picked = k.core.pick_targets(WS, req, None).await.unwrap();
         assert!(picked.ask, "request must go through model picker: {req}");
     }
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 7);
 }
 
 #[tokio::test]
@@ -499,7 +530,7 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
             WS,
             target("models", None),
             "分流用 sonnet，不行再 haiku；对话用 Codex；研究想深一点；Codex 默认 gpt-6-sol",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -516,7 +547,23 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
             {"label": "Codex 新会话默认模型", "from": "默认", "to": "gpt-6-sol"},
         ])
     );
-    k.core.apply(&p.id, "me", WS).unwrap();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_models_draft_owner",
+                "ModelsDraftOwner",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    k.core.apply(&p.id, "usr_ws_owner", WS).unwrap();
     let m = k.core.models();
     assert_eq!(
         m.for_purpose(WS, "route").models,
@@ -531,7 +578,7 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
         "Steve's models"
     );
     assert_eq!(m.agent_model(WS, "codex").as_deref(), Some("gpt-6-sol"));
-    k.core.undo(&p.id, "me", WS).unwrap();
+    k.core.undo(&p.id, "usr_ws_owner", WS).unwrap();
     assert_eq!(
         m.for_purpose(WS, "route").models,
         ["claude-haiku-5-5", "claude-sonnet-5-5"]
@@ -567,7 +614,7 @@ async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
             WS,
             target("tags", None),
             "UI 改名前端放到主题里，删掉旧的和在用的",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -614,7 +661,12 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     });
     let b = k
         .core
-        .draft(WS, target("bot", Some("dev")), "停用开发 Bot", None)
+        .draft(
+            WS,
+            target("bot", Some("dev")),
+            "停用开发 Bot",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -625,7 +677,12 @@ async fn a_bot_is_switched_off_and_a_project_archived() {
     assert!(!k.db().bot("dev").unwrap().unwrap().enabled);
     let p = k
         .core
-        .draft(WS, target("project", Some(&pr.id)), "归档 Web", None)
+        .draft(
+            WS,
+            target("project", Some(&pr.id)),
+            "归档 Web",
+            Some("usr_dev"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -689,7 +746,7 @@ async fn an_undo_keeps_a_field_changed_since() {
             WS,
             target("bot", Some("dev")),
             "以后自动验收，积极一点",
-            None,
+            Some("usr_dev"),
         )
         .await
         .unwrap();
@@ -709,7 +766,7 @@ async fn an_undo_keeps_a_field_changed_since() {
     });
     let p = k
         .core
-        .draft(WS, target("settings", Some("items")), "x", None)
+        .draft(WS, target("settings", Some("items")), "x", Some("usr_dev"))
         .await
         .unwrap();
     k.core.apply(&p.id, "me", WS).unwrap();
@@ -729,7 +786,7 @@ async fn bot_card_apply_uses_the_target_node_instead_of_a_different_nodes_offer(
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"model","value":"next-model"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "换模型", None)
+        .draft(WS, target("bot", Some("dev")), "换模型", Some("usr_dev"))
         .await
         .unwrap();
     let mut target = crate::harnesses::Harness::declared("claude-code", None);
@@ -767,7 +824,7 @@ async fn core_drafts_and_undos_survive_hub_restart() {
     k.gw.set(|_, _| Ok(r#"{"changes":[{"key":"accept_mode","value":"自动验收"}]}"#.into()));
     let p = k
         .core
-        .draft(WS, target("bot", Some("dev")), "自动验收", None)
+        .draft(WS, target("bot", Some("dev")), "自动验收", Some("usr_dev"))
         .await
         .unwrap();
     // Restart before apply: draft is persisted in SQLite `changesets`.
@@ -822,7 +879,8 @@ async fn away_hours_conversational_config_is_scoped_to_speaker_with_undo() {
         .core
         .config_auto_apply(WS, Some(&alice), &drafted_alice)
         .await;
-    assert_eq!(applied, vec![alice_id.clone()]);
+    assert_eq!(applied.applied, vec![alice_id.clone()]);
+    assert!(applied.refused.is_empty());
     assert_eq!(
         k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
         Some("8")
@@ -851,10 +909,9 @@ async fn away_hours_conversational_config_is_scoped_to_speaker_with_undo() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(
-        k.core.config_auto_apply(WS, Some(&bob), &drafted_bob).await,
-        vec![bob_id]
-    );
+    let bob_applied = k.core.config_auto_apply(WS, Some(&bob), &drafted_bob).await;
+    assert_eq!(bob_applied.applied, vec![bob_id]);
+    assert!(bob_applied.refused.is_empty());
     assert_eq!(
         k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
         Some("8")
@@ -1011,5 +1068,744 @@ async fn away_hours_undo_rejects_legacy_record_without_member_owner() {
         k.db().member_away_hours(WS, &alice).unwrap().as_deref(),
         Some("2"),
         "pre-migration applied undo without member_user/user_id must not alter member away_hours"
+    );
+}
+
+#[tokio::test]
+async fn retired_reduce_motion_setting_is_omitted_and_rejected() {
+    let k = Kit::new();
+    let (title, href, now) = k
+        .core
+        .describe(WS, &target("settings", Some("look")), None)
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), href.as_str()),
+        ("设置 · 外观", "#/settings/look")
+    );
+    assert!(
+        now.is_empty(),
+        "look category has no server settings: {now:?}"
+    );
+
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            assert!(!p.contains("settings:look"));
+            Ok(r#"{"targets":["settings:general"],"ask":false}"#.into())
+        } else {
+            Ok(r#"{"changes":[{"key":"reduceMotion","value":"开"}]}"#.into())
+        }
+    });
+    let (_, drafted) = k
+        .core
+        .config_request(WS, "打开减弱动态效果", None)
+        .await
+        .unwrap();
+    assert_eq!(drafted.len(), 1);
+    assert!(
+        drafted[0].proposal.is_none(),
+        "retired reduceMotion must not produce a proposal: {drafted:?}"
+    );
+
+    // Direct core.settings.patch apply is also rejected fail-closed for retired `reduceMotion`
+    // and stats-owned `stats.timezone`.
+    let mut reg = steve_modules::Registry::default();
+    k.core.register_change_ops(&mut reg);
+    let modules = steve_modules::Modules::new(k.db().store().clone(), k.core.module_gateway(), reg);
+    let caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: "me".into(),
+    };
+    let prepared = steve_modules::changes::Prepared {
+        target_id: Some("look".into()),
+        revision: None,
+        title: "Patch settings".into(),
+        href: String::new(),
+        subject: String::new(),
+        fields: vec![],
+        ops: vec![],
+        free_text: None,
+        context: json!(null),
+    };
+    for bad_patch in [
+        json!({ "reduceMotion": "开" }),
+        json!({ "stats.timezone": "UTC" }),
+    ] {
+        let plan = steve_modules::changes::Plan {
+            ops: vec![json!({
+                "op": "core.settings.patch",
+                "patch": bad_patch,
+            })],
+            changes: vec![],
+        };
+        let proposal = steve_modules::changes::store_plan_with_request(
+            &modules,
+            &caller,
+            "settings",
+            &prepared,
+            plan,
+            steve_modules::changes::Origin::default(),
+            "patch",
+        )
+        .unwrap();
+        let err = steve_modules::changes::apply(&modules, &caller, &proposal.id).unwrap_err();
+        assert!(
+            matches!(err, steve_modules::ApiError::Rule(_)),
+            "expected Rule error for {bad_patch}, got {err:?}"
+        );
+    }
+    let all = k.db().settings_all(WS).unwrap();
+    assert!(!all.contains_key("reduceMotion"));
+    assert!(!all.contains_key("stats.timezone"));
+}
+
+#[test]
+fn core_bot_patch_main_model_requires_instance_admin() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+    use steve_types::ReasoningEffort;
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_member",
+                "MemberChanges",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_ws_owner",
+                "WsOwnerChanges",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin",
+                WS,
+                "sub_admin",
+                "AdminChanges",
+                "owner",
+                3,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut claude = crate::harnesses::Harness::declared("claude-code", None);
+    claude.ready = Some(true);
+    claude.models = vec![
+        crate::harnesses::HarnessModel {
+            id: "claude-opus-5-5".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+        crate::harnesses::HarnessModel {
+            id: "claude-sonnet-5-5".into(),
+            name: None,
+            description: None,
+            efforts: None,
+        },
+    ];
+    claude.efforts = vec!["default".into(), "low".into(), "high".into()];
+    let mut codex = crate::harnesses::Harness::declared("codex", None);
+    codex.ready = Some(true);
+    codex.models = vec![crate::harnesses::HarnessModel {
+        id: "gpt-5.4".into(),
+        name: None,
+        description: None,
+        efforts: None,
+    }];
+    codex.efforts = vec!["default".into(), "high".into()];
+    let hs = vec![claude, codex];
+    k.core
+        .models()
+        .set_harnesses(std::sync::Arc::new(move || hs.clone()));
+
+    k.db()
+        .bot_patch(
+            "steve",
+            &crate::patch![
+                harness: "claude-code",
+                model: "claude-opus-5-5",
+                reasoning_effort: "low",
+                fallback_surfaces: Vec::<serde_json::Value>::new(),
+                persona: "沉稳清晰"
+            ],
+            "usr_admin",
+        )
+        .unwrap();
+
+    let seed_draft = |bot_id: &str, patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "bot".into(),
+                            target_id: Some(bot_id.into()),
+                            target_revision: None,
+                            title: format!("{bot_id} config draft"),
+                            href: format!("#/bots/{bot_id}"),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.bot.patch",
+                                "id": bot_id,
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "steve".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let before_steve = k.db().bot("steve").unwrap().unwrap();
+
+    // 1. All 4 model fields + mixed model/non-model patch on main bot `steve` fail 403 on apply
+    // for both instance member and workspace owner, leaving draft status and steve untouched.
+    for patch in [
+        json!({ "harness": "codex", "model": "gpt-5.4" }),
+        json!({ "model": "claude-sonnet-5-5" }),
+        json!({ "reasoning_effort": "high" }),
+        json!({ "fallback_surfaces": [{ "harness": "codex", "model": "gpt-5.4" }] }),
+        json!({ "harness": "codex", "model": "gpt-5.4", "persona": "简洁严谨" }),
+    ] {
+        let cs_id = seed_draft("steve", patch);
+        for actor in ["usr_member", "usr_ws_owner"] {
+            let err = k.core.apply(&cs_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "non-admin {actor} apply on main bot model draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&cs_id), "draft");
+            let cur_steve = k.db().bot("steve").unwrap().unwrap();
+            assert_eq!(cur_steve.harness, before_steve.harness);
+            assert_eq!(cur_steve.model, before_steve.model);
+            assert_eq!(cur_steve.reasoning_effort, before_steve.reasoning_effort);
+            assert_eq!(cur_steve.revision, before_steve.revision);
+            assert_eq!(cur_steve.persona, before_steve.persona);
+        }
+    }
+
+    // 2. Admin applies steve model draft; non-admin cannot undo it; admin can undo it cleanly.
+    let model_cs = seed_draft("steve", json!({ "model": "claude-sonnet-5-5" }));
+    k.core.apply(&model_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&model_cs), "applied");
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k.core.undo(&model_cs, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "non-admin {actor} undo on main bot model draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&model_cs), "applied");
+        assert_eq!(
+            k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+    }
+    k.core.undo(&model_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&model_cs), "undone");
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+
+    // 3. Even if the patched model field was overwritten so `still_ours` yields an empty writeback,
+    // non-admin undo STILL refuses with 403 and keeps status `applied`.
+    let overwritten_cs = seed_draft("steve", json!({ "reasoning_effort": "high" }));
+    k.core.apply(&overwritten_cs, "usr_admin", WS).unwrap();
+    assert_eq!(
+        k.db().bot("steve").unwrap().unwrap().reasoning_effort,
+        ReasoningEffort::High
+    );
+    k.db()
+        .bot_patch(
+            "steve",
+            &crate::patch![reasoning_effort: "low"],
+            "usr_admin",
+        )
+        .unwrap();
+    for actor in ["usr_member", "usr_ws_owner"] {
+        let err = k.core.undo(&overwritten_cs, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "non-admin {actor} undo on overwritten main bot model draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&overwritten_cs), "applied");
+    }
+    k.core.undo(&overwritten_cs, "usr_admin", WS).unwrap();
+    assert_eq!(status_of(&overwritten_cs), "undone");
+
+    // 4. Non-model field (`persona`) on main bot `steve` remains editable/undoable by member.
+    let persona_cs = seed_draft("steve", json!({ "persona": "温和简洁" }));
+    k.core.apply(&persona_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&persona_cs), "applied");
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().persona, "温和简洁");
+    k.core.undo(&persona_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&persona_cs), "undone");
+    assert_eq!(k.db().bot("steve").unwrap().unwrap().persona, "沉稳清晰");
+
+    // 5. Non-main bot (`dev`) model drafts remain apply/undoable by member.
+    let dev_cs = seed_draft("dev", json!({ "harness": "codex", "model": "gpt-5.4" }));
+    k.core.apply(&dev_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&dev_cs), "applied");
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "codex");
+    k.core.undo(&dev_cs, "usr_member", WS).unwrap();
+    assert_eq!(status_of(&dev_cs), "undone");
+    assert_eq!(k.db().bot("dev").unwrap().unwrap().harness, "claude-code");
+}
+
+#[test]
+fn models_draft_apply_and_undo_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_models_member",
+                "ModelsMember",
+                "member",
+                1,
+            )?;
+            steve_store::UserRows(w).insert(
+                "usr_admin_member",
+                WS,
+                "sub_models_admin_member",
+                "ModelsAdminMember",
+                "owner",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_admin_member", "member", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_models_ws_owner",
+                "ModelsWsOwner",
+                "member",
+                3,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 3)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let seed_models_draft = |patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "models".into(),
+                            target_id: None,
+                            target_revision: None,
+                            title: "设置 · 模型".into(),
+                            href: "#/settings/models".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.models.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    let draft_id = seed_models_draft(json!({
+        "models.route": { "harness": "codex", "models": ["gpt-6-sol"], "effort": "high" },
+        "models.agent.codex": "gpt-6-sol",
+    }));
+
+    // 1. Plain member and instance-admin-who-is-ws-member are both refused on apply.
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.apply(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} apply models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "draft");
+        assert_eq!(k.core.models().agent_model(WS, "codex"), None);
+    }
+
+    // 2. Workspace owner (even with users.role = member) applies cleanly.
+    k.core.apply(&draft_id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(status_of(&draft_id), "applied");
+    assert_eq!(k.core.models().for_purpose(WS, "route").harness, "codex");
+    assert_eq!(
+        k.core.models().agent_model(WS, "codex").as_deref(),
+        Some("gpt-6-sol")
+    );
+
+    // 3. Plain member and non-ws-owner admin are refused on undo.
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} undo models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "applied");
+    }
+
+    // 4. Even after workspace owner overwrites the patched keys (`still_ours` empty),
+    //    non-ws-owner undo still returns 403 and keeps status `applied`.
+    k.core
+        .models()
+        .write(
+            WS,
+            &serde_json::from_value(json!({
+                "models.route": { "harness": "claude-code", "models": ["claude-opus-5-5"], "effort": "low" },
+                "models.agent.codex": "gpt-7",
+            }))
+            .unwrap(),
+            "usr_ws_owner",
+            "settings.models",
+        )
+        .unwrap();
+    for actor in ["usr_member", "usr_admin_member"] {
+        let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+            "{actor} undo overwritten models draft must return 403, got {err:?}"
+        );
+        assert_eq!(status_of(&draft_id), "applied");
+    }
+
+    // 5. Workspace owner can undo cleanly.
+    k.core.undo(&draft_id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(status_of(&draft_id), "undone");
+}
+
+#[tokio::test]
+async fn shared_workspace_settings_draft_apply_and_undo_require_workspace_owner() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_a5_member",
+                "A5Member",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member", "member", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin_member",
+                WS,
+                "sub_a5_admin_member",
+                "A5AdminMember",
+                "owner",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_admin_member", "member", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_a5_ws_owner",
+                "A5WsOwner",
+                "member",
+                3,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 3)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let seed_settings_draft = |patch: serde_json::Value| -> String {
+        k.core
+            .store()
+            .store()
+            .write::<_, steve_store::StoreError>(|w| {
+                Ok(ChangeSets(w)
+                    .create(
+                        WS,
+                        &NewChangeset {
+                            target_type: "settings".into(),
+                            target_id: Some("general".into()),
+                            target_revision: None,
+                            title: "设置 · 工作空间开关".into(),
+                            href: "#/settings/general".into(),
+                            changes: vec![],
+                            ops: vec![json!({
+                                "op": "core.settings.patch",
+                                "patch": patch,
+                            })],
+                            origin: "steve".into(),
+                            request: "test".into(),
+                            basis: "test".into(),
+                            created_by: "usr_ws_owner".into(),
+                        },
+                    )?
+                    .id)
+            })
+            .unwrap()
+    };
+    let status_of = |id: &str| -> String {
+        k.core
+            .store()
+            .store()
+            .read(|r| ChangeSets(r).get(id))
+            .unwrap()
+            .unwrap()
+            .status
+    };
+
+    for (key, initial, next_val, overwrite_val) in [
+        ("quiet", "23:00 – 08:00", "22:00 – 09:00", "关闭"),
+        ("noExecutor", "ask", "steve", "ask"),
+    ] {
+        let mut init_map = serde_json::Map::new();
+        init_map.insert(key.into(), json!(initial));
+        k.db().settings_set(WS, &init_map, "usr_ws_owner").unwrap();
+
+        let draft_id = seed_settings_draft(json!({ key: next_val }));
+
+        // 1. Plain member & non-ws-owner instance admin cannot apply shared setting draft.
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.apply(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} apply {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "draft");
+            assert_eq!(k.db().setting(WS, key, initial).unwrap(), initial);
+        }
+
+        // 2. Workspace owner applies cleanly.
+        k.core.apply(&draft_id, "usr_ws_owner", WS).unwrap();
+        assert_eq!(status_of(&draft_id), "applied");
+        assert_eq!(k.db().setting(WS, key, initial).unwrap(), next_val);
+
+        // 3. Non-ws-owners cannot undo applied draft.
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} undo {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "applied");
+        }
+
+        // 4. Even after overwrite (`still_ours` empty), non-ws-owner undo still fails with 403.
+        let mut overwrite_map = serde_json::Map::new();
+        overwrite_map.insert(key.into(), json!(overwrite_val));
+        k.db()
+            .settings_set(WS, &overwrite_map, "usr_ws_owner")
+            .unwrap();
+        for actor in ["usr_member", "usr_admin_member"] {
+            let err = k.core.undo(&draft_id, actor, WS).unwrap_err();
+            assert!(
+                matches!(err, crate::CoreError::Module(ref api) if api.status() == 403),
+                "{actor} undo overwritten {key} draft must return 403, got {err:?}"
+            );
+            assert_eq!(status_of(&draft_id), "applied");
+        }
+
+        // 5. Workspace owner can undo cleanly.
+        k.core.undo(&draft_id, "usr_ws_owner", WS).unwrap();
+        assert_eq!(status_of(&draft_id), "undone");
+    }
+
+    // 6. Auto-apply on `quiet` refuses non-ws-owner member and applies for workspace owner.
+    let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:myconn"]}"#.into())
+        } else {
+            assert!(
+                p.contains("Steve settings · myconn"),
+                "unexpected prompt: {p}"
+            );
+            Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
+        }
+    });
+    let (_, ds_member) = k
+        .core
+        .config_request(WS, "免打扰改成 22 点到 9 点", Some("usr_member"))
+        .await
+        .unwrap();
+    let applied_member = k
+        .core
+        .config_auto_apply(WS, Some("usr_member"), &ds_member)
+        .await;
+    assert!(
+        applied_member.applied.is_empty(),
+        "non-owner quiet draft must not auto-apply: {applied_member:?}"
+    );
+    assert_eq!(applied_member.refused.len(), 1);
+    assert_eq!(
+        applied_member.refused[0].reason,
+        steve_i18n::t!("core.settings.owner_only")
+    );
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        quiet_before
+    );
+
+    let (_, ds_owner) = k
+        .core
+        .config_request(WS, "免打扰改成 22 点到 9 点", Some("usr_ws_owner"))
+        .await
+        .unwrap();
+    let applied_owner = k
+        .core
+        .config_auto_apply(WS, Some("usr_ws_owner"), &ds_owner)
+        .await;
+    assert_eq!(
+        applied_owner.applied.len(),
+        1,
+        "ws owner quiet draft must auto-apply"
+    );
+    assert!(applied_owner.refused.is_empty());
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        "22:00 – 09:00"
+    );
+}
+
+#[tokio::test]
+async fn retired_lang_and_home_settings_are_omitted_and_rejected() {
+    let k = Kit::new();
+    k.core
+        .store()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_ws_owner",
+                "WsOwnerRetiredSettings",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    let (title, href, now) = k
+        .core
+        .describe(WS, &target("settings", Some("general")), None)
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), href.as_str()),
+        ("设置 · 通用", "#/settings/general")
+    );
+    assert_eq!(
+        now,
+        vec![("离开期间汇报".to_string(), "4 小时".to_string())]
+    );
+
+    // Deterministic matching must not accept retired `lang` or `home` keys; model-returned retired
+    // keys are dropped while valid `awayH` is still drafted, applied, and undone.
+    k.gw.set(|p, _| {
+        if p.starts_with("Which Steve configuration") {
+            assert!(!p.contains("语言、启动页"));
+            Ok(r#"{"targets":["settings:general"],"ask":false}"#.into())
+        } else {
+            assert!(!p.contains("\n  lang ") && !p.contains("\n  home "));
+            Ok(
+                r#"{"changes":[{"key":"lang","value":"English"},{"key":"home","value":"事项"}]}"#
+                    .into(),
+            )
+        }
+    });
+    let (_, drafted) = k.core.config_request(WS, "home=事项", None).await.unwrap();
+    assert_eq!(drafted.len(), 1);
+    assert!(
+        drafted[0].proposal.is_none(),
+        "retired-only setting draft must emit no proposal: {drafted:?}"
+    );
+
+    k.gw.set(|_, _| {
+        Ok(
+            r#"{"changes":[{"key":"lang","value":"English"},{"key":"home","value":"事项"},{"key":"awayH","value":"8"}]}"#
+                .into(),
+        )
+    });
+    let p = k
+        .core
+        .draft(
+            WS,
+            target("settings", Some("general")),
+            "改通用设置",
+            Some("usr_ws_owner"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p.patch,
+        Some(json!({ "awayH": "8" }).as_object().unwrap().clone())
+    );
+    k.core.apply(&p.id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(
+        k.db()
+            .member_away_hours(WS, "usr_ws_owner")
+            .unwrap()
+            .as_deref(),
+        Some("8")
+    );
+    let all = k.db().settings_all(WS).unwrap();
+    assert!(!all.contains_key("lang") && !all.contains_key("home"));
+    k.core.undo(&p.id, "usr_ws_owner", WS).unwrap();
+    assert_eq!(
+        k.db()
+            .member_away_hours(WS, "usr_ws_owner")
+            .unwrap()
+            .as_deref(),
+        Some("4")
     );
 }

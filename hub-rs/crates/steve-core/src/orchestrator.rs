@@ -57,6 +57,21 @@ pub(crate) enum AutoDispatchOutcome {
     },
 }
 
+/// How [`Core::remove_bot_from_workspace`] handles a detached bot's workspace memories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceBotMemoryMode {
+    Delete,
+    Export,
+    Keep,
+}
+
+/// Result of detaching a bot from a single workspace.
+#[derive(Debug, Clone)]
+pub struct WorkspaceBotRemoval {
+    pub moved: Vec<String>,
+    pub exported_memories: Vec<steve_store::Memory>,
+}
+
 /// Normalize, deduplicate, and validate explicit Node tag requirements for an item.
 pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
     if tags.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
@@ -1306,8 +1321,10 @@ impl Core {
         id: &str,
         to: &str,
         actor: &str,
-    ) -> Result<Vec<String>> {
-        self.tx().remove_bot_from_workspace(ws, id, to, actor)
+        memory: WorkspaceBotMemoryMode,
+    ) -> Result<WorkspaceBotRemoval> {
+        self.tx()
+            .remove_bot_from_workspace(ws, id, to, actor, memory)
     }
     /// Boot: report a landed release, expire stale cards, and durably prepare interrupted turns.
     /// Only `ready` starts them after the listener is bound.
@@ -1663,6 +1680,75 @@ pub(crate) struct SessionStart<'a> {
     pub placement: Option<steve_types::PlacementExplanation>,
     pub pre_timeline: Option<(&'a str, String)>,
     pub files: &'a [FileRef],
+}
+
+fn verify_remove_bot_from_workspace(
+    r: &mut impl steve_store::Read,
+    db: &crate::repo::Db,
+    ws: &str,
+    id: &str,
+    to: &str,
+    actor: &str,
+    memory: WorkspaceBotMemoryMode,
+) -> Result<(Bot, Bot)> {
+    if !db.bot_in_workspace(id, ws)? {
+        return Err(CoreError::Status(404, steve_i18n::t!("core.bot.not_found")));
+    }
+    let Some(b) = db.bot(id)? else {
+        return Err(CoreError::Status(404, steve_i18n::t!("core.bot.not_found")));
+    };
+    let ws_owner = crate::models::is_workspace_owner(r, ws, actor)?;
+    if memory == WorkspaceBotMemoryMode::Delete {
+        if !ws_owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_bot",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(CoreError::Status(
+                403,
+                steve_i18n::t!("core.bot.workspace_remove_delete_owner_only"),
+            ));
+        }
+    } else {
+        let bot_owner = match b.owner.as_deref().filter(|s| !s.is_empty()) {
+            Some(owner) => owner == actor,
+            None => crate::models::is_instance_admin(r, actor)?,
+        };
+        if !ws_owner && !bot_owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_bot",
+                "reason" => "workspace_or_bot_owner_required"
+            )
+            .increment(1);
+            return Err(CoreError::Status(
+                403,
+                steve_i18n::t!("core.bot.workspace_remove_owner_only"),
+            ));
+        }
+    }
+    if b.main {
+        return Err(msg(steve_i18n::t!("core.bot.main_undeletable")));
+    }
+    let Some(target) = db.bot(to)?.filter(|_| to != id) else {
+        return Err(CoreError::Status(404, steve_i18n::t!("core.bot.not_found")));
+    };
+    if !db.bot_in_workspace(to, ws)? {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "workspace_bot",
+            "reason" => "heir_outside_workspace"
+        )
+        .increment(1);
+        return Err(CoreError::Contract(
+            steve_types::ConfigReason::bot_heir_outside_workspace(
+                "handover bot must belong to the current workspace",
+            ),
+        ));
+    }
+    Ok((b, target))
 }
 
 impl Tx<'_> {
@@ -7903,32 +7989,54 @@ impl Tx<'_> {
         id: &str,
         to: &str,
         actor: &str,
-    ) -> Result<Vec<String>> {
-        let b = self
-            .db()
-            .bot(id)?
-            .filter(|b| !b.main)
-            .ok_or_else(|| msg(steve_i18n::t!("core.bot.main_undeletable")))?;
-        if !self.db().bot_in_workspace(id, ws)? {
-            return Err(CoreError::Status(404, steve_i18n::t!("core.bot.no_heir")));
+        memory: WorkspaceBotMemoryMode,
+    ) -> Result<WorkspaceBotRemoval> {
+        let db = self.db().clone();
+        let (_pre_bot, pre_target) = db.store().read::<_, CoreError>(|r| {
+            verify_remove_bot_from_workspace(r, &db, ws, id, to, actor, memory)
+        })?;
+        // Preflight active item handoff preconditions read-only under `Tx` mutex before writing.
+        for item in db
+            .items(ws)?
+            .into_iter()
+            .filter(|x| x.bot_id.as_deref() == Some(id) && !x.is_closed())
+        {
+            if item.phase == crate::cycle::ACTIVE && !self.waits_on_user(Some(&item.id))? {
+                self.rt()
+                    .can_run(&item.id, &pre_target.id, &pre_target.harness)?;
+                let (_, _, wf_excluded_bots) = db
+                    .store()
+                    .read(|r| Self::wf_child_dispatch_constraints_in(r, &item.id))?;
+                if wf_excluded_bots.iter().any(|ex| ex == &pre_target.id) {
+                    return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                        reason: steve_types::PlacementRejection::Excluded,
+                        rejected: vec![steve_types::PlacementBlocker {
+                            bot: Some(pre_target.id.clone().into()),
+                            reason: steve_types::PlacementRejection::Excluded,
+                        }],
+                    }));
+                }
+            }
         }
-        let target = self
-            .db()
-            .bot(to)?
-            .filter(|_| to != id)
-            .ok_or_else(|| msg(steve_i18n::t!("core.bot.no_heir")))?;
-        if !self.db().bot_in_workspace(to, ws)? {
-            return Err(CoreError::Contract(
-                steve_types::ConfigReason::bot_heir_outside_workspace(
-                    "handover bot must belong to the target workspace",
-                ),
-            ));
-        }
-        let note = format!("{} Bot 已移出本工作空间，交给 {}", b.name, target.display());
-        let moved = self.handoff_bot_items(ws, &b, &target, actor, &note)?;
-        self.db().store().write(|w| -> Result<()> {
+        let modules = self.c.modules().cloned();
+        let (b, target, exported_memories) = db.store().write::<_, CoreError>(|w| {
+            let (b, target) = verify_remove_bot_from_workspace(w, &db, ws, id, to, actor, memory)?;
+            let exported = if memory == WorkspaceBotMemoryMode::Export {
+                db.store().memories().list(id, ws)?
+            } else {
+                vec![]
+            };
+            let moved_ids: Vec<String> = db
+                .items(ws)?
+                .into_iter()
+                .filter(|x| x.bot_id.as_deref() == Some(id) && !x.is_closed())
+                .map(|x| x.id)
+                .collect();
             steve_store::bots::remove_workspace(w, id, ws)?;
-            if let Some(m) = self.c.modules() {
+            if memory == WorkspaceBotMemoryMode::Delete {
+                db.store().memories().remove_of_bot_in_workspace(id, ws)?;
+            }
+            if let Some(m) = modules.as_ref() {
                 m.registry
                     .on_bot_deleted(w, ws, id, &target.id, now())
                     .map_err(|e| msg(e.to_string()))?;
@@ -7939,11 +8047,18 @@ impl Tx<'_> {
                 actor,
                 "bot.remove_workspace",
                 id,
-                &json!({"to": to, "moved": moved}),
+                &json!({"to": to, "moved": moved_ids}),
             )?;
-            Ok(())
+            Ok((b, target, exported))
         })?;
-        Ok(moved)
+        // Runtime side effects (`stop_now` / `end_and_release` / `reassign`) run after the atomic
+        // membership/memory/audit commit while still holding `Tx`'s exclusive mutex.
+        let note = format!("{} Bot 已移出本工作空间，交给 {}", b.name, target.display());
+        let moved = self.handoff_bot_items(ws, &b, &target, actor, &note)?;
+        Ok(WorkspaceBotRemoval {
+            moved,
+            exported_memories,
+        })
     }
 
     /* ── boot: a turn cut off by the restart continues once by itself, with whatever was queued for it; an item

@@ -20,7 +20,7 @@ use super::crypto::{open_field, seal_field};
 use super::keystore::{FileKeyStore, KeyStore, KeyStoreError, account_name};
 use super::secret::Kek;
 use super::*;
-use crate::testkit::{ME, TestEnv, WS, WS2, caller};
+use crate::testkit::{ME, OTHER, TestEnv, WS, WS2, caller};
 
 /// A file key store whose reads can be made to fail like a locked keychain.
 struct Lockable {
@@ -413,8 +413,9 @@ fn tidy_keys_finishes_a_rotation_an_earlier_hub_left_retiring() {
     v.tidy_keys().expect("tidy again");
 }
 
-async fn send(
+async fn send_as(
     r: &Router,
+    user: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
@@ -425,7 +426,7 @@ async fn send(
         .header("content-type", "application/json")
         .body(HttpBody::from(body.unwrap_or("").to_string()))
         .expect("req");
-    req.extensions_mut().insert(caller(WS, ME));
+    req.extensions_mut().insert(caller(WS, user));
     let res = r.clone().oneshot(req).await.expect("infallible");
     let status = res.status().as_u16();
     let cc = res
@@ -441,6 +442,15 @@ async fn send(
         cc,
         serde_json::from_slice(&b).unwrap_or(Value::Null),
     )
+}
+
+async fn send(
+    r: &Router,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, Option<String>, Value) {
+    send_as(r, ME, method, path, body).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -527,4 +537,79 @@ async fn api_requires_a_caller() {
         .expect("req");
     let res = r.oneshot(req).await.expect("infallible");
     assert_eq!(res.status().as_u16(), 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_master_key_routes_require_workspace_owner() {
+    let e = setup();
+    let hub_admin = "usr_hub_admin";
+    e.env
+        .store()
+        .write(|w| {
+            steve_store::UserRows(w).insert(hub_admin, WS, "hub-admin", "Hub Admin", "owner", 1)?;
+            w.members().add(WS, hub_admin, "member", 1)
+        })
+        .expect("seed hub admin as workspace member");
+    let r: Router = routes(e.vault.clone());
+
+    for non_owner in [OTHER, hub_admin] {
+        let (s, _, b) = send_as(&r, non_owner, "GET", "/vault/status", None).await;
+        assert_eq!((s, b["initialized"].as_bool()), (200, Some(false)));
+
+        let (s, _, b) = send_as(&r, non_owner, "POST", "/vault/init", None).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (403, Some("只有工作空间所有者可以管理保险箱主密钥"))
+        );
+    }
+    steve_i18n::scope(steve_i18n::EN, async {
+        let (s, _, b) = send_as(&r, OTHER, "POST", "/vault/init", None).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (
+                403,
+                Some("Only this workspace's owner can manage the vault master key")
+            )
+        );
+    })
+    .await;
+
+    let (s, _, b) = send_as(&r, ME, "GET", "/vault/status", None).await;
+    assert_eq!((s, b["initialized"].as_bool()), (200, Some(false)));
+
+    let (s, _, b) = send_as(&r, ME, "POST", "/vault/init", None).await;
+    assert_eq!(s, 200);
+    let code = b["recovery_code"].as_str().expect("code").to_string();
+
+    let recover_body = serde_json::json!({ "code": code }).to_string();
+    for non_owner in [OTHER, hub_admin] {
+        let (s, _, b) = send_as(&r, non_owner, "POST", "/vault/recover", Some(&recover_body)).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (403, Some("只有工作空间所有者可以管理保险箱主密钥"))
+        );
+
+        let (s, _, b) = send_as(&r, non_owner, "POST", "/vault/rotate", None).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (403, Some("只有工作空间所有者可以管理保险箱主密钥"))
+        );
+    }
+
+    let (_, _, st) = send_as(&r, ME, "GET", "/vault/status", None).await;
+    assert_eq!(st["kek_version"], serde_json::json!(1));
+
+    // Delete active key and confirm a non-owner cannot recover it before the workspace owner does.
+    e.ks.delete(&account_name(WS, 1)).expect("delete key");
+    let r2: Router = routes(e.restart());
+    let (s, _, _) = send_as(&r2, OTHER, "POST", "/vault/recover", Some(&recover_body)).await;
+    assert_eq!(s, 403);
+    let (_, _, st) = send_as(&r2, OTHER, "GET", "/vault/status", None).await;
+    assert_eq!(st["keychain"], serde_json::json!("missing"));
+
+    let (s, _, b) = send_as(&r2, ME, "POST", "/vault/recover", Some(&recover_body)).await;
+    assert_eq!((s, b["kek_version"].as_i64()), (200, Some(1)));
+
+    let (s, _, b) = send_as(&r2, ME, "POST", "/vault/rotate", None).await;
+    assert_eq!((s, b["kek_version"].as_i64()), (200, Some(2)));
 }
