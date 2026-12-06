@@ -1,6 +1,6 @@
 /* Pure data model for the Chat view's left-hand global todos pane (UX v2 Phase 1 C1).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
-import { partitionDoneAndReports } from "../analysis-report.ts"
+import { isClosedAnalysisReport, partitionDoneAndReports } from "../analysis-report.ts"
 import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
@@ -498,6 +498,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   /* 2. 我的待办 & 4a. 今日完成个人待办 */
   const openTodos: Todo[] = []
   const closedToday: ChatTodoRow[] = []
+  const closedReportKeys = new Set<string>()
   for (const td of todos ?? []) {
     if (td.kind !== "todo") continue
     if (td.state === "done") {
@@ -580,10 +581,14 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
 
   for (const item of items) {
     if (item.arch) continue
-    if (item.st === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
+    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
+    const state = itemState(item, live)
+    if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
+      const key = `done:item:${item.id}`
+      if (isClosedAnalysisReport(state.kind, item.analysisReport)) closedReportKeys.add(key)
       const proj = projectInfo(item.project)
       closedToday.push({
-        key: `done:item:${item.id}`,
+        key,
         group: "done",
         entityKind: "item",
         entityId: item.id,
@@ -606,8 +611,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
     if ((item.snoozeUntil ?? 0) > now) continue
     if (decideItemIds.has(item.id)) continue
-    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
-    const state = itemState(item, live)
     if (laneOf(state) !== "running") continue
 
     const proj = projectInfo(item.project)
@@ -698,7 +701,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
 
   const { done: doneToday, reports: reportsToday } = partitionDoneAndReports(
     closedToday,
-    (row) => Boolean(row.analysisReport),
+    (row) => closedReportKeys.has(row.key),
   )
   const byClosedDesc = (a: ChatTodoRow, b: ChatTodoRow) => b.sortAt - a.sortAt || a.key.localeCompare(b.key)
   doneToday.sort(byClosedDesc)

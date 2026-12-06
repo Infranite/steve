@@ -6,6 +6,7 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
+import { NOTICE_READ_DWELL_MS } from "../src/notify-cursor.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
   headless: true,
@@ -21,6 +22,8 @@ const NOW = at(0, 14, 20)
 // Exceeds `MAX_VISIBLE_ACTIONS` (28) in `web/src/thread/chat-right-model.ts` so M4 always overflows
 // and renders `[data-chat-right-actions-toggle]` regardless of OS font metrics or viewport height.
 const M4_ACTION_COUNT = 32
+const NOTICE_READ_DWELL_MARGIN_MS = 600 // headroom for browser timer jitter past NOTICE_READ_DWELL_MS
+const NOTICE_READ_DWELL_WAIT_MS = NOTICE_READ_DWELL_MS + NOTICE_READ_DWELL_MARGIN_MS
 
 const ws = { id: "ws_c2", name: "Acme Engineering", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
 const projects = [
@@ -1402,7 +1405,7 @@ try {
       // Today panel never auto-renders notices or unread dot on initial load despite unread + pinned notifications
       assert.equal(await page.locator('[data-chat-right-panel="today"] [data-rail-notices]').count(), 0, "Today must omit notices until requested")
       assert.equal(await page.locator('[data-rail-toggle] [data-unread]').count(), 0, "Chat Today toggle must not show unread dot")
-      await page.waitForTimeout(300)
+      await page.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
       assert.equal(readNoticeCalls, 0, "readNotices must not fire when notices section is hidden")
 
       // Left-rail expandable 今天完成: real items newest-first, none duplicated in Today right panel, and short report statuses fit without truncation at 1440px and 1280px
@@ -1489,12 +1492,29 @@ try {
         await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
         assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
         assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
-        await pNotices.waitForTimeout(3100)
-        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, "requested notices must remain visible after 2.5s auto-read tick")
-        await pNotices.waitForTimeout(3000)
-        assert.equal(readNoticeCalls, 1, "HTTP 500 on readNotifications must not retry every 2.5s")
+        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, `requested notices must remain visible after ${NOTICE_READ_DWELL_MS}ms auto-read tick`)
+        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
         readNoticeStatus = 200
         await pNotices.close()
+      }
+
+      // IM page retains unread indicator on closed rail toggle when unread notifications exist
+      {
+        const pIm = await ctx.newPage()
+        pIm.setDefaultTimeout(10_000)
+        await pIm.clock.setFixedTime(denseNow)
+        pIm.on("pageerror", (e) => errors.push(`dense-im: ${e.message}`))
+        await pIm.addInitScript(() => {
+          localStorage.setItem("steve-chat-rail", "0")
+        })
+        await mountDense(pIm, { preserveRailPref: true })
+        await pIm.goto(`${base}/#/im`)
+        await pIm.locator('[data-rail-toggle]').waitFor()
+        await pIm.locator('[data-rail-toggle] [data-unread]').waitFor()
+        assert.equal(await pIm.locator('[data-rail-toggle] [data-unread]').count(), 1, "IM rail toggle must show unread dot when unread notifications exist")
+        await pIm.close()
       }
 
       // Away summary ([data-digest]): done count excludes reports and matches left-rail 今天完成 count

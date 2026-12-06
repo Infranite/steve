@@ -479,8 +479,6 @@ export type TodayTimedBlock = {
   id: string
   title: string
   location?: string
-  meetingUrl?: string
-  attendees?: number
   startHm: string
   endHm: string
   topPx: number
@@ -573,8 +571,6 @@ export function buildTodayTimelineModel(input: {
       id: p.e.id,
       title: p.e.title || "",
       location: p.e.location,
-      meetingUrl: p.e.meeting_url,
-      attendees: p.e.attendees,
       startHm: hmIn(p.e.start_ms, tz),
       endHm: hmIn(p.e.end_ms, tz),
       topPx,

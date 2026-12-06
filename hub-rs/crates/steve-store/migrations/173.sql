@@ -1,4 +1,4 @@
--- 174: backfill `github_analysis_target` and `github_analysis_repo` index links from
+-- 173: backfill `github_analysis_target` and `github_analysis_repo` index links from
 -- existing `github_analysis` report rows so event invalidation uses a single indexed path
 -- without legacy PR carrier fallback or prefix range scans.
 

@@ -25,6 +25,7 @@ import { ChatThinking } from "@/thread/thinking"
 import { go, StatusDot, ItemNo, SectionLabel, SidePanel, PanelHead } from "@/ui"
 import type { RNotice } from "@/api"
 import { PinnedPlan, ResearchSubtasks, liveCountsSummary, researchLiveItems, researchSummary, researchStep } from "@/thread/parts"
+import { NOTICE_READ_DWELL_MS } from "@/notify-cursor"
 import { t, useT } from "@/i18n"
 import { reducedMotion } from "@/lib/motion"
 
@@ -397,8 +398,8 @@ export const IM_RAIL_TRIGGER: RailToggleSpec = {
 
 /** Right-rail toggle button shared by Chat (Today panel) and IM (Items panel) from a single descriptor. */
 export function RailToggle({ className, spec = CHAT_RIGHT_RAIL_TRIGGER }: { className?: string; spec?: RailToggleSpec }) {
-  const { railOpen: open, sheetOpen } = useRail(), t = useT()
-  useNotices(spec.showUnreadDot && (open || sheetOpen))
+  const { railOpen: open } = useRail(), t = useT()
+  useNotices(spec.showUnreadDot)
   useShellSelector(() => (spec.showUnreadDot ? st.noticeSeen : 0))
   useWorkSummary()
   const n = spec.showUnreadDot ? unreadNotices().length : 0
@@ -500,7 +501,7 @@ export function NoticesSection({ active = true }: { active?: boolean } = {}) {
   const base = pinned.length || fresh.length ? 0 : 5
   const attemptedSeenRef = useRef(0)
   const latestUnreadAt = unread.reduce((max, n) => Math.max(max, n.created), 0)
-  /* what is on screen counts as read after a short pause; guard against retry loops if readNotices fails and rolls back */
+  /* what is on screen counts as read after a short pause (long enough for new notices to be seen highlighted); guard against retry loops if readNotices fails and rolls back */
   useEffect(() => {
     if (!active) {
       attemptedSeenRef.current = 0
@@ -510,7 +511,7 @@ export function NoticesSection({ active = true }: { active?: boolean } = {}) {
     const h = setTimeout(() => {
       attemptedSeenRef.current = latestUnreadAt
       readNotices()
-    }, 2500)
+    }, NOTICE_READ_DWELL_MS)
     return () => clearTimeout(h)
   }, [active, latestUnreadAt])
   const notice = (n: RNotice) => {

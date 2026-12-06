@@ -254,7 +254,7 @@ test("splitUnifiedDiffHunks and summarizeFoldedHunks ignore preamble +/- headers
   assert.deepEqual(summary, { count: 2, added: 1, removed: 2 })
 })
 
-test("buildTodayTimelineModel renders schedule only (no doneMarkers), todayDay in tz, and tomorrow merge", () => {
+test("buildTodayTimelineModel renders today's meetings, todayDay in tz, and tomorrow merge", () => {
   const tz = "Asia/Shanghai"
   const at = (dayOffset, h, m) => Date.UTC(2026, 11, 6 + dayOffset, h - 8, m, 0)
   const nowMs = at(0, 14, 20)
