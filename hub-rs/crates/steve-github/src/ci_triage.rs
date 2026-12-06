@@ -23,7 +23,7 @@ use steve_store::github::{CheckRow, PrRow, RepoRow};
 use steve_store::{DecisionRows, NewDecision, Read, Result as StoreResult, W};
 use steve_types::{
     CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
-    DecisionStatus,
+    DecisionStatus, GH_CI_RERUN,
 };
 
 use crate::sync::{CheckConclusion, latest_checks, row_is_failure, row_is_passing};
@@ -48,8 +48,6 @@ pub const UNACQUIRED_ANNOTATION: &str = "not acquired by Runner";
 pub const ANNOTATIONS_PER_PAGE: usize = 50;
 /// Number of consecutive default-branch infrastructure failures before alerting the maintainer.
 pub const CONSECUTIVE_INFRA_ALERT_THRESHOLD: u64 = 2;
-/// `decisions.subject_type` for infrastructure rerun proposals (no repair item created).
-pub const CI_RERUN_SUBJECT: &str = "gh_ci_rerun";
 /// Number of recent settled proposals inspected when deduplicating CI cards.
 pub const CI_DEDUPE_SCAN_LIMIT: u64 = 200;
 /// Maximum characters retained in the collapsible raw-JSON details of a CI proposal card.
@@ -1997,6 +1995,7 @@ pub fn merge_open_ci_item_proposal(
     let open_items = steve_store::decision_repo::recent_templated_proposals(tx, ws, "item", 0)?;
     let Some(open_item) = open_items.into_iter().find(|d| {
         d.status == DecisionStatus::Open
+            && d.result.get("expire_reason").is_none()
             && d.question_template
                 .as_ref()
                 .and_then(DecisionPrompt::ci_failure_identity)
@@ -2082,7 +2081,7 @@ pub fn open_or_merge_ci_rerun_decision(
         .collect();
     if let Some(open_item) = matching_items
         .iter()
-        .find(|d| d.status == DecisionStatus::Open)
+        .find(|d| d.status == DecisionStatus::Open && d.result.get("expire_reason").is_none())
     {
         let merged_prompt = open_item
             .question_template
@@ -2127,7 +2126,7 @@ pub fn open_or_merge_ci_rerun_decision(
     }) {
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "suppressed"
         )
         .increment(1);
@@ -2137,7 +2136,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let existing_rows = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
-        CI_RERUN_SUBJECT,
+        GH_CI_RERUN,
         CI_DEDUPE_SCAN_LIMIT,
     )?;
     let matching: Vec<_> = existing_rows
@@ -2152,7 +2151,10 @@ pub fn open_or_merge_ci_rerun_decision(
         })
         .collect();
 
-    if let Some(open) = matching.iter().find(|d| d.status == DecisionStatus::Open) {
+    if let Some(open) = matching
+        .iter()
+        .find(|d| d.status == DecisionStatus::Open && d.result.get("expire_reason").is_none())
+    {
         let merged_prompt = open
             .question_template
             .as_ref()
@@ -2169,12 +2171,12 @@ pub fn open_or_merge_ci_rerun_decision(
             tracing::warn!(
                 decision_id = %open.id,
                 ws = %repo.workspace_id,
-                subject = CI_RERUN_SUBJECT,
+                subject = GH_CI_RERUN,
                 "ci failure proposal merge skipped: decision no longer open"
             );
             metrics::counter!(
                 "steve_github_ci_dedupe_total",
-                "subject" => CI_RERUN_SUBJECT,
+                "subject" => GH_CI_RERUN,
                 "outcome" => "skipped_not_open"
             )
             .increment(1);
@@ -2182,7 +2184,7 @@ pub fn open_or_merge_ci_rerun_decision(
         }
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "merged"
         )
         .increment(1);
@@ -2198,7 +2200,7 @@ pub fn open_or_merge_ci_rerun_decision(
     if suppressed {
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "suppressed"
         )
         .increment(1);
@@ -2208,7 +2210,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let settled = steve_store::decision_repo::settled_count(
         tx,
         &repo.workspace_id,
-        CI_RERUN_SUBJECT,
+        GH_CI_RERUN,
         &dedupe_key,
         "propose",
     )?;
@@ -2220,7 +2222,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let d = DecisionRows(tx).open(&NewDecision {
         workspace_id: repo.workspace_id.clone(),
         kind: "propose".into(),
-        subject_type: CI_RERUN_SUBJECT.into(),
+        subject_type: GH_CI_RERUN.into(),
         subject_id: dedupe_key,
         item_id: None,
         session_id: None,
@@ -2236,11 +2238,170 @@ pub fn open_or_merge_ci_rerun_decision(
     })?;
     metrics::counter!(
         "steve_github_ci_dedupe_total",
-        "subject" => CI_RERUN_SUBJECT,
+        "subject" => GH_CI_RERUN,
         "outcome" => "created"
     )
     .increment(1);
     Ok(Some(d.id))
+}
+
+/// Domain fact changes that invalidate an open CI failure / rerun decision card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CiCardInvalidation<'a> {
+    PrClosed {
+        repo: &'a str,
+        number: i64,
+        merged: bool,
+    },
+    PrShaSuperseded {
+        repo: &'a str,
+        number: i64,
+        stale_sha: &'a str,
+    },
+    PrChecksPassed {
+        repo: &'a str,
+        number: i64,
+        sha: &'a str,
+    },
+    BranchShaSuperseded {
+        repo: &'a str,
+        branch: &'a str,
+        stale_sha: &'a str,
+    },
+    BranchChecksPassed {
+        repo: &'a str,
+        branch: &'a str,
+        sha: &'a str,
+    },
+}
+
+impl<'a> CiCardInvalidation<'a> {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::PrClosed { merged: true, .. } => "ci_pr_merged",
+            Self::PrClosed { merged: false, .. } => "ci_pr_closed",
+            Self::PrShaSuperseded { .. } => "ci_pr_head_superseded",
+            Self::PrChecksPassed { .. } | Self::BranchChecksPassed { .. } => "ci_checks_passed",
+            Self::BranchShaSuperseded { .. } => "ci_branch_head_superseded",
+        }
+    }
+
+    fn matches_prompt(self, prompt: &DecisionPrompt) -> bool {
+        let DecisionPrompt::CiFailureProposal {
+            repo,
+            target,
+            head_sha,
+            ..
+        } = prompt
+        else {
+            return false;
+        };
+        match self {
+            Self::PrClosed {
+                repo: ev_repo,
+                number: ev_number,
+                ..
+            } => {
+                repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+            }
+            Self::PrShaSuperseded {
+                repo: ev_repo,
+                number: ev_number,
+                stale_sha,
+            } => {
+                !stale_sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+                    && head_sha.as_deref() == Some(stale_sha)
+            }
+            Self::PrChecksPassed {
+                repo: ev_repo,
+                number: ev_number,
+                sha,
+            } => {
+                !sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+                    && head_sha.as_deref() == Some(sha)
+            }
+            Self::BranchShaSuperseded {
+                repo: ev_repo,
+                branch,
+                stale_sha,
+            } => {
+                !stale_sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::Branch { name } if name == branch)
+                    && head_sha.as_deref() == Some(stale_sha)
+            }
+            Self::BranchChecksPassed {
+                repo: ev_repo,
+                branch,
+                sha,
+            } => {
+                !sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::Branch { name } if name == branch)
+                    && head_sha.as_deref() == Some(sha)
+            }
+        }
+    }
+}
+
+/// Expires open `gh_ci_rerun` cards immediately and marks matching `ci_failure_proposal` item
+/// cards due now so `decisions.expire` closes both card and item through the single expiry path.
+pub fn expire_stale_ci_decisions(
+    tx: &mut W<'_>,
+    ws: &str,
+    invalidation: CiCardInvalidation<'_>,
+    now: i64,
+) -> StoreResult<usize> {
+    let reason = invalidation.reason();
+    let mut expired = 0;
+    for (subject, subject_label) in [(GH_CI_RERUN, GH_CI_RERUN), ("item", "item")] {
+        let open = steve_store::decision_repo::recent_templated_proposals(tx, ws, subject, 0)?;
+        for d in open {
+            if d.status != DecisionStatus::Open || d.result.get("expire_reason").is_some() {
+                continue;
+            }
+            let Some(prompt) = d.question_template.as_ref() else {
+                continue;
+            };
+            if !invalidation.matches_prompt(prompt) {
+                continue;
+            }
+            let mut meta = match d.result.clone() {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            meta.insert("expire_reason".into(), json!(reason));
+            if let Some(identity) = prompt.ci_failure_identity() {
+                meta.insert("ci_failure_identity".into(), json!(identity.to_key()));
+            }
+            let meta_value = Value::Object(meta);
+            let changed = if d.subject_type == GH_CI_RERUN || d.item_id.is_none() {
+                DecisionRows(tx).apply(
+                    &d,
+                    steve_store::decision_repo::DecisionChange::Expire,
+                    &meta_value,
+                    None,
+                )?
+            } else {
+                steve_store::wait_repo::mark_decision_due_now(tx, &d, now, &meta_value)?
+            };
+            if changed {
+                metrics::counter!(
+                    "steve_decision_fact_expired_total",
+                    "subject_type" => subject_label,
+                    "reason" => reason,
+                )
+                .increment(1);
+                expired += 1;
+            }
+        }
+    }
+    Ok(expired)
 }
 
 #[cfg(test)]
@@ -5068,5 +5229,227 @@ mod tests {
                 Ok(())
             })
             .expect("orphan prune");
+    }
+
+    #[test]
+    fn expire_stale_ci_decisions_handles_pr_and_branch_invalidations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<steve_store::BusEvent>(16);
+        let store = steve_store::Store::open(dir.path().join("steve.db"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+        let now = 1_700_000_000_000;
+
+        let prompt_pr = |number: i64, sha: &str, category: CiFailureCategory| {
+            DecisionPrompt::CiFailureProposal {
+                repo: "Acme/Widget".into(),
+                target: CiFailureTarget::PullRequest {
+                    number,
+                    title: Some("fix".into()),
+                    branch: Some("feat".into()),
+                },
+                head_sha: Some(sha.into()),
+                url: Some("https://github.com/Acme/Widget/pull/1".into()),
+                failed: vec![CiFailedCheck {
+                    name: "build".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                }],
+                category,
+                suggested_action: if category == CiFailureCategory::Infrastructure {
+                    CiSuggestedAction::RerunFailedJobs
+                } else {
+                    CiSuggestedAction::FixCode
+                },
+                configured_goal: None,
+            }
+        };
+        let prompt_branch = |branch: &str, sha: &str| DecisionPrompt::CiFailureProposal {
+            repo: "acme/widget".into(),
+            target: CiFailureTarget::Branch {
+                name: branch.into(),
+            },
+            head_sha: Some(sha.into()),
+            url: None,
+            failed: vec![CiFailedCheck {
+                name: "ci".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            }],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
+
+        let (rerun_closed, item_head, rerun_passed, rerun_live, branch_superseded, branch_passed) =
+            store
+                .write::<_, steve_store::StoreError>(|w| {
+                    let open_rerun = |w: &mut W<'_>, p: DecisionPrompt, rev: &str| {
+                        let key = p.ci_failure_dedupe_key().unwrap();
+                        DecisionRows(w)
+                            .open(&NewDecision {
+                                workspace_id: "default".into(),
+                                kind: "propose".into(),
+                                subject_type: GH_CI_RERUN.into(),
+                                subject_id: key,
+                                question_template: Some(p),
+                                options: Some(vec!["yes".into(), "no".into()]),
+                                requested_by: "steve".into(),
+                                source: Some(steve_store::DecisionSource::Revision {
+                                    revision: rev.into(),
+                                }),
+                                ..Default::default()
+                            })
+                            .map(|d| d.id)
+                    };
+                    let rerun_closed = open_rerun(
+                        w,
+                        prompt_pr(10, "sha_pr10", CiFailureCategory::Infrastructure),
+                        "r1",
+                    )?;
+                    let p_item = prompt_pr(11, "sha_pr11_old", CiFailureCategory::CodeFailure);
+                    let item_head = DecisionRows(w)
+                        .open(&NewDecision {
+                            workspace_id: "default".into(),
+                            kind: "propose".into(),
+                            subject_type: "item".into(),
+                            subject_id: "ST-11".into(),
+                            item_id: Some("ST-11".into()),
+                            question_template: Some(p_item.clone()),
+                            options: Some(vec!["yes".into(), "no".into()]),
+                            requested_by: "steve".into(),
+                            source: Some(steve_store::DecisionSource::Revision {
+                                revision: "i11".into(),
+                            }),
+                            ..Default::default()
+                        })?
+                        .id;
+                    let rerun_passed = open_rerun(
+                        w,
+                        prompt_pr(12, "sha_pr12", CiFailureCategory::Infrastructure),
+                        "r2",
+                    )?;
+                    let rerun_live = open_rerun(
+                        w,
+                        prompt_pr(11, "sha_pr11_new", CiFailureCategory::Infrastructure),
+                        "r3",
+                    )?;
+                    let branch_superseded =
+                        open_rerun(w, prompt_branch("main", "sha_main_old"), "r4")?;
+                    let branch_passed =
+                        open_rerun(w, prompt_branch("main", "sha_main_live"), "r5")?;
+
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrClosed {
+                            repo: "acme/widget",
+                            number: 10,
+                            merged: true,
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrShaSuperseded {
+                            repo: "acme/widget",
+                            number: 11,
+                            stale_sha: "sha_pr11_old",
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrChecksPassed {
+                            repo: "acme/widget",
+                            number: 12,
+                            sha: "sha_pr12",
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::BranchShaSuperseded {
+                            repo: "acme/widget",
+                            branch: "main",
+                            stale_sha: "sha_main_old",
+                        },
+                        now,
+                    )?;
+                    // Re-running invalidation on an already-marked item card is a no-op (0).
+                    assert_eq!(
+                        expire_stale_ci_decisions(
+                            w,
+                            "default",
+                            CiCardInvalidation::PrClosed {
+                                repo: "acme/widget",
+                                number: 11,
+                                merged: false,
+                            },
+                            now,
+                        )?,
+                        1
+                    );
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::BranchChecksPassed {
+                            repo: "acme/widget",
+                            branch: "main",
+                            sha: "sha_main_live",
+                        },
+                        now,
+                    )?;
+                    // Marked-due item card must not absorb a subsequent identical failure update.
+                    assert_eq!(
+                        merge_open_ci_item_proposal(w, "default", &p_item, &json!({}))?,
+                        None
+                    );
+
+                    Ok((
+                        rerun_closed,
+                        item_head,
+                        rerun_passed,
+                        rerun_live,
+                        branch_superseded,
+                        branch_passed,
+                    ))
+                })
+                .unwrap();
+
+        store
+            .read::<_, steve_store::StoreError>(|r| {
+                let d1 = steve_store::decision_repo::get(r, &rerun_closed)?.unwrap();
+                assert_eq!(d1.status, DecisionStatus::Expired);
+                assert_eq!(d1.result["expire_reason"], "ci_pr_merged");
+                assert!(d1.result["ci_failure_identity"].is_string());
+
+                let d2 = steve_store::decision_repo::get(r, &item_head)?.unwrap();
+                assert_eq!(d2.status, DecisionStatus::Open);
+                assert_eq!(d2.wait.deadline.0, d2.wait.started_at.0);
+                assert!(d2.wait.is_due(now));
+                assert_eq!(d2.result["expire_reason"], "ci_pr_head_superseded");
+
+                let d3 = steve_store::decision_repo::get(r, &rerun_passed)?.unwrap();
+                assert_eq!(d3.status, DecisionStatus::Expired);
+                assert_eq!(d3.result["expire_reason"], "ci_checks_passed");
+
+                // PR 11's rerun on live SHA was expired by the subsequent PrClosed(false) call above.
+                let d4 = steve_store::decision_repo::get(r, &rerun_live)?.unwrap();
+                assert_eq!(d4.status, DecisionStatus::Expired);
+                assert_eq!(d4.result["expire_reason"], "ci_pr_closed");
+
+                let d5 = steve_store::decision_repo::get(r, &branch_superseded)?.unwrap();
+                assert_eq!(d5.status, DecisionStatus::Expired);
+                assert_eq!(d5.result["expire_reason"], "ci_branch_head_superseded");
+
+                let d6 = steve_store::decision_repo::get(r, &branch_passed)?.unwrap();
+                assert_eq!(d6.status, DecisionStatus::Expired);
+                assert_eq!(d6.result["expire_reason"], "ci_checks_passed");
+                Ok(())
+            })
+            .unwrap();
     }
 }

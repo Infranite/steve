@@ -2132,6 +2132,22 @@ impl GitHub {
                 }
             }
         }
+        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
+            (Some(p), Some(t)) => t >= p.updated,
+            _ => true,
+        };
+        if !is_open && is_fresh_pr_view {
+            crate::ci_triage::expire_stale_ci_decisions(
+                tx,
+                &repo.workspace_id,
+                crate::ci_triage::CiCardInvalidation::PrClosed {
+                    repo: &repo.full_name,
+                    number: row.number,
+                    merged: row.state == "merged",
+                },
+                now,
+            )?;
+        }
         // Closed: after being open here, or new but closed since the repo was linked.
         let was_open = match &prev {
             Some(p) => p.state == "open",
@@ -2580,13 +2596,13 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, ci_failure_external_id_for_branch,
+            CheckEvidence, CiCardInvalidation, CiFailureOwner, SignalCheckOutcome,
+            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
             ci_failure_external_id_for_pr, classify_ci_failure,
             classify_owned_pr_ci_notice_suppression, effective_required_checks,
             evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
-            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            expire_stale_ci_decisions, filter_gate_checks, has_emitted_ci_failure,
+            is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
             prune_closed_pr_ci_notices, reconcile_pr_ci_notice_passes,
             record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
             store_required_checks, update_default_branch_head,
@@ -2713,6 +2729,16 @@ impl GitHub {
                     sha,
                     "github check signal suppressed: PR head superseded"
                 );
+                expire_stale_ci_decisions(
+                    tx,
+                    &repo.workspace_id,
+                    CiCardInvalidation::PrShaSuperseded {
+                        repo: &repo.full_name,
+                        number: pr.number,
+                        stale_sha: sha,
+                    },
+                    now,
+                )?;
                 if let SignalCheckOutcome::Failed { failing } = &after_eval {
                     let external_id =
                         ci_failure_external_id_for_pr(&pr.id, sha, &fail_key_of(failing));
@@ -2753,6 +2779,16 @@ impl GitHub {
 
             match after_eval {
                 SignalCheckOutcome::Passed => {
+                    expire_stale_ci_decisions(
+                        tx,
+                        &repo.workspace_id,
+                        CiCardInvalidation::PrChecksPassed {
+                            repo: &repo.full_name,
+                            number: pr.number,
+                            sha,
+                        },
+                        now,
+                    )?;
                     if !before_passed {
                         fx.check_metrics.push(("pr", "passed"));
                         fx.signals.push(self.pr_signal(
@@ -2930,40 +2966,67 @@ impl GitHub {
                 .as_deref()
                 .or_else(|| cached_default_branch_head(&poll_state));
             match after_eval {
-                SignalCheckOutcome::Passed if !before_passed => {
-                    let (dirty, _) = record_default_branch_infra_streak(
-                        &mut poll_state,
-                        b,
-                        &format!("{sha}:passed"),
-                        false,
-                        true,
-                    );
-                    poll_state_dirty |= dirty;
-                    fx.check_metrics.push(("branch", "passed"));
-                    fx.signals.push(SignalEvent {
-                        type_key: "github.check_passed".into(),
-                        external_id: format!("checks:{}:{b}:{sha}:success", repo.id),
-                        occurred: now,
-                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                        group_key: Some(format!("repo:{}", repo.id)),
-                        scope_ext_id: Some(repo.full_name.clone()),
-                        actor: None,
-                        summary: cut(&format!("{} · {b} 检查通过", repo.full_name), 200),
-                        payload: json!({
-                            "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
-                            "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                            "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
-                        }),
-                        record_only: false,
-                    });
-                    fx.gh.insert(repo.id.clone());
+                SignalCheckOutcome::Passed => {
+                    expire_stale_ci_decisions(
+                        tx,
+                        &repo.workspace_id,
+                        CiCardInvalidation::BranchChecksPassed {
+                            repo: &repo.full_name,
+                            branch: b,
+                            sha,
+                        },
+                        now,
+                    )?;
+                    if !before_passed {
+                        let (dirty, _) = record_default_branch_infra_streak(
+                            &mut poll_state,
+                            b,
+                            &format!("{sha}:passed"),
+                            false,
+                            true,
+                        );
+                        poll_state_dirty |= dirty;
+                        fx.check_metrics.push(("branch", "passed"));
+                        fx.signals.push(SignalEvent {
+                            type_key: "github.check_passed".into(),
+                            external_id: format!("checks:{}:{b}:{sha}:success", repo.id),
+                            occurred: now,
+                            thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                            group_key: Some(format!("repo:{}", repo.id)),
+                            scope_ext_id: Some(repo.full_name.clone()),
+                            actor: None,
+                            summary: cut(&format!("{} · {b} 检查通过", repo.full_name), 200),
+                            payload: json!({
+                                "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
+                                "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                                "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
+                            }),
+                            record_only: false,
+                        });
+                        fx.gh.insert(repo.id.clone());
+                    } else if non_failing_settled {
+                        fx.check_metrics.push(("branch", "non_failing"));
+                    }
                 }
                 SignalCheckOutcome::Failed { failing } => {
                     let fail_key = fail_key_of(&failing);
                     let external_id =
                         ci_failure_external_id_for_branch(&repo.id, b, sha, &fail_key);
+                    let branch_state = heads.branch_state(b, sha);
+                    if branch_state == Some(HeadState::Superseded) {
+                        expire_stale_ci_decisions(
+                            tx,
+                            &repo.workspace_id,
+                            CiCardInvalidation::BranchShaSuperseded {
+                                repo: &repo.full_name,
+                                branch: b,
+                                stale_sha: sha,
+                            },
+                            now,
+                        )?;
+                    }
                     if !has_emitted_ci_failure(&poll_state, &external_id) {
-                        match heads.branch_state(b, sha) {
+                        match branch_state {
                             Some(HeadState::Superseded) => {
                                 tracing::info!(
                                     repo = %repo.full_name,

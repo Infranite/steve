@@ -892,6 +892,25 @@ pub fn open_item_decisions(c: &mut impl Read, item: &str) -> Result<Vec<Decision
     )
 }
 
+/// Every open decision matching `(subject_type, subject_id, kind)`.
+pub fn open_by_subject_kind(
+    c: &mut impl Read,
+    subject_type: &str,
+    subject_id: &str,
+    kind: &str,
+) -> Result<Vec<Decision>> {
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("subject_type").eq(subject_type))
+            .and_where(Expr::col("subject_id").eq(subject_id))
+            .and_where(Expr::col("kind").eq(kind))
+            .and_where(Expr::col("status").eq("open")),
+        decode,
+    )
+}
+
 /// Lists all open `propose` decisions with a structured `question_template` for `(ws, subject_type)`,
 /// followed by up to `settled_limit` most recent non-open ones, for CI failure proposal deduplication.
 pub fn recent_templated_proposals(

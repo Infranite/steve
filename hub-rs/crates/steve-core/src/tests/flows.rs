@@ -2790,7 +2790,7 @@ fn ci_failure_escalation_supersedes_open_rerun_card_and_merges_checks() {
         .decision_create(crate::repo::NewDecision {
             workspace_id: WS.into(),
             kind: "propose".into(),
-            subject_type: "gh_ci_rerun".into(),
+            subject_type: steve_types::GH_CI_RERUN.into(),
             subject_id: dedupe_key,
             item_id: None,
             session_id: None,
@@ -3529,7 +3529,7 @@ fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setti
     use steve_store::account_rows::{Account, NewAccount};
     use steve_store::channel_spaces::{preferences, registration, rows};
     use steve_store::{ConnRow, HealthState, NewParty};
-    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, BotNotices, DecisionPrompt};
 
     let k = Kit::new();
     steve_store::core_fixture::workspace(k.db().store(), "ws_other", "别处", "OT", 1, 0);
@@ -3621,7 +3621,7 @@ fn bot_notice_proposal_folds_atomically_and_requires_owner_to_switch_space_setti
             kind_key: "bot_notice:[\"bot_1\",true,\"schema\",null,\"example.com\"]".into(),
             link_host: Some("example.com".into()),
             template: None,
-            bot_notices: "auto".into(),
+            bot_notices: BotNotices::Auto,
             total_count: 1,
             first_at: at,
             last_at: at,
@@ -4005,7 +4005,7 @@ fn apply_bot_notices_pref_in_enforces_owner_and_space_in_write_tx() {
 
     // 3. End-to-end `decision_command` for `set_record` and `set_item` when targeting a foreign
     //    workspace space or called by a member must fail atomically with zero partial writes.
-    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, DecisionPrompt};
+    use steve_types::{BotNoticeProposalPrompt, BotNoticeSample, BotNotices, DecisionPrompt};
     let mk_foreign_item = |mid: &str| {
         k.core
             .create_item(CreateItem {
@@ -4024,7 +4024,7 @@ fn apply_bot_notices_pref_in_enforces_owner_and_space_in_write_tx() {
                         kind_key: "bot_notice:other".into(),
                         link_host: Some("other.example.com".into()),
                         template: None,
-                        bot_notices: "auto".into(),
+                        bot_notices: BotNotices::Auto,
                         total_count: 1,
                         first_at: 100,
                         last_at: 100,

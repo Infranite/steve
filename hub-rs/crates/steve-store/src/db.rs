@@ -360,6 +360,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/172.sql"),
     // 173: typed failure facts of Hub-run Node upgrades; `error` stays the plain English diagnostic.
     include_str!("../migrations/173.sql"),
+    // 174: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
+    include_str!("../migrations/174.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

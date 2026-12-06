@@ -28,7 +28,7 @@ pub const ISSUE_OPEN: &str = "gh_issue_open";
 /// `subject_type` of “merge this PR” (subject = the `ghp_…`).
 pub const PR_MERGE: &str = "gh_pr_merge";
 /// `subject_type` of “re-run failed GitHub Actions jobs” (subject = CI failure dedupe key).
-pub const CI_RERUN: &str = crate::ci_triage::CI_RERUN_SUBJECT;
+pub const CI_RERUN: &str = steve_types::GH_CI_RERUN;
 pub const OPTIONS: [&str; 2] = ["yes", "no"];
 /// The message to an agent's session after you said no to its PR, verbatim.
 pub const PR_DENIED: &str =
