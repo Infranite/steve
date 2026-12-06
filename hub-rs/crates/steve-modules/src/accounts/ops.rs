@@ -82,6 +82,7 @@ impl ChangeOp for AccountAdd {
                 source_label: default_label("chat").into(),
             },
         )?;
+        w.emit(svc::account_config_event(cx.ws, &acc.id));
         if let Some(name) = op.get("as").and_then(Value::as_str) {
             cx.bind(name, json!(acc.id));
         }
@@ -198,6 +199,7 @@ impl ChangeOp for AccountPatchOp {
             }
         }
         w.emit(svc::account_event(cx.ws, &a.id));
+        w.emit(svc::account_config_event(cx.ws, &a.id));
         Ok(())
     }
 }

@@ -899,7 +899,7 @@ export async function loadItem(id: string, force = false) {
 }
 /* The module SSE types (steve-modules `sse::MODULE_TYPES`, plus `kb`): ids only, scoped to the workspace; the module
  * pages refetch what they show. */
-export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "connection", "vault", "signal", "flow", "run", "space", "chan_message", "persona", "digest", "channel", "gh", "mail", "calendar", "kb", "approval_policy", "stats"] as const
+export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "mail", "calendar", "kb", "approval_policy", "stats"] as const
 export type ModuleEvent = Extract<HubEvent, { type: (typeof MODULE_EVENTS)[number] }> | { type: "resync"; id: string }
 const moduleTypes = new Set<string>(MODULE_EVENTS)
 /** every stream event, for pages that keep their own data (contacts, knowledge, accounts, vault, signals, flows, GitHub …) */
@@ -1329,7 +1329,21 @@ export async function chatSend(v: string, files: string[] = [], refs: RFile[] = 
   updateChat({ sending: [...chatLive().sending, sending] })
   emit()
   try {
-    await api.say(v, files, mentions, to)
+    const res = await api.say(v, files, mentions, to)
+    if (res?.in_flight) {
+      toast(t("core:toast.duplicateInFlight"))
+      if (typeof document !== "undefined") {
+        const scrollLive = () => {
+          const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+          document.querySelector<HTMLElement>("[data-live-steps]")?.scrollIntoView({
+            behavior: reduce ? "auto" : "smooth",
+            block: "nearest",
+          })
+        }
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollLive)
+        else scrollLive()
+      }
+    }
     return true
   } catch (e) {
     fail(e); cue("failure"); return false

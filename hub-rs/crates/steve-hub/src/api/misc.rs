@@ -717,12 +717,18 @@ pub async fn thread_say(
         checked = ms;
     }
     let refs = super::files::refs(&st, &c.ws, files).await?;
-    st.domain
+    let receipt = st
+        .domain
         .say_to(
             &c.ws, &c.me, &text, refs, checked, item, reply_to, client_id,
         )
         .await?;
-    ok(json!({ "ok": true }))
+    ok(json!({
+        "ok": true,
+        "message_id": receipt.message_id,
+        "duplicate": receipt.duplicate,
+        "in_flight": receipt.in_flight_duplicate,
+    }))
 }
 
 pub async fn thread_stop(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {

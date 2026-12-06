@@ -407,6 +407,7 @@ fn migration_is_prospective_and_assigns_final_commit_not_timestamp_order() {
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: false,
                 },
             )?;

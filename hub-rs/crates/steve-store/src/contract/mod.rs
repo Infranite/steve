@@ -414,8 +414,16 @@ mod sealed {
             s: &S,
             mut visit: impl FnMut(&Row<'_>) -> Result<()>,
         ) -> Result<()> {
+            #[cfg(feature = "testkit")]
+            crate::testkit::record_read_statement();
             let db = self.db();
             let (sql, values) = db.dialect().render(s)?;
+            #[cfg(feature = "testkit")]
+            return db.query(&sql, &values, &mut |row| {
+                crate::testkit::record_read_row();
+                visit(row)
+            });
+            #[cfg(not(feature = "testkit"))]
             db.query(&sql, &values, &mut visit)
         }
 

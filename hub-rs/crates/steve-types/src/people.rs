@@ -89,6 +89,14 @@ pub enum PeopleEvent {
     Party { id: PartyId, ws: WorkspaceId },
     #[serde(rename = "account")]
     Account { id: AccountId, ws: WorkspaceId },
+    #[serde(rename = "account_config")]
+    AccountConfig { id: AccountId, ws: WorkspaceId },
+    #[serde(rename = "steward")]
+    Steward {
+        object_type: String,
+        id: String,
+        ws: WorkspaceId,
+    },
 }
 
 impl Scoped for PeopleEvent {
@@ -96,6 +104,8 @@ impl Scoped for PeopleEvent {
         match self {
             Self::Party { ws, .. } => Scope::Ws(ws.clone()),
             Self::Account { ws, .. } => Scope::Ws(ws.clone()),
+            Self::AccountConfig { ws, .. } => Scope::Ws(ws.clone()),
+            Self::Steward { ws, .. } => Scope::Ws(ws.clone()),
         }
     }
 }
@@ -106,6 +116,8 @@ impl PeopleEvent {
         match self {
             Self::Party { .. } => "party",
             Self::Account { .. } => "account",
+            Self::AccountConfig { .. } => "account_config",
+            Self::Steward { .. } => "steward",
         }
     }
 }
@@ -115,6 +127,8 @@ impl PeopleEvent {
         match self {
             Self::Party { id, .. } => Some(id.as_str()),
             Self::Account { id, .. } => Some(id.as_str()),
+            Self::AccountConfig { id, .. } => Some(id.as_str()),
+            Self::Steward { id, .. } => Some(id.as_str()),
         }
     }
 }

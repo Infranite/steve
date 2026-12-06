@@ -2032,7 +2032,7 @@ impl CoreDomain {
         item: Option<String>,
         reply_to: Option<String>,
         client_id: Option<String>,
-    ) -> BResult<()> {
+    ) -> BResult<steve_core::thread::SayReceipt> {
         let files = refs(files)?;
         let (c, ws, user, text) = (
             self.core.clone(),
@@ -2045,7 +2045,7 @@ impl CoreDomain {
             reply_to,
         };
         blocking(move || {
-            c.say_to_with_key(
+            c.say_to_with_key_receipt(
                 &ws,
                 Some(&user),
                 &text,
@@ -2054,7 +2054,6 @@ impl CoreDomain {
                 to,
                 client_id.as_deref(),
             )
-            .map(|_| ())
         })
         .await
     }
