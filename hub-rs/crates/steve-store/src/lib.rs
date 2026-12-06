@@ -138,6 +138,8 @@ pub use contract::{
     projects, sessions as session_repo, settings, sources,
 };
 pub use ingest::*;
+#[cfg(feature = "testkit")]
+pub use instrumentation::count_queries;
 pub use repo::*;
 pub use steve_types::BusEvent;
 pub use types::*;
@@ -804,6 +806,26 @@ pub mod instrumentation {
     pub fn enable_lock_metrics() {
         // Publish the already-installed recorder before any worker caches its first handle.
         LOCK_METRICS.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "testkit")]
+    thread_local! {
+        static TEST_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "testkit")]
+    #[inline]
+    pub(crate) fn record_query_for_test() {
+        TEST_QUERY_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    /// Count executed `Backend::query` statements on the current thread during `f`.
+    #[cfg(feature = "testkit")]
+    pub fn count_queries<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        let result = f();
+        let after = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        (result, after.wrapping_sub(before))
     }
 
     tokio::task_local! {

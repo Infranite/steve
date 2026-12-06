@@ -1,332 +1,526 @@
-//! Migration 174: purge historical untyped Steve main-thread notices and obsolete `gh_notice`
-//! dedupe links while structurally preserving normal replies, onboard messages, and any referenced
-//! rows.
+//! 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing
+//! `github_analysis` report rows so event invalidation uses a single indexed path without legacy
+//! carrier fallbacks or prefix range scans.
 
-use rusqlite::Connection;
-use steve_store::{NoPublisher, Store, db};
+mod common;
 
-fn count(c: &Connection, sql: &str) -> i64 {
-    c.query_row(sql, [], |r| r.get(0)).unwrap()
-}
+use common::Events;
+use rusqlite::{Connection, params};
+use steve_store::{BusEvent, FnPublisher, Store, db, github};
+use steve_types::{DomainEvent, WorkEvent};
 
-fn surviving_message_ids(c: &Connection) -> Vec<String> {
-    let mut stmt = c.prepare("SELECT id FROM messages ORDER BY id").unwrap();
-    stmt.query_map([], |r| r.get(0))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect()
-}
-
-fn surviving_link_keys(c: &Connection) -> Vec<(String, String, String, String, String)> {
-    let mut stmt = c
-        .prepare(
-            "SELECT workspace_id, subject_type, subject_id, predicate, object_type || ':' || object_id
-               FROM links
-              ORDER BY workspace_id, subject_type, subject_id, predicate, object_type, object_id",
+fn has_item_event_for(events: &[BusEvent], ws_id: &str, item_id: &str) -> bool {
+    events.iter().any(|ev| {
+        matches!(
+            ev,
+            BusEvent::Domain(DomainEvent::Work(WorkEvent::Item { ws, id }))
+                if ws.as_str() == ws_id && id.as_str() == item_id
         )
-        .unwrap();
-    stmt.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     })
-    .unwrap()
-    .map(|r| r.unwrap())
-    .collect()
 }
 
 #[test]
-fn migration_174_purges_untyped_github_notices_and_preserves_referenced_rows_idempotently() {
+fn migration_174_backfills_analysis_index_links_idempotently_and_enables_target_events() {
     let idx = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("AND object_type = 'gh_notice'"))
-        .expect("migration 174 in MIGRATIONS");
+        .position(|sql| sql.contains("'github_analysis_target'"))
+        .expect("174.sql migration backfilling github_analysis_target and github_analysis_repo");
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve.sqlite3");
+    let path = dir.path().join("steve_174.sqlite3");
     db::testkit::migrate_to(&path, idx).unwrap();
 
-    let c = Connection::open(&path).unwrap();
-    c.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         INSERT INTO workspaces(id, name, created) VALUES
-           ('ws1', 'Primary', 1),
-           ('ws2', 'Secondary', 2);
-
-         INSERT INTO items(id, workspace_id, no, kind, title, phase, cycle, created, updated) VALUES
-           ('ST-1', 'ws1', 1, 'task', 'Linked item', 'active', 1, 1, 1);
-
-         INSERT INTO thread_notices(id, workspace_id, causal_key, host_message_id, kind, level, item_id, text, code, params, created) VALUES
-           ('ntc_host', 'ws1', 'ck:1', 'msg_keep_notice_host', 'system', 'fail', NULL, 'disk low', 'hub.notice.disk_low', '{}', 10);
-
-         -- Messages to DELETE (unreferenced empty-object Steve main-thread GitHub notice rows).
-         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
-           ('msg_del_gh_empty_obj', 'ws1', 'steve', 'steve', 'PR #1046 check failed', NULL, '{}', 10),
-           ('msg_del_spaced_obj', 'ws2', 'steve', 'steve', 'Spaced empty obj notice', NULL, ' { } ', 14);
-
-         -- Messages to KEEP: user / non-main-space / item-linked / typed meta / pre-11-04 NULL replies / blank / JSON null / invalid JSON.
-         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
-           ('msg_keep_ts_null', 'ws1', 'steve', 'steve', 'Pre-11-04 reply null meta', NULL, NULL, 11),
-           ('msg_keep_ts_stop_ack', 'ws1', 'steve', 'steve', '好，停下了。要我换个方式就直接说。', NULL, NULL, 1101),
-           ('msg_keep_ts_digest_reply', 'ws1', 'steve', 'steve', '现在：0 件等你，1 件在进行', NULL, NULL, 1102),
-           ('msg_keep_blank', 'ws1', 'steve', 'steve', 'Blank meta message', NULL, '   ', 12),
-           ('msg_keep_json_null', 'ws2', 'steve', 'steve', 'JSON null meta message', NULL, 'null', 13),
-           ('msg_keep_onboard_meta', 'ws1', 'steve', 'steve', 'Hi, I am Steve.', NULL, '{\"onboard\":true}', 20),
-           ('msg_keep_item_null', 'ws1', 'steve', 'steve', 'Item msg null meta', 'ST-1', NULL, 21),
-           ('msg_keep_item_empty', 'ws1', 'steve', 'steve', 'Item msg empty meta', 'ST-1', '{}', 22),
-           ('msg_keep_typed_notice', 'ws1', 'steve', 'steve', 'System fail', NULL, '{\"notice\":{\"kind\":\"system\",\"level\":\"fail\",\"ref\":\"ntc_host\"}}', 23),
-           ('msg_keep_user_null', 'ws1', 'steve', 'me', 'User question', NULL, NULL, 24),
-           ('msg_keep_user_empty', 'ws1', 'steve', 'me', 'User empty obj', NULL, '{}', 25),
-           ('msg_keep_channel_null', 'ws1', 'chan:sp_1', 'steve', 'Channel reply', NULL, NULL, 26),
-           ('msg_keep_channel_empty', 'ws1', 'chan:sp_1', 'steve', 'Channel empty obj', NULL, '{}', 27),
-           ('msg_keep_invalid_json', 'ws1', 'steve', 'steve', 'Malformed non-empty', NULL, 'not-json', 28);
-
-         -- Messages with untyped signature that MUST BE KEPT via structural exclusions.
-         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
-           ('msg_keep_reply_receipt', 'ws1', 'steve', 'steve', 'Reply via reply_meta=Null', NULL, NULL, 30),
-           ('msg_keep_reply_commit', 'ws1', 'steve', 'steve', 'Reply referenced by commit', NULL, '{}', 31),
-           ('msg_keep_task_origin', 'ws1', 'steve', 'steve', 'Task origin ref', NULL, NULL, 32),
-           ('msg_keep_task_reply_to', 'ws1', 'steve', 'steve', 'Task reply_to ref', NULL, NULL, 33),
-           ('msg_keep_rcpt_origin', 'ws1', 'steve', 'steve', 'Receipt origin ref', NULL, NULL, 34),
-           ('msg_keep_disp_origin', 'ws1', 'steve', 'steve', 'Dispatch origin ref', NULL, NULL, 35),
-           ('msg_keep_disp_reply', 'ws1', 'steve', 'steve', 'Dispatch reply ref', NULL, NULL, 36),
-           ('msg_keep_submit_key', 'ws1', 'steve', 'steve', 'Submit key ref', NULL, NULL, 37),
-           ('msg_keep_forwarded', 'ws1', 'steve', 'steve', 'Forwarded origin ref', NULL, NULL, 38),
-           ('msg_keep_deliv_origin', 'ws1', 'steve', 'steve', 'Delivery origin ref', NULL, NULL, 39),
-           ('msg_keep_deliv_out', 'ws1', 'steve', 'steve', 'Delivery outbound ref', NULL, NULL, 40),
-           ('msg_keep_notice_host', 'ws1', 'steve', 'steve', 'Notice host ref', NULL, NULL, 41),
-           ('msg_keep_onboard_plain', 'ws1', 'steve', 'steve', 'Onboard plain setting', NULL, NULL, 42),
-           ('msg_keep_onboard_json', 'ws2', 'steve', 'steve', 'Onboard json setting', NULL, NULL, 43),
-           ('msg_keep_kb_use', 'ws1', 'steve', 'steve', 'KB use ref', NULL, NULL, 44),
-           ('msg_keep_mems_chat', 'ws1', 'steve', 'steve', 'Mems chat ref', NULL, NULL, 45),
-           ('msg_keep_mems_msg', 'ws1', 'steve', 'steve', 'Mems message ref', NULL, NULL, 46),
-           ('msg_keep_mem_cand', 'ws1', 'steve', 'steve', 'Mem candidate ref', NULL, NULL, 47),
-           ('msg_keep_mem_evidence', 'ws1', 'steve', 'steve', 'Memory evidence ref', NULL, NULL, 48),
-           ('msg_keep_mem_about', 'ws1', 'steve', 'steve', 'Mem about ref', NULL, NULL, 49),
-           ('msg_keep_link_subj', 'ws1', 'steve', 'steve', 'Link subject ref', NULL, NULL, 50),
-           ('msg_keep_link_obj', 'ws1', 'steve', 'steve', 'Link object ref', NULL, NULL, 51);
-
-         INSERT INTO thread_reply_tasks(
-           id, workspace_id, space, origin_message_id, reply_revision, origin_version,
-           input_seq, status, generation, reply_to_message_id, created, updated
-         ) VALUES
-           ('tr_1', 'ws1', 'steve', 'msg_keep_task_origin', 0, 1, 1, 'settled', 1, 'msg_keep_task_reply_to', 1, 1),
-           ('tr_2', 'ws1', 'steve', 'msg_keep_rcpt_origin', 0, 1, 2, 'settled', 1, NULL, 1, 1);
-
-         INSERT INTO thread_reply_receipts(
-           id, task_id, workspace_id, space, origin_message_id, reply_revision, outcome,
-           reply_message_id, route_kind, model_kind, generation, committed_at
-         ) VALUES
-           ('rcpt_1', 'tr_1', 'ws1', 'steve', 'msg_keep_task_origin', 0, 'answered', 'msg_keep_reply_receipt', 'answer', 'answer', 1, 10),
-           ('rcpt_2', 'tr_2', 'ws1', 'steve', 'msg_keep_rcpt_origin', 0, 'answered', NULL, 'answer', 'answer', 1, 11);
-
-         INSERT INTO thread_reply_commits(message_id, receipt_id, workspace_id, user_id) VALUES
-           ('msg_keep_reply_commit', 'rcpt_1', 'ws1', 'usr_1');
-
-         INSERT INTO thread_dispatch_refs(
-           id, workspace_id, origin_message_id, effect_kind, dispatch_slot,
-           target_item_id, reply_message_id, state, created, updated
-         ) VALUES
-           ('disp_1', 'ws1', 'msg_keep_disp_origin', 'create_item', '', 'ST-1', 'msg_keep_disp_reply', 'applied', 1, 1);
-
-         INSERT INTO thread_submit_keys(
-           workspace_id, space, actor_key, submit_key, payload_digest, message_id, input_seq, created, updated
-         ) VALUES
-           ('ws1', 'steve', 'u1', 'sk_1', 'dig_1', 'msg_keep_submit_key', 10, 1, 1);
-
-         INSERT INTO thread_forwarded(item_id, workspace_id, origin_message_id, asked, created) VALUES
-           ('ST-1', 'ws1', 'msg_keep_forwarded', 'forwarded', 1);
-
-         INSERT INTO thread_delivery_refs(
-           id, workspace_id, space, origin_message_id, purpose, outbound_op_id, outbound_message_id, state, created, updated
-         ) VALUES
-           ('deliv_1', 'ws1', 'steve', 'msg_keep_deliv_origin', 'reply', 'op_1', 'msg_keep_deliv_out', 'sent', 1, 1);
-
-         INSERT INTO settings(workspace_id, key, value, updated) VALUES
-           ('ws1', 'onboardFrom', 'msg_keep_onboard_plain', 1),
-           ('ws2', 'onboardFrom', '\"msg_keep_onboard_json\"', 1);
-
-         INSERT INTO kb_sources(id, workspace_id, kind, name, created_by, created, updated) VALUES
-           ('kbs_1', 'ws1', 'chat', 'Chat', 'me', 1, 1);
-         INSERT INTO kb_uses(id, workspace_id, consumer_type, consumer_id, query, hits, created) VALUES
-           ('kbu_1', 'ws1', 'chat', 'msg_keep_kb_use', 'q', '[]', 1);
-
-         INSERT INTO mems(id, workspace_id, kind, text, source_type, source_id, writer, created_by, created, updated) VALUES
-           ('mem_1', 'ws1', 'fact', 'f1', 'chat', 'msg_keep_mems_chat', 'steve', 'me', 1, 1),
-           ('mem_2', 'ws1', 'fact', 'f2', 'message', 'msg_keep_mems_msg', 'steve', 'me', 1, 1);
-
-         INSERT INTO mem_candidates(mem_id, workspace_id, origin, origin_id, origin_label, created) VALUES
-           ('mem_1', 'ws1', 'chat', 'msg_keep_mem_cand', 'chat', 1);
-
-         INSERT INTO memory_entries(
-           id, workspace_id, source_id, rel_path, block_anchor, content_sha256,
-           origin_class, created_at, updated_at
-         ) VALUES
-           ('me_1', 'ws1', 'kbs_1', 'notes/a.md', 'b1', 'h', 'owner_explicit', 1, 1);
-
-         INSERT INTO memory_evidence(
-           id, workspace_id, entry_id, origin_kind, origin_id, episode_key, created_at
-         ) VALUES
-           ('mev_1', 'ws1', 'me_1', 'chat', 'msg_keep_mem_evidence', 'ep_1', 1);
-
-         INSERT INTO mem_about(mem_id, workspace_id, object_type, object_id) VALUES
-           ('me_1', 'ws1', 'message', 'msg_keep_mem_about');
-
-         INSERT INTO links(workspace_id, subject_type, subject_id, predicate, object_type, object_id, source, confidence, created) VALUES
-           ('ws1', 'workspace', 'ws1', 'from', 'gh_notice', 'conn1:ci_owner:ghp_1:sha1:gate', 'github', 1.0, 1),
-           ('ws2', 'workspace', 'ws2', 'from', 'gh_notice', 'conn2:ci_infra_streak:ghr_1:main:sha2:k', 'github', 1.0, 2),
-           ('ws1', 'item', 'ST-1', 'from', 'gh_signal', 'conn1:comment:99', 'github', 1.0, 3),
-           ('ws1', 'message', 'msg_keep_link_subj', 'from', 'item', 'ST-1', 'core', 1.0, 4),
-           ('ws1', 'item', 'ST-1', 'about', 'message', 'msg_keep_link_obj', 'core', 1.0, 5);
-
-         INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated) VALUES
-           ('pty_1', 'ws1', 'person', 'Owner', 'me', 1, 1);
-         INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES
-           ('acc_1', 'ws1', 'github', 'github_user', 'pty_1', 'personal', 'owner', 'owner', 'connect', 1, 1);
-         INSERT INTO connections(id, workspace_id, account_id, adapter, auth, created_by, created, updated) VALUES
-           ('conn_1', 'ws1', 'acc_1', 'github_pat', 'credential', 'me', 1, 1);
-         INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, poll_state, created, updated) VALUES
-           ('ghr_1', 'ws1', 'conn_1', 101, 'org', 'one', 'org/one', 'main', 0, '{\"pulls_etag\":\"e1\",\"pr_ci_notices\":{\"ghp_1\":{\"sha\":\"abc\"}}}', 1, 1),
-           ('ghr_2', 'ws1', 'conn_1', 102, 'org', 'two', 'org/two', 'main', 0, '{\"pr_ci_notices\":null,\"keep\":1}', 1, 1),
-           ('ghr_3', 'ws1', 'conn_1', 103, 'org', 'three', 'org/three', 'main', 0, '{\"pulls_etag\":\"e2\"}', 1, 1),
-           ('ghr_bad_json', 'ws1', 'conn_1', 104, 'org', 'bad', 'org/bad', 'main', 0, 'not-json', 1, 1);",
-    )
-    .unwrap();
-
-    assert_eq!(count(&c, "SELECT count(*) FROM messages"), 38);
-    assert_eq!(
-        count(
-            &c,
-            "SELECT count(*) FROM links WHERE object_type = 'gh_notice'"
-        ),
-        2
-    );
-
-    db::migrate(&c).unwrap();
-    assert_eq!(db::compat(&c).unwrap().schema, db::SCHEMA_VERSION);
-    assert_eq!(
-        count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
-        0
-    );
-
-    let after_first = surviving_message_ids(&c);
-    assert_eq!(after_first.len(), 36);
-    for deleted_id in ["msg_del_gh_empty_obj", "msg_del_spaced_obj"] {
-        assert!(
-            !after_first.contains(&deleted_id.to_string()),
-            "{deleted_id} must be deleted"
-        );
-    }
-    for kept_id in [
-        "msg_keep_ts_null",
-        "msg_keep_ts_stop_ack",
-        "msg_keep_ts_digest_reply",
-        "msg_keep_blank",
-        "msg_keep_json_null",
-        "msg_keep_onboard_meta",
-        "msg_keep_item_null",
-        "msg_keep_item_empty",
-        "msg_keep_typed_notice",
-        "msg_keep_user_null",
-        "msg_keep_user_empty",
-        "msg_keep_channel_null",
-        "msg_keep_channel_empty",
-        "msg_keep_invalid_json",
-        "msg_keep_reply_receipt",
-        "msg_keep_reply_commit",
-        "msg_keep_task_origin",
-        "msg_keep_task_reply_to",
-        "msg_keep_rcpt_origin",
-        "msg_keep_disp_origin",
-        "msg_keep_disp_reply",
-        "msg_keep_submit_key",
-        "msg_keep_forwarded",
-        "msg_keep_deliv_origin",
-        "msg_keep_deliv_out",
-        "msg_keep_notice_host",
-        "msg_keep_onboard_plain",
-        "msg_keep_onboard_json",
-        "msg_keep_kb_use",
-        "msg_keep_mems_chat",
-        "msg_keep_mems_msg",
-        "msg_keep_mem_cand",
-        "msg_keep_mem_evidence",
-        "msg_keep_mem_about",
-        "msg_keep_link_subj",
-        "msg_keep_link_obj",
-    ] {
-        assert!(
-            after_first.contains(&kept_id.to_string()),
-            "{kept_id} must be preserved"
-        );
-    }
-    assert_eq!(
-        count(
-            &c,
-            "SELECT count(*) FROM thread_reply_commits WHERE message_id = 'msg_keep_reply_commit'"
-        ),
-        1
-    );
-    assert_eq!(
-        count(
-            &c,
-            "SELECT count(*) FROM links WHERE object_type = 'gh_notice'"
-        ),
-        0
-    );
-    let links_after_first = surviving_link_keys(&c);
-    assert_eq!(links_after_first.len(), 3);
-
-    let poll_state_of = |repo_id: &str| -> String {
-        c.query_row(
-            "SELECT poll_state FROM gh_repos WHERE id = ?",
-            [repo_id],
-            |r| r.get(0),
+    // Seed workspace, connection/repo/PR/Issue rows, completed items, and pre-migration
+    // `github_analysis` rows without auxiliary index links.
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        c.execute_batch(
+            "INSERT INTO workspaces(id, name, created) VALUES ('ws_1', 'Test WS', 1);
+             INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated)
+               VALUES ('p_owner', 'ws_1', 'contact', 'Owner', 'owner', 1, 1);
+             INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, verified, confidence, source, source_label, created, updated)
+               VALUES ('acc_1', 'ws_1', 'github', 'code', 'p_owner', 'user', 'owner', 'owner', 'Owner', 1, 1.0, 'manual', 'test', 1, 1);
+             INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, created_by, created, updated)
+               VALUES ('conn_1', 'ws_1', 'acc_1', 'github', 'oauth', 'ok', 'owner', 1, 1);
+             INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, enabled, created, updated) VALUES
+               ('ghr_1', 'ws_1', 'conn_1', 101, 'acme', 'one', 'acme/one', 'main', 0, 1, 1, 1),
+               ('ghr_2', 'ws_1', 'conn_1', 102, 'acme', 'two', 'acme/two', 'main', 0, 1, 1, 1);
+             INSERT INTO gh_prs(id, workspace_id, repo_id, number, gh_id, title, url, state, draft, head_ref, head_sha, base_ref, author_login, created, updated) VALUES
+               ('ghp_10', 'ws_1', 'ghr_1', 10, 1010, 'Pre-carrier PR #10', 'https://github.com/acme/one/pull/10', 'open', 0, 'feat-10', 'sha_10_a', 'main', 'dev', 1, 1),
+               ('ghp_11', 'ws_1', 'ghr_1', 11, 1011, 'Carrier PR #11', 'https://github.com/acme/one/pull/11', 'open', 0, 'feat-11', 'sha_11_a', 'main', 'dev', 1, 1),
+               ('ghp_20', 'ws_1', 'ghr_2', 20, 1020, 'Already indexed PR #20', 'https://github.com/acme/two/pull/20', 'open', 0, 'feat-20', 'sha_20_a', 'main', 'dev', 1, 1);
+             INSERT INTO gh_issues(id, workspace_id, repo_id, number, title, url, state, author_login, created, updated) VALUES
+               ('ghi_30', 'ws_1', 'ghr_1', 30, 'Legacy Issue #30', 'https://github.com/acme/one/issues/30', 'open', 'dev', 1, 1);
+             INSERT INTO items(id, workspace_id, no, kind, title, phase, outcome, created, updated) VALUES
+               ('it_pr_pre_carrier', 'ws_1', 1, 'task', 'Pre-carrier PR report', 'closed', 'completed', 1, 1),
+               ('it_pr_carrier', 'ws_1', 2, 'task', 'Carrier PR report', 'closed', 'completed', 1, 1),
+               ('it_issue_legacy', 'ws_1', 3, 'task', 'Legacy Issue report', 'closed', 'completed', 1, 1),
+               ('it_already_indexed', 'ws_1', 4, 'task', 'Already indexed PR report', 'closed', 'completed', 1, 1),
+               ('it_bad_json', 'ws_1', 5, 'task', 'Bad JSON props', 'closed', 'completed', 1, 1),
+               ('it_scalar_subj', 'ws_1', 6, 'task', 'Scalar subject', 'closed', 'completed', 1, 1),
+               ('it_bad_kind', 'ws_1', 7, 'task', 'Unknown subject kind', 'closed', 'completed', 1, 1),
+               ('it_empty_repo', 'ws_1', 8, 'task', 'Empty repo_id', 'closed', 'completed', 1, 1),
+               ('it_float_num', 'ws_1', 9, 'task', 'Float number', 'closed', 'completed', 1, 1);",
         )
-        .unwrap()
-    };
-    let ps1: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_1")).unwrap();
-    let ps2: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_2")).unwrap();
-    let ps3: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_3")).unwrap();
-    assert_eq!(ps1, serde_json::json!({"pulls_etag": "e1"}));
-    assert_eq!(ps2, serde_json::json!({"keep": 1}));
-    assert_eq!(ps3, serde_json::json!({"pulls_etag": "e2"}));
-    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
+        .unwrap();
 
-    // Executing migration 174 a second time must be idempotent and leave identical rows.
-    c.execute_batch(db::MIGRATIONS[idx]).unwrap();
-    assert_eq!(surviving_message_ids(&c), after_first);
-    assert_eq!(surviving_link_keys(&c), links_after_first);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_1")).unwrap(),
-        ps1
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_2")).unwrap(),
-        ps2
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_3")).unwrap(),
-        ps3
-    );
-    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
-    assert_eq!(
-        count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
-        0
-    );
-    drop(c);
+        let ins = "INSERT INTO links(workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'github', 1.0, ?8)";
+        // 1. Pre-carrier PR report (no carrier, no aux links)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_pre_carrier",
+                "github_analysis",
+                "event",
+                "ev_10",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":10,"head":"sha_10_a","base":"main"},"report":"r10"}"#,
+                150_i64
+            ],
+        )
+        .unwrap();
 
-    let store = Store::open(&path, NoPublisher).unwrap();
+        // 2. Carrier PR report with TWO historical push rows (min created = 100) + carrier link, no aux links
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_analysis",
+                "event",
+                "ev_11_a",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":11,"head":"sha_11_old","base":"main"},"report":"r11a"}"#,
+                100_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_analysis",
+                "event",
+                "ev_11_b",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":11,"head":"sha_11_a","base":"main"},"report":"r11b"}"#,
+                250_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_pr_carrier",
+                "github_pr_review_carrier",
+                "gh_pr_review",
+                "ghr_1:11",
+                "{}",
+                100_i64
+            ],
+        )
+        .unwrap();
+
+        // 3. Legacy Issue report (no aux links)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_issue_legacy",
+                "github_analysis",
+                "event",
+                "ev_30",
+                r#"{"subject":{"kind":"issue_triage","repo_id":"ghr_1","number":30},"report":"r30"}"#,
+                180_i64
+            ],
+        )
+        .unwrap();
+
+        // 4. Already-indexed PR report (created = 999 must stay untouched by ON CONFLICT DO NOTHING)
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis",
+                "event",
+                "ev_20",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_2","number":20,"head":"sha_20_a","base":"main"},"report":"r20"}"#,
+                50_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis_target",
+                "gh_pr_review",
+                "ghr_2:20",
+                "{}",
+                999_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_already_indexed",
+                "github_analysis_repo",
+                "gh_repo",
+                "ghr_2",
+                "{}",
+                999_i64
+            ],
+        )
+        .unwrap();
+
+        // 5. Invalid / non-matching rows that migration must safely skip
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_json",
+                "github_analysis",
+                "event",
+                "ev_bad_json",
+                "{not valid json",
+                300_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_scalar_subj",
+                "github_analysis",
+                "event",
+                "ev_scalar",
+                r#"{"subject":42,"report":"bad"}"#,
+                301_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_kind",
+                "github_analysis",
+                "event",
+                "ev_bad_kind",
+                r#"{"subject":{"kind":"other","repo_id":"ghr_1","number":1}}"#,
+                302_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_empty_repo",
+                "github_analysis",
+                "event",
+                "ev_empty_repo",
+                r#"{"subject":{"kind":"pr_review","repo_id":"","number":1}}"#,
+                303_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_float_num",
+                "github_analysis",
+                "event",
+                "ev_float",
+                r#"{"subject":{"kind":"issue_triage","repo_id":"ghr_1","number":9.5}}"#,
+                304_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "session",
+                "sess_1",
+                "github_analysis",
+                "event",
+                "ev_sess",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":99}}"#,
+                305_i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            ins,
+            params![
+                "ws_1",
+                "item",
+                "it_bad_json",
+                "follows",
+                "event",
+                "ev_follows",
+                r#"{"subject":{"kind":"pr_review","repo_id":"ghr_1","number":98}}"#,
+                306_i64
+            ],
+        )
+        .unwrap();
+
+        let snapshot =
+            |conn: &Connection| -> Vec<(String, String, String, String, String, String, i64)> {
+                let mut st = conn
+                .prepare(
+                    "SELECT workspace_id, subject_type, subject_id, predicate, object_type, object_id, created
+                     FROM links
+                     ORDER BY workspace_id, subject_type, subject_id, predicate, object_type, object_id",
+                )
+                .unwrap();
+                st.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+            };
+
+        db::migrate(&c).unwrap();
+        let after_first = snapshot(&c);
+
+        // Re-running migration SQL must be strictly idempotent.
+        c.execute_batch(db::MIGRATIONS[idx]).unwrap();
+        let after_second = snapshot(&c);
+        assert_eq!(
+            after_first, after_second,
+            "migration 174 must be idempotent"
+        );
+        assert_eq!(db::compat(&c).unwrap().schema, db::SCHEMA_VERSION);
+        let fk_errors: i64 = c
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_errors, 0);
+
+        let aux_rows: Vec<(String, String, String, String, i64)> = after_first
+            .into_iter()
+            .filter(|(_, _, _, pred, _, _, _)| {
+                pred == github::ANALYSIS_TARGET_PREDICATE || pred == github::ANALYSIS_REPO_PREDICATE
+            })
+            .map(|(_, _, subj, pred, obj_t, obj_id, created)| (subj, pred, obj_t, obj_id, created))
+            .collect();
+
+        assert_eq!(
+            aux_rows,
+            vec![
+                (
+                    "it_already_indexed".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_2".into(),
+                    999,
+                ),
+                (
+                    "it_already_indexed".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_2:20".into(),
+                    999,
+                ),
+                (
+                    "it_issue_legacy".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    180,
+                ),
+                (
+                    "it_issue_legacy".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::ISSUE_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:30".into(),
+                    180,
+                ),
+                (
+                    "it_pr_carrier".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    100,
+                ),
+                (
+                    "it_pr_carrier".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:11".into(),
+                    100,
+                ),
+                (
+                    "it_pr_pre_carrier".into(),
+                    github::ANALYSIS_REPO_PREDICATE.into(),
+                    github::REPO_TARGET_OBJECT_KIND.into(),
+                    "ghr_1".into(),
+                    150,
+                ),
+                (
+                    "it_pr_pre_carrier".into(),
+                    github::ANALYSIS_TARGET_PREDICATE.into(),
+                    github::PR_TARGET_OBJECT_KIND.into(),
+                    "ghr_1:10".into(),
+                    150,
+                ),
+            ]
+        );
+    }
+
+    let events = Events::default();
+    let sink = events.clone();
+    let store = Store::open(&path, FnPublisher(move |e| sink.0.lock().unwrap().push(e))).unwrap();
+    events.take();
+
+    // Pre-carrier PR report (11-18..12-02) receives WorkEvent::Item when PR head updates.
+    store
+        .write(|tx| {
+            github::upsert_pr(
+                tx,
+                &github::PrRow {
+                    id: "ghp_10".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 10,
+                    gh_id: 1010,
+                    title: "Pre-carrier PR #10".into(),
+                    url: "https://github.com/acme/one/pull/10".into(),
+                    state: "open".into(),
+                    draft: false,
+                    head_ref: "feat-10".into(),
+                    head_sha: "sha_10_b".into(),
+                    base_ref: "main".into(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    opened_by: "other".into(),
+                    body_excerpt: String::new(),
+                    checks_state: "none".into(),
+                    review_state: "none".into(),
+                    mergeable: None,
+                    item_id: None,
+                    link_source: None,
+                    created: 1,
+                    updated: 10,
+                    merged_at: None,
+                    closed_at: None,
+                },
+            )
+        })
+        .unwrap();
+    let evs = events.take();
     assert!(
-        store
-            .messages()
-            .get("msg_keep_reply_receipt")
-            .unwrap()
-            .is_some()
+        has_item_event_for(&evs, "ws_1", "it_pr_pre_carrier"),
+        "pre-carrier PR report must emit WorkEvent::Item after migration 174"
     );
+
+    // Carrier PR report receives WorkEvent::Item when PR closes.
+    store
+        .write(|tx| {
+            github::upsert_pr(
+                tx,
+                &github::PrRow {
+                    id: "ghp_11".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 11,
+                    gh_id: 1011,
+                    title: "Carrier PR #11".into(),
+                    url: "https://github.com/acme/one/pull/11".into(),
+                    state: "closed".into(),
+                    draft: false,
+                    head_ref: "feat-11".into(),
+                    head_sha: "sha_11_a".into(),
+                    base_ref: "main".into(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    opened_by: "other".into(),
+                    body_excerpt: String::new(),
+                    checks_state: "none".into(),
+                    review_state: "none".into(),
+                    mergeable: None,
+                    item_id: None,
+                    link_source: None,
+                    created: 1,
+                    updated: 10,
+                    merged_at: None,
+                    closed_at: Some(10),
+                },
+            )
+        })
+        .unwrap();
+    let evs = events.take();
     assert!(
-        store
-            .messages()
-            .get("msg_del_gh_empty_obj")
-            .unwrap()
-            .is_none()
+        has_item_event_for(&evs, "ws_1", "it_pr_carrier"),
+        "carrier PR report must emit WorkEvent::Item after migration 174"
     );
+
+    // Legacy Issue triage report receives WorkEvent::Item when issue closes.
+    store
+        .write(|tx| {
+            github::upsert_issue(
+                tx,
+                &github::IssueRow {
+                    id: "ghi_30".into(),
+                    workspace_id: "ws_1".into(),
+                    repo_id: "ghr_1".into(),
+                    number: 30,
+                    title: "Legacy Issue #30".into(),
+                    url: "https://github.com/acme/one/issues/30".into(),
+                    state: "closed".into(),
+                    labels: Vec::new(),
+                    author_login: "dev".into(),
+                    author_account_id: None,
+                    item_id: None,
+                    created: 1,
+                    updated: 10,
+                },
+            )
+        })
+        .unwrap();
+    let evs = events.take();
+    assert!(
+        has_item_event_for(&evs, "ws_1", "it_issue_legacy"),
+        "legacy Issue report must emit WorkEvent::Item after migration 174"
+    );
+
+    // Repo disable / delete emits WorkEvent::Item for all migrated reports in ghr_1.
+    store.write(|tx| github::delete_repo(tx, "ghr_1")).unwrap();
+    let evs = events.take();
+    assert!(has_item_event_for(&evs, "ws_1", "it_pr_pre_carrier"));
+    assert!(has_item_event_for(&evs, "ws_1", "it_pr_carrier"));
+    assert!(has_item_event_for(&evs, "ws_1", "it_issue_legacy"));
+    assert!(!has_item_event_for(&evs, "ws_1", "it_already_indexed"));
 }

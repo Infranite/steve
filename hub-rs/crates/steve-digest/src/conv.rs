@@ -59,7 +59,7 @@ impl ConvRef {
     pub fn href(&self) -> String {
         match self.kind.as_str() {
             "space" => format!("#/channels/space/{}", self.id),
-            "mail_thread" => format!("#/mail/thread/{}", self.id),
+            "mail_thread" => steve_types::routes::mail_thread_href(&self.id),
             _ => String::new(),
         }
     }

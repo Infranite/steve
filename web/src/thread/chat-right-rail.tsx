@@ -1,7 +1,6 @@
 import {
   ArrowUpRightIcon,
   ChevronDownIcon,
-  CircleCheckIcon,
   ExternalLinkIcon,
   FileCodeIcon,
   FileTextIcon,
@@ -21,11 +20,16 @@ import {
   type ReactNode,
 } from "react"
 import { cn } from "cn"
+import {
+  closedAnalysisReport,
+} from "@/analysis-report"
 import { calendarApi } from "@/api/calendar"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
+import { AnalysisReportActions, AnalysisReportBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { SubSteps } from "@/components/work-trail"
@@ -47,6 +51,7 @@ import { reducedMotion } from "@/lib/motion"
 import {
   botName,
   getSession,
+  itemDisplayState,
   itemDisplayStatus,
   st,
   useHubEvents,
@@ -70,8 +75,13 @@ import {
   go,
   useScrollMore,
 } from "@/ui"
-import { ChatRailSheet, toggleRail, useRail } from "@/chat2"
-import type { ChatTodoRow } from "./chat-todos-model"
+import {
+  CHAT_RIGHT_RAIL_TRIGGER,
+  NoticesSection,
+  setRailSheetOpen,
+  toggleRail,
+  useRail,
+} from "@/chat2"
 import {
   ACTION_ROW_GAP_PX,
   ACTION_ROW_HEIGHT_PX,
@@ -79,6 +89,7 @@ import {
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
   NOW_LABEL_COLLISION_MIN,
+  TIMELINE_EVENT_COMPACT_HEIGHT_PX,
   TIMELINE_HOUR_HEIGHT_PX,
   buildTodayTimelineModel,
   computeVisibleActionCount,
@@ -625,6 +636,8 @@ function ItemOverviewView({
       : ""
   const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
+  const itemStateKind = itemDisplayState(item).kind
+  const closedReport = closedAnalysisReport(itemStateKind, item.analysisReport)
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
       <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">
@@ -637,8 +650,13 @@ function ItemOverviewView({
                 {item.t}
               </h2>
             </div>
-            <Status s={itemDisplayStatus(item)} />
+            {!closedReport && <Status s={itemDisplayStatus(item)} />}
           </div>
+          {closedReport && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <AnalysisReportBadge report={closedReport} pill />
+            </div>
+          )}
           {metaParts.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
               {metaParts.map((part, idx) => (
@@ -651,6 +669,9 @@ function ItemOverviewView({
                 </span>
               ))}
             </div>
+          )}
+          {closedReport && (
+            <AnalysisReportActions itemId={item.id} report={closedReport} compact />
           )}
           {decisionQuestion && (
             <div className="mt-1 border-l-2 border-attention bg-attention/8 px-2.5 py-1.5 type-footnote text-foreground">
@@ -1283,34 +1304,36 @@ function ItemChangesView({
 
 function TodayRightView({
   open,
-  onSelectRow,
-  doneRows,
+  tz,
 }: {
   open: boolean
-  onSelectRow: (row: ChatTodoRow) => void
-  doneRows: readonly ChatTodoRow[]
+  tz: string
 }) {
   const t = useT()
   const currentLang = lang()
   const now = useMinute()
   const wsId = useShellSelector(() => st.workspace?.id ?? null)
+  const { noticesRequested } = useRail()
   const userTz = useUserTimezone()?.effective || ""
 
   const [agenda, setAgenda] = useState<Agenda | null>(null)
   const [calError, setCalError] = useState<string | null>(null)
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
-  const nowTz = agenda?.range?.tz || userTz || browserTz()
+
+  useEffect(() => {
+    setAgenda(null)
+    setCalError(null)
+  }, [wsId])
 
   const preModel = useMemo(
     () =>
       buildTodayTimelineModel({
         events: agenda?.events ?? [],
         todos: wsTodos ?? [],
-        doneRows,
         nowMs: now,
-        tz: nowTz,
+        tz,
       }),
-    [agenda, wsTodos, doneRows, now, nowTz],
+    [agenda, wsTodos, now, tz],
   )
 
   const tomorrowWeekday = useMemo(() => {
@@ -1359,8 +1382,8 @@ function TodayRightView({
         </>
       )}
       <PanelHead
-        title={t("pages:chatRight.today.title")}
-        closeLabel={t("pages:chatRight.hideRail")}
+        title={t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+        closeLabel={t(CHAT_RIGHT_RAIL_TRIGGER.hideKey)}
         onClose={toggleRail}
         closeTest="data-rail-close"
         data-rail-head
@@ -1370,19 +1393,12 @@ function TodayRightView({
             {todayDateLabel}
           </span>
         )}
-        <span className="ml-auto truncate type-footnote text-tertiary tabular-nums">
-          {t("pages:chatRight.today.meetingCount", {
-            count: preModel.timedEvents.length + preModel.allDayEvents.length,
-          })}
-          {preModel.doneMarkers.length > 0 &&
-            ` · ${t("pages:chatRight.today.doneCount", { count: preModel.doneMarkers.length })}`}
-        </span>
       </PanelHead>
 
       <ScrollPane testAttr={{ "data-chat-right-panel": "today" }}>
         <div className="flex min-w-0 flex-col gap-4 px-4 pb-6 pt-3">
           {calError && (
-            <div className="rounded-md bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground">
+            <div className="py-1 type-footnote text-muted-foreground" data-chat-right-calendar-error>
               {t("pages:chatRight.today.calendarUnavailable")}
             </div>
           )}
@@ -1406,235 +1422,191 @@ function TodayRightView({
             </div>
           )}
 
-          {/* Day Timeline */}
+          {/* Day Schedule (collapse empty 10-hour grid when no timed meetings exist today) */}
           <section className="min-w-0" data-chat-right-today-timeline>
-            <div
-              className="relative mt-1.5 mb-2 select-none"
-              style={{ height: `${totalHeightPx}px` }}
-            >
-              {/* Hourly hairlines + time gutter */}
-              {preModel.hours.map((hour, idx) => {
-                const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
-                const hideLabel =
-                  preModel.showNowLine &&
-                  Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
-                return (
-                  <div
-                    key={hour}
-                    className="pointer-events-none absolute inset-x-0 flex items-start"
-                    style={{
-                      top: `${topPx}px`,
-                      height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
-                    }}
-                  >
-                    <span
-                      className={cn(
-                        "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
-                        hideLabel && "opacity-0",
-                      )}
-                    >
-                      {`${String(hour).padStart(2, "0")}:00`}
-                    </span>
-                    <div className="flex-1 border-t border-border/50" />
-                  </div>
-                )
-              })}
-              {/* Closing hour tick at end of timeline */}
+            {preModel.timedEvents.length > 0 ? (
               <div
-                className="pointer-events-none absolute inset-x-0 flex items-start"
-                style={{ top: `${totalHeightPx}px` }}
+                className="relative mt-1.5 mb-2 select-none"
+                style={{ height: `${totalHeightPx}px` }}
               >
-                <span
-                  className={cn(
-                    "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                {/* Hourly hairlines + time gutter */}
+                {preModel.hours.map((hour, idx) => {
+                  const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
+                  const hideLabel =
                     preModel.showNowLine &&
-                      Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
-                        NOW_LABEL_COLLISION_MIN &&
-                      "opacity-0",
-                  )}
-                >
-                  {`${String(preModel.endHour).padStart(2, "0")}:00`}
-                </span>
-                <div className="flex-1 border-t border-border/50" />
-              </div>
-
-              {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
-              {preModel.showNowLine && (
-                <div
-                  className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
-                  style={{
-                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                  }}
-                  aria-hidden
-                  data-chat-right-now-bar
-                />
-              )}
-
-              {/* Event + marker column (z-10 cards occlude horizontal now bar cleanly) */}
-              <div className="absolute inset-y-0 left-11 right-0">
-                {/* Meetings */}
-                {preModel.timedEvents.map((ev) => {
-                  const topPx = (ev.topMin - startMin) * pxPerMin
-                  const heightPx = Math.max(22, (ev.bottomMin - ev.topMin) * pxPerMin)
-                  const widthPct = (ev.span / ev.cols) * 100
-                  const leftPct = (ev.col / ev.cols) * 100
-                  const hasDoneNear = preModel.doneMarkers.some(
-                    (m) =>
-                      m.slotMinutes >= ev.topMin - 12 &&
-                      m.slotMinutes <= ev.bottomMin + 6,
-                  )
-                  const effectiveWidthPct = hasDoneNear ? Math.min(widthPct, 62) : widthPct
-                  const compactInline = heightPx < 36
+                    Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
                   return (
                     <div
-                      key={ev.id}
-                      data-chat-right-today-event={ev.id}
-                      data-status={ev.status}
-                      className={cn(
-                        "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border px-2 py-0.5",
-                        ev.status === "past" && "border-border/55 bg-sidebar",
-                        ev.status === "upcoming" && "border-border/70 bg-card",
-                        ev.status === "current" &&
-                          "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
-                      )}
+                      key={hour}
+                      className="pointer-events-none absolute inset-x-0 flex items-start"
                       style={{
                         top: `${topPx}px`,
-                        height: `${heightPx}px`,
-                        left: `${leftPct}%`,
-                        width:
-                          !hasDoneNear && ev.col + ev.span === ev.cols
-                            ? `${effectiveWidthPct}%`
-                            : `calc(${effectiveWidthPct}% - 2px)`,
+                        height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
                       }}
                     >
-                      {compactInline ? (
-                        <div className="flex min-w-0 items-center gap-1.5 truncate type-footnote">
-                          <span
-                            className={cn(
-                              "min-w-0 truncate font-medium",
-                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                            )}
-                          >
-                            {ev.title}
-                          </span>
-                          <span className="shrink-0 font-mono type-label tabular-nums text-tertiary">
-                            {`${ev.startHm}–${ev.endHm}`}
-                          </span>
-                        </div>
-                      ) : (
-                        <>
-                          <div
-                            className={cn(
-                              "truncate type-footnote font-medium",
-                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                            )}
-                          >
-                            {ev.title}
-                          </div>
-                          <div className="flex items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
-                            <span>{`${ev.startHm}–${ev.endHm}`}</span>
-                            {ev.location && (
-                              <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
-                                <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
-                                <span className="truncate">{ev.location}</span>
-                              </span>
-                            )}
-                          </div>
-                        </>
-                      )}
+                      <span
+                        className={cn(
+                          "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                          hideLabel && "opacity-0",
+                        )}
+                      >
+                        {`${String(hour).padStart(2, "0")}:00`}
+                      </span>
+                      <div className="flex-1 border-t border-border/50" />
                     </div>
                   )
                 })}
-
-                {/* Steve completed markers at completion timestamps */}
-                {preModel.doneMarkers.map((m) => {
-                  const topPx = (m.slotMinutes - startMin) * pxPerMin
-                  const hasEventNear = preModel.timedEvents.some(
-                    (ev) =>
-                      m.slotMinutes >= ev.topMin - 12 &&
-                      m.slotMinutes <= ev.bottomMin + 6,
-                  )
-                  return (
-                    <button
-                      key={m.key}
-                      type="button"
-                      onClick={() => onSelectRow(m.row)}
-                      data-chat-right-done-marker={m.key}
-                      className={cn(
-                        "absolute z-10 flex -translate-y-1/2 items-center gap-1.5 rounded-md border border-border/55 bg-sidebar/95 px-2 py-0.5 type-label text-foreground transition-colors hover:border-success/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        hasEventNear
-                          ? cn("right-0 max-w-[180px]", m.lane === 1 && "right-16")
-                          : "inset-x-0 justify-between",
-                      )}
-                      style={{ top: `${topPx}px` }}
-                      title={`${m.hm} ${m.title}`}
-                    >
-                      {hasEventNear ? (
-                        <>
-                          <CircleCheckIcon
-                            className="size-3 shrink-0 text-success"
-                            strokeWidth={2}
-                            aria-hidden
-                          />
-                          <span className="shrink-0 font-mono tabular-nums text-success">
-                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
-                          </span>
-                          <span className="min-w-0 truncate text-muted-foreground">
-                            {m.title}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <CircleCheckIcon
-                              className="size-3 shrink-0 text-success"
-                              strokeWidth={2}
-                              aria-hidden
-                            />
-                            <span className="min-w-0 truncate text-foreground">
-                              {m.title}
-                            </span>
-                          </span>
-                          <span className="shrink-0 font-mono tabular-nums text-success">
-                            {t("pages:chatRight.today.doneAt", { time: m.hm })}
-                          </span>
-                        </>
-                      )}
-                    </button>
-                  )
-                })}
-
-              </div>
-
-              {/* Red Now gutter clock & dot above cards */}
-              {preModel.showNowLine && (
+                {/* Closing hour tick at end of timeline */}
                 <div
-                  className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
-                  style={{
-                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                  }}
-                  aria-label={t("pages:chatRight.today.now")}
-                  data-chat-right-now-line
+                  className="pointer-events-none absolute inset-x-0 flex items-start"
+                  style={{ top: `${totalHeightPx}px` }}
                 >
-                  <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
-                    {hmIn(now, nowTz)}
-                  </span>
                   <span
-                    className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
-                    aria-hidden
-                  />
+                    className={cn(
+                      "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                      preModel.showNowLine &&
+                        Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
+                          NOW_LABEL_COLLISION_MIN &&
+                        "opacity-0",
+                    )}
+                  >
+                    {`${String(preModel.endHour).padStart(2, "0")}:00`}
+                  </span>
+                  <div className="flex-1 border-t border-border/50" />
                 </div>
-              )}
-            </div>
 
-            {preModel.timedEvents.length === 0 &&
+                {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
+                {preModel.showNowLine && (
+                  <div
+                    className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
+                    style={{
+                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                    }}
+                    aria-hidden
+                    data-chat-right-now-bar
+                  />
+                )}
+
+                {/* Event column (z-10 cards occlude horizontal now bar cleanly) */}
+                <div className="absolute inset-y-0 left-11 right-0">
+                  {preModel.timedEvents.map((ev) => {
+                    const compactInline = ev.heightPx < TIMELINE_EVENT_COMPACT_HEIGHT_PX
+                    const leftStyle = `${(ev.col / ev.cols) * 100}%`
+                    const widthStyle =
+                      ev.col + ev.span === ev.cols
+                        ? `${(ev.span / ev.cols) * 100}%`
+                        : `calc(${(ev.span / ev.cols) * 100}% - 2px)`
+                    const fullRange = `${ev.startHm}–${ev.endHm}`
+                    const timeText = ev.cols >= 2 ? ev.startHm : fullRange
+                    const eventTitleTip = ev.location
+                      ? `${ev.title} · ${fullRange} · ${ev.location}`
+                      : `${ev.title} · ${fullRange}`
+                    return (
+                      <div
+                        key={ev.id}
+                        data-chat-right-today-event={ev.id}
+                        data-status={ev.status}
+                        title={eventTitleTip}
+                        className={cn(
+                          "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border py-0.5",
+                          ev.cols >= 2 ? "px-1.5" : "px-2",
+                          ev.status === "past" && "border-border/55 bg-sidebar",
+                          ev.status === "upcoming" && "border-border/70 bg-card",
+                          ev.status === "current" &&
+                            "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
+                        )}
+                        style={{
+                          top: `${ev.topPx}px`,
+                          height: `${ev.heightPx}px`,
+                          left: leftStyle,
+                          width: widthStyle,
+                        }}
+                      >
+                        {compactInline ? (
+                          <div
+                            data-chat-right-event-row
+                            className={cn(
+                              "flex min-w-0 items-center truncate type-footnote",
+                              ev.cols >= 2 ? "gap-1" : "gap-1.5",
+                            )}
+                          >
+                            <span
+                              data-chat-right-event-title
+                              className={cn(
+                                "min-w-[1.5rem] flex-1 truncate font-medium",
+                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
+                              )}
+                            >
+                              {ev.title}
+                            </span>
+                            <span
+                              data-chat-right-event-time
+                              className="shrink-0 font-mono type-label tabular-nums text-tertiary"
+                            >
+                              {timeText}
+                            </span>
+                          </div>
+                        ) : (
+                          <>
+                            <div
+                              data-chat-right-event-title
+                              className={cn(
+                                "truncate type-footnote font-medium",
+                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
+                              )}
+                            >
+                              {ev.title}
+                            </div>
+                            <div className="flex min-w-0 items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
+                              <span data-chat-right-event-time className="shrink-0 font-mono">
+                                {timeText}
+                              </span>
+                              {ev.location && ev.cols === 1 && (
+                                <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
+                                  <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
+                                  <span className="truncate">{ev.location}</span>
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Red Now gutter clock & dot above cards */}
+                {preModel.showNowLine && (
+                  <div
+                    className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
+                    style={{
+                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                    }}
+                    aria-label={t("pages:chatRight.today.now")}
+                    data-chat-right-now-line
+                  >
+                    <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
+                      {hmIn(now, tz)}
+                    </span>
+                    <span
+                      className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
+                      aria-hidden
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              agenda !== null &&
               preModel.allDayEvents.length === 0 &&
-              preModel.doneMarkers.length === 0 &&
               !calError && (
-                <Blank className="mt-2 px-3 py-2.5 type-footnote">
+                <div
+                  data-chat-right-today-empty
+                  className="py-1 type-footnote text-muted-foreground"
+                >
                   {t("pages:chatRight.today.noEvents")}
-                </Blank>
-              )}
+                </div>
+              )
+            )}
           </section>
 
           {/* 明天 · 周X */}
@@ -1645,9 +1617,11 @@ function TodayRightView({
               })}
             </SectionLabel>
             {preModel.tomorrowEntries.length === 0 ? (
-              <Blank className="px-2 py-2 type-footnote">
-                {t("pages:chatRight.today.tomorrowEmpty")}
-              </Blank>
+              (agenda !== null || calError !== null) && (
+                <div className="py-1 type-footnote text-muted-foreground" data-chat-right-tomorrow-empty>
+                  {t("pages:chatRight.today.tomorrowEmpty")}
+                </div>
+              )
             ) : (
               <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
                 {preModel.tomorrowEntries.map((entry) => {
@@ -1703,6 +1677,8 @@ function TodayRightView({
               </div>
             )}
           </section>
+
+          {noticesRequested && <NoticesSection active={open} />}
         </div>
       </ScrollPane>
     </>
@@ -1780,17 +1756,15 @@ export function ChatRightRail({
   selectedTarget,
   onSelectTab,
   onClearTarget,
-  onSelectRow,
-  doneTodayRows,
+  tz,
 }: {
   selectedTarget: SelectedChatTarget | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
-  onSelectRow: (row: ChatTodoRow) => void
-  doneTodayRows: readonly ChatTodoRow[]
+  tz: string
 }) {
   const t = useT()
-  const { railOpen } = useRail()
+  const { railOpen, sheetOpen } = useRail()
   const isWide = useMedia("(min-width: 1024px)")
   const isXl = useMedia("(min-width: 1280px)")
   const isOverlayOpen = !isXl && isWide && railOpen
@@ -1805,7 +1779,8 @@ export function ChatRightRail({
   const handleClearTarget = useCallback(() => {
     const active = document.activeElement
     const asideEl = document.querySelector('[data-rail="aside"]')
-    if (active instanceof HTMLElement && asideEl?.contains(active)) {
+    const sheetEl = document.querySelector('[data-rail="sheet"]')
+    if (active instanceof HTMLElement && (asideEl?.contains(active) || sheetEl?.contains(active))) {
       restoreTodayFocusRef.current = true
     }
     onClearTarget()
@@ -1817,13 +1792,15 @@ export function ChatRightRail({
     prevTargetKeyRef.current = nextKey
     if (prevKey && !nextKey && restoreTodayFocusRef.current) {
       restoreTodayFocusRef.current = false
-      if (railOpen && isWide) {
-        const closeBtn = document.querySelector<HTMLElement>('[data-rail="aside"] [data-rail-close]')
+      const containerSelector = isWide ? '[data-rail="aside"]' : '[data-rail="sheet"]'
+      const openNow = isWide ? railOpen : sheetOpen
+      if (openNow) {
+        const closeBtn = document.querySelector<HTMLElement>(`${containerSelector} [data-rail-close]`)
         const fallback = document.querySelector<HTMLElement>("[data-rail-toggle]")
         ;(closeBtn ?? fallback)?.focus({ preventScroll: true })
       }
     }
-  }, [selectedTarget?.key, railOpen, isWide])
+  }, [selectedTarget?.key, railOpen, sheetOpen, isWide])
 
   useLayoutEffect(() => {
     if (isOverlayOpen && !wasOverlayOpenRef.current) {
@@ -1870,9 +1847,8 @@ export function ChatRightRail({
     />
   ) : (
     <TodayRightView
-      open={railOpen && isWide}
-      onSelectRow={onSelectRow}
-      doneRows={doneTodayRows}
+      open={isWide ? railOpen : sheetOpen}
+      tz={tz}
     />
   )
 
@@ -1903,7 +1879,21 @@ export function ChatRightRail({
           {content}
         </aside>
       )}
-      <ChatRailSheet />
+      {!isWide && (
+        <Sheet open={sheetOpen} onOpenChange={setRailSheetOpen}>
+          <SheetContent
+            side="right"
+            showCloseButton={false}
+            className="w-[88vw] max-w-[380px]! gap-0 overflow-hidden bg-sidebar p-0"
+            data-rail="sheet"
+          >
+            <SheetTitle className="sr-only">
+              {selectedTarget ? panelLabel : t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+            </SheetTitle>
+            {content}
+          </SheetContent>
+        </Sheet>
+      )}
     </>
   )
 }

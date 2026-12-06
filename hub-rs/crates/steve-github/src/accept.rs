@@ -67,7 +67,7 @@ pub fn register(r: &mut Registry) -> Slot {
     r.decision(PR_MERGE, Box::new(PrMergeDecisions(slot.clone())));
     r.decision(CI_RERUN, Box::new(CiRerunDecisions(slot.clone())));
     r.decision(
-        crate::comment::COMMENT,
+        steve_store::github::COMMENT_SUBJECT_TYPE,
         Box::new(crate::comment::CommentDecisions(slot.clone())),
     );
     r.item_panel(Box::new(crate::panel::GhPanels(slot.clone())));

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon, CircleAlertIcon, CircleSlashIcon } from "lucide-react"
+import { analysisReportDotStatus, analysisReportLabelKey, analysisReportTone, closedAnalysisReport } from "@/analysis-report"
+import { AnalysisReportActions } from "@/github/analysis-report-actions"
 import type { HeroCue } from "@/bus"
 import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
 import { DependencyWaitPanel } from "@/dependency-wait-panel"
@@ -168,6 +170,7 @@ export function MuseItemStage({
   const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
   const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
   const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
+  const closedReport = closedAnalysisReport(state.kind, item.analysisReport)
 
   const liveSlot = (() => {
     if (state.kind === "waitingSubtasks") {
@@ -298,12 +301,27 @@ export function MuseItemStage({
           <Robot k={stageBotId} size={mascotSize} live cue={effectiveCue} listenGlobalCue={false} />
         </button>
 
-        <div className={cn("min-w-0 flex-1", !detail && !speechText && "self-center")}>
+        <div className={cn("min-w-0 flex-1", !detail && !speechText && state.kind !== "done" && "self-center")}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <StatusDot s={stageDotStatus(state.kind)} />
-            <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
-              {t(`views:itemState.${state.kind}`)}
-            </h2>
+            {closedReport ? (
+              <>
+                <StatusDot s={analysisReportDotStatus(closedReport.state)} />
+                <h2
+                  className={cn("type-headline", STATE_INK[analysisReportTone(closedReport.state)])}
+                  data-state-title
+                  data-analysis-report-status={closedReport.state}
+                >
+                  {t(analysisReportLabelKey(closedReport))}
+                </h2>
+              </>
+            ) : (
+              <>
+                <StatusDot s={stageDotStatus(state.kind)} />
+                <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
+                  {t(`views:itemState.${state.kind}`)}
+                </h2>
+              </>
+            )}
             {state.kind === "waitingSubtasks" && workflowProgress && (
               <span className="type-footnote tabular-nums text-muted-foreground" data-state-workflow-progress>
                 · {workflowProgress}
@@ -337,6 +355,10 @@ export function MuseItemStage({
           )}
           {!speechText && state.kind === "idle" && !detail && (
             <p className="mt-0.5 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
+          )}
+
+          {closedReport && (
+            <AnalysisReportActions itemId={item.id} report={closedReport} />
           )}
 
           {item.placement?.reason === "coordinator_deferred" && (

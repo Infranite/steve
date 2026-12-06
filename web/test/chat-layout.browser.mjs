@@ -147,8 +147,8 @@ try {
     }
     if (width === 390) {
       await page.locator("[data-rail-toggle]").click()
-      await page.locator('[data-rail="sheet"]').waitFor()
-      assert.ok(await page.getByRole("heading", { name: "事项和通知" }).count())
+      await page.locator('[data-rail="sheet"] [data-chat-right-panel="today"]').waitFor()
+      assert.ok(await page.getByRole("heading", { name: "今天" }).count())
       await page.keyboard.press("Escape")
     } else {
       await page.locator("[data-rail-toggle]").click()
