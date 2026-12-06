@@ -17,6 +17,7 @@ use steve_modules::contacts::{self, PartyHooks};
 use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, call, caller};
 use steve_modules::{ApiError, Caller};
 use steve_store::testkit::modules::accounts as fixtures;
+use steve_types::{DecisionPrompt, MergeProposalReason};
 
 struct TestGmailProvider;
 
@@ -434,10 +435,12 @@ async fn same_name_and_signature_org_gives_a_proposal() {
             got.account_id.as_str()
         )
     );
-    assert_eq!(
-        reason,
-        "邮件签名写着 Sarah Chen · Acme，和 Sarah Chen 同名同组织"
-    );
+    let expected_reason = MergeProposalReason::SignatureSameOrg {
+        display_name: "Sarah Chen".into(),
+        signature_org: "Acme".into(),
+        contact_name: "Sarah Chen".into(),
+    };
+    assert_eq!(reason, expected_reason);
     assert_eq!((conf, status.as_str()), (0.6, "open"));
 
     let d = t
@@ -448,7 +451,19 @@ async fn same_name_and_signature_org_gives_a_proposal() {
     assert_eq!(d.kind, "propose");
     assert_eq!(d.subject_type, "party_merge");
     assert_eq!(d.subject_id, mp);
-    assert_eq!(d.question, "sarah.c.design@gmail.com 可能是 Sarah Chen");
+    assert!(d.question.is_empty(), "expected empty raw question");
+    assert!(
+        d.draft.is_empty(),
+        "party_merge must not stuff reason JSON into draft"
+    );
+    assert_eq!(
+        d.question_template,
+        Some(DecisionPrompt::PartyMerge {
+            handle: "sarah.c.design@gmail.com".into(),
+            into_name: "Sarah Chen".into(),
+            reason: expected_reason,
+        })
+    );
     assert_eq!(d.options, vec!["merge".to_string(), "not_same".to_string()]);
     assert_eq!(d.status, steve_types::DecisionStatus::Open);
     assert!(d.item_id.is_none());
@@ -502,12 +517,16 @@ async fn same_name_by_alias_and_domain_org() {
     // the prefix differs, the domain is Acme's, the display name is an alias
     let got = ident(&t, "mail", "s.chen@acme.io", &named("sarah")).unwrap();
     assert!(got.proposal.is_some());
-    let reason: String = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
+    let reason = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
         .unwrap()
         .reason;
     assert_eq!(
         reason,
-        "sarah 的邮箱域名属于 Acme，和 Sarah Chen 同名同组织"
+        MergeProposalReason::SameNameSameOrg {
+            display_name: "sarah".into(),
+            org_name: "Acme".into(),
+            contact_name: "Sarah Chen".into(),
+        }
     );
     let into: String = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
         .unwrap()
@@ -2119,7 +2138,9 @@ async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_i
                 from: &short_party,
                 into: &confirmed,
                 account: &short_acc.id,
-                reason: "同群出现",
+                reason: &MergeProposalReason::ExternalHandleMatch {
+                    name: "Confirmed".into(),
+                },
                 confidence: 0.7,
             })?;
 

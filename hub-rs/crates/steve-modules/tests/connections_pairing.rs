@@ -1408,10 +1408,10 @@ async fn reclaim_accepts_me_party_proven_by_create_audit_without_me_rel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() {
-    use steve_modules::accounts::identify::MergeProposalReason;
     use steve_modules::contacts::merge::{merge_tx_confirmed, pending, split_tx};
     use steve_store::base::Viewer;
     use steve_store::{Accounts, MergeProposals};
+    use steve_types::{DecisionPrompt, MergeProposalReason};
 
     let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
     let (s, v) = create(&h, "test_self", json!({})).await;
@@ -1463,18 +1463,7 @@ async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() 
         .iter()
         .find(|p| p.from == confirmed_contact && p.into == me_id)
         .expect("stored proposal");
-    assert_eq!(
-        MergeProposalReason::decode(&stored_prop.reason).as_ref(),
-        Some(&expected_reason)
-    );
-    assert!(
-        !stored_prop
-            .reason
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-        "stored proposal reason must not embed hardcoded Chinese: {}",
-        stored_prop.reason
-    );
+    assert_eq!(stored_prop.reason, expected_reason);
 
     let ports = steve_modules::accounts::ports();
     let api_pending = pending(&h.env.modules, &ports, &caller(WS, ME)).expect("GET /merges");
@@ -1483,8 +1472,24 @@ async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() 
         .iter()
         .find(|p| p.id == stored_prop.id)
         .expect("api proposal");
-    assert_eq!(api_prop.reason, "");
-    assert_eq!(api_prop.reason_detail.as_ref(), Some(&expected_reason));
+    assert_eq!(api_prop.reason, expected_reason);
+
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::DecisionRows(r).get(stored_prop.decision.as_deref().unwrap()))
+        .unwrap()
+        .expect("party_merge decision");
+    assert!(dec.draft.is_empty());
+    assert!(dec.question.is_empty());
+    assert_eq!(
+        dec.question_template,
+        Some(DecisionPrompt::PartyMerge {
+            handle: "split_conf@example.com".into(),
+            into_name: api_prop.into.head.name.clone(),
+            reason: expected_reason,
+        })
+    );
 
     // Merge the confirmed contact too, then split both merges (LIFO) back to their own contacts.
     let conf_merge_id = h

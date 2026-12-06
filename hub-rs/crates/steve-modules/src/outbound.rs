@@ -193,6 +193,49 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 clean_opt(&mut sample.url);
             }
         }
+        DecisionPrompt::PartyMerge {
+            handle,
+            into_name,
+            reason,
+        } => {
+            clean(handle);
+            clean(into_name);
+            match reason {
+                steve_types::MergeProposalReason::VerifiedSelfHandle { handle } => clean(handle),
+                steve_types::MergeProposalReason::ExternalHandleMatch { name } => clean(name),
+                steve_types::MergeProposalReason::SameNameSameOrg {
+                    display_name,
+                    org_name,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(org_name);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::SignatureSameOrg {
+                    display_name,
+                    signature_org,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(signature_org);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::MeEmail { email, me_name } => {
+                    clean(email);
+                    clean(me_name);
+                }
+                steve_types::MergeProposalReason::MeNameAndDomain {
+                    name,
+                    domain,
+                    me_name,
+                } => {
+                    clean(name);
+                    clean(domain);
+                    clean(me_name);
+                }
+            }
+        }
         _ => {}
     }
 }

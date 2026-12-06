@@ -372,6 +372,10 @@ export default {
   mergeReason: {
     verifiedSelfHandle: "连接验证的本人账号标识（{{handle}}）与该联系人相同，需确认是否为同一人",
     externalHandleMatch: "外部账号与「{{name}}」存在相同标识，需确认是否为同一人",
+    sameNameSameOrg: "{{displayName}} 的邮箱域名属于 {{orgName}}，和 {{contactName}} 同名同组织",
+    signatureSameOrg: "邮件签名写着 {{displayName}} · {{signatureOrg}}，和 {{contactName}} 同名同组织",
+    meEmail: "邮箱 {{email}} 是「{{meName}}」用过的邮箱",
+    meNameAndDomain: "{{name}} 和「{{meName}}」同名，邮箱域名 {{domain}} 也是「{{meName}}」在用的",
   },
   /* the line under a contacts decision's question, by subject_type */
   decision: {

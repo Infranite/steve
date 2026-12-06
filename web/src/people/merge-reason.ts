@@ -1,39 +1,35 @@
-import type { MergeProposalReason } from "../api/people.ts"
+import type { MergeProposalReason } from "../gen/MergeProposalReason.ts"
 import { t } from "../i18n/index.ts"
 
-/** Parses a JSON-encoded [`MergeProposalReason`] stored in `draft` or `reason`, returning
- *  `undefined` for legacy plain strings or malformed payloads. */
-export function parseMergeProposalReason(raw: string | undefined | null): MergeProposalReason | undefined {
-  if (!raw || !raw.trimStart().startsWith("{")) return undefined
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return undefined
-  }
-  if (!parsed || typeof parsed !== "object") return undefined
-  const record = parsed as Record<string, unknown>
-  if (record.code === "verified_self_handle" && typeof record.handle === "string") {
-    return { code: "verified_self_handle", handle: record.handle }
-  }
-  if (record.code === "external_handle_match" && typeof record.name === "string") {
-    return { code: "external_handle_match", name: record.name }
-  }
-  return undefined
-}
-
-/** Formats a merge proposal reason from typed `detail` or encoded `reason` through `i18n`, falling
- *  back only for pre-existing plain-text reasons. */
-export function formatMergeProposalReason(
-  reason: string | undefined | null,
-  detail?: MergeProposalReason | null,
-): string {
-  const parsed = detail ?? parseMergeProposalReason(reason)
-  if (!parsed) return reason ?? ""
-  switch (parsed.code) {
+/** Exhaustively localizes a structured [`MergeProposalReason`] at the UI edge. */
+export function formatMergeProposalReason(reason: MergeProposalReason): string {
+  switch (reason.code) {
     case "verified_self_handle":
-      return t("people:mergeReason.verifiedSelfHandle", { handle: parsed.handle })
+      return t("people:mergeReason.verifiedSelfHandle", { handle: reason.handle })
     case "external_handle_match":
-      return t("people:mergeReason.externalHandleMatch", { name: parsed.name })
+      return t("people:mergeReason.externalHandleMatch", { name: reason.name })
+    case "same_name_same_org":
+      return t("people:mergeReason.sameNameSameOrg", {
+        displayName: reason.display_name,
+        orgName: reason.org_name,
+        contactName: reason.contact_name,
+      })
+    case "signature_same_org":
+      return t("people:mergeReason.signatureSameOrg", {
+        displayName: reason.display_name,
+        signatureOrg: reason.signature_org,
+        contactName: reason.contact_name,
+      })
+    case "me_email":
+      return t("people:mergeReason.meEmail", {
+        email: reason.email,
+        meName: reason.me_name,
+      })
+    case "me_name_and_domain":
+      return t("people:mergeReason.meNameAndDomain", {
+        name: reason.name,
+        domain: reason.domain,
+        meName: reason.me_name,
+      })
   }
 }

@@ -4,7 +4,7 @@
 //! contacts on initial connect, re-authorization, and live reconnect:
 //!
 //! 1. unclaimed structured keys attach to your account / “我”;
-//! 2. [`claimable`] contacts (never confirmed by hand) merge into “我” (normal, splittable merge);
+//! 2. claimable contacts (never confirmed by hand, inspected via `claimable_profile`) merge into “我” (normal, splittable merge);
 //! 3. manually confirmed/edited active non-bot/non-`me` contacts (`!claimable`) open a
 //!    `party_merge` proposal via [`identify::propose_merge_into_me`] instead of silently failing or
 //!    silently merging.
@@ -19,7 +19,7 @@ use steve_store::base::Viewer;
 use steve_store::{Accounts, ContactMerges, Systems, W};
 
 use super::connections::AccountInfo;
-use super::identify::{self, Attach, MergeProposalReason};
+use super::identify::{self, Attach};
 use super::repo::System;
 use super::service as asvc;
 use crate::ApiResult;
@@ -27,6 +27,7 @@ use crate::contacts::PartyHooks;
 use crate::contacts::merge::merge_tx_confirmed;
 use crate::contacts::profile;
 use crate::contacts::repo::Party;
+use steve_types::MergeProposalReason;
 
 fn claimable_profile(tx: &mut W<'_>, ws: &str, p: &Party) -> ApiResult<bool> {
     if p.kind != "contact" || p.status != "active" || p.is_me() {
@@ -39,17 +40,6 @@ fn claimable_profile(tx: &mut W<'_>, ws: &str, p: &Party) -> ApiResult<bool> {
         }
         _ => false,
     })
-}
-
-/// May an account on `p` be claimed into `into_id` without asking: never when `p` and `into_id`
-/// were previously merged and split back; otherwise an active contact nobody confirmed by hand —
-/// `unconfirmed` (made by `identify`), or made `real` only by a run on the provider's name
-/// (`source` chat / sync, no kind or name a person set).
-pub fn claimable(tx: &mut W<'_>, ws: &str, p: &Party, into_id: &str) -> ApiResult<bool> {
-    if ContactMerges(tx).was_split(ws, &p.id, into_id)? {
-        return Ok(false);
-    }
-    claimable_profile(tx, ws, p)
 }
 
 /// Target account metadata used to attach newly discovered unclaimed structured keys during

@@ -8,7 +8,7 @@
 //!    by the mail signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
 //! 4. otherwise a new unconfirmed contact, working at the domain's organization when there is one.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use steve_store::base::links::{self, NewLink};
 use steve_store::base::{DecisionKind, ObjRef, Viewer, Visibility};
@@ -16,6 +16,7 @@ use steve_store::{
     Accounts, Connections, ContactMerges, DecisionRows, MatchRules, MergeProposals, NewDecision,
     NewMergeProposal, Systems, W, uid,
 };
+use steve_types::{DecisionPrompt, MergeProposalReason};
 
 use super::repo::{Account, NewAccount, System};
 use super::service::{self as svc, normalize, own_system};
@@ -551,7 +552,7 @@ fn same_name(
     display_name: &str,
     org: Option<&str>,
     hints: &Hints,
-) -> ApiResult<Option<(Party, String)>> {
+) -> ApiResult<Option<(Party, MergeProposalReason)>> {
     if display_name.chars().count() < 2 {
         return Ok(None);
     }
@@ -569,7 +570,7 @@ fn same_name(
             ..Default::default()
         },
     )?;
-    let mut found: Vec<(Party, String)> = Vec::new();
+    let mut found: Vec<(Party, MergeProposalReason)> = Vec::new();
     for p in named {
         let same =
             p.name.to_lowercase() == key || p.aliases.iter().any(|a| a.to_lowercase() == key);
@@ -582,10 +583,11 @@ fn same_name(
             .filter(|j| j.to.is_none())
         {
             if org == Some(j.org_id.as_str()) {
-                why = Some(format!(
-                    "{display_name} 的邮箱域名属于 {}，和 {} 同名同组织",
-                    j.org_name, p.name
-                ));
+                why = Some(MergeProposalReason::SameNameSameOrg {
+                    display_name: display_name.to_owned(),
+                    org_name: j.org_name,
+                    contact_name: p.name.clone(),
+                });
                 break;
             }
             if let Some(s) = sig {
@@ -597,10 +599,11 @@ fn same_name(
                 if j.org_name.to_lowercase() == s.to_lowercase()
                     || aliases.iter().any(|a| a.to_lowercase() == s.to_lowercase())
                 {
-                    why = Some(format!(
-                        "邮件签名写着 {display_name} · {s}，和 {} 同名同组织",
-                        p.name
-                    ));
+                    why = Some(MergeProposalReason::SignatureSameOrg {
+                        display_name: display_name.to_owned(),
+                        signature_org: s.to_owned(),
+                        contact_name: p.name.clone(),
+                    });
                     break;
                 }
             }
@@ -704,7 +707,10 @@ pub fn propose_if_me(
         .iter()
         .find(|e| aliases.contains(e) || user_email.as_ref() == Some(*e) || me_emails.contains(e))
     {
-        Some(format!("邮箱 {e} 是「{}」用过的邮箱", me.name))
+        Some(MergeProposalReason::MeEmail {
+            email: (*e).clone(),
+            me_name: me.name.clone(),
+        })
     } else {
         let key = name.map(|n| n.trim().to_lowercase()).unwrap_or_default();
         let same_name = key.chars().count() >= 2
@@ -724,39 +730,15 @@ pub fn propose_if_me(
             .iter()
             .filter_map(|e| e.split_once('@'))
             .find(|(_, d)| domains.iter().any(|x| x == d))
-            .map(|(_, d)| {
-                format!(
-                    "{} 和「{}」同名，邮箱域名 {d} 也是「{}」在用的",
-                    name.unwrap_or("").trim(),
-                    me.name,
-                    me.name
-                )
+            .map(|(_, d)| MergeProposalReason::MeNameAndDomain {
+                name: name.unwrap_or("").trim().to_owned(),
+                domain: d.to_owned(),
+                me_name: me.name.clone(),
             })
     };
     match reason {
         Some(r) => propose(w, ws, &from, &me, &a, &r),
         None => Ok(None),
-    }
-}
-
-/// Structured reason attached to a `party_merge` proposal so user-facing copy is localized at
-/// the UI edge instead of hardcoded in Hub business logic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum MergeProposalReason {
-    /// A `claims_self` connection verified an account identifier already held by another contact.
-    VerifiedSelfHandle { handle: String },
-    /// An external account matched an identifier belonging to owner `"me"` during enrichment.
-    ExternalHandleMatch { name: String },
-}
-
-impl MergeProposalReason {
-    pub fn encode(&self) -> String {
-        serde_json::to_string(self).expect("MergeProposalReason serialization is infallible")
-    }
-
-    pub fn decode(raw: &str) -> Option<Self> {
-        serde_json::from_str(raw).ok()
     }
 }
 
@@ -789,8 +771,7 @@ pub fn propose_merge_into_me(
     let Some(a) = Accounts(w).get(account)? else {
         return Ok(None);
     };
-    let encoded = reason.encode();
-    propose(w, ws, &from, &me, &a, &encoded)
+    propose(w, ws, &from, &me, &a, reason)
 }
 
 /// Writes the merge proposal and opens its `party_merge` decision; the `party_merge` handler (P4)
@@ -803,7 +784,7 @@ fn propose(
     from: &Party,
     into: &Party,
     a: &Account,
-    reason: &str,
+    reason: &MergeProposalReason,
 ) -> ApiResult<Option<String>> {
     if ContactMerges(w).was_split(ws, &from.id, &into.id)? {
         return Ok(None);
@@ -831,11 +812,15 @@ fn propose(
         subject_id: id.clone(),
         item_id: None,
         session_id: None,
-        question: format!("{} 可能是 {}", a.handle_display, into.name),
-        draft: Some(reason.into()),
+        question: String::new(),
+        draft: None,
         options: Some(vec!["merge".into(), "not_same".into()]),
         requested_by: "steve".into(),
-        question_template: None,
+        question_template: Some(DecisionPrompt::PartyMerge {
+            handle: a.handle_display.clone(),
+            into_name: into.name.clone(),
+            reason: reason.clone(),
+        }),
         source: Some(steve_store::DecisionSource::Record),
         wait: None,
     })?;

@@ -142,7 +142,7 @@ function ProposalCard({ m }: { m: MergeProposal }) {
   const merge = () => run(m.decision_id ? api.decide(m.decision_id, "merge") : people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
   const from = proposalFromDisplay(m)
   const fromText = from.text || (m.account?.system_name ? t("people:identity.unnamed", { system: m.account.system_name }) : t("api:person.unknown"))
-  const reasonText = formatMergeProposalReason(m.reason, m.reason_detail)
+  const reasonText = formatMergeProposalReason(m.reason)
   return (
     /* who might be whom and why on the left, the answer on the right: one row on a desktop, stacked on a phone */
     <div className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3 shadow-[var(--lift)] sm:flex-row sm:items-center" data-merge={m.id}>
@@ -200,7 +200,9 @@ export function PeopleDecisionBody({ w, busy, act: choose }: { w: Wait; busy: bo
   const t = useT()
   const foot = (c: ReactNode) => <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-2.5!">{c}</CardFooter>
   const merge = w.subject === "party_merge", line = subjectLine(w.subject)
-  const draftText = merge ? formatMergeProposalReason(w.draft) : w.draft
+  const draftText = merge
+    ? (w.prompt?.code === "party_merge" ? formatMergeProposalReason(w.prompt.reason) : "")
+    : w.draft
   return <>
     <CardContent className="pb-4">
       {line && <div className="type-footnote text-muted-foreground">{line}</div>}

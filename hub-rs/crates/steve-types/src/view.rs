@@ -575,6 +575,12 @@ pub enum DecisionPrompt {
     /// Bot DM notice proposal (single or folded structural repeat).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     BotNoticeProposal(Box<BotNoticeProposalPrompt>),
+    /// Contact merge proposal prompt carrying its structured reason instead of stuffing JSON in `draft`.
+    PartyMerge {
+        handle: String,
+        into_name: String,
+        reason: crate::people::MergeProposalReason,
+    },
 }
 
 /// Rolling folding window (24 hours) for repeated structural bot DM notice proposals.

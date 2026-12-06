@@ -498,9 +498,13 @@ async fn a_new_contact_with_your_name_and_your_domain_is_proposed_not_merged() {
     let reason =
         inspect::merge_proposals::merge_proposal_reason_by_from_and_into(h.env.store(), &p, &h.me)
             .unwrap();
-    assert!(
-        reason.as_str().unwrap().contains("corp.example"),
-        "{reason}"
+    assert_eq!(
+        reason,
+        steve_types::MergeProposalReason::MeNameAndDomain {
+            name: name.clone(),
+            domain: "corp.example".into(),
+            me_name: name,
+        }
     );
     assert_eq!(
         inspect::decisions::count_decisions_by_party_merge_and_open(h.env.store()).unwrap(),

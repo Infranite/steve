@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import * as ui from "../src/i18n/index.ts"
-import { formatMergeProposalReason, parseMergeProposalReason } from "../src/people/merge-reason.ts"
+import { decisionText } from "../src/i18n/decision.ts"
+import { formatMergeProposalReason } from "../src/people/merge-reason.ts"
 
 await ui.languageReady
 
@@ -15,38 +16,82 @@ const inLang = async (lang, fn) => {
   }
 }
 
-test("formatMergeProposalReason localizes typed details and JSON drafts in zh-CN and en", async () => {
-  const selfDetail = { code: "verified_self_handle", handle: "user@example.com" }
-  const selfJson = JSON.stringify(selfDetail)
-  assert.deepEqual(parseMergeProposalReason(selfJson), selfDetail)
+test("formatMergeProposalReason renders all 6 typed variants identically to prior Hub copy in zh-CN and en", async () => {
+  const cases = [
+    {
+      reason: { code: "verified_self_handle", handle: "user@example.com" },
+      zh: "连接验证的本人账号标识（user@example.com）与该联系人相同，需确认是否为同一人",
+      en: "Verified account identifier (user@example.com) matches this contact; confirm whether it is the same person",
+    },
+    {
+      reason: { code: "external_handle_match", name: "Alex" },
+      zh: "外部账号与「Alex」存在相同标识，需确认是否为同一人",
+      en: "External account shares an identifier with Alex; confirm whether it is the same person",
+    },
+    {
+      reason: {
+        code: "same_name_same_org",
+        display_name: "sarah",
+        org_name: "Acme",
+        contact_name: "Sarah Chen",
+      },
+      zh: "sarah 的邮箱域名属于 Acme，和 Sarah Chen 同名同组织",
+      en: "sarah's email domain belongs to Acme, matching Sarah Chen's name and organization",
+    },
+    {
+      reason: {
+        code: "signature_same_org",
+        display_name: "Sarah Chen",
+        signature_org: "Acme",
+        contact_name: "Sarah Chen",
+      },
+      zh: "邮件签名写着 Sarah Chen · Acme，和 Sarah Chen 同名同组织",
+      en: "Email signature lists Sarah Chen · Acme, matching Sarah Chen's name and organization",
+    },
+    {
+      reason: { code: "me_email", email: "me@acme.io", me_name: "Lee" },
+      zh: "邮箱 me@acme.io 是「Lee」用过的邮箱",
+      en: "Email me@acme.io was previously used by Lee",
+    },
+    {
+      reason: {
+        code: "me_name_and_domain",
+        name: "Lee",
+        domain: "corp.example",
+        me_name: "Lee Peng",
+      },
+      zh: "Lee 和「Lee Peng」同名，邮箱域名 corp.example 也是「Lee Peng」在用的",
+      en: "Lee shares a name with Lee Peng, and Lee Peng also uses email domain corp.example",
+    },
+  ]
 
-  const zhSelf = await inLang("zh-CN", () => formatMergeProposalReason("", selfDetail))
-  const enSelf = await inLang("en", () => formatMergeProposalReason("", selfDetail))
-  assert.ok(zhSelf.includes("user@example.com"), zhSelf)
-  assert.ok(!zhSelf.includes("{"), `must not leak raw JSON: ${zhSelf}`)
-  assert.ok(enSelf.includes("user@example.com"), enSelf)
-  assert.ok(!enSelf.includes("verified_self_handle"), enSelf)
-  assert.equal(await inLang("zh-CN", () => formatMergeProposalReason(selfJson)), zhSelf)
-  assert.equal(await inLang("en", () => formatMergeProposalReason(selfJson)), enSelf)
-
-  const extDetail = { code: "external_handle_match", name: "Alex" }
-  const extJson = JSON.stringify(extDetail)
-  assert.deepEqual(parseMergeProposalReason(extJson), extDetail)
-
-  const zhExt = await inLang("zh-CN", () => formatMergeProposalReason(extJson))
-  const enExt = await inLang("en", () => formatMergeProposalReason(extJson))
-  assert.ok(zhExt.includes("Alex"), zhExt)
-  assert.ok(!zhExt.includes("{"), zhExt)
-  assert.ok(enExt.includes("Alex"), enExt)
-  assert.ok(!enExt.includes("external_handle_match"), enExt)
+  for (const c of cases) {
+    assert.equal(await inLang("zh-CN", () => formatMergeProposalReason(c.reason)), c.zh)
+    assert.equal(await inLang("en", () => formatMergeProposalReason(c.reason)), c.en)
+  }
 })
 
-test("formatMergeProposalReason falls back safely on legacy plain text, unknown JSON, and empty values", () => {
-  assert.equal(formatMergeProposalReason("legacy plain reason"), "legacy plain reason")
-  assert.equal(parseMergeProposalReason("legacy plain reason"), undefined)
-  assert.equal(parseMergeProposalReason("{not json"), undefined)
-  assert.equal(parseMergeProposalReason('{"code":"unknown"}'), undefined)
-  assert.equal(formatMergeProposalReason(""), "")
-  assert.equal(formatMergeProposalReason(undefined), "")
-  assert.equal(formatMergeProposalReason(null), "")
+test("decisionText localizes party_merge prompt in zh-CN and en", async () => {
+  const said = {
+    kind: "template",
+    template: {
+      code: "party_merge",
+      handle: "sarah.c.design@gmail.com",
+      into_name: "Sarah Chen",
+      reason: {
+        code: "signature_same_org",
+        display_name: "Sarah Chen",
+        signature_org: "Acme",
+        contact_name: "Sarah Chen",
+      },
+    },
+  }
+  assert.equal(
+    await inLang("zh-CN", () => decisionText(said)),
+    "sarah.c.design@gmail.com 可能是 Sarah Chen",
+  )
+  assert.equal(
+    await inLang("en", () => decisionText(said)),
+    "sarah.c.design@gmail.com may be Sarah Chen",
+  )
 })

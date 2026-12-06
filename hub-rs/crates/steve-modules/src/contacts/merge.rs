@@ -594,10 +594,7 @@ pub struct Proposal {
     pub from_nameless: bool,
     pub into: ContactBrief,
     pub account: Option<ProposalAccount>,
-    /// Legacy plain-text reason when `reason_detail` is `None`; empty when `reason_detail` is set.
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason_detail: Option<crate::accounts::identify::MergeProposalReason>,
+    pub reason: steve_types::MergeProposalReason,
     pub decision_id: Option<String>,
 }
 
@@ -789,11 +786,6 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 } else {
                     f.name.clone()
                 };
-                let (reason, reason_detail) =
-                    match crate::accounts::identify::MergeProposalReason::decode(&reason) {
-                        Some(detail) => (String::new(), Some(detail)),
-                        None => (reason, None),
-                    };
                 proposals.push(Proposal {
                     id,
                     from: svc::brief(r, &viewer, ports, &f)?,
@@ -802,7 +794,6 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     into: svc::brief(r, &viewer, ports, &i)?,
                     account,
                     reason,
-                    reason_detail,
                     decision_id,
                 });
             }
@@ -926,7 +917,7 @@ pub struct PartyMerge {
 
 fn proposal(tx: &mut W<'_>, id: &str) -> ApiResult<Option<(String, String, String, String)>> {
     Ok(MergeProposals(tx)
-        .get(id)?
+        .get_meta(id)?
         .map(|p| (p.ws, p.from, p.into, p.status)))
 }
 

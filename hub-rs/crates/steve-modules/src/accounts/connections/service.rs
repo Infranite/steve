@@ -2667,6 +2667,8 @@ impl Connections {
                         &info,
                         Some(&attach),
                     )?;
+                    // Reconnect alias attachment is background identity reconciliation rather than an
+                    // explicit user/config change (`account_config_event`), so emit `PeopleEvent::Account` only.
                     if report.attached > 0 {
                         tx.emit(steve_types::DomainEvent::from(
                             steve_types::PeopleEvent::Account {

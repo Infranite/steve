@@ -1,4 +1,5 @@
 use sea_query::{Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, SelectStatement};
+use steve_types::MergeProposalReason;
 
 use crate::{Read, Result, W, now};
 
@@ -10,18 +11,30 @@ pub struct NewMergeProposal<'a> {
     pub from: &'a str,
     pub into: &'a str,
     pub account: &'a str,
-    pub reason: &'a str,
+    pub reason: &'a MergeProposalReason,
     pub confidence: f64,
 }
 
+#[derive(Debug)]
 pub struct Proposal {
     pub id: String,
     pub ws: String,
     pub from: String,
     pub into: String,
     pub account: Option<String>,
-    pub reason: String,
+    pub reason: MergeProposalReason,
     pub decision: Option<String>,
+    pub status: String,
+}
+
+/// Lightweight structural header read by decision resolution without decoding `reason`, so
+/// historical `'rejected'` / `'merged'` / `'expired'` rows never deserialize legacy text reasons.
+#[derive(Debug)]
+pub struct ProposalMeta {
+    pub id: String,
+    pub ws: String,
+    pub from: String,
+    pub into: String,
     pub status: String,
 }
 
@@ -42,13 +55,15 @@ fn proposals() -> SelectStatement {
 }
 
 fn proposal(row: &super::Row<'_>) -> Result<Proposal> {
+    let raw_reason: String = row.get(5)?;
+    let reason: MergeProposalReason = serde_json::from_str(&raw_reason)?;
     Ok(Proposal {
         id: row.get(0)?,
         ws: row.get(1)?,
         from: row.get(2)?,
         into: row.get(3)?,
         account: row.get(4)?,
-        reason: row.get(5)?,
+        reason,
         decision: row.get(6)?,
         status: row.get(7)?,
     })
@@ -58,6 +73,24 @@ impl<C: Read> MergeProposals<'_, C> {
     pub fn get(&mut self, id: &str) -> Result<Option<Proposal>> {
         self.0
             .one(proposals().and_where(Expr::col("id").eq(id)), proposal)
+    }
+
+    pub fn get_meta(&mut self, id: &str) -> Result<Option<ProposalMeta>> {
+        self.0.one(
+            Query::select()
+                .from("merge_proposals")
+                .columns(["id", "workspace_id", "from_id", "into_id", "status"])
+                .and_where(Expr::col("id").eq(id)),
+            |row| {
+                Ok(ProposalMeta {
+                    id: row.get(0)?,
+                    ws: row.get(1)?,
+                    from: row.get(2)?,
+                    into: row.get(3)?,
+                    status: row.get(4)?,
+                })
+            },
+        )
     }
 
     pub fn pending(&mut self, ws: &str) -> Result<Vec<Proposal>> {
@@ -102,6 +135,7 @@ impl<C: Read> MergeProposals<'_, C> {
 
 impl MergeProposals<'_, W<'_>> {
     pub fn insert(&mut self, p: &NewMergeProposal<'_>) -> Result<bool> {
+        let reason = serde_json::to_string(p.reason)?;
         Ok(self.0.exec(
             Query::insert()
                 .into_table("merge_proposals")
@@ -122,7 +156,7 @@ impl MergeProposals<'_, W<'_>> {
                     p.from.into(),
                     p.into.into(),
                     p.account.into(),
-                    p.reason.into(),
+                    reason.into(),
                     p.confidence.into(),
                     "open".into(),
                     now().into(),
@@ -322,7 +356,9 @@ impl ContactMerges<'_, W<'_>> {
 #[cfg(test)]
 mod tests {
     use super::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
-    use crate::{NewParty, NoPublisher, Store, WS};
+    use crate::{NewParty, NoPublisher, Store, StoreError, WS};
+    use sea_query::Query;
+    use steve_types::MergeProposalReason;
 
     #[test]
     fn insert_is_idempotent_while_open_and_allows_repropose_after_resolve() {
@@ -342,6 +378,10 @@ mod tests {
             })
             .unwrap();
 
+        let r1 = MergeProposalReason::MeEmail {
+            email: "a@example.test".into(),
+            me_name: "Me".into(),
+        };
         let first = store
             .write(|w| {
                 MergeProposals(w).insert(&NewMergeProposal {
@@ -350,7 +390,7 @@ mod tests {
                     from: &from_id,
                     into: &into_id,
                     account: "acc_1",
-                    reason: "email match",
+                    reason: &r1,
                     confidence: 0.9,
                 })
             })
@@ -359,6 +399,7 @@ mod tests {
 
         // Second insert for the same open (workspace_id, from_id, into_id) under a distinct id
         // hits the `merge_open` partial unique index and returns `Ok(false)` via ON CONFLICT DO NOTHING.
+        let r2 = MergeProposalReason::ExternalHandleMatch { name: "Me".into() };
         let dup = store
             .write(|w| {
                 MergeProposals(w).insert(&NewMergeProposal {
@@ -367,7 +408,7 @@ mod tests {
                     from: &from_id,
                     into: &into_id,
                     account: "acc_1",
-                    reason: "email match again",
+                    reason: &r2,
                     confidence: 0.95,
                 })
             })
@@ -382,6 +423,7 @@ mod tests {
             .unwrap();
         assert_eq!(open_rows.len(), 1);
         assert_eq!(open_rows[0].id, "mp_1");
+        assert_eq!(open_rows[0].reason, r1);
 
         // Resolving/rejecting the open proposal frees the partial unique index (`WHERE status = 'open'`).
         store
@@ -395,6 +437,9 @@ mod tests {
             0
         );
 
+        let r3 = MergeProposalReason::VerifiedSelfHandle {
+            handle: "self@example.test".into(),
+        };
         let reproposed = store
             .write(|w| {
                 MergeProposals(w).insert(&NewMergeProposal {
@@ -403,7 +448,7 @@ mod tests {
                     from: &from_id,
                     into: &into_id,
                     account: "acc_1",
-                    reason: "reproposed",
+                    reason: &r3,
                     confidence: 0.9,
                 })
             })
@@ -414,6 +459,106 @@ mod tests {
             .unwrap();
         assert_eq!(open_after.len(), 1);
         assert_eq!(open_after[0].id, "mp_3");
+        assert_eq!(open_after[0].reason, r3);
+    }
+
+    #[test]
+    fn corrupt_reason_returns_typed_error_while_meta_and_rejected_ignore_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let (from_id, into_id) = store
+            .write(|w| {
+                let from = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Legacy", "actor"))?;
+                let into = w
+                    .contacts()
+                    .insert(WS, &NewParty::new("contact", "Owner", "actor"))?;
+                Ok::<_, StoreError>((from.id, into.id))
+            })
+            .unwrap();
+
+        store
+            .write(|w| {
+                w.exec(
+                    Query::insert()
+                        .into_table("merge_proposals")
+                        .columns([
+                            "id",
+                            "workspace_id",
+                            "from_id",
+                            "into_id",
+                            "account_id",
+                            "reason",
+                            "confidence",
+                            "status",
+                            "created",
+                        ])
+                        .values_panic([
+                            "mp_legacy_rejected".into(),
+                            WS.into(),
+                            from_id.clone().into(),
+                            into_id.clone().into(),
+                            "acc_legacy".into(),
+                            "legacy plain-text reason".into(),
+                            0.6_f64.into(),
+                            "rejected".into(),
+                            100_i64.into(),
+                        ]),
+                )?;
+                w.exec(
+                    Query::insert()
+                        .into_table("merge_proposals")
+                        .columns([
+                            "id",
+                            "workspace_id",
+                            "from_id",
+                            "into_id",
+                            "account_id",
+                            "reason",
+                            "confidence",
+                            "status",
+                            "created",
+                        ])
+                        .values_panic([
+                            "mp_corrupt_open".into(),
+                            WS.into(),
+                            from_id.clone().into(),
+                            into_id.clone().into(),
+                            "acc_corrupt".into(),
+                            "{not json".into(),
+                            0.6_f64.into(),
+                            "open".into(),
+                            200_i64.into(),
+                        ]),
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        let pending_err = store.read(|r| MergeProposals(r).pending(WS));
+        assert!(
+            matches!(pending_err, Err(StoreError::Json(_))),
+            "decoding corrupt open reason must return StoreError::Json, got: {pending_err:?}"
+        );
+        let get_err = store.read(|r| MergeProposals(r).get("mp_legacy_rejected"));
+        assert!(
+            matches!(get_err, Err(StoreError::Json(_))),
+            "strict get on plain-text row must return StoreError::Json, got: {get_err:?}"
+        );
+        let meta = store
+            .read(|r| MergeProposals(r).get_meta("mp_legacy_rejected"))
+            .unwrap()
+            .expect("get_meta must ignore reason");
+        assert_eq!(meta.status, "rejected");
+        assert!(
+            store
+                .read(|r| MergeProposals(r).rejected(WS, &from_id, &into_id))
+                .unwrap(),
+            "rejected check must ignore legacy reason text"
+        );
     }
 
     #[test]

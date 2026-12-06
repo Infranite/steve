@@ -124,7 +124,9 @@ pub use item_workbench::{
     ItemWorkflowRunStatus,
 };
 pub use knowledge::KnowledgeEvent;
-pub use people::{AvatarRef, MemberIdentity, PeopleEvent, TimezoneSource, UserTimezone};
+pub use people::{
+    AvatarRef, MemberIdentity, MergeProposalReason, PeopleEvent, TimezoneSource, UserTimezone,
+};
 pub use stats::StatsEvent;
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{

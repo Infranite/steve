@@ -138,7 +138,9 @@ pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,
 };
-pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
+pub use merge_proposals::{
+    ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
+};
 pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};

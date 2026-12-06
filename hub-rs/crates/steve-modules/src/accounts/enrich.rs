@@ -359,7 +359,7 @@ impl Enriching<'_, '_> {
                         &candidate_handles,
                     )?;
                     if proposed.is_none() {
-                        let reason = super::identify::MergeProposalReason::ExternalHandleMatch {
+                        let reason = steve_types::MergeProposalReason::ExternalHandleMatch {
                             name: op.name.clone(),
                         };
                         let _ = super::identify::propose_merge_into_me(

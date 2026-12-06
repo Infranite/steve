@@ -804,3 +804,27 @@ async fn attr_def_proposals() {
         "wechat/微信/proposed"
     );
 }
+
+#[tokio::test]
+async fn party_merge_decision_expires_cleanly_after_proposal_deleted() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let (mp, d, _from) = propose(&t);
+    fixture::delete_proposal(t.store(), &mp).unwrap();
+    assert!(decisions::expire(&t.modules, &d).unwrap());
+    assert_eq!(decision(&t, &d).status.as_str(), "expired");
+}

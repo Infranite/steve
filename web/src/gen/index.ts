@@ -133,6 +133,7 @@ export type { MailDelivery } from "./MailDelivery";
 export type { MailThreadId } from "./MailThreadId";
 export type { MemberIdentity } from "./MemberIdentity";
 export type { MemoryId } from "./MemoryId";
+export type { MergeProposalReason } from "./MergeProposalReason";
 export type { MessageId } from "./MessageId";
 export type { MessageView } from "./MessageView";
 export type { Millis } from "./Millis";
