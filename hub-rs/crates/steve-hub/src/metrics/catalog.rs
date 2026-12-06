@@ -983,6 +983,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Wall-clock duration of Node upgrade HTTP archive response streams. Label: outcome (ok, cancelled, io_error, truncated).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_progress_reports_total",
+        Count,
+        "Requests handled by POST /node/upgrades/{operation}/progress. Labels: status (204, 400, 403, 409, 429), reason.",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_upgrade_stage_failures_total",
         Count,
         "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",

@@ -235,6 +235,27 @@ pub async fn connect(url: &str, trust: &Trust) -> std::io::Result<(FrameSink, Fr
     Ok(crate::ws::split(ws))
 }
 
+/// Returns `true` when `err` or any error in its `source()` chain is a [`rustls::Error`],
+/// including errors wrapped inside [`std::io::Error::get_ref`] (`tokio-rustls` wraps
+/// `rustls::Error` via `io::Error::new(InvalidData, err)`, whose `source()` skips the inner
+/// payload).
+pub fn is_tls_failure(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && is_tls_failure(inner)
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +358,53 @@ mod tests {
             Ok("hub.example".into())
         );
         assert_eq!(host_of("ws://[::1]:7777/"), Ok("::1".into()));
+    }
+
+    #[test]
+    fn is_tls_failure_matches_typed_rustls_errors_and_ignores_text_only() {
+        #[derive(Debug)]
+        struct Chain(std::io::Error);
+
+        impl std::fmt::Display for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "request failed for https://127.0.0.1/node/upgrades/op")
+            }
+        }
+
+        impl std::error::Error for Chain {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let direct = rustls::Error::General("hub certificate does not match the pin".into());
+        assert!(is_tls_failure(&direct));
+
+        let tokio_rustls_wrapped = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::General("hub certificate does not match the pin".into()),
+        );
+        assert!(is_tls_failure(&tokio_rustls_wrapped));
+
+        let double_io = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::General("nested pin mismatch".into()),
+        ));
+        assert!(is_tls_failure(&double_io));
+
+        let chained = Chain(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::General("chained pin mismatch".into()),
+        ));
+        assert!(is_tls_failure(&chained));
+
+        let text_only = std::io::Error::other("tls handshake failed: invalid peer certificate");
+        assert!(!is_tls_failure(&text_only));
+
+        let hostname_connect = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "tcp connect error for url (https://mtls-hub.example.com/node/upgrades/op)",
+        );
+        assert!(!is_tls_failure(&hostname_connect));
     }
 }

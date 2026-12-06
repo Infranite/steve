@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { NodeUpgradeFailure, NodeUpgradeStep, RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
+import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
 import { bytesLine, formatBytes, percentOf } from "./devices-install.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
@@ -511,6 +511,22 @@ export function upgradeFailureTitle(
   return t("devices:upgrade.failedTitleNoSwitch", { to, from })
 }
 
+function transientErrorLabel(kind: NodeUpgradeTransientError | null | undefined): string | null {
+  switch (kind) {
+    case "tunnel_failed": return t("devices:upgrade.failure.transient.tunnelFailed")
+    case "tls_error": return t("devices:upgrade.failure.transient.tlsError")
+    case "connect_failed": return t("devices:upgrade.failure.transient.connectFailed")
+    case "read_timeout": return t("devices:upgrade.failure.transient.readTimeout")
+    case "rate_limited": return t("devices:upgrade.failure.transient.rateLimited")
+    case "server_error": return t("devices:upgrade.failure.transient.serverError")
+    case "stream_interrupted": return t("devices:upgrade.failure.transient.streamInterrupted")
+    case "unknown":
+    case null:
+    case undefined:
+      return null
+  }
+}
+
 /** Localized plain-prose explanation of a structured upgrade failure (`null` for rows without structured failure metadata). */
 export function upgradeFailureReason(
   failure: NodeUpgradeFailure | null | undefined,
@@ -538,6 +554,12 @@ export function upgradeFailureReason(
     }
     case "download_stall": {
       const offset = formatBytes(failure.offset ?? failure.done ?? 0)
+      const cause = transientErrorLabel(failure.transient_error)
+      if (cause) {
+        return via
+          ? t("devices:upgrade.failure.downloadStallCause", { via, offset, total, duration: dur, cause })
+          : t("devices:upgrade.failure.downloadStallCauseNoPath", { offset, total, duration: dur, cause })
+      }
       return via
         ? t("devices:upgrade.failure.downloadStall", { via, offset, total, duration: dur })
         : t("devices:upgrade.failure.downloadStallNoPath", { offset, total, duration: dur })
@@ -546,6 +568,18 @@ export function upgradeFailureReason(
       return failure.offset != null || failure.done != null
         ? t("devices:upgrade.failure.downloadFailedAt", { offset: formatBytes(failure.offset ?? failure.done ?? 0), total })
         : t("devices:upgrade.failure.downloadFailed")
+    case "clock_skew":
+      return failure.skew_ms != null
+        ? t("devices:upgrade.failure.clockSkew", { duration: formatFailureDur(Math.abs(failure.skew_ms)) })
+        : t("devices:upgrade.failure.clockSkewPlain")
+    case "auth_refused":
+      return t("devices:upgrade.failure.authRefused")
+    case "stage_conflict":
+      return t("devices:upgrade.failure.stageConflict")
+    case "redirect_refused":
+      return t("devices:upgrade.failure.redirectRefused")
+    case "local_storage":
+      return t("devices:upgrade.failure.localStorage")
     case "checksum_mismatch":
       return failure.expected_sha256 && failure.actual_sha256
         ? t("devices:upgrade.failure.checksumMismatch", {

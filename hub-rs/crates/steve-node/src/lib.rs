@@ -4944,6 +4944,9 @@ impl Discovery for LocalNode {
                 if self.0.remover.get().is_some() {
                     f.push(FEATURE_NODE_REMOVE.into());
                 }
+                if self.0.upgrader.get().is_some() {
+                    f.push(FEATURE_NODE_UPGRADE_STATUS.into());
+                }
                 f
             },
         })

@@ -1,5 +1,5 @@
 import { fixtureBot, fixtureRuntime, fixtureWorkspace, seedMessages } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api } from "../../src/api"
 import { ChatView } from "../../src/chat-view"
@@ -22,4 +22,4 @@ st.focus = { item: "ST-99", until: Date.now() + 600000 }
 const said: unknown[] = (window.__say = [])
 api.say = async (...args) => { said.push(args); return {} }
 window.addEventListener("fixture-scope", () => { st.workspace = fixtureWorkspace({ ...st.workspace, id: "w2" }); emit() })
-createRoot(document.getElementById("root")!).render(<SidebarProvider><main style={{height:"100dvh",width:"100%",minWidth:0}}><ChatView /></main></SidebarProvider>)
+void mountFixture(<SidebarProvider><main style={{height:"100dvh",width:"100%",minWidth:0}}><ChatView /></main></SidebarProvider>)

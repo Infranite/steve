@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, useStore } from "../../src/store"
@@ -14,4 +14,4 @@ if (q.get("web")) st.webVersion = q.get("web")!
 if (q.get("update")) st.update = { version: q.get("update")!, owner: true }
 // Non-chat views default to expanded desktop sidebar; verify expanded contract on "items".
 function App() { useStore(); return <SidebarProvider><Sidebar route="items" /><main className="w-full p-6">正文</main></SidebarProvider> }
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)

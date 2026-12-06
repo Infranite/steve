@@ -36,7 +36,6 @@ try {
     page.on("pageerror", (e) => errors.push(e.message))
     await page.goto(base + `/test/fixtures/sessions-showcase.html?dark&large&sysmono${locale === "en" ? "&en" : ""}`)
     await page.locator('[data-session-row="s0"]').waitFor()
-    if (locale === "en") await page.waitForFunction(() => document.documentElement.lang === "en")
     await page.locator('[data-sessions-group]').nth(1).scrollIntoViewIfNeeded()
     await page.locator('[data-session-row="s3"]').waitFor()
     const geom = await page.evaluate((vw) => {

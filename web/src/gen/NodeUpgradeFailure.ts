@@ -3,6 +3,7 @@
 import type { NodeUpgradeFailureCode } from "./NodeUpgradeFailureCode";
 import type { NodeUpgradeStep } from "./NodeUpgradeStep";
 import type { NodeUpgradeTransferPath } from "./NodeUpgradeTransferPath";
+import type { NodeUpgradeTransientError } from "./NodeUpgradeTransientError";
 
 /**
  * Machine-readable upgrade failure details stored cleanly in `node_upgrades.failure` and
@@ -16,4 +17,12 @@ export type NodeUpgradeFailure = { step: NodeUpgradeStep, code: NodeUpgradeFailu
 /**
  * True only when the Node had already switched to the candidate release and rolled back.
  */
-switched: boolean, path?: NodeUpgradeTransferPath, done?: number, total?: number, offset?: number, duration_ms?: number, running_turns?: number, expected_sha256?: string, actual_sha256?: string, detail?: string, };
+switched: boolean, path?: NodeUpgradeTransferPath, done?: number, total?: number, offset?: number, duration_ms?: number, 
+/**
+ * Signed clock difference (`hub_ms - local_ms`) in milliseconds when `code` is `ClockSkew`.
+ */
+skew_ms?: number, 
+/**
+ * Last transient error kind observed before giving up with `DownloadStall`.
+ */
+transient_error?: NodeUpgradeTransientError, running_turns?: number, expected_sha256?: string, actual_sha256?: string, detail?: string, };

@@ -1,5 +1,5 @@
 import { StrictMode, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Markdown } from "../../src/components/markdown"
 import { setPageWorkspace } from "../../src/api"
@@ -31,4 +31,4 @@ function Fixture() {
     <button type="button" onClick={() => setLang("en")}>Switch to English</button>
   </main>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

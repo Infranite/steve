@@ -11,13 +11,12 @@ try{for(const lang of ['zh-CN','en'])for(const width of [1440,390])for(const the
  await p.route('**/*',r=>{const u=new URL(r.request().url());if(u.origin!==base)return r.abort();if(u.pathname.startsWith('/api/')){if(r.request().method()!=='GET')writes.push(u.pathname);return r.abort()}return r.continue()})
  await p.addInitScript(l=>localStorage.setItem('steve-lang',l),lang)
  await p.goto(base+'/test/fixtures/chat-layout.html')
- await p.waitForFunction(l=>document.documentElement.lang===l,lang)
  const stage=async v=>p.evaluate(v=>window.dispatchEvent(new CustomEvent('fixture-thinking-stage',{detail:v})),v)
  const live=p.locator('[data-live-steps] .ui-thinkc')
  await stage('waiting');await live.waitFor();assert.equal(await live.getAttribute('data-status'),'running')
  const routeText=lang==='zh-CN'?/正在理解/:/Understanding/
  assert.equal(await p.locator('[data-live-steps="route"]').count(),1,'waiting stage must report route phase')
- await live.getByText(routeText).waitFor()
+ assert.match(await live.innerText(),routeText)
  if(shots&&width===1440&&theme==='light'){await settle(p);await p.screenshot({path:`${shots}/thinking-route-${lang}-${width}-${theme}.png`})}
  assert.equal(await p.locator('[data-chat-draft] .ui-tklc').count(),0,'waiting uses Thinking State, not Thinking Loader')
  assert.equal(await live.locator('.ui-thinkc__time').count(),1,'total elapsed time shows immediately from turn start')
