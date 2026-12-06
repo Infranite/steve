@@ -60,7 +60,7 @@ export function AccountsSummarySection() {
     ])
     const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[])
     return { mine, company, rules, systems, adapters }
-  }, { events: ["account", "connection"] })
+  }, { events: ["account_config", "connection"], refetchOnVisible: true })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
   if (L.loading && !L.data) return null
   if (L.error || !L.data || !Array.isArray(L.data.mine) || !Array.isArray(L.data.company)) {
@@ -210,7 +210,7 @@ function AccountsView({ embedded = false }: { embedded?: boolean }) {
     const [mine, company, rules, systems] = await Promise.all([accountsApi.accounts({ scope: "mine" }), accountsApi.accounts({ scope: "company" }), accountsApi.rules(), accountsApi.systems()])
     const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[]) // no adapters: only "record an account"
     return { mine, company, rules, systems, adapters }
-  }, { events: ["account", "connection"] })
+  }, { events: ["account", "connection"], refetchOnVisible: true })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
   if (L.loading) return <Loading title={t("accounts:page.title")} back={back} embedded={embedded} />
   if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.error?.message ?? ""} back={back} embedded={embedded} />
@@ -281,7 +281,7 @@ function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolea
     const a = await accountsApi.account(id)
     const [c, adapters] = await Promise.all([a.connection ? accountsApi.connection(a.connection.id) : Promise.resolve(null), a.connection ? accountsApi.adapters().catch(() => [] as RAdapter[]) : Promise.resolve([] as RAdapter[])])
     return { a, c, adapter: c ? adapters.find((x) => x.id === c.adapter) ?? null : null }
-  }, { events: ["account", "connection", "vault"] })
+  }, { events: ["account", "connection", "vault"], refetchOnVisible: true })
   const [rm, setRm] = useState(false), [edit, setEdit] = useState(false), [newItem, setNewItem] = useState(false), [busy, act] = useBusy()
   const [disconnectReq, setDisconnectReq] = useState<{ connectionId: string; label: string; usage: RUsage } | null>(null)
   const disconnectModal = disconnectReq ? (

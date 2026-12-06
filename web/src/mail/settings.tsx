@@ -27,7 +27,7 @@ export type MailSettingsState = ReturnType<typeof useMailSettings>
 /** the mailbox behind `connection` (null: no mailbox), and the draft of its two texts */
 export function useMailSettings(connection: string | null) {
   const t = useT()
-  const L = useHubQuery(["mail", "settings", connection], () => (connection ? mailApi.accounts().then((xs) => xs.find((x) => x.connection_id === connection) ?? null) : Promise.resolve(null)), { events: ["mail", "connection"] })
+  const L = useHubQuery(["mail", "settings", connection], () => (connection ? mailApi.accounts().then((xs) => xs.find((x) => x.connection_id === connection) ?? null) : Promise.resolve(null)), { events: ["mail", "connection"], refetchOnVisible: true })
   const [busy, act] = useBusy()
   const [a, setA] = useState<MailAccount | null>(null)
   // `base`: the texts when the edit began; a reload from the stream refreshes `a` but never the edit in progress

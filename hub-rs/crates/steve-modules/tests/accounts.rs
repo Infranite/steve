@@ -1328,7 +1328,15 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
 
     let moved = t
         .store()
-        .write(|tx| hooks.on_merge(tx, WS, &got.party_id, &a.sarah))
+        .write(|tx| {
+            hooks.on_merge(
+                tx,
+                WS,
+                &got.party_id,
+                &a.sarah,
+                contacts::MergeOrigin::Confirmed,
+            )
+        })
         .unwrap();
     assert_eq!(moved, json!({ "accounts": [got.account_id, id(&extra)] }));
     let on_sarah = ok(
@@ -2334,4 +2342,196 @@ async fn account_connection_out_converges_caps_and_hides_uninstalled_adapter_cap
     )
     .await;
     assert_eq!(got_uninstalled["connection"]["caps"], json!([]));
+}
+
+#[tokio::test]
+async fn touch_sync_emits_no_connection_events() {
+    let t = env();
+    let r = app(&t);
+    let mine = ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "mail", "kind": "work_email", "handle": "sync@acme.com" }),
+    )
+    .await;
+    let acc_id = id(&mine);
+    fixtures::gmail_connection(t.store(), &acc_id, true).unwrap();
+    let conns = t.connections();
+    t.take_events();
+
+    conns.touch_sync(WS, "con_1").unwrap();
+    let row = t
+        .store()
+        .read(|r| steve_store::Connections(r).get("con_1"))
+        .unwrap()
+        .expect("connection exists");
+    assert!(row.last_sync.is_some());
+
+    let evs = t.take_events();
+    assert!(
+        !evs.iter().any(|e| matches!(
+            e,
+            steve_types::BusEvent::Domain(steve_types::DomainEvent::Channels(
+                steve_types::ChannelsEvent::Connection { .. }
+            ))
+        )),
+        "touch_sync is data-plane bookkeeping and must emit 0 Connection events, got {evs:?}"
+    );
+}
+
+#[tokio::test]
+async fn account_config_events_follow_explicit_mutations_not_background_enrichment() {
+    let t = env();
+    let r = app(&t);
+    let has_account = |evs: &[steve_types::BusEvent], acc_id: &str| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                    steve_types::PeopleEvent::Account { id, .. }
+                )) if id.as_str() == acc_id
+            )
+        })
+    };
+    let count_account_config = |evs: &[steve_types::BusEvent]| {
+        evs.iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                        steve_types::PeopleEvent::AccountConfig { .. }
+                    ))
+                )
+            })
+            .count()
+    };
+
+    // 1. Data-plane identify and enrich (including Background merge_tx) emit Account but 0 AccountConfig.
+    let known = ident(
+        &t,
+        "mail",
+        "alex.data@example.com",
+        &Hints {
+            display_name: Some("Alex Data".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unc = ident(&t, "github", "alex-gh", &Hints::default()).unwrap();
+    t.take_events();
+
+    let hooks: Vec<Arc<dyn PartyHooks>> = vec![Arc::new(AccountHooks)];
+    let enriched = t
+        .store()
+        .write(|tx| {
+            accounts::enrich(
+                tx,
+                &hooks,
+                WS,
+                ME,
+                &unc.account_id,
+                &accounts::Enrichment {
+                    name: Some("Alex Data".into()),
+                    email: Some("alex.data@example.com".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        enriched.merged_into.as_deref(),
+        Some(known.party_id.as_str())
+    );
+    let bg_evs = t.take_events();
+    assert!(
+        has_account(&bg_evs, &unc.account_id),
+        "enrich/background merge should still emit PeopleEvent::Account, got {bg_evs:?}"
+    );
+    assert_eq!(
+        count_account_config(&bg_evs),
+        0,
+        "background identify/enrich/merge must emit 0 AccountConfig events, got {bg_evs:?}"
+    );
+    assert!(
+        !bg_evs.iter().any(|e| matches!(
+            e,
+            steve_types::BusEvent::Domain(steve_types::DomainEvent::People(
+                steve_types::PeopleEvent::Steward { .. }
+            ))
+        )),
+        "background enrich merge of non-steward contacts must emit 0 Steward events, got {bg_evs:?}"
+    );
+
+    // 2. Explicit account create / patch / confirmed merge / split / delete emit Account AND AccountConfig.
+    t.take_events();
+    let created = ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "mail", "kind": "work_email", "handle": "cfg@example.com" }),
+    )
+    .await;
+    let cfg_id = id(&created);
+    let create_evs = t.take_events();
+    assert!(has_account(&create_evs, &cfg_id));
+    assert_eq!(count_account_config(&create_evs), 1, "{create_evs:?}");
+
+    ok(
+        &r,
+        "PATCH",
+        &format!("/accounts/{cfg_id}"),
+        json!({ "display_name": "Config Owner" }),
+    )
+    .await;
+    let patch_evs = t.take_events();
+    assert!(has_account(&patch_evs, &cfg_id));
+    assert_eq!(count_account_config(&patch_evs), 1, "{patch_evs:?}");
+
+    let party_b = id(&ok(&r, "POST", "/contacts", json!({ "name": "Merge Src" })).await);
+    let merge_acc = ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "phone", "party_id": party_b, "kind": "phone", "handle": "+1 415 555 0199" }),
+    )
+    .await;
+    let merge_acc_id = id(&merge_acc);
+    t.take_events();
+
+    let moved = t
+        .store()
+        .write(|tx| {
+            AccountHooks.on_merge(
+                tx,
+                WS,
+                &party_b,
+                &known.party_id,
+                contacts::MergeOrigin::Confirmed,
+            )
+        })
+        .unwrap();
+    assert_eq!(moved, json!({ "accounts": [merge_acc_id] }));
+    let merge_evs = t.take_events();
+    assert_eq!(
+        count_account_config(&merge_evs),
+        1,
+        "Confirmed merge must emit 1 AccountConfig, got {merge_evs:?}"
+    );
+
+    t.store()
+        .write(|tx| AccountHooks.on_split(tx, WS, &party_b, &known.party_id, &moved))
+        .unwrap();
+    let split_evs = t.take_events();
+    assert_eq!(
+        count_account_config(&split_evs),
+        1,
+        "Split must emit 1 AccountConfig, got {split_evs:?}"
+    );
+
+    let (st, _) = req(&r, &me(), "DELETE", &format!("/accounts/{cfg_id}"), None).await;
+    assert_eq!(st, 200);
+    let del_evs = t.take_events();
+    assert!(has_account(&del_evs, &cfg_id));
+    assert_eq!(count_account_config(&del_evs), 1, "{del_evs:?}");
 }

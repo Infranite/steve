@@ -42,3 +42,54 @@ impl SqliteFixtures for crate::Store {
         self.sqlite_read(f)
     }
 }
+
+/// Counts SQL read statements and rows visited through [`crate::Read`] inside a closure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadQueryCount {
+    pub statements: usize,
+    pub rows: usize,
+}
+
+thread_local! {
+    static READ_QUERY_COUNT: std::cell::Cell<Option<ReadQueryCount>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_read_statement() {
+    READ_QUERY_COUNT.with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            counts.statements += 1;
+            cell.set(Some(counts));
+        }
+    });
+}
+
+pub(crate) fn record_read_row() {
+    READ_QUERY_COUNT.with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            counts.rows += 1;
+            cell.set(Some(counts));
+        }
+    });
+}
+
+struct ReadQueryGuard(Option<ReadQueryCount>);
+
+impl Drop for ReadQueryGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        READ_QUERY_COUNT.with(|cell| cell.set(prev));
+    }
+}
+
+/// Executes `f` while counting [`crate::Read`] SQL statements and returned rows on the current thread.
+pub fn count_read_queries<T>(f: impl FnOnce() -> T) -> (T, ReadQueryCount) {
+    let prev = READ_QUERY_COUNT.with(|cell| {
+        let prev = cell.get();
+        cell.set(Some(ReadQueryCount::default()));
+        prev
+    });
+    let _guard = ReadQueryGuard(prev);
+    let out = f();
+    let counts = READ_QUERY_COUNT.with(|cell| cell.get().unwrap_or_default());
+    (out, counts)
+}
