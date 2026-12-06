@@ -2675,7 +2675,8 @@ async fn unacked_event_quota_and_busy_workspace_refuse_with_retry_later() {
     ready(&n, "s_1").await;
     all_acknowledged(&n).await;
 
-    // Seed unacked events exceeding storage.quota while cached live journal pages remain below limit.
+    // Seed unacked events exceeding storage.quota: both before and after live journal pages
+    // are sampled, work admission must report the unacked-events reason deterministically.
     {
         let db = rusqlite::Connection::open(t.home.join("node.sqlite3")).unwrap();
         db.execute(
@@ -2710,6 +2711,52 @@ async fn unacked_event_quota_and_busy_workspace_refuse_with_retry_later() {
             Code::Exhausted,
             Retry::Later { after_ms: None },
             "the hub has not taken this node's events: no new work until it does"
+        )
+    );
+
+    // Refresh cached live SQLite page counters via a durable ack commit, activating journal
+    // admission hysteresis (`used >= limit`): work still reports unacked events while non-work
+    // admission hits the generic journal budget.
+    n.acknowledge(EventAck { durable: vec![] }).await.unwrap();
+    let e = n
+        .start_turn(now_cmd(
+            "op_t_quota_refreshed",
+            turn("s_1", "t_q2", "a_q2", "hello"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.retry, e.safe_detail.as_str()),
+        (
+            Code::Exhausted,
+            Retry::Later { after_ms: None },
+            "the hub has not taken this node's events: no new work until it does"
+        )
+    );
+    let mut job_spec_refreshed = steve_node_api::testkit::build::job("j_q2", "ja_q2", "hello");
+    job_spec_refreshed.run.limits.deadline = Timestamp(i64::MAX / 2);
+    let e = n
+        .start_job(now_cmd("op_j_quota_refreshed", job_spec_refreshed))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.retry, e.safe_detail.as_str()),
+        (
+            Code::Exhausted,
+            Retry::Later { after_ms: None },
+            "the hub has not taken this node's events: no new work until it does"
+        )
+    );
+    let e = n
+        .open_session(now_cmd("op_open_quota", open_body("s_quota")))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.retry, e.safe_detail.as_str()),
+        (
+            Code::Exhausted,
+            Retry::Later { after_ms: None },
+            "journal admission budget reached"
         )
     );
     n.shutdown().await;

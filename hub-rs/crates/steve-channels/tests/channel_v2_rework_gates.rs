@@ -4432,3 +4432,773 @@ async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards
         expanded_page.text
     );
 }
+
+#[derive(Default)]
+struct WarnCapture {
+    entries: Mutex<Vec<(Option<String>, Option<String>)>>,
+}
+
+struct WarnFieldVisitor {
+    reason: Option<String>,
+    detail: Option<String>,
+}
+
+impl tracing::field::Visit for WarnFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "reason" && self.reason.is_none() {
+            self.reason = Some(format!("{value:?}").trim_matches('"').to_string());
+        } else if field.name() == "detail" && self.detail.is_none() {
+            self.detail = Some(format!("{value:?}").trim_matches('"').to_string());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "reason" {
+            self.reason = Some(value.to_string());
+        } else if field.name() == "detail" {
+            self.detail = Some(value.to_string());
+        }
+    }
+}
+
+struct WarnSubscriber(Arc<WarnCapture>);
+
+impl tracing::Subscriber for WarnSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() <= tracing::Level::WARN {
+            let mut visitor = WarnFieldVisitor {
+                reason: None,
+                detail: None,
+            };
+            event.record(&mut visitor);
+            if visitor.reason.is_some() || visitor.detail.is_some() {
+                self.0
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .push((visitor.reason, visitor.detail));
+            }
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+type LocalMetricCounts =
+    Arc<Mutex<std::collections::BTreeMap<(String, Vec<(String, String)>), u64>>>;
+
+struct LocalCounterHandle {
+    counts: LocalMetricCounts,
+    key: (String, Vec<(String, String)>),
+}
+
+impl metrics::CounterFn for LocalCounterHandle {
+    fn increment(&self, value: u64) {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(self.key.clone())
+            .or_insert(0) += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.counts.lock().unwrap().insert(self.key.clone(), value);
+    }
+}
+
+#[derive(Clone, Default)]
+struct LocalMetricRecorder {
+    counts: LocalMetricCounts,
+}
+
+impl metrics::Recorder for LocalMetricRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let mut labels: Vec<(String, String)> = key
+            .labels()
+            .map(|l| (l.key().to_owned(), l.value().to_owned()))
+            .collect();
+        labels.sort();
+        metrics::Counter::from_arc(Arc::new(LocalCounterHandle {
+            counts: self.counts.clone(),
+            key: (key.name().to_owned(), labels),
+        }))
+    }
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+fn local_metric_count(counts: &LocalMetricCounts, path: &str, result: &str) -> u64 {
+    let mut labels = vec![
+        ("path".to_string(), path.to_string()),
+        ("result".to_string(), result.to_string()),
+    ];
+    labels.sort();
+    counts
+        .lock()
+        .unwrap()
+        .get(&("steve_channel_v2_write_gate_total".to_string(), labels))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_command_precedence() {
+    use steve_channels::outbound_v2::{WriteGateReason, enforce_write_gate_detailed};
+
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let (own_space, _) = seed_space_and_msg(store, &h.own_con, "oc_det_own", "om_det_own", now);
+    // Second distinct space triggers DisclosureBlocked when mentioned in a non-Private space.
+    store
+        .write(|w| {
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: &h.own_con,
+                    kind: "group",
+                    external: "oc_det_secret",
+                    name: "ConfidentialProjectAlpha",
+                    member_count: 3,
+                    bot_count: Some(1),
+                    membership_verified_conn: None,
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("example"),
+                    now: now + 1,
+                },
+            )
+        })
+        .unwrap();
+
+    let own_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let own_hello = own_fake.hello().await.unwrap();
+    let own_bound =
+        h.ch.drivers()
+            .register(&h.own_con, own_fake.clone(), own_hello);
+
+    let recorder = LocalMetricRecorder::default();
+    let counts = recorder.counts.clone();
+    let warn_capture = Arc::new(WarnCapture::default());
+    let subscriber = WarnSubscriber(warn_capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        metrics::with_local_recorder(&recorder, || {
+            // 1. ReplyAsYou::Off blocks MatchingHubMode, DelegatedUserProxy, and ThreadAppend,
+            //    while permitting SendIntent + OwnerCommand.
+            store
+                .write(|w| {
+                    space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("off"), now + 2)
+                })
+                .unwrap();
+
+            for (path, req) in [
+                (
+                    WriteGatePath::SendIntent,
+                    WriteGateRequirement::MatchingHubMode,
+                ),
+                (
+                    WriteGatePath::SendIntent,
+                    WriteGateRequirement::DelegatedUserProxy,
+                ),
+                (
+                    WriteGatePath::ThreadAppend,
+                    WriteGateRequirement::DelegatedUserProxy,
+                ),
+            ] {
+                let err = enforce_write_gate_detailed(
+                    path,
+                    store,
+                    &own_bound,
+                    &WriteGateCx {
+                        ws: WS,
+                        connection_id: &h.own_con,
+                        hub_space_id: &own_space,
+                        now_ms: now + 3,
+                        requirement: req,
+                        text: Some("normal text"),
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.reason, WriteGateReason::ReplyAsYouOff);
+                assert!(
+                    err.user_message()
+                        .contains("[hub_write_gate reply_as_you_off]")
+                );
+            }
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "reply_as_you_off"),
+                2
+            );
+            assert_eq!(
+                local_metric_count(&counts, "thread_append", "reply_as_you_off"),
+                1
+            );
+
+            let ok_hello = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 4,
+                    requirement: WriteGateRequirement::OwnerCommand,
+                    text: Some("owner /a reply"),
+                },
+            )
+            .expect("OwnerCommand allowed when reply_as_you=off");
+            assert_eq!(ok_hello.auth_state, AuthState::Ready);
+            assert_eq!(local_metric_count(&counts, "send_intent", "allowed"), 1);
+
+            // Attention::Blocked outranks OwnerCommand (屏蔽 > /bot).
+            store
+                .write(|w| {
+                    space_prefs::set(w, WS, &own_space, Preference::Attention("blocked"), now + 5)
+                })
+                .unwrap();
+            let blocked_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 6,
+                    requirement: WriteGateRequirement::OwnerCommand,
+                    text: Some("owner /a reply"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(blocked_err.reason, WriteGateReason::SpaceAttentionBlocked);
+            assert!(
+                blocked_err
+                    .user_message()
+                    .contains("[hub_write_gate space_attention_blocked]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "space_attention_blocked"),
+                1
+            );
+
+            // Restore normal prefs.
+            store
+                .write(|w| {
+                    space_prefs::set(
+                        w,
+                        WS,
+                        &own_space,
+                        Preference::Attention("realtime"),
+                        now + 7,
+                    )?;
+                    space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 7)
+                })
+                .unwrap();
+
+            // 2. WriteBlocked with polluted raw why: user_message suppresses raw "-32006" /
+            //    "只读：渠道服务不允许发送" while tracing::warn! logs the cached detail.
+            let polluted_why = "只读：渠道服务不允许发送 [ext_ws write_forbidden (-32006)]";
+            store
+                .write(|w| {
+                    steve_channels::write_blocks::record(
+                        w,
+                        WS,
+                        &h.own_con,
+                        &own_space,
+                        BlockScope::Target,
+                        polluted_why,
+                        now + 8,
+                    )
+                })
+                .unwrap();
+            let wb_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 9,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hello"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(wb_err.reason, WriteGateReason::WriteBlocked);
+            let wb_msg = wb_err.user_message();
+            assert!(wb_msg.contains("[hub_write_gate write_blocked]"));
+            assert!(!wb_msg.contains("只读：渠道服务不允许发送"));
+            assert!(!wb_msg.contains("-32006"));
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "write_blocked"),
+                1
+            );
+            assert!(
+                warn_capture
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(r, d)| r.as_deref() == Some("write_blocked")
+                        && d.as_deref().is_some_and(|s| s.contains(polluted_why)))
+            );
+            store
+                .write(|w| steve_channels::write_blocks::lift_connection(w, &h.own_con, true))
+                .unwrap();
+
+            // 3. DisclosureBlocked.
+            let disc_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 10,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("Please check ConfidentialProjectAlpha details"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(disc_err.reason, WriteGateReason::DisclosureBlocked);
+            assert!(
+                disc_err
+                    .user_message()
+                    .contains("[hub_write_gate disclosure_blocked]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "disclosure_blocked"),
+                1
+            );
+
+            // 4. SpaceInactive.
+            store
+                .write(|w| {
+                    registration::set_state(w, &own_space, registration::State::Archived, now + 11)
+                })
+                .unwrap();
+            let inactive_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 12,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(inactive_err.reason, WriteGateReason::SpaceInactive);
+            assert!(
+                inactive_err
+                    .user_message()
+                    .contains("[hub_write_gate space_inactive]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "space_inactive"),
+                1
+            );
+            store
+                .write(|w| {
+                    registration::set_state(w, &own_space, registration::State::Active, now + 13)
+                })
+                .unwrap();
+
+            // 5. MissingCap.
+            store
+                .write(|w| {
+                    let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+                    row.caps.retain(|c| c != "msg.send_as_user");
+                    steve_store::Connections(w).update(&row, now + 14)
+                })
+                .unwrap();
+            let cap_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 15,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(cap_err.reason, WriteGateReason::MissingCap);
+            assert!(
+                cap_err
+                    .user_message()
+                    .contains("[hub_write_gate missing_cap]")
+            );
+            assert_eq!(local_metric_count(&counts, "send_intent", "missing_cap"), 1);
+
+            // 6. ConfigWritePolicyForbidden.
+            store
+                .write(|w| {
+                    let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+                    row.config["write_policy"] = serde_json::json!("forbidden");
+                    steve_store::Connections(w).update(&row, now + 16)
+                })
+                .unwrap();
+            let cfg_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 17,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(cfg_err.reason, WriteGateReason::ConfigWritePolicyForbidden);
+            assert!(
+                cfg_err
+                    .user_message()
+                    .contains("[hub_write_gate config_write_policy_forbidden]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "config_write_policy_forbidden"),
+                1
+            );
+
+            // 7. AuthNotReady(AuthState::Degraded) maps to UpstreamUnavailable + Backoff.
+            let mut deg_hello = own_bound.effective_hello();
+            deg_hello.auth_state = AuthState::Degraded;
+            let deg_bound =
+                DriverRegistry::new().register("c_deg_only", own_fake.clone(), deg_hello);
+            let deg_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &deg_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: "c_deg_only",
+                    hub_space_id: &own_space,
+                    now_ms: now + 18,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(deg_err.reason, WriteGateReason::AuthNotReady);
+            assert_eq!(deg_err.auth_state, Some(AuthState::Degraded));
+            assert_eq!(
+                deg_err.channel_error.code,
+                ChannelErrorCode::UpstreamUnavailable
+            );
+            assert_eq!(deg_err.channel_error.retry, RetryDirective::Backoff);
+            assert!(
+                deg_err
+                    .user_message()
+                    .contains("[hub_write_gate auth_not_ready]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "auth_not_ready"),
+                1
+            );
+        });
+    });
+
+    let reasons: Vec<String> = warn_capture
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(r, _)| r.clone())
+        .collect();
+    for expected in [
+        "reply_as_you_off",
+        "space_attention_blocked",
+        "write_blocked",
+        "disclosure_blocked",
+        "space_inactive",
+        "missing_cap",
+        "config_write_policy_forbidden",
+        "auth_not_ready",
+    ] {
+        assert!(
+            reasons.iter().any(|r| r == expected),
+            "expected warn log with reason={expected}, got {reasons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_state_changed_keeps_write_policy_and_blocks_until_ready() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let (own_space, _) = seed_space_and_msg(store, &h.own_con, "oc_add1_own", "om_add1_own", now);
+    let (sib_space, _) = seed_space_and_msg(store, &h.own_con, "oc_add1_sib", "om_add1_sib", now);
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let hello = fake.hello().await.unwrap();
+    let bound = h.ch.drivers().register(&h.own_con, fake, hello);
+
+    store
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+            row.config["write_policy"] = serde_json::json!("forbidden");
+            steve_store::Connections(w).update(&row, now + 1)?;
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Connection,
+                "external -32006 readonly",
+                now + 1,
+            )?;
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Target,
+                "target -32016 forbidden",
+                now + 1,
+            )
+        })
+        .unwrap();
+
+    // Non-Ready AuthStateChanged events must update `bound` in memory immediately while
+    // preserving persisted `config["write_policy"] = "forbidden"` and BOTH `write_blocks`.
+    for (idx, (auth_state, write_policy)) in [
+        (AuthState::Degraded, WritePolicy::Restricted),
+        (AuthState::Locked, WritePolicy::Restricted),
+        (AuthState::AuthRequired, WritePolicy::Allowed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev_id = format!("ev_add1_non_ready_{idx}");
+        inbound_v2::handle_envelope(
+            &h.ch,
+            WS,
+            &bound,
+            env_of(
+                &ev_id,
+                now + 10 + idx as i64,
+                InboundEvent::AuthStateChanged(AuthStateEvent {
+                    auth_state,
+                    write_policy,
+                    reason_code: Some("transient".into()),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound.effective_hello().auth_state, auth_state);
+        assert_eq!(bound.effective_hello().write_policy, write_policy);
+
+        let row = store
+            .read(|r| steve_store::Connections(r).get(&h.own_con))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.config.get("write_policy").and_then(|v| v.as_str()),
+            Some("forbidden"),
+            "non-ready {auth_state:?}/{write_policy:?} must not overwrite write_policy"
+        );
+        store
+            .read(|r| -> steve_store::Result<()> {
+                assert!(
+                    steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?
+                        .is_some(),
+                    "non-ready {auth_state:?} must keep EVERY_CHAT block on sibling space"
+                );
+                assert!(
+                    steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                        .is_some(),
+                    "non-ready {auth_state:?} must keep Target block"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Ready + Forbidden persists "forbidden" and keeps BOTH blocks.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_forbidden",
+            now + 20,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Forbidden,
+                reason_code: Some("confirmed_readonly".into()),
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?
+                    .is_some()
+            );
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                    .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Ready + Restricted updates write_policy="restricted" and lifts EVERY_CHAT only, keeping Target.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_restricted",
+            now + 21,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Restricted,
+                reason_code: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let row = store
+        .read(|r| steve_store::Connections(r).get(&h.own_con))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.config.get("write_policy").and_then(|v| v.as_str()),
+        Some("restricted")
+    );
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?,
+                None,
+                "Ready + Restricted must lift EVERY_CHAT connection block"
+            );
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                    .is_some(),
+                "Ready + Restricted must preserve Target block"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Re-record EVERY_CHAT, then Ready + Allowed lifts BOTH EVERY_CHAT and Target blocks.
+    store
+        .write(|w| {
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Connection,
+                "external -32006 readonly again",
+                now + 22,
+            )
+        })
+        .unwrap();
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_allowed",
+            now + 23,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Allowed,
+                reason_code: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let row = store
+        .read(|r| steve_store::Connections(r).get(&h.own_con))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.config.get("write_policy").and_then(|v| v.as_str()),
+        Some("allowed")
+    );
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?,
+                None
+            );
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+}

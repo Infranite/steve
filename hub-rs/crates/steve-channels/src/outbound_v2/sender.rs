@@ -14,8 +14,26 @@ use crate::drivers::BoundDriver;
 
 use super::degrade::{OutboundIntent, OutboundPlan, RenderTier, plan_outbound};
 use super::gate::{
-    WriteGateCx, WriteGatePath, WriteGateRequirement, check_driver_writable, enforce_write_gate,
+    WriteGateCx, WriteGateDenial, WriteGatePath, WriteGateRequirement, check_driver_writable,
+    check_driver_writable_detailed, enforce_write_gate, enforce_write_gate_detailed,
 };
+
+/// Typed error from [`send_intent_detailed`] distinguishing Hub-local gate refusals from
+/// driver/upstream RPC errors (S-4).
+#[derive(Debug, Clone)]
+pub enum SendIntentError {
+    LocalGate(WriteGateDenial),
+    Driver(ChannelError),
+}
+
+impl SendIntentError {
+    pub fn into_channel_error(self) -> ChannelError {
+        match self {
+            Self::LocalGate(d) => d.into_channel_error(),
+            Self::Driver(e) => e,
+        }
+    }
+}
 
 /// Optional Hub storage context for persisting sent v2 messages into `chan_messages`.
 #[derive(Debug, Clone)]
@@ -54,6 +72,19 @@ pub async fn send_intent(
     persist: Option<&PersistOutboundCx>,
     intent: &OutboundIntent,
 ) -> Result<OutboundDelivery, ChannelError> {
+    send_intent_detailed(bound, store, persist, intent)
+        .await
+        .map_err(SendIntentError::into_channel_error)
+}
+
+/// [`send_intent`] preserving whether a refusal came from the local Hub write gate vs the channel
+/// driver, so callers never misattribute local refusals as upstream `-32006` (`WriteForbidden`).
+pub async fn send_intent_detailed(
+    bound: &BoundDriver,
+    store: Option<&Store>,
+    persist: Option<&PersistOutboundCx>,
+    intent: &OutboundIntent,
+) -> Result<OutboundDelivery, SendIntentError> {
     let hello = bound.effective_hello();
     let plan = plan_outbound(intent, &hello);
     let combined_text: String = plan
@@ -68,7 +99,7 @@ pub async fn send_intent(
         } else {
             WriteGateRequirement::MatchingHubMode
         };
-        enforce_write_gate(
+        enforce_write_gate_detailed(
             WriteGatePath::SendIntent,
             st,
             bound,
@@ -80,9 +111,11 @@ pub async fn send_intent(
                 requirement: req_mode,
                 text: Some(&combined_text),
             },
-        )?;
+        )
+        .map_err(SendIntentError::LocalGate)?;
     } else {
-        check_driver_writable(WriteGatePath::SendIntent, &hello)?;
+        check_driver_writable_detailed(WriteGatePath::SendIntent, &hello)
+            .map_err(SendIntentError::LocalGate)?;
     }
     let mode_label = hello.account_mode.as_label();
     let tier_label = plan.tier.as_label();
@@ -129,7 +162,7 @@ pub async fn send_intent(
                     "result" => "error"
                 )
                 .increment(1);
-                return Err(err);
+                return Err(SendIntentError::Driver(err));
             }
         };
 
