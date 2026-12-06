@@ -1,0 +1,783 @@
+// Browser smoke for UX v2 Phase 1 C1 (Chat left global todos pane): 4 status groups, gray two-letter
+// project tags, source icons for unattached items, project filter menu (fixed alphabetical order, bounded
+// inside the left column), urgent cross-project fold lines, bottom hidden summary, rail badge invariance,
+// reload filter persistence, per-group collapse at N=5, Done Today drawer, inline QuickAdd, en locale, and mobile layout.
+// Runs against synthetic Hub responses only; optional STEVE_TEST_SHOTS writes local comparison screenshots.
+import assert from "node:assert/strict"
+import { createServer } from "node:http"
+import { mkdir } from "node:fs/promises"
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
+const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
+const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
+const shots = process.env.STEVE_TEST_SHOTS || ""
+if (shots) await mkdir(shots, { recursive: true })
+
+const sseClients = new Set()
+let sseRev = 1
+const pushPatch = (ops, wsId = "ws_1") => {
+  const rev = ++sseRev
+  const frame = `id: ep1:${rev}\ndata: ${JSON.stringify({ type: "patch", ws: wsId, ops, rev })}\n\n`
+  for (const res of sseClients) res.write(frame)
+  return rev
+}
+const sseServer = createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+  res.write(": keepalive\n\n")
+  sseClients.add(res)
+  req.on("close", () => sseClients.delete(res))
+})
+await new Promise((r) => sseServer.listen(0, "127.0.0.1", r))
+const ssePort = sseServer.address().port
+
+const TZ = "Asia/Shanghai"
+const at = (h, m) => Date.UTC(2026, 11, 6, h - 8, m, 0)
+const NOW = at(9, 41)
+
+const ws = { id: "ws_1", name: "Acme Engineering", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+const projects = [
+  { id: "proj_we", workspace_id: "ws_1", name: "website", description: "Marketing site", device_id: "dev_1", path: "/srv/website", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+  { id: "proj_ba", workspace_id: "ws_1", name: "billing-api", description: "Payments & reconciliation", device_id: "dev_1", path: "/srv/billing-api", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+  { id: "proj_oh", workspace_id: "ws_1", name: "ops-handbook", description: "OnCall runbooks", device_id: "dev_1", path: "/srv/ops-handbook", kind: "git", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+]
+const bots = [
+  { id: "steve", name: "Steve", role: "Assistant", main: true, harness: "claude", model: "claude-opus-4", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+  { id: "bot_codex", name: "Codex", role: "Engineer", main: false, harness: "codex", model: "gpt-5", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+  { id: "bot_claude", name: "Claude Code", role: "Engineer", main: false, harness: "claude", model: "claude-opus-4", rules: "", persona: "", proactive: 1, accept_mode: "manual", perm_mode: "ask", avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ["ws_1"] },
+]
+
+const baseDecisions = [
+  { id: "dec_rate", ws: "ws_1", kind: "ask", subject_type: "item", subject_id: "ST-201", item_id: "ST-201", session_id: null, question: { kind: "raw", text: "两个方案，等你选" }, draft: "", options: ["按商户限流", "按来源 IP 限流"], status: "open", result: null, requested_by: "steve", created: NOW - 1 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
+  { id: "dec_win", ws: "ws_1", kind: "approve", subject_type: "chan_message", subject_id: "cm_win", item_id: null, session_id: null, question: { kind: "raw", text: "下周三变更窗口" }, draft: "下周三 15:30 之后都可以", options: ["send", "no"], status: "open", result: null, requested_by: "steve", created: NOW - 11 * 60_000, resolved: null, undo_until: null, space_id: "sp_db_sre", tier: "decide", folded: null, revision: 1 },
+  { id: "dec_pr", ws: "ws_1", kind: "approve", subject_type: "release", subject_id: "rel_204", item_id: "ST-204", session_id: "sess_pr", question: { kind: "raw", text: "PR #204 等你批准" }, draft: "", options: ["approve"], status: "open", result: null, requested_by: "bot_codex", created: NOW - 32 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
+  { id: "dec_fold", ws: "ws_1", kind: "confirm", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "raw", text: "低优先级合并" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 45 * 60_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
+]
+
+const baseItems = [
+  { id: "ST-201", ws: "ws_1", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 50 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-204", ws: "ws_1", no: 204, title: "订单导出分页", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_pr"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 32 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-205", ws: "ws_1", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 5 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
+  // ST-206 & ST-207 stay active (subtasks / live session) so running shows zero "没有在运行".
+  { id: "ST-206", ws: "ws_1", no: 206, title: "和财务对齐预算", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["workflow"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "calendar", created: NOW - 25 * 60_000, updated: NOW - 21 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-207", ws: "ws_1", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "bot_codex", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-208", ws: "ws_1", no: 208, title: "官网定价页改版", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_we", bot_id: "bot_codex", source: "chat", created: NOW - 45 * 60_000, updated: NOW - 41 * 60_000, goals: 1, tags: [], plan_done: 2, plan_total: 4, detail_stamp: 0, has_branch: false },
+  { id: "ST-190", ws: "ws_1", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_codex", source: "chat", created: at(8, 30), updated: at(9, 10), goals: 1, tags: [], plan_done: 3, plan_total: 3, detail_stamp: 0, has_branch: false },
+  { id: "ST-191", ws: "ws_1", no: 191, title: "更新值班故障升级路径", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "steve", source: "chat", created: at(8, 10), updated: at(9, 25), goals: 1, tags: [], plan_done: 2, plan_total: 2, detail_stamp: 0, has_branch: false },
+  { id: "ST-192", ws: "ws_1", no: 192, title: "汇总周报重点", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "steve", source: "mail", created: at(8, 0), updated: at(9, 32), goals: 1, tags: [], plan_done: 1, plan_total: 1, detail_stamp: 0, has_branch: false },
+]
+
+const baseSessions = [
+  { id: "sess_claude", ws: "ws_1", no: 12, item_id: "ST-205", bot_id: "bot_claude", harness: "claude", model: "claude-opus-4", cwd: "/srv/billing-api", title: "修复对账任务凌晨超时", status: "running", created: NOW - 5 * 60_000, updated: NOW - 5 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_oncall", ws: "ws_1", no: 13, item_id: "ST-207", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/ops-handbook", title: "Q4 OnCall 复盘要点", status: "running", created: NOW - 6 * 60_000, updated: NOW - 6 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_web", ws: "ws_1", no: 14, item_id: "ST-208", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/website", title: "官网定价页改版", status: "running", created: NOW - 41 * 60_000, updated: NOW - 41 * 60_000, readonly: false, busy: true, queued: 0 },
+  { id: "sess_pr", ws: "ws_1", no: 11, item_id: "ST-204", bot_id: "bot_codex", harness: "codex", model: "gpt-5", cwd: "/srv/billing-api", title: "订单导出分页", status: "idle", created: NOW - 35 * 60_000, updated: NOW - 32 * 60_000, readonly: false, busy: false, queued: 0 },
+]
+
+const baseTodos = [
+  { id: "td_1", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(15, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 0), updated: at(8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "1", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
+  { id: "td_2", text: "回复李娜的架构评审邀请", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-06", source: "steve", writer: "steve", created: at(8, 10), updated: at(8, 10), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "mail_thread:m_arch", message: "2", name: "邮件", href: "#/mail/t/m_arch", excerpt: null }], people: [] },
+  { id: "td_3", text: "交 Q1 招聘计划", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", source: "you", writer: "u1", created: at(8, 20), updated: at(8, 20), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [{ conv: "doc:weekly", message: "3", name: "周会纪要", href: null, excerpt: null }], people: [] },
+  { id: "td_done1", text: "确认预发环境配额", state: "done", item_id: "ST-190", matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-12-06", source: "you", writer: "u1", created: at(7, 30), updated: at(9, 15), closed: at(9, 15), kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
+]
+
+const chatMessages = [
+  { id: "m1", ws: "ws_1", author: "me", text: "昨晚对账任务又超时了，看下什么原因，能修就直接修。", item_id: "ST-205", created: NOW - 8 * 60_000, meta: null },
+  {
+    id: "m2",
+    ws: "ws_1",
+    author: "steve",
+    text: "这周第三次了。凌晨 2 点那次对账跑了 **47 分钟**，慢在第 3 步按页串行拉取渠道流水。\n\n我让 Claude Code 改成并发拉取并加上退避重试，测完回来找你。",
+    item_id: "ST-205",
+    created: NOW - 7 * 60_000,
+    meta: { steps: { tools: [], ms: 8200 } },
+  },
+  { id: "m3", ws: "ws_1", author: "steve", text: "退款接口限流的两个方案原型压测已完成，可以在决策面板定下要上线的版本。", item_id: "ST-201", created: NOW - 1 * 60_000, meta: null },
+]
+
+const errors = []
+
+async function openChat({
+  lang = "zh-CN",
+  theme = "light",
+  width = 1512,
+  height = 982,
+  todosSeed = baseTodos,
+  extraItems = [],
+  sessionsSeed = baseSessions,
+  enableSse = false,
+  initScript = null,
+  initArg = null,
+  hash = "/#/",
+} = {}) {
+  const todos = todosSeed.map((x) => ({ ...x }))
+  const itemsPayload = [...baseItems, ...extraItems]
+  const addedTodos = []
+  const context = await browser.newContext({
+    viewport: { width, height },
+    colorScheme: theme,
+    reducedMotion: "reduce",
+    locale: lang,
+    timezoneId: TZ,
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(12_000)
+  await page.clock.setFixedTime(NOW)
+  page.on("pageerror", (e) => errors.push(e.message))
+
+  await page.addInitScript(({ lang, theme }) => {
+    localStorage.setItem("steve-lang", lang)
+    localStorage.setItem("steve-onboarded", "1")
+    localStorage.setItem("steve-theme", theme)
+    localStorage.setItem("steve-chat-rail", "0")
+  }, { lang, theme })
+  if (initScript) await page.addInitScript(initScript, initArg)
+
+  await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname
+    const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
+    if (path === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
+    if (path === "/api/shell") {
+      return json({
+        version: "0.4.12",
+        web_version: "0.4.12",
+        owner: true,
+        update: null,
+        workspace: ws,
+        workspaces: [ws],
+        bots,
+        allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_1"] })),
+        projects,
+        tags: [],
+        tagUses: {},
+        settings: { theme, onboard: "done" },
+        devices: [],
+        runtimes: [],
+        notifications: [],
+        notifySeen: 0,
+      })
+    }
+    if (path === "/api/snapshot") {
+      return json({
+        epoch: "ep1",
+        rev: 1,
+        cursor: "1",
+        views: {
+          decision: baseDecisions,
+          item: itemsPayload,
+          session: sessionsSeed,
+          message: { views: chatMessages, next: null, rev: 1 },
+        },
+      })
+    }
+    if (path === "/api/views") return json({ rev: 1, views: [], missing: [] })
+    if (path === "/api/stream") {
+      if (enableSse) return route.continue({ url: `http://127.0.0.1:${ssePort}${url.pathname}${url.search}` })
+      return
+    }
+    if (path === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
+    if (path === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
+    if (path === "/api/plugins/themes") return json({ themes: [] })
+    if (path === "/api/summary") return json({ ws: "ws_1", workspace_name: ws.name, thinking: false, hold: null })
+    if (path === "/api/notifications") return json([])
+    if (path === "/api/conversations/channels") return json({ channels: [] })
+    if (path === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
+    if (path === "/api/calendar/sources") return json([])
+    if (path === "/api/calendar/events") return json({ range: { from: "2026-12-06 00:00", to: "2026-12-06 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: [], calendars: [] })
+    if (path === "/api/settings/models") {
+      return json({
+        steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null },
+        harnesses: [],
+        max: 3,
+        purposes: [],
+        agents: [],
+      })
+    }
+    if (path === "/api/digest/todos" && req.method() === "GET") return json({ todos })
+    if (path === "/api/digest/todos" && req.method() === "POST") {
+      const body = req.postDataJSON()
+      const created = {
+        id: `td_new_${todos.length + 1}`,
+        text: body.text,
+        state: "open",
+        item_id: null,
+        matter: null,
+        due: body.due ?? null,
+        due_quote: null,
+        due_kind: body.due ? "time" : body.due_date ? "date" : null,
+        due_date: body.due_date ?? null,
+        source: "you",
+        writer: "u1",
+        created: NOW,
+        updated: NOW,
+        closed: null,
+        kind: body.kind ?? "todo",
+        parent: null,
+        target_date: null,
+        remind_at: null,
+        snooze_until: null,
+        block_event: null,
+        pri: body.pri ?? 0,
+        star: false,
+        recur: null,
+        progress: null,
+        sources: [],
+        people: [],
+      }
+      todos.unshift(created)
+      addedTodos.push(body)
+      return json({ id: created.id, change: `chg_${todos.length}` })
+    }
+    if (path.startsWith("/api/digest/todos/") && req.method() === "POST") {
+      const id = path.split("/").pop()
+      const body = req.postDataJSON()
+      const found = todos.find((x) => x.id === id)
+      if (found) {
+        found.state = body.state
+        found.closed = body.state === "done" ? NOW : null
+      }
+      return json({ ok: true, change: `chg_${id}`, next: null })
+    }
+    if (path === "/api/system/web-perf") return json({ ok: true })
+    return json({ error: "fixture" }, 404)
+  })
+
+  await page.goto(base + hash)
+  if (hash === "/#/") await page.locator("[data-chat-page]").waitFor()
+  else await page.locator("[data-slot=sidebar]").waitFor()
+  return { context, page, addedTodos }
+}
+
+try {
+  // 1. Desktop zh-CN (1512, collapsed rail BY DEFAULT with zero cookies): 4 groups, zero "没有在运行",
+  // ItemRef has no trailing middot, lazy Markdown finishes rendering, filter menu, reload persistence
+  {
+    const { context, page, addedTodos } = await openChat({ width: 1512, height: 982, theme: "light" })
+    try {
+      assert.equal(
+        await page.locator("[data-slot=sidebar]").getAttribute("data-state"),
+        "collapsed",
+        "Chat page must default to collapsed icon rail without preset cookie",
+      )
+      assert.equal(await page.evaluate(() => document.cookie), "", "initial Chat load must not set cookies")
+      const pane = page.locator("[data-chat-todos]")
+      await pane.waitFor()
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      // Wait for lazy markdown chunk so "**47 分钟**" renders bold deterministically.
+      await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
+      await page.evaluate(() => document.fonts.ready)
+
+      // 4 groups and expected counts + icon rail items badge parity
+      assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "4")
+      assert.equal((await pane.locator('[data-chat-todos-done-count]').innerText()).trim(), "4")
+
+      // Project tags BA, OH, WE and active subtitles (zero "没有在运行")
+      const paneText = await pane.innerText()
+      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "邮件", "周会纪要", "正在做", "等子任务完成"]) {
+        assert.ok(paneText.includes(expected), `missing ${expected} in pane`)
+      }
+      assert.ok(!paneText.includes("没有在运行"), "running group must never show 没有在运行")
+
+      // Chat ItemRef subtitles omit trailing middot when progress is empty
+      for (const id of ["ST-205", "ST-201"]) {
+        const refText = (await page.locator(`[data-item-ref="${id}"]`).innerText()).trim()
+        assert.doesNotMatch(refText, /·\s*$/m, `${id} ItemRef must not end with trailing middot`)
+      }
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-light.png`, animations: "disabled" })
+
+      // Open filter menu: stays strictly inside left column and lists projects alphabetically
+      await pane.locator("[data-chat-todos-filter-trigger]").click()
+      const menu = pane.locator("[data-chat-todos-filter-menu]")
+      await menu.waitFor()
+      const paneBox = await pane.boundingBox()
+      const menuBox = await menu.boundingBox()
+      const paneRight = paneBox.x + paneBox.width
+      const menuRight = menuBox.x + menuBox.width
+      assert.ok(menuRight <= paneRight + 1, `menu (${menuRight}) must stay inside left column (${paneRight})`)
+
+      const options = await menu.locator('[role="menuitemradio"]').allInnerTexts()
+      assert.ok(options[0].includes("全部项目"))
+      assert.ok(options[1].includes("billing-api"))
+      assert.ok(options[2].includes("ops-handbook"))
+      assert.ok(options[3].includes("website"))
+      assert.ok(options[4].includes("不属于项目") && options[4].includes("日程、邮件、聊天和会议纪要里来的"))
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-filtermenu-light.png`, animations: "disabled" })
+
+      // Select billing-api: urgent folds, zero-match omits 0, hidden summary appears, badge and Done Today stay invariant
+      await menu.locator('[data-filter-option="project:proj_ba"]').click()
+      await menu.waitFor({ state: "detached" })
+      assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
+      assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "2 · 另 1")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "· 另 2")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "1")
+      assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3", "icon rail badge must ignore project filter")
+      assert.equal((await pane.locator("[data-chat-todos-done-count]").innerText()).trim(), "4", "done today count stays global")
+
+      const decideFold = pane.locator('[data-chat-todos-urgent-fold="decide"]')
+      assert.ok((await decideFold.innerText()).includes("另有 1 件：下周三变更窗口"))
+      const todoFold = pane.locator('[data-chat-todos-urgent-fold="todo"]')
+      assert.ok((await todoFold.innerText()).includes("另有 2 条到期：看 OnCall 交接文档、回复李娜的架构评审邀请"))
+
+      const hiddenFooter = pane.locator("[data-chat-todos-hidden]")
+      assert.ok((await hiddenFooter.innerText()).includes("另 4 条没显示：其他项目\u00A02 · 不属于项目\u00A02"))
+
+      if (shots) await page.screenshot({ path: `${shots}/1512-filter-light.png`, animations: "disabled" })
+
+      // Clicking urgent fold expands hidden urgent rows inline
+      await decideFold.click()
+      await pane.locator('[data-chat-todos-urgent-expanded="decide"] [data-chat-todo-row="decision:dec_win"]').waitFor()
+
+      // Reload persists selected project filter in active session!
+      await page.reload()
+      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "project")
+      assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
+      assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3")
+
+      // Switch to 不属于项目, then clear via ×
+      await pane.locator("[data-chat-todos-filter-trigger]").click()
+      await pane.locator('[data-filter-option="none"]').click()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "none")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      await pane.locator("[data-chat-todos-filter-clear]").click()
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+
+      // MF-4: Keyboard navigation, focus restoration, and visible focus rings on filter trigger/menu/clear/rows
+      const triggerBtn = pane.locator("[data-chat-todos-filter-trigger]")
+      await triggerBtn.focus()
+      await page.keyboard.press("Enter")
+      await menu.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("role")), "menuitemradio", "opening filter menu moves focus to first/checked menuitemradio")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "all")
+      await page.keyboard.press("ArrowDown")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "project:proj_ba")
+      await page.keyboard.press("End")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "none")
+      await page.keyboard.press("Home")
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "all")
+      await page.keyboard.press("ArrowDown")
+      await page.keyboard.press("Enter")
+      await menu.waitFor({ state: "detached" })
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "selecting filter option restores focus to trigger button")
+
+      await page.keyboard.press("Tab")
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-clear")), true, "Tab moves onto filter clear button")
+      const clearRing = await page.locator("[data-chat-todos-filter-clear]").evaluate((el) => getComputedStyle(el).boxShadow)
+      assert.notEqual(clearRing, "none", "clear button shows visible focus ring on Tab")
+      await page.keyboard.press("Enter")
+      assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "clearing filter restores focus to trigger button")
+
+      await page.keyboard.press("ArrowUp")
+      await menu.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-filter-option")), "none")
+      await page.keyboard.press("Escape")
+      await menu.waitFor({ state: "detached" })
+      assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "Escape closes menu and restores focus to trigger button")
+
+      const searchRingOk = await page.evaluate(() => {
+        const trigger = document.querySelector("[data-chat-todos-filter-trigger]")
+        return getComputedStyle(trigger).boxShadow !== "none"
+      })
+      assert.equal(searchRingOk, true, "keyboard-focused filter trigger has visible focus ring")
+      await page.locator('[data-chat-todos-add]').focus()
+      await page.keyboard.press("Tab") // search
+      await page.keyboard.press("Tab") // first group toggle
+      await page.keyboard.press("Tab") // first row link
+      const focusedRowRing = await page.evaluate(() => {
+        const a = document.activeElement
+        const overlay = a?.querySelector('span[aria-hidden]')
+        return Boolean(a && a.tagName === "A" && overlay && getComputedStyle(overlay).boxShadow !== "none")
+      })
+      assert.equal(focusedRowRing, true, "Tab onto todo row link reveals visible focus ring")
+
+      // Done Today drawer toggles cleanly
+      await pane.locator("[data-chat-todos-done-toggle]").click()
+      const doneList = pane.locator("[data-chat-todos-done-list]")
+      await doneList.waitFor()
+      assert.equal(await doneList.locator("[data-chat-todo-row]").count(), 4)
+      await pane.locator("[data-chat-todos-done-toggle]").click()
+      await doneList.waitFor({ state: "detached" })
+
+      // Inline QuickAdd adds a todo
+      await pane.locator("[data-chat-todos-add]").click()
+      const quickInput = pane.locator("[data-chat-todos-quickadd] [data-quick-input]")
+      await quickInput.fill("明天 14:00 核对灰度指标")
+      await quickInput.press("Enter")
+      await pane.locator('[data-chat-todo-row="todo:td_new_5"]').waitFor()
+      assert.equal(addedTodos.length, 1)
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 2. Per-group cap N=5 & "另有 N 条没显示" expand/collapse
+  {
+    const manyTodos = Array.from({ length: 7 }, (_, i) => ({
+      id: `td_cap_${i}`,
+      text: `核对账单分片 #${i + 1}`,
+      state: "open",
+      item_id: "ST-205",
+      matter: null,
+      due: at(10 + i, 0),
+      due_quote: null,
+      due_kind: "time",
+      due_date: null,
+      source: "you",
+      writer: "u1",
+      created: NOW - (i + 1) * 60_000,
+      updated: NOW - (i + 1) * 60_000,
+      closed: null,
+      kind: "todo",
+      parent: null,
+      target_date: null,
+      remind_at: null,
+      snooze_until: null,
+      block_event: null,
+      pri: 0,
+      star: false,
+      recur: null,
+      progress: null,
+      sources: [],
+      people: [],
+    }))
+    const { context, page } = await openChat({ width: 1512, height: 982, todosSeed: manyTodos })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todos-overflow="todo"]').waitFor()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 5)
+      assert.ok((await pane.locator('[data-chat-todos-overflow="todo"]').innerText()).includes("展开其余 2 条"))
+      await pane.locator('[data-chat-todos-overflow="todo"]').click()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 7)
+      await pane.locator('[data-chat-todos-overflow="todo"]').click()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row]').count(), 5)
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 3. Dark theme (1512), compact desktop (1280 light + dark), mobile (390 light + dark), English locale
+  for (const [width, height, theme, shot] of [
+    [1512, 982, "dark", "1512-dark.png"],
+    [1280, 800, "light", "1280-light.png"],
+    [1280, 800, "dark", "1280-dark.png"],
+    [390, 844, "light", "390-light.png"],
+    [390, 844, "dark", "390-dark.png"],
+  ]) {
+    const { context, page } = await openChat({ width, height, theme })
+    try {
+      if (width >= 1024) {
+        await page.locator("[data-chat-todos]").waitFor()
+        assert.equal(await page.locator("[data-chat-todos]").isVisible(), true)
+        assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "collapsed")
+      } else {
+        assert.equal(await page.locator("[data-chat-todos]").isVisible(), false, "mobile keeps existing mobile chat layout")
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        assert.equal(overflow, 0, "no mobile horizontal overflow")
+      }
+      await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      if (shots) await page.screenshot({ path: `${shots}/${shot}`, animations: "disabled" })
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 4. MF-2 idle group ("待推进" / "Needs pickup"): English + zh-CN checks, icon rail badge parity, and 1512-idle-light shot
+  {
+    const idleItemEn = { id: "ST-209", ws: "ws_1", no: 209, title: "Idle background audit", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 45 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
+    const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItemEn] })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      const txt = await pane.innerText()
+      for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Needs pickup", "Done today", "All items"]) {
+        assert.ok(txt.includes(word), `missing English label ${word}`)
+      }
+      assert.ok(!txt.includes("Nothing running"), "idle items must not show Nothing running in In progress")
+      assert.equal(await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').count(), 1)
+      assert.ok((await pane.locator('[data-chat-todo-row="item:ST-209"]').innerText()).includes("No one working on it"))
+      assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="idle"]').innerText()).trim(), "1")
+      assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "5", "sidebar items badge equals running + idle (4 + 1)")
+      assert.doesNotMatch(txt, /chatTodos\./)
+      await pane.locator('[data-chat-todos-group-toggle="idle"]').click()
+      assert.equal(await pane.locator('[data-chat-todo-row="item:ST-209"]').count(), 0, "idle group can be collapsed")
+    } finally {
+      await context.close()
+    }
+
+    const idleItemZh = { id: "ST-209", ws: "ws_1", no: 209, title: "补齐上季对账异常根因", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 45 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
+    const { context: zhCtx, page: zhPage } = await openChat({ lang: "zh-CN", width: 1512, height: 982, extraItems: [idleItemZh] })
+    try {
+      const pane = zhPage.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
+      const idleRow = pane.locator('[data-chat-todo-row="item:ST-209"]')
+      const idleTxt = await idleRow.innerText()
+      assert.ok(idleTxt.includes("没人在做"), "zh-CN idle subtitle renders")
+      assert.ok(idleTxt.includes("45 分钟") && !idleTxt.includes("刚刚"), "idle time shows stalled duration, never 刚刚")
+      assert.equal(await pane.locator('[data-chat-todos-group="idle"] .bg-tertiary\\/70').count(), 1, "idle row renders gray dot")
+      assert.equal((await zhPage.locator('[data-nav-count="items"]').innerText()).trim(), "5", "sidebar items badge equals running + idle (4 + 1)")
+      await zhPage.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
+      await zhPage.evaluate(() => document.fonts.ready)
+      if (shots) await zhPage.screenshot({ path: `${shots}/1512-idle-light.png`, animations: "disabled" })
+    } finally {
+      await zhCtx.close()
+    }
+  }
+
+  // 5. Chat sidebar cookie independence: ⌘B expand survives reload on Chat, other pages stay expanded until
+  // toggled separately, and Settings locks expanded without overwriting sidebar_state_chat
+  {
+    const { context, page } = await openChat({ width: 1512, height: 982 })
+    try {
+      const state = () => page.locator("[data-slot=sidebar]").getAttribute("data-state")
+      assert.equal(await state(), "collapsed")
+
+      // Expand on Chat via ⌘B -> writes sidebar_state_chat=true, keeps sidebar_state unset, survives reload
+      await page.keyboard.press("ControlOrMeta+b")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
+      await page.reload()
+      await page.locator("[data-chat-todos]").waitFor()
+      assert.equal(await state(), "expanded", "Chat expansion survives reload")
+
+      // Switch to #/items -> independent cookie (defaults expanded), collapsing it leaves Chat expanded
+      await page.locator('[data-nav="items"]').click()
+      await page.locator('[data-nav="items"][aria-current="page"]').waitFor()
+      assert.equal(await state(), "expanded")
+      await page.keyboard.press("ControlOrMeta+b")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
+      assert.match(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=false/)
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      await page.locator('[data-nav="chat"]').click()
+      await page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "expanded", "collapsing Items does not overwrite Chat sidebar memory")
+    } finally {
+      await context.close()
+    }
+
+    // Starting on Items (expanded) -> Chat (collapsed) -> Settings (locked expanded) -> Esc back to Chat (still collapsed)
+    const s2 = await openChat({ width: 1512, height: 982, hash: "/#/items" })
+    try {
+      const state = () => s2.page.locator("[data-slot=sidebar]").getAttribute("data-state")
+      assert.equal(await state(), "expanded", "Items starts expanded")
+      await s2.page.locator('[data-nav="chat"]').click()
+      await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await s2.page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "collapsed", "navigating from Items to Chat defaults Chat collapsed")
+      await s2.page.keyboard.press("g")
+      await s2.page.keyboard.press("s")
+      await s2.page.locator("[data-settings-sidebar]").waitFor()
+      assert.equal(await state(), "expanded", "Settings forces sidebar expanded")
+      assert.doesNotMatch(await s2.page.evaluate(() => document.cookie), /sidebar_state_chat/)
+      await s2.page.keyboard.press("Escape")
+      await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+      await s2.page.locator("[data-chat-page]").waitFor()
+      assert.equal(await state(), "collapsed", "leaving Settings restores Chat collapsed rail")
+    } finally {
+      await s2.context.close()
+    }
+  }
+
+  // 6. W-MF-1: SSE metadata patches update left pane within 400ms, while heartbeat-only patches do not bump workSummaryVersion
+  {
+    const standaloneRun = {
+      id: "sess_stand_run",
+      ws: "ws_1",
+      no: 20,
+      bot_id: "bot_codex",
+      harness: "codex",
+      model: "gpt-5",
+      cwd: "/srv/website",
+      title: "原始独立运行会话",
+      status: "running",
+      created: NOW - 12 * 60_000,
+      updated: NOW - 12 * 60_000,
+      readonly: false,
+      busy: true,
+      queued: 0,
+    }
+    const { context, page } = await openChat({
+      width: 1512,
+      height: 982,
+      enableSse: true,
+      sessionsSeed: [...baseSessions, standaloneRun],
+    })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
+      await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
+      await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
+      for (let i = 0; i < 80 && sseClients.size === 0; i++) await new Promise((r) => setTimeout(r, 25))
+      assert.ok(sseClients.size > 0, "SSE stream must connect before pushing patch")
+
+      const st205Updated = { ...baseItems[2], project_id: "proj_we", bot_id: "bot_codex", source: "mail", updated: NOW - 1 * 60_000, revision: 2 }
+      const st206Updated = { ...baseItems[3], bot_id: "bot_codex", source: "mail", updated: NOW - 2 * 60_000, revision: 2 }
+      const standUpdated = {
+        ...standaloneRun,
+        title: "改名后的独立运行会话",
+        cwd: "/srv/ops-handbook",
+        harness: "claude",
+        bot_id: "bot_claude",
+        model: "claude-opus-4",
+      }
+      pushPatch([
+        { type: "item", op: "upsert", id: "ST-205", view: st205Updated },
+        { type: "item", op: "upsert", id: "ST-206", view: st206Updated },
+        { type: "session", op: "upsert", id: "sess_stand_run", view: standUpdated },
+      ])
+
+      await pane.locator('[data-chat-todo-row="item:ST-205"][data-chat-todo-project-id="proj_we"]').waitFor({ timeout: 400 })
+      await pane.locator('[data-chat-todo-row="item:ST-205"]', { hasText: "WE" }).waitFor({ timeout: 400 })
+      await pane.locator('[data-chat-todo-row="item:ST-206"]', { hasText: "邮件" }).waitFor({ timeout: 400 })
+      const standRow = pane.locator('[data-chat-todo-row="session:sess_stand_run"][data-chat-todo-project-id="proj_oh"]', {
+        hasText: "改名后的独立运行会话",
+      })
+      await standRow.waitFor({ timeout: 400 })
+      const standText = await standRow.innerText()
+      assert.ok(standText.includes("OH") && standText.includes("claude-opus-4"), `expected OH + claude-opus-4, got: ${standText}`)
+
+      const beforeHeartbeat = await page.evaluate(async () => {
+        const [{ table }, { workSummaryVersion }] = await Promise.all([
+          import("/src/data/sync.ts"),
+          import("/src/running-pill.tsx"),
+        ])
+        return {
+          sv: table().kindVersion("session"),
+          iv: table().kindVersion("item"),
+          wv: workSummaryVersion(),
+        }
+      })
+      assert.ok(beforeHeartbeat.wv >= 1, "workSummaryVersion should be active")
+
+      pushPatch([
+        {
+          type: "session",
+          op: "upsert",
+          id: "sess_stand_run",
+          view: {
+            ...standUpdated,
+            updated: NOW - 1_000,
+            tokens: 9999,
+            cost_usd: 0.42,
+            used: 4096,
+            size: 200000,
+            cost: 0.42,
+            vitals: { cpu_pct: 12.5, mem_bytes: 104857600, disk_write_bytes: 1024, sampled_at: NOW - 1_000 },
+          },
+        },
+        {
+          type: "item",
+          op: "upsert",
+          id: "ST-205",
+          view: { ...st205Updated, detail_stamp: 9, revision: 9, active_operations: 1 },
+        },
+      ])
+
+      await page.waitForFunction(
+        async ({ sv, iv }) => {
+          const { table } = await import("/src/data/sync.ts")
+          return table().kindVersion("session") > sv && table().kindVersion("item") > iv
+        },
+        beforeHeartbeat,
+        { timeout: 2000 },
+      )
+      await page.waitForTimeout(100)
+      const afterWv = await page.evaluate(async () => (await import("/src/running-pill.tsx")).workSummaryVersion())
+      assert.equal(afterWv, beforeHeartbeat.wv, "heartbeat-only SSE patch must not bump workSummaryVersion")
+    } finally {
+      await context.close()
+    }
+  }
+
+  // 7. W-MF-2 & W-S4: blocked / quota-throwing sessionStorage keeps active filter in-session and resets only after 4h TTL; bottom clear restores focus
+  for (const [label, initScript] of [
+    [
+      "blocked-sessionStorage",
+      () => {
+        Object.defineProperty(window, "sessionStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("blocked", "SecurityError")
+          },
+        })
+      },
+    ],
+    [
+      "quota-setItem",
+      () => {
+        const ss = window.sessionStorage
+        const origSetItem = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (this === ss) throw new DOMException("quota exceeded", "QuotaExceededError")
+          return origSetItem.call(this, key, value)
+        }
+      },
+    ],
+  ]) {
+    const { context, page } = await openChat({ width: 1512, height: 982, initScript })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+
+      const trigger = pane.locator("[data-chat-todos-filter-trigger]")
+      await trigger.click()
+      const menu = pane.locator("[data-chat-todos-filter-menu]")
+      await menu.waitFor()
+      await menu.locator('[data-filter-option="project:proj_ba"]').click()
+      await menu.waitFor({ state: "detached" })
+      await page.waitForTimeout(200)
+      assert.equal(await trigger.getAttribute("data-filter-kind"), "project", `${label}: filter stays project right after select`)
+      assert.ok((await trigger.innerText()).includes("billing-api"), `${label}: trigger shows billing-api`)
+
+      await page.clock.setFixedTime(NOW + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.waitForTimeout(150)
+      assert.equal(await trigger.getAttribute("data-filter-kind"), "project", `${label}: visibilitychange at +1m must not clear active filter`)
+      assert.ok((await trigger.innerText()).includes("billing-api"))
+
+      await page.clock.setFixedTime(NOW + 4 * 60 * 60 * 1000 + 60_000)
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+      await page.waitForFunction(
+        () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+        undefined,
+        { timeout: 2000 },
+      )
+
+      if (label === "blocked-sessionStorage") {
+        // Re-select via menu, then clear via bottom hidden clear button (W-S4 focus return to trigger)
+        await trigger.click()
+        const menu2 = pane.locator("[data-chat-todos-filter-menu]")
+        await menu2.waitFor()
+        await menu2.locator('[data-filter-option="project:proj_ba"]').click()
+        await menu2.waitFor({ state: "detached" })
+        const bottomClear = pane.locator("[data-chat-todos-hidden-clear]")
+        await bottomClear.waitFor()
+        await bottomClear.focus()
+        await page.keyboard.press("Enter")
+        await page.waitForFunction(
+          () => document.querySelector("[data-chat-todos-filter-trigger]")?.getAttribute("data-filter-kind") === "all",
+          undefined,
+          { timeout: 2000 },
+        )
+        assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-chat-todos-filter-trigger")), true, "bottom clear restores focus to trigger")
+      }
+    } finally {
+      await context.close()
+    }
+  }
+
+  assert.deepEqual(errors, [])
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-400ms", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
+} finally {
+  for (const res of sseClients) res.destroy()
+  sseServer.close()
+  await browser.close()
+}

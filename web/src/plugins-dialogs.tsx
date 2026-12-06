@@ -157,7 +157,7 @@ export function CompanionConfigDialog({
             <Button
               onClick={() => {
                 onClose()
-                go("#/vault")
+                go("#/settings/vault")
               }}
               data-go-enable-vault
             >
@@ -325,7 +325,7 @@ export function PluginConnectDialog({
             <Button
               onClick={() => {
                 onClose()
-                go("#/vault")
+                go("#/settings/vault")
               }}
               data-go-enable-vault
             >

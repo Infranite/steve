@@ -74,7 +74,7 @@ export default {
       browserDiff: "浏览器当前时区为 {{browser}}，与生效时区 {{current}} 不同。",
       useBrowser: "改用 {{browser}}",
       following: "跟随你的时区（{{tz}}）",
-      changeInMe: "去「我」修改",
+      changeInMe: "在个人资料里改",
       saved: "时区已更新为 {{tz}}",
     },
   },

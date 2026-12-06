@@ -89,7 +89,7 @@ try {
     assert.ok(await page.locator("[data-notify-save]").isDisabled(), "no automatic target")
     await choose(page, "[data-notify-target]", target.space_name)
     await page.locator("[data-notify-timezone-follow]").waitFor()
-    assert.equal(await page.locator("[data-tz-follow-link]").getAttribute("href"), "#/contacts/me?focus=timezone")
+    assert.equal(await page.locator("[data-tz-follow-link]").getAttribute("href"), "#/settings/profile?focus=timezone")
     await page.locator("[data-notify-quiet]").click()
     await page.getByLabel("开始 · 当地时间", { exact: true }).fill("23:15"); await page.keyboard.press("Tab")
     await page.getByLabel("结束 · 当地时间", { exact: true }).fill("06:45"); await page.keyboard.press("Tab")
@@ -195,6 +195,16 @@ try {
     await page.locator("[data-notify-enabled]").click()
     await page.locator("[data-notify-save]").click()
     await putStarted
+    // Settings replaces the main sidebar; return to the main shell and expand Chat's collapsed rail to switch workspace while the save is in flight.
+    await page.locator("[data-settings-back]").click()
+    await page.locator("[data-sidebar-head]").waitFor()
+    await page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
+    await page.locator("[data-chat-page]").waitFor()
+    if ((await page.locator("[data-slot=sidebar]").getAttribute("data-state")) === "collapsed") {
+      await page.locator("[data-sidebar-head]").hover()
+      await page.locator('[data-sidebar-toggle="collapsed"]').click()
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
+    }
     await page.locator("[data-ws-switch]").click()
     await page.locator('[data-ws-opt="Second workspace"]').click()
     await stateRequested

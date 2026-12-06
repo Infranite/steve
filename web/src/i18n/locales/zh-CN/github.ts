@@ -51,7 +51,6 @@ export default {
     noRepoYet: "还没有关联仓库",
     noProject: "没有关联项目",
     noRepoSub: "添加一个仓库，再把它关联到项目；Steve 就能跟踪这个项目的 PR 和检查。",
-    moreSub: "仓库、PR 和检查",
   },
   connect: {
     title: "接入 GitHub",

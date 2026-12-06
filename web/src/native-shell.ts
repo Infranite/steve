@@ -1,4 +1,5 @@
 import type { NativeBridge } from "./hub"
+import { resolveLegacyHash } from "./nav-redirects.ts"
 
 /** Opaque rendered body background in sRGB bytes, not a fixed native palette. */
 export type ShellAppearance = { dark: boolean; background: [number, number, number]; followSystem?: boolean }
@@ -25,6 +26,10 @@ const NAVIGATION_TIMEOUT_MS = 10000
 export function shellBridge(bridge: NativeBridge | null): NativeBridge | null {
   return bridge && OPERATIONS.every((op) => bridge.can.includes(op)) ? bridge : null
 }
+/** True inside the macOS native app WebView (bridge present on macOS), regardless of optional capabilities. */
+export const isMacNativeApp = (bridge: NativeBridge | null): boolean =>
+  !!bridge && bridge.platform === "macos"
+
 /** Only the Hub switcher is duplicated by the Mac toolbar. Business navigation/actions stay in Web. */
 export const nativeHubChrome = (bridge: NativeBridge | null): boolean =>
   !!shellBridge(bridge) && bridge!.platform === "macos" && bridge!.can.includes("shell.chrome.hub")
@@ -46,8 +51,9 @@ export function shellRoute(raw: unknown): string | null {
   return route
 }
 
-export function shellDestination(route: string): string {
-  return route === "#/hub/add" || route === "#/hub/pair" ? "#/" : route
+export function shellDestination(route: string, opts?: { hubAdmin?: boolean }): string {
+  if (route === "#/hub/add" || route === "#/hub/pair") return "#/"
+  return resolveLegacyHash(route, { hubAdmin: opts?.hubAdmin ?? false }) ?? route
 }
 
 export function attentionTargetRoute(route: string, targetID: unknown): boolean {
@@ -64,6 +70,8 @@ export type ShellPort = {
   navigate(route: string): void
   /** Hub actions redirect to #/; success means their sheet is actually displayed. */
   actionOpen(route: string): boolean
+  /** Whether the signed-in user is a Hub admin (`st.owner`), used to resolve role-dependent legacy routes. */
+  hubAdmin?(): boolean
   /** Resolves only after the scoped entity is rendered and its visibility report reaches native. */
   landTarget?(route: string, targetID: string, workspace: string, signal: AbortSignal, active: () => boolean): Promise<void>
 }
@@ -190,23 +198,24 @@ export class NativeShellSession {
       active()
       if (!this.context?.ready || this.context.workspaceID !== workspace) throw new Error("Workspace is not ready")
       if (!this.port.allowed()) throw new Error("Navigation is blocked by an active edit")
+      const expectedRoute = () => shellDestination(route, { hubAdmin: this.port.hubAdmin?.() ?? false })
       this.port.navigate(route)
       await this.waitFor(() => {
         active()
         if (this.context?.workspaceID !== workspace || !this.context.ready) throw new Error("Workspace changed during navigation")
-        return route.startsWith("#/hub/") ? this.context.route === "#/" && this.port.actionOpen(route) : this.context.route === shellDestination(route)
+        return route.startsWith("#/hub/") ? this.context.route === "#/" && this.port.actionOpen(route) : this.context.route === expectedRoute()
       })
       if (intent.targetID !== undefined) {
         const controller = new AbortController(); this.landing = controller
         const stillHere = () => this.live && !controller.signal.aborted && auth === this.authGeneration
           && !!this.context?.authenticated && this.context.ready && this.context.workspaceID === workspace
-          && this.context.route === shellDestination(route)
+          && this.context.route === expectedRoute()
         await this.port.landTarget!(route, intent.targetID, workspace!, controller.signal, stillHere)
         if (!stillHere()) throw new Error("Navigation target changed")
       }
       await this.publish()
       active()
-      if (!this.context?.ready || this.context.workspaceID !== workspace || (route.startsWith("#/hub/") ? !this.port.actionOpen(route) : this.context.route !== shellDestination(route))) throw new Error("Navigation target changed")
+      if (!this.context?.ready || this.context.workspaceID !== workspace || (route.startsWith("#/hub/") ? !this.port.actionOpen(route) : this.context.route !== expectedRoute())) throw new Error("Navigation target changed")
       await this.bridge.call("shell.navigation.ack", { id: intent.id, ok: true })
     } catch (e) {
       // A stale document/account must not acknowledge an intent issued to its replacement.

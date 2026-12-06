@@ -141,7 +141,7 @@ const run = async ({ width, height, scheme }) => {
   await page.waitForFunction(() => location.hash === '#/bots/dev')
 
   /* 能力: Steve · 内置 always, its tools folded inside with this Bot's calls; then the servers the Bot uses */
-  await page.locator('[data-slot=tabs-trigger]:has-text("能力")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("可用能力")').click()
   // The card renders before its separate capabilities request finishes; wait for the loaded inventory.
   await page.locator('[data-caps] [data-steve-server]').filter({ hasText: /6 个工具/ }).waitFor()
   assert.equal(statsBot, 'dev')
@@ -156,7 +156,7 @@ const run = async ({ width, height, scheme }) => {
   await fits(); await shot('caps')
 
   /* 设置: the permission mode and acceptance as one choice each, saved with the form */
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="permissions"]').click()
   const perm = page.locator('[data-choices="bot-perm"]')
   await perm.waitFor()
@@ -207,17 +207,20 @@ const run = async ({ width, height, scheme }) => {
   owner = false
   await page.goto(base + '/#/bots/steve')
   await page.reload()
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+  await page.locator('[data-steve-model-readonly]').waitFor()
+  await page.locator('[data-steve-model-link]').waitFor()
   const ownerNote = page.locator('[data-main-model-owner-only]')
   await ownerNote.waitFor()
   assert.match(await ownerNote.innerText(), /仅实例管理员可修改主 Bot|仅实例管理员可修改它的模型/)
-  assert.equal(await page.locator('[data-select="bot-harness"]').isDisabled(), true)
-  assert.equal(await page.locator('[data-model-picker="bot-model"]').isDisabled(), true)
-  assert.equal(await page.locator('[data-select="bot-effort"]').isDisabled(), true)
-  assert.equal(await page.locator('[data-select="bot-fallback-harness-0"]').isDisabled(), true)
-  assert.equal(await page.locator('[data-model-picker="bot-fallback-model-0"]').isDisabled(), true)
-  assert.equal(await page.locator('[data-select="bot-fallback-effort-0"]').isDisabled(), true)
+  await page.locator('[data-bot-fallback-row="0"]').waitFor()
+  assert.equal(await page.locator('[data-select="bot-harness"]').count(), 0)
+  assert.equal(await page.locator('[data-model-picker="bot-model"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-effort"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-fallback-harness-0"]').count(), 0)
+  assert.equal(await page.locator('[data-model-picker="bot-fallback-model-0"]').count(), 0)
+  assert.equal(await page.locator('[data-select="bot-fallback-effort-0"]').count(), 0)
   assert.equal(await page.locator('[data-bot-fallback-add]').count(), 0)
   assert.equal(await page.locator('[data-bot-fallback-remove="0"]').count(), 0)
   assert.equal(await page.locator('[data-runtime-setup-link]').count(), 0)
@@ -236,7 +239,7 @@ const run = async ({ width, height, scheme }) => {
   }
 
   await page.goto(base + '/#/bots/dev')
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
   await page.locator('[data-select="bot-harness"]').waitFor()
   assert.equal(await page.locator('[data-main-model-owner-only]').count(), 0)

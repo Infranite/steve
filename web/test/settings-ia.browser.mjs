@@ -1,0 +1,868 @@
+/* Browser smoke test for Phase 1 A2 Settings IA (ia-a2-settings-S.md):
+ * 1. Entering #/settings replaces the entire desktop left sidebar with SettingsSidebar (no dual sidebars).
+ * 2. Hub admin sees 3 groups (mine:6, workspace:10, hub:4) + pinned About footer (21 total).
+ *    Non-admin sees 2 groups (mine:6, workspace:9, no audit) + pinned About footer (16 total).
+ * 3. Entering from a collapsed icon rail displays SettingsSidebar expanded without overwriting sidebar_state=false;
+ *    returning via ‹ 返回 or Esc restores the previous route AND restores the collapsed rail.
+ * 4. Esc inside inputs, dialogs, dropdowns and inline danger confirms does NOT leave Settings.
+ * 5. G then S keyboard chord opens Settings.
+ * 6. Opens EVERY single one of the 21 categories (+ nested sub-routes: node detail, account detail, GitHub, vault item)
+ *    with zero pageerrors and verifies non-blank expected DOM, including:
+ *    - `general` omits retired B1 `home` ("打开时进入", `data-select="home"`) setting
+ *    - `profile` renders avatar, call, call_external, lang, timezone (`UserTimezoneControl`)
+ *    - `myconn` shows ONLY personal connections; `connections` shows ONLY shared/company connections + GitHub repos + accounts & match rules
+ *    - `mydevices` shows Nodes + Clients + Passkeys (local verification) + Access tokens
+ *    - `vault` is unified (items + master key + recovery + passkey link to `#/settings/mydevices`)
+ *    - `models` includes both primary model & price table (`StatsSettingsPane`)
+ *    - `permissions` hosts approval policy + delegated approval; `workspace` (`概况`) no longer duplicates it
+ *    - `retention` shows all 3 settings (`keepSess`, `keepRaw`, `keepMail`) + danger zone; `storage` holds HubData + Disk (`工作目录与磁盘`) + Outbox
+ *    - `devices` (`这台 Hub · 设备`) shows Hub metadata, honest empty B4 slot (`data-hub-all-nodes-slot`, zero fake computers), defaults, sign-in methods
+ *    - `health` shows unified monitor dashboard; `about` keeps link pointing to `#/settings/health`
+ * 7. Unknown category (`#/settings/no-such-page`) and non-admin visiting `#/settings/devices` / `#/settings/audit`
+ *    render a non-blank fallback notice (never empty!).
+ * 8. Appendix D collapsed duplicates: Bot list `无人可接时` is read-only + link to `#/settings/items`;
+ *    Bot Steve model tab is read-only + link to `#/settings/models`.
+ * 9. Mobile 390px: `#/settings` 3-group list + `< 我的` back breadcrumb; `general` hides keyboard shortcuts;
+ *    `我的` `权限` row routes to `#/settings/permissions`; zero horizontal overflow in light & dark. */
+import assert from "node:assert/strict"
+import { agentEntry, capsHub, mcpServer, skillEntry } from "./caps-mock.mjs"
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}),
+})
+const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5195"
+
+const NOW = Date.now()
+const ws = { id: "ws_prod", name: "产品研发", description: "核心产品与基础服务", item_prefix: "ST", sort: 0, created: NOW - 86_400_000 * 30, role: "owner" }
+const bots = [
+  { id: "steve", name: "Steve", role: "工作空间协调者", main: true, harness: "claude-code", model: "claude-opus-5-5", reasoning_effort: "high", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "ask", avatar: { color: "#8b7cf6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 2 },
+  { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
+]
+
+function makeMocks({ owner = true, botPatches = [], vaultInitialized = true } = {}) {
+  const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
+  const meUser = owner
+    ? { id: "usr_owner", party_id: "p_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: "owner" }
+    : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: "member" }
+
+  let contact = {
+    id: meUser.party_id,
+    name: meUser.name,
+    is_me: true,
+    kind: "real",
+    aliases: [],
+    rels: ["me"],
+    tags: [],
+    org: null,
+    avatar: null,
+    note: "",
+    status: "active",
+    visibility: "private",
+    profile: { checked: 1, next_check: null, source: null, fields: {} },
+    jobs: [],
+    attrs: [
+      { id: "at_call", key: "call", label: "Steve 叫你", value: meUser.name, source: "me", source_label: "你确认", status: "confirmed", level: "public" },
+      { id: "at_ext", key: "call_external", label: "向别人介绍你", value: `${meUser.name}（产品研发）`, source: "me", source_label: "你确认", status: "confirmed", level: "public" },
+      { id: "at_lang", key: "lang", label: "语言", value: "简体中文", source: "me", source_label: "你确认", status: "confirmed", level: "public" },
+    ],
+    teams: [],
+    merges: [],
+    reports_to: [],
+  }
+
+  const personalConn = {
+    id: "con_self_fs",
+    account_id: "acc_self_fs",
+    adapter: "feishu_user",
+    adapter_name: "飞书",
+    identity: "self",
+    name: meUser.name,
+    handle: "user_1",
+    provider: "feishu",
+    provider_name: "飞书",
+    status: "ok",
+    health: { last_ok: NOW - 60_000, last_error: "", error_at: 0 },
+    last_sync: NOW - 60_000,
+    capabilities: [{ area: "send_as_you", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive", "msg.send_as_user"] }],
+    caps: ["msg.receive", "msg.send_as_user"],
+    available_caps: ["msg.receive", "msg.send_as_user"],
+    owner: { party_id: meUser.party_id, name: meUser.name, is_me: true },
+    linked: [{ domain: "im", count: 7, href: "#/channels" }],
+    installed: true,
+  }
+  const sharedBotConn = {
+    id: "con_bot_fs",
+    account_id: "acc_bot_fs",
+    adapter: "feishu_app",
+    adapter_name: "飞书",
+    identity: "bot",
+    name: "Steve 助手",
+    handle: "cli_bot",
+    provider: "feishu",
+    provider_name: "飞书",
+    status: "ok",
+    health: { last_ok: NOW - 60_000, last_error: "", error_at: 0 },
+    last_sync: NOW - 60_000,
+    capabilities: [{ area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] }],
+    caps: ["msg.receive"],
+    available_caps: ["msg.receive"],
+    owner: { party_id: "p_org", name: "示例公司", is_me: false },
+    linked: [{ domain: "im", count: 5, href: "#/channels" }],
+    installed: true,
+  }
+  const sharedGhConn = {
+    id: "con_gh_app",
+    account_id: "acc_gh_app",
+    adapter: "github_app",
+    adapter_name: "GitHub App",
+    identity: "app",
+    name: "steve-ops",
+    handle: "steve-ops",
+    provider: "github",
+    provider_name: "GitHub",
+    status: "ok",
+    health: { last_ok: NOW - 60_000, last_error: "", error_at: 0 },
+    last_sync: NOW - 60_000,
+    capabilities: [{ area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read"] }],
+    caps: ["repo.read"],
+    available_caps: ["repo.read"],
+    owner: { party_id: "p_org", name: "示例公司", is_me: false },
+    linked: [{ domain: "repo", count: 1, href: "#/settings/connections/github" }],
+    installed: true,
+  }
+
+  const integrations = {
+    areas: [],
+    callback_urls: [],
+    installations: [
+      {
+        id: "inst_fs",
+        provider: "feishu",
+        provider_name: "飞书",
+        name: "Steve 助手",
+        status: "ok",
+        missing: 0,
+        identities: [
+          { kind: "steve", connection: sharedBotConn },
+          { kind: "you", connection: personalConn },
+        ],
+      },
+    ],
+    providers: [
+      {
+        id: "feishu",
+        name: "飞书",
+        status: "supported",
+        adapters: [
+          { id: "feishu_app", name: "机器人", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null },
+          { id: "feishu_user", name: "你本人", identity: "self", auth: "oauth", device: true, capabilities: [], pairing: null, channel: null },
+        ],
+        areas: [{ area: "channel", state: "supported" }, { area: "calendar", state: "supported" }],
+        connections: [sharedBotConn, personalConn],
+      },
+      {
+        id: "github",
+        name: "GitHub",
+        status: "supported",
+        adapters: [
+          { id: "github_app", name: "GitHub App", identity: "app", auth: "managed", device: false, capabilities: [], pairing: null, channel: null },
+        ],
+        areas: [{ area: "repo", state: "supported" }],
+        connections: [sharedGhConn],
+      },
+    ],
+  }
+
+  const accountMine = {
+    id: "acc_self_fs",
+    system: { id: "feishu", name: "飞书", kind: "comm" },
+    party: { id: meUser.party_id, name: meUser.name, type: "person", is_me: true },
+    kind: "personal",
+    handle: meUser.login,
+    display_name: meUser.name,
+    verified: true,
+    confidence: 1,
+    source: "connect",
+    source_label: "你接入",
+    connection: { id: "con_self_fs", status: "ok", caps: ["msg.receive", "msg.send_as_user"], last_sync: NOW },
+    vault_items: [],
+    revision: 1,
+  }
+  const accountPlain = {
+    id: "acc_plain",
+    system: { id: "mail", name: "邮箱", kind: "comm" },
+    party: { id: meUser.party_id, name: meUser.name, type: "person", is_me: true },
+    kind: "personal",
+    handle: meUser.email,
+    display_name: meUser.email,
+    verified: true,
+    confidence: 1,
+    source: "manual",
+    source_label: "手动记录",
+    connection: null,
+    vault_items: [],
+    revision: 1,
+  }
+  const accountColleague = {
+    id: "acc_colleague_fs",
+    system: { id: "feishu", name: "飞书", kind: "comm" },
+    party: { id: "pty_chenmin", name: "陈敏", type: "contact", is_me: false },
+    kind: "personal",
+    handle: "chenmin",
+    display_name: "陈敏",
+    verified: true,
+    confidence: 1,
+    source: "sync",
+    source_label: "通讯录",
+    connection: null,
+    vault_items: [],
+    revision: 1,
+  }
+  const accountOrg = {
+    id: "acc_org_gh",
+    system: { id: "github", name: "GitHub", kind: "code" },
+    party: { id: "pty_org", name: "示例科技", type: "org", is_me: false },
+    kind: "company",
+    handle: "example-tech",
+    display_name: "示例科技",
+    verified: true,
+    confidence: 1,
+    source: "connect",
+    source_label: "公司接入",
+    connection: null,
+    vault_items: [],
+    revision: 1,
+  }
+
+  const vaultItem = {
+    id: "vi_1",
+    title: "生产库只读账号",
+    template: "login",
+    sensitivity: "normal",
+    site: "db.example.com",
+    vault: { id: "v_shared", name: "共享保险箱", scope: "shared" },
+    account: null,
+    grants: [],
+    fields: [{ id: "f_1", label: "用户名", secret: false, value: "readonly" }],
+    updated: NOW - 3_600_000,
+    created: NOW - 86_400_000,
+  }
+
+  const ghOverview = {
+    apps: [{ app_id: 101, slug: "steve-ops", owner: "example-org", account_type: "Organization", html_url: "https://github.com/apps/steve-ops", installed: true, private: false }],
+    connections: [{ id: "con_gh_app", kind: "app", account: "steve-ops", target: "example-org", status: "ok", health: { last_ok: NOW, last_error: "", error_at: 0 } }],
+    repos: [
+      {
+        id: "ghr_1",
+        full_name: "example-org/billing-api",
+        private: true,
+        default_branch: "main",
+        enabled: true,
+        healthy: true,
+        problem: null,
+        ingest: "app",
+        open_prs: 2,
+        open_issues: 4,
+        last_delivery: NOW - 600_000,
+        project: { id: "prj_1", name: "支付后台" },
+        connection: { id: "con_gh_app", kind: "app", account: "steve-ops" },
+        settings: { merge_method: "squash", delete_branch: true, ci_fail: "supplement", pr_review: true, issue_triage: false },
+        revision: 1,
+      },
+    ],
+    suggestions: [],
+  }
+
+  const healthPayload = {
+    window: "15m",
+    window_seconds: 900,
+    sampled_at: NOW,
+    series: [
+      { at: NOW - 120_000, http_p95: 0.08, write_lock_wait_p95: 0.01, hub_cpu: 0.14, hub_memory: 268_435_456 },
+      { at: NOW - 60_000, http_p95: 0.09, write_lock_wait_p95: 0.012, hub_cpu: 0.16, hub_memory: 272_629_760 },
+      { at: NOW, http_p95: 0.07, write_lock_wait_p95: 0.009, hub_cpu: 0.15, hub_memory: 270_000_000 },
+    ],
+    checks: [
+      { key: "http_p95", value: 0.07, unit: "seconds", max: 0.5 },
+      { key: "write_lock_wait_p95", value: 0.009, unit: "seconds", max: 0.1 },
+      { key: "hub_cpu", value: 0.15, unit: "ratio", max: 0.8 },
+      { key: "hub_memory", value: 270_000_000, unit: "bytes", max: 2_147_483_648 },
+      { key: "node_link", subject: "local", value: 1, unit: "up" },
+    ],
+    warnings: [],
+  }
+
+  const caps = capsHub({
+    mcp: [mcpServer("bmcp_1", "github", "stdio", { command: "npx", args: ["-y", "example-mcp"], bots: [{ id: "dev", enabled: true }] })],
+    skill: [skillEntry("bskill_1", "code-review", "合并前审查改动。", "# 审查", { bots: [{ id: "dev", enabled: true }] })],
+    a2a: [agentEntry("a2a_1", "helper", "示例助手", { skills: [], bots: [] })],
+  })
+
+  return async (route) => {
+    const req = route.request()
+    const u = new URL(req.url())
+    if (u.origin !== base) return route.abort()
+    const p = u.pathname
+    const m = req.method()
+    const json = (body, status = 200) => route.fulfill({ status, json: body })
+
+    if (p === "/auth/hello") return json({ name: "steve", version: "0.4.12", api: 2, login: { token: false, oidc: false } })
+    if (!p.startsWith("/api/")) return route.continue()
+
+    if (p === "/api/shell") {
+      return json({
+        version: "0.4.12",
+        web_version: "0.4.12",
+        owner,
+        update: { version: "0.4.13", owner },
+        me: { user_id: meUser.id, ...meUser },
+        user_timezone: { explicit: "Asia/Shanghai", effective: "Asia/Shanghai", hub: "Asia/Shanghai", source: "user" },
+        workspace: { ...ws, role: owner ? "owner" : "member" },
+        workspaces: [{ ...ws, role: owner ? "owner" : "member" }],
+        bots: botList,
+        allBots: botList.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
+        projects: [{ id: "prj_1", name: "支付后台", archived: false, color: "#3b82f6", dir: "/tmp/billing", description: "" }],
+        tags: [{ id: "bug", name: "修复", cat: "kind", desc: "缺陷修复", by: "builtin", created: "" }],
+        tagUses: { bug: 2 },
+        settings: { home: "对话", awayH: "4", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90", reduceMotion: "关" },
+        devices: [{ id: "local", name: "办公室 Mac mini", local: true, online: true, max_sessions: 4, active_sessions: 1 }],
+        runtimes: [{ id: "claude-code", name: "Claude Code", ok: true, version: "1.0.0", path: "/usr/local/bin/claude", models: ["claude-opus-5-5"], note: "", modes: ["ask", "auto"] }],
+      })
+    }
+    if (p === "/api/snapshot") return json({ epoch: "e1", rev: 1, cursor: "e1:1", views: { item: [], session: [], decision: [] } })
+    if (p === "/api/summary") return json({ ws: ws.id, workspace_name: ws.name, thinking: false, hold: null })
+    if (p === "/api/views/page") return json({ rev: 1, views: [], next: null })
+    if (p === "/api/me") return json({ user: meUser, version: "0.4.12", web_version: "0.4.12" })
+    if (p.startsWith("/api/stewards/")) return json({ object: { object_type: "bot", object_id: "steve", type_label: "Bot", name: "Steve", kind: null, detail: "", party_id: null }, stewards: [] })
+    if (p === "/api/me/contact" || p === "/api/contacts/me") return json(contact)
+    if (p.startsWith("/api/attrs/") && m === "PATCH") {
+      const id = p.split("/").at(-1)
+      const body = req.postDataJSON()
+      contact = { ...contact, attrs: contact.attrs.map((a) => (a.id === id ? { ...a, ...body } : a)) }
+      return json({ ok: true })
+    }
+    if (p === "/api/hub-metadata") {
+      return json({
+        can_edit: owner,
+        edit_reason: owner ? null : "owner_only",
+        device_id: "hub",
+        metadata: { hub_id: "hub_demo_01", display_name: "办公室 Mac mini", purpose_note: "团队研发 Hub", revision: 3, updated_at: NOW, updated_by: "林舟" },
+        addresses: [{ url: base, page: base, kind: "lan" }],
+      })
+    }
+    if (p === "/api/nodes") {
+      return json({
+        hub_version: "0.4.12",
+        nodes: [
+          { node_id: "local", name: "办公室 Mac mini", fingerprint: "fp_local_0001", local: true, state: "active", linked: true, node_version: "0.4.12", max_sessions: 4, running: 1, waiting: 0, host: { os: "macos", arch: "arm64", cpus: 10, hostname: "office-mini.local" } },
+          { node_id: "node_mbp", name: `${meUser.name}的 MacBook Pro`, fingerprint: "fp_mbp_0002", local: false, state: "active", linked: true, node_version: "0.4.12", max_sessions: 4, running: 0, waiting: 0, link: { route: "lan", tls: true }, host: { os: "macos", arch: "arm64", cpus: 12, hostname: "mbp.local" } },
+        ],
+      })
+    }
+    if (p === "/api/node-harnesses") return json({ harnesses: {} })
+    if (p === "/api/nodes/vitals") return json({ vitals: {} })
+    if (p === "/api/nodes/harnesses") return json({ harnesses: {} })
+    if (p === "/api/nodes/tailcat") return json({ available: true, enabled: false, running: false })
+    if (p === "/api/nodes/upgrade-default") return json({ policy: "auto" })
+    if (p === "/api/nodes/context-default") return json({ load_owner_context: true })
+    if (p === "/api/access") {
+      return json({
+        me: meUser.id,
+        all: false,
+        current: "cli_cur",
+        route: "lan",
+        users: { [meUser.id]: meUser.name },
+        clients: [
+          { id: "cli_cur", name: "Chrome · 这台 Mac", kind: "browser", platform: "macOS", user_id: meUser.id, created: NOW - 86_400_000, last_seen: NOW, last_route: "lan", online: true, revoked: null },
+          { id: "cli_mac", name: "Steve for Mac", kind: "mac", platform: "macOS", user_id: meUser.id, created: NOW - 86_400_000 * 5, last_seen: NOW - 3_600_000, last_route: "lan", online: false, revoked: null },
+        ],
+        tokens: [{ id: "tok_1", name: "ci-scripts", created: NOW - 86_400_000 * 10, last_used: NOW - 86_400_000, expires: null, revoked: null }],
+      })
+    }
+    if (p === "/api/access/oidc") return owner ? json({ source: "none", callback: `${base}/auth/callback`, issuer: "", client_id: "", has_secret: false }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/connections/integrations") return json(integrations)
+    if (p === "/api/accounts") {
+      const scope = u.searchParams.get("scope")
+      if (scope === "mine") return json([accountMine, accountPlain])
+      if (scope === "company") return json([accountColleague, accountOrg])
+      return json([accountMine, accountPlain, accountColleague, accountOrg])
+    }
+    if (p === "/api/accounts/acc_self_fs") return json(accountMine)
+    if (p === "/api/connections/con_self_fs") return json({ ...personalConn, auth: "oauth" })
+    if (p === "/api/match-rules") return json([{ id: "r_1", kind: "email_prefix", enabled: true, config: { same_org_only: true, exclude: ["admin", "noreply"], min_len: 4 } }])
+    if (p === "/api/systems") return json([{ id: "feishu", name: "飞书", kind: "comm" }, { id: "mail", name: "邮箱", kind: "comm" }])
+    if (p === "/api/connections/adapters") return json([])
+    if (p === "/api/github") return json(ghOverview)
+    if (p.startsWith("/api/github/ghr_1/")) return json([])
+    if (p === "/api/vault/status") {
+      return json(vaultInitialized
+        ? { initialized: true, keychain: "ok", kek_version: 2, rotating: false, passkeys: 1, keystore: { kind: "keychain", label: "macOS 钥匙串" } }
+        : { initialized: false, keychain: "ok", kek_version: null, rotating: false, passkeys: 0 })
+    }
+    if (p === "/api/vaults") return json([{ id: "v_shared", name: "共享保险箱", scope: "shared", backend: "local", items: 1 }])
+    if (p === "/api/vault/templates") return json([{ id: "login", name: "网站登录", fields: [], default_sensitivity: "normal", source: "builtin" }])
+    if (p === "/api/vault/items") return json([vaultItem])
+    if (p === "/api/vault/items/vi_1") return json(vaultItem)
+    if (p === "/api/vault/uses") return json([])
+    if (p === "/api/passkeys") return json([{ id: "pk_1", name: "MacBook Pro Touch ID", rp_id: "steve.local", created: NOW - 86_400_000 * 7, last_used: NOW - 3_600_000 }])
+    if (p === "/api/permission-policy") return json({ policy: { mode: "auto", revision: 1, actor: "linzhou" }, editable: owner, harnesses: [{ id: "claude-code", name: "Claude Code", ready: true, auto: true, auto_mode: "auto", full_access: true, full_access_mode: "bypassPermissions", nested_sandbox: true }], unconfined_harnesses: [] })
+    if (p === "/api/permission-policy/delegated") return json({ policy: { enabled: false, min_confidence_pct: 85, categories: { tool_call: true, question: false, action: false, stall: true, acceptance: false }, revision: 1, actor: null }, editable: owner, breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null }, stats: { approved: 0, rejected: 0, escalated: 0, blocked_red_line: 0, errors: 0 }, recent: [] })
+    if (p === "/api/runtimes") return json([{ id: "claude-code", name: "Claude Code", ok: true, version: "1.0.0", path: "/usr/local/bin/claude", models: ["claude-opus-5-5"], note: "", modes: ["ask", "auto"], skills: true }])
+    if (p === "/api/settings/models") {
+      return json({
+        max: 3,
+        steve: { bot_id: "steve", name: "Steve", harness: "claude-code", model: "claude-opus-5-5", bot_effort: "high", runs_on: "claude-code", models: ["claude-opus-5-5"], effort: "high", note: null, model_note: null },
+        harnesses: [
+          { id: "claude-code", name: "Claude Code", efforts: [{ key: "low", label: "低" }, { key: "medium", label: "中" }, { key: "high", label: "高" }], default_models: ["claude-opus-5-5", "claude-haiku-5-5"] },
+        ],
+        purposes: [
+          { key: "chat", label: "对话回答", desc: "默认对话", value: null, follows: true, effective: { harness: "claude-code", models: ["claude-opus-5-5"], effort: "high" }, recommended: null, codex_note: null, recent: null },
+          { key: "route", label: "分流", desc: "轻量分流", value: { harness: "claude-code", models: ["claude-haiku-5-5"], effort: null }, follows: false, effective: { harness: "claude-code", models: ["claude-haiku-5-5"], effort: null }, recommended: { harness: "claude-code", models: ["claude-haiku-5-5"], effort: null }, codex_note: null, recent: null },
+        ],
+        agents: [{ harness: "claude-code", name: "Claude Code", models: [], value: null, default: "claude-opus-5-5" }],
+      })
+    }
+    if (p === "/api/system/models" || (p.startsWith("/api/runtimes/") && p.endsWith("/models"))) {
+      return json({ harness: "claude-code", name: "Claude Code", source: "mock", default: "claude-opus-5-5", families: ["main"], models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map((id) => ({ id, label: id, family: "main", via: null, note: null, efforts: [] })) })
+    }
+    if (p === "/api/stats/prices") {
+      const table = [{ match: "claude-opus-5-5", input: 5, output: 25, cache_read: 0.5, cache_write: 6.25, note: "builtin" }]
+      return json({
+        tz: "Asia/Shanghai",
+        hub_tz: "Asia/Shanghai",
+        tz_follows_me: owner,
+        custom: false,
+        defaults: table,
+        catalog: { source: "Models.dev", url: "https://models.dev/api.json", enabled: true, synced: NOW - 3_600_000, models: 320, error: null, tried: NOW - 3_600_000 },
+        unpriced: [],
+        models: [{ model: "claude-opus-5-5", tokens: 1250000, match: "claude-opus-5-5", via: null, price: { ...table[0], source: "models_dev", via: null, since: 0 } }],
+        prices: table,
+      })
+    }
+    if (p === "/api/system/health") return owner ? json(healthPayload) : json({ error: "forbidden" }, 403)
+    if (p === "/api/system/health-watch") return owner ? json({ swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 300, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 2, outbound_consecutive_fails: 3, outbound_failure_window_hours: 1, disk_low_bytes: 60 * 2 ** 30, disk_floor_bytes: 20 * 2 ** 30, disk_hysteresis_bytes: 5 * 2 ** 30, node_offline_mins: 10, node_version_grace_mins: 30, orphan_min_age_secs: 3600, orphan_scan_every_sweeps: 6 } }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/system/backup") return owner ? json({ available: true, database: "/var/lib/steve/steve.db", dir: "/var/backups/steve", settings: { enabled: true, keep_days: 14 }, last: { snapshot_id: "snap_1", at: NOW - 7_200_000 }, repository: { bytes: 1_073_741_824, available_bytes: 107_374_182_400 }, error: null }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/system/workspaces") return owner ? json({ root: "/var/lib/steve/worktrees", free: 500 * 2 ** 30, total: 1000 * 2 ** 30, pressure: "ok", policy: { floor: 20 * 2 ** 30, low: 60 * 2 ** 30, idle_ms: 86_400_000 * 7 }, measured_at: NOW, entries: [], scratch: [], orphans: [], trash: 0, git: "2.45.0" }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/system/outbox") return owner ? json({ total: 0, dead: 0, groups: [] }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/plugins") return json({ owner, stores: [], entries: [], updates: 0 })
+    if (p === "/api/plugins/themes") return json({ themes: [] })
+    if (p === "/api/audit") return owner ? json({ entries: [], names: {}, more: false }) : json({ error: "forbidden" }, 403)
+    if (p === "/api/updates" || p === "/api/updates/status") return json({ repository: "example/steve", current: { hub: "0.4.12", web: "0.4.12" }, capability: { owner, managed: false, can_execute: false, reason: "dev" }, check: { status: "up_to_date", checked_at: NOW }, operation: null, history: [] })
+    if (p === "/api/me/notification-policy") return json({ enabled: false, mode: "log", party_id: meUser.party_id, space_id: null, quiet_start: null, quiet_end: null, starred_in_quiet: false })
+    if (p === "/api/me/notification-targets") return json({ targets: [] })
+    if (p === "/api/me/notifications") return json([])
+    if (p === "/api/bot-teams") return json({ default: "team_1", editable: owner, teams: [{ id: "team_1", name: "核心交付", members: [{ bot: "dev", nodes: null }] }] })
+    if (await caps.handle(route, m, p)) return
+    if (p === "/api/channels") return json({ accounts: [] })
+    if (p === "/api/spaces" || p === "/api/personas") return json([])
+    if (p === "/api/todos") return json({ todos: [] })
+    if (p === "/api/calendar/events") return json({ events: [] })
+    if (p.startsWith("/api/stats/summary")) return json({ agents: { turns: 0, tools: 0 }, throughput: { done: 0, wip: 0 }, quality: { first_pass: 0, first_pass_n: 0 }, time: { lead: { avg: null, p50: null } }, per_item: { est_avg: null }, spend: { est: 0 }, usage: { hit_rate: 0, total: 0 } })
+    if (p.startsWith("/api/bots/") && m === "PATCH") {
+      const id = p.split("/").at(-1)
+      const body = req.postDataJSON() ?? {}
+      botPatches.push({ id, body })
+      const touchesMainModel = ["harness", "model", "reasoning_effort", "fallback_surfaces"].some((k) => k in body)
+      if (id === "steve" && !owner && touchesMainModel) {
+        return json({ error: "Only the instance admin can change the main Bot's model settings" }, 403)
+      }
+      const idx = botList.findIndex((b) => b.id === id)
+      if (idx >= 0) {
+        botList[idx] = { ...botList[idx], ...body, revision: botList[idx].revision + 1 }
+        return json(botList[idx])
+      }
+      return json({ ok: true })
+    }
+    if (m === "GET") return json({})
+    return json({ ok: true })
+  }
+}
+
+async function openPage({ owner = true, width = 1512, height = 900, scheme = "light", hash = "/#/items", vaultInitialized = true } = {}) {
+  const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width, height }, reducedMotion: "reduce", colorScheme: scheme })
+  const page = await ctx.newPage()
+  page.setDefaultTimeout(10_000)
+  const errors = []
+  const botPatches = []
+  page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
+  await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
+  await page.route("**/*", makeMocks({ owner, botPatches, vaultInitialized }))
+  await page.goto(base + hash)
+  return { ctx, page, errors, botPatches }
+}
+
+try {
+  // 1. Admin desktop: sidebar swap, 3 groups + About = 21 items, collapsed rail restore, Esc blocking, G S chord, ALL 21 pages
+  {
+    const { ctx, page, errors, botPatches } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
+    try {
+      // Collapse main sidebar first (writes sidebar_state=false cookie)
+      await page.locator("[data-sidebar-toggle]").click()
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state=false/)
+
+      // Open Settings via G then S keyboard chord
+      await page.keyboard.press("g")
+      await page.keyboard.press("s")
+      await page.waitForFunction(() => location.hash === "#/settings")
+      await page.locator("[data-settings-sidebar]").waitFor()
+
+      // Main sidebar is replaced (no dual sidebars!)
+      assert.equal(await page.locator("[data-sidebar-nav]").count(), 0, "main sidebar replaced by SettingsSidebar")
+      assert.equal(await page.locator("[data-settings-sidebar]").count(), 1)
+      // SettingsSidebar is forced expanded despite collapsed main rail, cookie stays false!
+      assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "expanded")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state=false/, "entering Settings must not overwrite sidebar_state cookie")
+
+      // Verify exact 3 body groups + end footer and 21 items in design order
+      const groups = await page.locator("[data-settings-sidebar] [data-settings-group]").evaluateAll((els) =>
+        els.map((el) => [
+          el.getAttribute("data-settings-group"),
+          [...el.querySelectorAll("[data-settings-cat]")].map((a) => a.getAttribute("data-settings-cat")),
+        ]),
+      )
+      assert.deepEqual(groups, [
+        ["mine", ["profile", "general", "notify", "look", "myconn", "mydevices"]],
+        ["workspace", ["workspace", "permissions", "items", "tags", "models", "connections", "caps", "vault", "retention", "audit"]],
+        ["hub", ["devices", "health", "plugins", "storage"]],
+        ["end", ["about"]],
+      ])
+
+      // ⌘B inside Settings must NOT collapse it or flip cookie
+      await page.keyboard.press("ControlOrMeta+b")
+      assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "expanded")
+      assert.match(await page.evaluate(() => document.cookie), /sidebar_state=false/)
+
+      // Esc leaves back to #/items AND restores collapsed icon rail!
+      await page.keyboard.press("Escape")
+      await page.waitForFunction(() => location.hash === "#/items")
+      await page.locator("[data-sidebar-nav]").waitFor()
+      assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "collapsed", "collapsed rail restored after leaving Settings")
+
+      // Re-enter via footer settings button and test Esc blocking inside input, dialog, and danger confirm
+      await page.locator('[data-sidebar-footer-nav] [data-nav="settings"]').click()
+      await page.locator('[data-settings-pane="general"]').waitFor()
+      // B1 removed retired workspace `home` ("打开时进入") setting
+      assert.equal(await page.locator('[data-select="home"]').count(), 0, "retired 打开时进入 stays removed")
+      assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), true, "desktop general shows shortcuts row")
+
+      // Esc inside ShortcutsDialog closes dialog only, stays in Settings
+      await page.locator("[data-general-shortcuts]").click()
+      await page.locator("[data-shortcuts-dialog]").waitFor()
+      await page.keyboard.press("Escape")
+      await page.locator("[data-shortcuts-dialog]").waitFor({ state: "detached" })
+      assert.ok((await page.evaluate(() => location.hash)).startsWith("#/settings"), "Esc closed dialog without leaving Settings")
+
+      // Esc inside text input (workspace name) does NOT leave Settings
+      await page.locator('[data-settings-cat="workspace"]').click()
+      await page.locator('[data-settings-pane="workspace"]').waitFor()
+      assert.equal(await page.locator("[data-permission-policy]").count(), 0, "审批策略 moved out of workspace (概况)")
+      await page.locator("[data-ws-name]").click()
+      await page.keyboard.type("X")
+      await page.keyboard.press("Escape")
+      assert.equal(await page.evaluate(() => location.hash), "#/settings/workspace", "Esc inside input stays in Settings")
+
+      // Esc inside inline DangerRow confirm closes confirm only, stays in Settings
+      await page.locator('[data-settings-cat="retention"]').click()
+      await page.locator('[data-settings-pane="retention"]').waitFor()
+      assert.equal(await page.locator("[data-keep-sess]").count(), 1)
+      assert.equal(await page.locator("[data-keep-raw]").count(), 1)
+      assert.equal(await page.locator("[data-keep-mail]").count(), 1)
+      assert.equal(await page.locator("[data-retention-storage-link]").count(), 1)
+      await page.locator("[data-danger-open-btn]").click()
+      await page.locator("[data-danger-confirm]").waitFor()
+      await page.keyboard.press("Escape")
+      await page.locator("[data-danger-confirm]").waitFor({ state: "detached" })
+      assert.equal(await page.evaluate(() => location.hash), "#/settings/retention", "Esc inside danger confirm stays in Settings")
+
+      // Visit EVERY remaining category and verify real DOM
+      await page.locator('[data-settings-cat="profile"]').click()
+      await page.locator('[data-settings-pane="profile"] [data-profile-settings]').waitFor()
+      assert.equal(await page.locator('[data-profile-value="call"]').innerText(), "林舟")
+      assert.equal(await page.locator("[data-me-timezone]").count(), 1)
+
+      await page.locator('[data-settings-cat="notify"]').click()
+      await page.locator('[data-settings-pane="notify"] [data-personal-notifications]').waitFor()
+      assert.equal(await page.locator("[data-tz-follow-link]").getAttribute("href"), "#/settings/profile?focus=timezone")
+
+      await page.locator('[data-settings-cat="look"]').click()
+      await page.locator('[data-settings-pane="look"] [data-language-row]').waitFor()
+      assert.match(await page.locator("[data-language-row]").innerText(), /界面语言/)
+
+      await page.locator('[data-settings-cat="myconn"]').click()
+      await page.locator('[data-settings-pane="myconn"] [data-connections-scope="mine"]').waitFor()
+      assert.equal(await page.locator('[data-connection-row="con_self_fs"]').count(), 1, "personal connection shown in 我的连接")
+      assert.equal(await page.locator('[data-connection-row="con_bot_fs"]').count(), 0, "company bot excluded from 我的连接")
+
+      await page.locator('[data-settings-cat="mydevices"]').click()
+      await page.locator('[data-settings-pane="mydevices"] [data-my-devices-pane]').waitFor()
+      await page.locator('[data-node-row="local"]').waitFor()
+      await page.locator("[data-access-clients]").waitFor()
+      await page.locator('[data-passkey="MacBook Pro Touch ID"]').waitFor()
+      await page.locator("[data-access-tokens]").waitFor()
+      // Open nested Node detail inside Settings frame
+      await page.goto(base + "/#/settings/mydevices/nodes/node_mbp")
+      await page.locator('[data-node-detail="node_mbp"]').waitFor()
+      assert.equal(await page.locator("[data-settings-sidebar]").count(), 1)
+
+      await page.locator('[data-settings-cat="permissions"]').click()
+      await page.locator('[data-settings-pane="permissions"] [data-permission-policy]').waitFor()
+      await page.locator("[data-delegated-approval]").waitFor()
+
+      await page.locator('[data-settings-cat="items"]').click()
+      await page.locator('[data-settings-pane="items"] [data-select="settings-no-executor"]').waitFor()
+
+      await page.locator('[data-settings-cat="tags"]').click()
+      await page.locator('[data-settings-pane="tags"] [data-tags-pane]').waitFor()
+
+      await page.locator('[data-settings-cat="models"]').click()
+      await page.locator('[data-settings-pane="models"] [data-models-settings]').waitFor()
+      await page.locator('[data-settings-pane="models"] [data-stats-settings]').waitFor()
+
+      await page.locator('[data-settings-cat="connections"]').click()
+      await page.locator('[data-settings-pane="connections"] [data-connections-scope="shared"]').waitFor()
+      assert.equal(await page.locator('[data-connection-row="con_bot_fs"]').count(), 1, "company bot shown in 连接与账号")
+      assert.equal(await page.locator('[data-connection-row="con_self_fs"]').count(), 0, "personal connection excluded from 连接与账号")
+      await page.locator('[data-gh-repos-embed] [data-gh-repo="example-org/billing-api"]').waitFor()
+      await page.locator("[data-accounts-embed] [data-accounts-view-all]").waitFor()
+      // MF-2: non-self contact and org parties use person/org avatars, never system CpuIcon
+      assert.equal(
+        await page.locator('[data-accounts-person="p_owner"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "person",
+        "MF-2: self account row renders person avatar",
+      )
+      assert.equal(
+        await page.locator('[data-accounts-person="pty_chenmin"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "person",
+        "MF-2: non-self colleague pty_* renders person avatar, not system CPU",
+      )
+      assert.equal(await page.locator('[data-accounts-person="pty_chenmin"] svg.lucide-cpu').count(), 0, "MF-2: colleague has no CpuIcon")
+      assert.equal(
+        await page.locator('[data-accounts-person="pty_org"] [data-actor-avatar]').getAttribute("data-actor-kind"),
+        "org",
+        "MF-2: non-self org pty_* renders org avatar, not system CPU",
+      )
+      assert.equal(await page.locator('[data-accounts-person="pty_org"] svg.lucide-cpu').count(), 0, "MF-2: org has no CpuIcon")
+      // Nested accounts & GitHub views stay inside Settings frame
+      await page.locator("[data-accounts-view-all]").click()
+      await page.waitForFunction(() => location.hash === "#/settings/connections/accounts")
+      assert.equal(await page.locator("[data-settings-sidebar]").count(), 1)
+      await page.goto(base + "/#/settings/connections/github")
+      await page.locator('[data-gh-app="steve-ops"]').waitFor()
+      assert.equal(await page.locator("[data-settings-sidebar]").count(), 1)
+
+      await page.locator('[data-settings-cat="caps"]').click()
+      await page.locator('[data-settings-pane="caps"] [data-caps-page="mcp"]').waitFor()
+
+      await page.locator('[data-settings-cat="vault"]').click()
+      await page.locator('[data-settings-pane="vault"] [data-vault-unified]').waitFor()
+      await page.locator('[data-vault-row="生产库只读账号"]').waitFor()
+      await page.locator("[data-vault-settings-pane] [data-rotate]").waitFor()
+      assert.equal(await page.locator("[data-passkeys-section]").count(), 0, "passkeys live only in 我的设备, not duplicated in vault")
+      await page.locator("[data-vault-passkeys-link]").waitFor()
+      await page.locator('[data-vault-row="生产库只读账号"]').click()
+      await page.waitForFunction(() => location.hash === "#/settings/vault/vi_1")
+      assert.equal(await page.locator("[data-settings-sidebar]").count(), 1)
+
+      await page.locator('[data-settings-cat="audit"]').click()
+      await page.locator('[data-settings-pane="audit"]').waitFor()
+
+      await page.locator('[data-settings-cat="devices"]').click()
+      await page.locator('[data-settings-pane="devices"] [data-devices-hub]').waitFor()
+      await page.locator("[data-hub-management]").waitFor()
+      await page.locator("[data-hub-all-nodes-slot]").waitFor()
+      assert.equal(await page.locator("[data-hub-all-nodes-slot] table").count(), 0, "B4 slot must have zero fake computer rows")
+      assert.equal(await page.locator("[data-devices-tabs]").count(), 0, "no legacy tab bar / clients tab on Hub devices")
+
+      await page.locator('[data-settings-cat="health"]').click()
+      await page.locator('[data-settings-pane="health"] [data-monitor-overview]').waitFor()
+
+      await page.locator('[data-settings-cat="plugins"]').click()
+      await page.locator('[data-settings-pane="plugins"]').waitFor()
+
+      await page.locator('[data-settings-cat="storage"]').click()
+      await page.locator('[data-settings-pane="storage"] [data-storage-pane]').waitFor()
+      await page.locator("[data-hub-data]").waitFor()
+      await page.locator("[data-workspace-disk]").waitFor()
+      assert.match(await page.locator("[data-workspace-disk]").innerText(), /工作目录与磁盘/)
+
+      await page.locator('[data-settings-cat="about"]').click()
+      await page.locator('[data-settings-pane="about"] [data-version-info]').waitFor()
+      await page.locator("[data-hub-health] [data-health-summary-row]").click()
+      await page.waitForFunction(() => location.hash === "#/settings/health")
+
+      // Unknown category never renders blank
+      await page.goto(base + "/#/settings/no-such-page")
+      await page.locator('[data-settings-fallback="unknown"]').waitFor()
+      assert.match(await page.locator('[data-settings-fallback="unknown"]').innerText(), /no-such-page/)
+      await page.locator("[data-settings-fallback-action]").click()
+      await page.waitForFunction(() => location.hash === "#/settings/general")
+
+      // ‹ 返回 returns to #/items
+      await page.locator("[data-settings-back]").click()
+      await page.waitForFunction(() => location.hash === "#/items")
+
+      // Appendix D: Bot list 无人可接时 & Bot Steve model tab are read-only + "去设置 ›" links
+      await page.goto(base + "/#/bots")
+      await page.locator("[data-no-executor-policy] [data-no-executor-value]").waitFor()
+      assert.equal(await page.locator('[data-select="no-executor-policy"]').count(), 0, "Bot list no longer renders duplicate noExecutor select")
+      assert.equal(await page.locator("[data-no-executor-settings-link]").getAttribute("href"), "#/settings/items")
+
+      await page.goto(base + "/#/bots/steve")
+      await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+      await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+      await page.locator("[data-steve-model-readonly]").waitFor()
+      assert.equal(await page.locator('[data-select="bot-harness"]').count(), 0, "Steve model tab has no duplicate harness editor")
+      // MF-1: Hub admin can view & add fallback execution surfaces on main Bot without sending primary model fields
+      assert.equal(await page.locator("[data-bot-fallbacks]").count(), 1, "MF-1: main Bot keeps FallbackSurfacesEditor")
+      await page.locator("[data-bot-fallback-add]").click()
+      await page.locator('[data-bot-fallback-row="0"]').waitFor()
+      await page.locator("[data-save-bot]").click()
+      await page.waitForFunction(() => !document.querySelector("[data-save-bot]"))
+      const adminPatch = botPatches.findLast((x) => x.id === "steve")?.body
+      assert.ok(adminPatch, "admin PATCH /api/bots/steve sent")
+      assert.equal(adminPatch.fallback_surfaces?.length, 1, "admin saves added fallback surface")
+      for (const k of ["harness", "model", "reasoning_effort"]) {
+        assert.equal(k in adminPatch, false, `admin Steve save omits primary model field ${k}`)
+      }
+      await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+      await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+      await page.locator("[data-steve-model-link]").click()
+      await page.waitForFunction(() => location.hash === "#/settings/models")
+
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 2. Non-admin desktop: 16 categories (no `hub` group, no `audit`), visiting admin-only route renders clear forbidden notice
+  {
+    const { ctx, page, errors, botPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
+    try {
+      await page.locator("[data-settings-sidebar]").waitFor()
+      const ids = await page.locator("[data-settings-sidebar] [data-settings-cat]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-cat")))
+      assert.equal(ids.length, 16)
+      for (const hidden of ["audit", "devices", "health", "plugins", "storage"]) {
+        assert.equal(ids.includes(hidden), false, `non-admin must not see ${hidden}`)
+      }
+      await page.locator('[data-settings-pane="general"]').waitFor()
+      assert.equal((await page.locator('[data-settings-frame="general"] header, [data-settings-pane="general"]').first().innerText()).includes("首次引导"), false, "non-admin general copy omits 首次引导")
+      await page.goto(base + "/#/settings/devices")
+      await page.locator('[data-settings-fallback="forbidden"]').waitFor()
+      await page.goto(base + "/#/settings/audit")
+      await page.locator('[data-settings-fallback="forbidden"]').waitFor()
+      // MF-1: non-admin sees main Bot fallback surfaces read-only and saveAll omits all 4 model fields (no 403)
+      await page.goto(base + "/#/bots/steve")
+      await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
+      await page.locator('[data-bot-settings-tabs] [data-seg="model"]').click()
+      await page.locator("[data-bot-fallbacks]").waitFor()
+      await page.locator("[data-main-model-owner-only]").waitFor()
+      assert.equal(await page.locator("[data-bot-fallback-add]").count(), 0, "non-admin cannot add main Bot fallback surfaces")
+      await page.locator("[data-save-bot]").click()
+      await page.waitForFunction(() => !document.querySelector("[data-save-bot]"))
+      const memberPatch = botPatches.findLast((x) => x.id === "steve")?.body
+      assert.ok(memberPatch, "member PATCH /api/bots/steve sent")
+      for (const k of ["harness", "model", "reasoning_effort", "fallback_surfaces"]) {
+        assert.equal(k in memberPatch, false, `non-admin Steve save must omit ${k} to avoid 403`)
+      }
+      // S-4: unified #/settings/vault shows read-only owner-only notices for recovery and rotation when not workspace owner
+      await page.goto(base + "/#/settings/vault")
+      await page.locator('[data-settings-pane="vault"] [data-vault-unified]').waitFor()
+      const recoverOwnerOnly = page.locator("[data-vault-recover-owner-only]")
+      await recoverOwnerOnly.waitFor()
+      assert.equal(await recoverOwnerOnly.getAttribute("role"), "listitem")
+      assert.match(await recoverOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
+      const rotateOwnerOnly = page.locator("[data-vault-rotate-owner-only]")
+      await rotateOwnerOnly.waitFor()
+      assert.match(await rotateOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
+      assert.equal(await page.locator("[data-rotate]").count(), 0, "non-owner sees no rotate button on unified vault page")
+      assert.equal(await page.locator("[data-recover]").count(), 0, "non-owner sees no recover button on unified vault page")
+      assert.equal(await page.locator("[data-recover-code]").count(), 0, "non-owner sees no recover input on unified vault page")
+      // Initialized PasskeysSection stays ungated for personal passkeys on #/settings/mydevices
+      await page.goto(base + "/#/settings/mydevices")
+      await page.locator("[data-passkeys-section]").waitFor()
+      const memberPasskey = page.locator('[data-passkeys-section] [data-passkey="MacBook Pro Touch ID"]')
+      await memberPasskey.waitFor()
+      assert.equal(await memberPasskey.locator("button").isDisabled(), false, "member can delete own passkey")
+      assert.equal(await page.locator("[data-passkeys-section] [data-vault-owner-only]").count(), 0)
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 2b. Uninitialized vault on #/settings/mydevices: non-owner gets read-only owner-only hint (no click / no 去启用 / no chevron); workspace owner keeps 去启用 link
+  {
+    const { ctx, page, errors } = await openPage({ owner: false, width: 1512, hash: "/#/settings/mydevices", vaultInitialized: false })
+    try {
+      await page.locator("[data-passkeys-section]").waitFor()
+      const ownerOnlyRow = page.locator("[data-passkeys-section] [data-vault-owner-only]")
+      await ownerOnlyRow.waitFor()
+      assert.equal(await ownerOnlyRow.getAttribute("role"), "listitem")
+      assert.equal(await ownerOnlyRow.getAttribute("tabindex"), null, "owner-only hint row must not be focusable/clickable")
+      const rowText = await ownerOnlyRow.innerText()
+      assert.match(rowText, /保险箱还没有启用/)
+      assert.match(rowText, /请联系工作空间所有者启用保险箱/)
+      assert.equal(rowText.includes("去启用"), false, "non-owner must not see 去启用 on #/settings/mydevices")
+      assert.equal(await ownerOnlyRow.locator("svg").count(), 1, "only tile icon rendered, no chevron")
+      await ownerOnlyRow.click()
+      assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices", "clicking owner-only hint does not navigate")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, width: 1512, hash: "/#/settings/mydevices", vaultInitialized: false })
+    try {
+      const section = page.locator("[data-passkeys-section]")
+      await section.waitFor()
+      assert.equal(await section.locator("[data-vault-owner-only]").count(), 0)
+      const enableRow = section.locator('[role="button"], [role="listitem"]').filter({ hasText: "去启用" }).first()
+      await enableRow.waitFor()
+      await enableRow.click()
+      await page.waitForFunction(() => location.hash === "#/settings/vault")
+      await page.locator("[data-vault-init]").waitFor()
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 3. Mobile 390px (light & dark): 3-group settings list, < 我的 back link, general hides keyboard shortcuts, 我的 › 权限 -> #/settings/permissions
+  for (const scheme of ["light", "dark"]) {
+    const { ctx, page, errors } = await openPage({ owner: true, width: 390, height: 844, scheme, hash: "/#/more" })
+    try {
+      await page.locator('[data-more-nav="settings/permissions"]').waitFor()
+      await page.locator('[data-more-nav="settings/permissions"]').click()
+      await page.waitForFunction(() => location.hash === "#/settings/permissions")
+      await page.locator('[data-settings-pane="permissions"] [data-permission-policy]').waitFor()
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `permissions overflow 390 ${scheme}`)
+
+      await page.goto(base + "/#/settings")
+      await page.locator("[data-settings-mobile-index]").waitFor()
+      assert.equal(await page.locator("[data-back]").getAttribute("href"), "#/more")
+      const groupIds = await page.locator("[data-settings-mobile-index] [data-settings-group]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-group")))
+      assert.deepEqual(groupIds, ["mine", "workspace", "hub", "end"])
+      const generalRowText = await page.locator('[data-settings-mobile-index] [data-settings-cat="general"]').innerText()
+      assert.doesNotMatch(generalRowText, /快捷键/, "mobile general summary omits keyboard shortcuts")
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `settings index overflow 390 ${scheme}`)
+
+      await page.locator('[data-settings-mobile-index] [data-settings-cat="general"]').click()
+      await page.locator('[data-settings-pane="general"]').waitFor()
+      assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), false, "mobile general pane hides keyboard shortcuts")
+      assert.equal(await page.locator('[data-select="home"]').count(), 0)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `general overflow 390 ${scheme}`)
+
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  console.log("settings-ia browser smoke: ok")
+} finally {
+  await browser.close()
+}

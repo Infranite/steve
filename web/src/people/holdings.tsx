@@ -44,7 +44,7 @@ export function HoldingsSection({ person, name, isMe, isBot }: { person: string;
             return (
               <Row key={a.id} title={<span className={opaque ? "truncate type-callout" : "font-mono type-callout"}>{primary}</span>}
                 sub={<Meta inline><span>{g.system}</span><span>{a.kind_label}</span>{!opaque && a.name && a.name !== a.handle && <span>{a.name}</span>}</Meta>}
-                onClick={() => go("#/accounts/" + a.id)} data-holding-acct={a.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>
+                onClick={() => go("#/settings/connections/accounts/" + a.id)} data-holding-acct={a.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>
             )
           }))}</Group>
             : <div className="py-1 type-callout text-muted-foreground">{t("people:holdings.noAccounts")}</div>}
