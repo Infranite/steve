@@ -241,37 +241,47 @@ async fn mint_tenant_token_inner(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let msg = client::scrub_detail(raw_msg, &[app_secret, body_token]);
-    match code {
-        Some(0) if (200..300).contains(&status) => {}
-        Some(c) if BAD_APP_CODES.contains(&c) => {
-            return Err(MintError::CredentialsRejected {
-                code: c,
-                msg,
-                status,
-            });
+    let err_code = code.filter(|&c| c != 0);
+    if !(code == Some(0) && (200..300).contains(&status)) {
+        match err_code {
+            Some(c) if BAD_APP_CODES.contains(&c) => {
+                return Err(MintError::CredentialsRejected {
+                    code: c,
+                    msg,
+                    status,
+                });
+            }
+            Some(c) if client::RATE_LIMIT_CODES.contains(&c) => {
+                return Err(MintError::RateLimited {
+                    code: Some(c),
+                    msg,
+                    status,
+                });
+            }
+            _ if status == 429 => {
+                return Err(MintError::RateLimited {
+                    code: err_code,
+                    msg,
+                    status,
+                });
+            }
+            _ if status >= 500 => {
+                return Err(MintError::Server {
+                    status,
+                    code: err_code,
+                    msg,
+                });
+            }
+            Some(c) => {
+                return Err(MintError::Rejected {
+                    code: c,
+                    msg,
+                    status,
+                });
+            }
+            None if status == 401 => return Err(MintError::Unauthorized { status, msg }),
+            None => return Err(MintError::Decode { status }),
         }
-        Some(c) if client::RATE_LIMIT_CODES.contains(&c) => {
-            return Err(MintError::RateLimited {
-                code: Some(c),
-                msg,
-                status,
-            });
-        }
-        _ if status == 429 => {
-            return Err(MintError::RateLimited { code, msg, status });
-        }
-        _ if status >= 500 => {
-            return Err(MintError::Server { status, code, msg });
-        }
-        Some(c) => {
-            return Err(MintError::Rejected {
-                code: c,
-                msg,
-                status,
-            });
-        }
-        None if status == 401 => return Err(MintError::Unauthorized { status, msg }),
-        None => return Err(MintError::Decode { status }),
     }
     let token = v
         .get("tenant_access_token")
@@ -1582,5 +1592,139 @@ mod tests {
         })
         .join()
         .expect("metrics thread");
+    }
+
+    #[test]
+    fn mint_tenant_token_non_2xx_with_code_zero_omits_zero_code() {
+        std::thread::spawn(move || {
+            steve_modules::net::forbid_in_this_process();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            rt.block_on(async {
+                let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+                    (400_u16, r#"{"code":0,"msg":"bad request"}"#.to_string()),
+                    (401, r#"{"code":0,"msg":"unauthorized"}"#.to_string()),
+                    (429, r#"{"code":0,"msg":"slow down"}"#.to_string()),
+                    (502, r#"{"code":0,"msg":"bad gateway"}"#.to_string()),
+                ])));
+                let q = answers.clone();
+                let app = Router::new().route(
+                    TENANT_TOKEN_PATH,
+                    post(move || {
+                        let q = q.clone();
+                        async move {
+                            let (st, body) = q.lock().unwrap().pop_front().expect("scripted");
+                            (
+                                axum::http::StatusCode::from_u16(st).unwrap(),
+                                [(
+                                    axum::http::header::CONTENT_TYPE,
+                                    "application/json; charset=utf-8",
+                                )],
+                                body,
+                            )
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async {
+                            let _ = rx.await;
+                        })
+                        .await;
+                });
+
+                let http = reqwest::Client::new();
+                let base = format!("http://{addr}");
+
+                let e400 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("400 error");
+                assert!(
+                    matches!(e400, MintError::Decode { status: 400 }),
+                    "{e400:?}"
+                );
+
+                let e401 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("401 error");
+                assert!(
+                    matches!(e401, MintError::Unauthorized { status: 401, .. }),
+                    "{e401:?}"
+                );
+
+                let e429 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("429 error");
+                assert!(
+                    matches!(
+                        e429,
+                        MintError::RateLimited {
+                            code: None,
+                            status: 429,
+                            ..
+                        }
+                    ),
+                    "{e429:?}"
+                );
+
+                let e502 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("502 error");
+                assert!(
+                    matches!(
+                        e502,
+                        MintError::Server {
+                            code: None,
+                            status: 502,
+                            ..
+                        }
+                    ),
+                    "{e502:?}"
+                );
+
+                let _ = tx.send(());
+            });
+        })
+        .join()
+        .expect("mint code 0 thread");
     }
 }

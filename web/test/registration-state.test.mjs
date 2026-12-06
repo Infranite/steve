@@ -30,6 +30,7 @@ test("registrationGuidance renders actionable copy for every verify error_kind a
     "verify_rate_limited",
     "verify_upsert_rejected",
     "verify_missing_credentials",
+    "verify_vault_unavailable",
     "verify_failed",
   ]
   for (const kind of verifyKinds) {
@@ -42,6 +43,15 @@ test("registrationGuidance renders actionable copy for every verify error_kind a
     assert.ok(gLark?.summary, kind)
     assert.ok(gLark?.hint, kind)
   }
+
+  const vaultDown = registrationGuidance({ brand: "feishu", state: "credentials_saved", error_kind: "verify_vault_unavailable", expires_at: 0 })
+  assert.match(vaultDown?.summary ?? "", /保险箱/)
+  assert.match(vaultDown?.hint ?? "", /请勿取消/)
+  assert.match(vaultDown?.hint ?? "", /重试连接检查/)
+
+  const missingCreds = registrationGuidance({ brand: "feishu", state: "credentials_saved", error_kind: "verify_missing_credentials", expires_at: 0 })
+  assert.match(missingCreds?.hint ?? "", /使用已有应用/)
+  assert.doesNotMatch(missingCreds?.hint ?? "", /关联已有应用/)
 
   const withCode = registrationGuidance({
     brand: "feishu",

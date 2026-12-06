@@ -1350,6 +1350,9 @@ async fn verify_not_self_built_covers_scene_type_and_ws_forbidden() {
     assert_eq!(got2["error_kind"], "verify_not_self_built");
     assert!(got2["scene_type"].is_null(), "{got2}");
     assert_eq!(got2["feishu_code"], 403);
+    assert!(s(&got2["error"]).contains("403"), "{got2}");
+    let en_got2 = steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("en got2");
+    assert!(s(&en_got2["error"]).contains("code 403"), "{en_got2}");
     let warns2 = warn_logs_for(&id, step2);
     assert_eq!(warns2.len(), 1, "{warns2:?}");
     assert_eq!(
@@ -1572,6 +1575,13 @@ async fn verify_missing_credentials_covers_null_columns_and_destroyed_vault_item
     retry_and_check(&h, &id1).await;
     let (got1, row1) = assert_current_and_get(&h, &id1).await;
     assert_eq!(got1["error_kind"], "verify_missing_credentials");
+    assert!(s(&got1["error"]).contains("使用已有应用"), "{got1}");
+    assert!(!s(&got1["error"]).contains("关联已有应用"), "{got1}");
+    let en_got1 = steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id1)).expect("en got1");
+    assert!(
+        s(&en_got1["error"]).contains("Use an existing app"),
+        "{en_got1}"
+    );
     assert_eq!(
         row1.error_kind.as_deref(),
         Some("verify_missing_credentials")
@@ -1743,16 +1753,31 @@ async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
         "expected English message with scene_type: {en_got}"
     );
 
-    // Pre-existing legacy plain-text verify_failed row still renders and upgrades cleanly on retry.
+    // Pre-existing legacy plain-text verify_failed row still renders brand-neutrally and
+    // is overwritten cleanly by either another failure or a subsequent retry success.
     fixtures::set_legacy_verify_failed(h.env.store(), &id, "旧版失败提示").expect("legacy");
     let en_legacy =
         steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("legacy get");
     assert_eq!(en_legacy["error_kind"], "verify_failed");
     assert!(en_legacy["scene_type"].is_null(), "{en_legacy}");
     assert!(
-        s(&en_legacy["error"]).contains("couldn't connect to Feishu"),
+        s(&en_legacy["error"]).contains("couldn't connect to the platform"),
         "{en_legacy}"
     );
+
+    // Retry while app is still non-self-built: new structured error_kind overwrites verify_failed.
+    retry_and_check(&h, &id).await;
+    let (got_fail, row_fail) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got_fail["state"], "credentials_saved", "{got_fail}");
+    assert_eq!(
+        got_fail["error_kind"], "verify_not_self_built",
+        "{got_fail}"
+    );
+    assert_eq!(
+        row_fail.error_kind.as_deref(),
+        Some("verify_not_self_built")
+    );
+    assert_ne!(row_fail.error.as_deref(), Some("旧版失败提示"));
 
     h.fake.world(|w| w.app.self_built = true);
     send(
@@ -1765,4 +1790,149 @@ async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
     .await;
     let done = settle(&h, &id, ACTIVE).await;
     assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_after_poll_brand_switch_classifies_bad_app_codes_as_token_rejected() {
+    let h = setup().await;
+    h.fake.reg_polls(vec![
+        json!({"error": "authorization_pending", "user_info": {"tenant_brand": "lark"}}),
+        h.fake.reg_issued("lark"),
+    ]);
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10003, "msg": "invalid app_id"}),
+    );
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert!(row.switched, "poll should have recorded brand switch");
+    assert_eq!(got["brand"], "lark", "{got}");
+    assert_eq!(got["error_kind"], "verify_token_rejected", "{got}");
+    assert_eq!(got["feishu_code"], 10003, "{got}");
+
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10014, "msg": "app unauthorized"}),
+    );
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_token_rejected", "{got2}");
+    assert_eq!(got2["feishu_code"], 10014, "{got2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_and_ensure_running_skip_saved_row_with_error_kind_only() {
+    let h = setup().await;
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+
+    h.fake.allow(Endpoint::BotInfo);
+    fixtures::set_error_kind_only(h.env.store(), &id, "verify_network").expect("kind only");
+    let before = h.fake.requests_to(Endpoint::TenantToken).len();
+
+    assert_eq!(
+        h.regs.resume().expect("resume"),
+        0,
+        "resume must skip rows that already carry error_kind"
+    );
+    let _ = send(
+        &h.api,
+        &me(),
+        "GET",
+        "/channels/feishu/registrations/current",
+        None,
+    )
+    .await;
+    let _ = send(
+        &h.api,
+        &me(),
+        "GET",
+        &format!("/channels/feishu/registrations/{id}"),
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!h.regs.has_background_task(&id));
+    let row = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id))
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, "credentials_saved");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_network"));
+    assert_eq!(
+        h.fake.requests_to(Endpoint::TenantToken).len(),
+        before,
+        "ensure_running must not spawn verify for error_kind-only row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_verify_failure_suppresses_warn_when_already_cancelled() {
+    let h = setup().await;
+    h.fake
+        .delay_endpoint(Endpoint::TenantToken, Duration::from_millis(400));
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 21001, "msg": "rejected after cancel"}),
+    );
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+
+    eventually_sync("registration reaches verifying state", || {
+        h.env
+            .store()
+            .read(|r| feishu_registration::get(r, &id))
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.state == "verifying")
+    })
+    .await;
+
+    let start = log_len();
+    let (st, cancelled) = send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(cancelled["state"], "cancelled");
+
+    eventually_sync("verify worker exits after cancel", || {
+        !h.regs.has_background_task(&id)
+    })
+    .await;
+    let (st_get, got) = send(
+        &h.api,
+        &me(),
+        "GET",
+        &format!("/channels/feishu/registrations/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, 200, "{got}");
+    assert_eq!(got["state"], "cancelled", "{got}");
+    let row = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id))
+        .expect("read row")
+        .expect("row exists");
+    assert_eq!(row.state, "cancelled");
+    assert!(row.error_kind.is_none(), "{row:?}");
+    let warns = warn_logs_for(&id, start);
+    assert!(
+        warns.is_empty(),
+        "cancelled verification failure must not emit warn!: {warns:?}"
+    );
 }

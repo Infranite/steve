@@ -329,12 +329,16 @@ pub fn bound(w: &mut W<'_>, id: &str, connection: &str, account: &str, now: i64)
     ]))? == 1)
 }
 
-pub fn verification_failed(w: &mut W<'_>, id: &str, reason: (&str, &str), now: i64) -> Result<()> {
-    w.exec(from_state(id, state::VERIFYING).values([
+pub fn verification_failed(
+    w: &mut W<'_>,
+    id: &str,
+    reason: (&str, &str),
+    now: i64,
+) -> Result<bool> {
+    Ok(w.exec(from_state(id, state::VERIFYING).values([
         ("state", state::SAVED.into()),
         ("error", reason.0.into()),
         ("error_kind", reason.1.into()),
         ("updated", now.into()),
-    ]))?;
-    Ok(())
+    ]))? == 1)
 }

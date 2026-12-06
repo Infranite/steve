@@ -135,6 +135,26 @@ try {
     await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-network-mobile.png", fullPage: true, animations: "disabled" })
   }
 
+  registration = {
+    ...pending(),
+    state: "credentials_saved",
+    error: "本机保险箱暂时不可用，暂时无法读取已保存的应用凭据（凭据仍保留在本地，请勿取消）；请解锁保险箱、恢复密钥、允许钥匙串访问或等待密钥轮换完成后点击“重试连接检查”",
+    error_kind: "verify_vault_unavailable",
+  }
+  await page.reload()
+  await page.locator('[data-registration-error-kind="verify_vault_unavailable"]').waitFor()
+  assert.match(await page.locator('[data-registration-error-kind="verify_vault_unavailable"]').innerText(), /保险箱暂时不可用/)
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /请勿取消/)
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /重试连接检查/)
+  assert.equal(await page.locator("[data-registration-error-code]").count(), 0)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "mobile must not overflow on verify vault unavailable")
+  if (process.env.STEVE_TEST_ARTIFACTS) {
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-vault-unavailable-mobile.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-vault-unavailable-desktop.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 390, height: 844 })
+  }
+
   await page.getByRole("button", { name: "重试连接检查" }).click()
   await page.locator('[data-registration-state="succeeded"]').waitFor()
   assert.equal(retry, 1)

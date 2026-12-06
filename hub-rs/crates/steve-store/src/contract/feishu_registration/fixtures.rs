@@ -177,6 +177,16 @@ pub fn set_legacy_verify_failed(store: &Store, id: &str, text: &str) -> Result<(
     })
 }
 
+pub fn set_error_kind_only(store: &Store, id: &str, kind: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET state = 'credentials_saved', error = NULL, error_kind = ? WHERE id = ?",
+            params![kind, id],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn set_system_handle_rule(store: &Store, system_id: &str, rule_json: &str) -> Result<()> {
     store.write_locked(|c| {
         c.execute(

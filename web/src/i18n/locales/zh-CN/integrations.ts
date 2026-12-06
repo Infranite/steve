@@ -146,6 +146,7 @@ export default {
       verify_rate_limited: "{{brand}}接口请求过于频繁，暂时被限流。",
       verify_upsert_rejected: "应用凭据已保存，但未能绑定到当前工作空间。",
       verify_missing_credentials: "本地保存的应用凭据不完整，无法继续检查。",
+      verify_vault_unavailable: "本机保险箱暂时不可用，暂时无法读取已保存的应用凭据。",
       verify_failed: "应用已经创建，但 Steve 用它连{{brand}}没有成功；凭据已保存，可以重试。",
     },
     verifyHint: {
@@ -158,7 +159,8 @@ export default {
       verify_timeout: "请求等待超时，请确认网络畅通后点击“重试连接检查”。",
       verify_rate_limited: "请稍等片刻，再点击“重试连接检查”。",
       verify_upsert_rejected: "请检查工作空间里是否已有同名或归属冲突的接入记录，清理后再点击“重试连接检查”。",
-      verify_missing_credentials: "请取消本次连接并重新开始；如果官方后台已经创建好应用，也可以重置密钥后用“关联已有应用”接入。",
+      verify_missing_credentials: "请取消本次连接并重新开始；如果官方后台已经创建好应用，也可以重置密钥后用“使用已有应用”接入。",
+      verify_vault_unavailable: "已保存的应用凭据仍留在本地，请勿取消本次连接。请先解锁保险箱、恢复密钥、允许系统钥匙串访问，或等待密钥轮换完成后，再点击“重试连接检查”。",
       verify_failed: "凭据已安全保存。点击“重试连接检查”可以重新检查并查看具体原因。",
     },
   },

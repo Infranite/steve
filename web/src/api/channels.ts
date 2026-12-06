@@ -127,6 +127,7 @@ export type FeishuRegistrationVerifyKind =
   | "verify_rate_limited"
   | "verify_upsert_rejected"
   | "verify_missing_credentials"
+  | "verify_vault_unavailable"
   | "verify_failed"
 
 export type FeishuRegistration = {
