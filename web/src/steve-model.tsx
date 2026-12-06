@@ -111,7 +111,7 @@ export function SteveModelForm({ first = false, onSaved, onDirty, onReady, after
 }
 
 /** Owners can reach this even when setup or a provider is failing. No model call until explicit retry. */
-export function SteveModelControl({ retry, label, showDisabled = false, disabledTitle }: { retry?: () => Promise<unknown>; label?: string; showDisabled?: boolean; disabledTitle?: string }) {
+export function SteveModelControl({ retry, label, showDisabled = false }: { retry?: () => Promise<unknown>; label?: string; showDisabled?: boolean }) {
   useShellStore()
   const t = useT(), [open, setOpen] = useState(false), ws = st.workspace?.id
   const bot = st.bots.steve
@@ -126,7 +126,7 @@ export function SteveModelControl({ retry, label, showDisabled = false, disabled
         variant={retry || label ? "outline" : "ghost"}
         className="max-w-full text-muted-foreground"
         disabled
-        title={disabledTitle ?? t("pages:models.roles.configureHubAdminTip")}
+        title={t("pages:models.roles.configureHubAdminTip")}
         data-steve-model-control={retry ? "retry" : label ? "settings" : "chat"}
         data-steve-model-disabled
       >

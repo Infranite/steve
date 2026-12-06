@@ -22,6 +22,7 @@
       "values": ["ask", "steve"],
       "def": "ask",
       "live": true,
+      "editor": "workspace_owner",
       "labels": {
         "ask": "问我",
         "steve": "Steve 自己做"
@@ -90,7 +91,9 @@
       "label": "飞书自动拉取的安静时段",
       "values": ["23:00 – 08:00", "22:00 – 09:00", "关闭"],
       "def": "23:00 – 08:00",
-      "live": false
+      "live": false,
+      "editor": "workspace_owner",
+      "off_value": "关闭"
     }
   ],
   "look": [],

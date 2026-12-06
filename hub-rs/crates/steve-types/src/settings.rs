@@ -59,13 +59,22 @@ impl<'de> Deserialize<'de> for SettingLabels {
     }
 }
 
-/// Storage and authorization scope of a setting in `workspace_settings.json`.
+/// Storage scope of a setting in `workspace_settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingScope {
     #[default]
     Workspace,
     Member,
+}
+
+/// Who may modify a setting. `Member`: any workspace member (member-scoped keys apply to themselves only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingEditor {
+    #[default]
+    Member,
+    WorkspaceOwner,
 }
 
 /// Key for per-member away summary threshold in [`WorkspaceSettingsSchema`].
@@ -83,6 +92,10 @@ pub struct SettingSpec {
     pub live: bool,
     #[serde(default)]
     pub scope: SettingScope,
+    #[serde(default)]
+    pub editor: SettingEditor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<SettingLabels>,
 }
@@ -132,6 +145,31 @@ impl WorkspaceSettingsSchema {
             "data" => Some(&self.data),
             _ => None,
         }
+    }
+
+    /// Look up one setting spec by key inside this schema.
+    pub fn find(&self, key: &str) -> Option<&SettingSpec> {
+        self.categories()
+            .into_iter()
+            .flat_map(|(_, specs)| specs.iter())
+            .find(|spec| spec.key == key)
+    }
+
+    /// Whether `value` is allowed for workspace setting `key` inside this schema.
+    pub fn allowed(&self, key: &str, value: &str) -> bool {
+        self.find(key).is_some_and(|spec| spec.allows(value))
+    }
+
+    /// Whether `key` is stored per `(workspace_id, user_id)` member inside this schema.
+    pub fn is_member_scoped(&self, key: &str) -> bool {
+        self.find(key)
+            .is_some_and(|spec| spec.scope == SettingScope::Member)
+    }
+
+    /// Whether changing `key` requires a workspace owner (`workspace_members.role == "owner"`).
+    pub fn requires_workspace_owner(&self, key: &str) -> bool {
+        self.find(key)
+            .is_some_and(|spec| spec.editor == SettingEditor::WorkspaceOwner)
     }
 }
 
@@ -185,6 +223,11 @@ pub fn is_member_scoped(key: &str) -> bool {
     find(key).is_some_and(|spec| spec.scope == SettingScope::Member)
 }
 
+/// Whether changing `key` requires a workspace owner (`workspace_members.role == "owner"`).
+pub fn requires_workspace_owner(key: &str) -> bool {
+    find(key).is_some_and(|spec| spec.editor == SettingEditor::WorkspaceOwner)
+}
+
 /// `(key, def)` pairs in schema order.
 pub fn defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
     ALL_SPECS
@@ -212,6 +255,21 @@ mod tests {
                 spec.key,
                 spec.values
             );
+            assert!(
+                !(spec.scope == SettingScope::Member
+                    && spec.editor == SettingEditor::WorkspaceOwner),
+                "setting {} cannot combine member scope with workspace_owner editor",
+                spec.key
+            );
+            if let Some(off) = &spec.off_value {
+                assert!(
+                    spec.allows(off),
+                    "off_value {:?} of {} must be in values {:?}",
+                    off,
+                    spec.key,
+                    spec.values
+                );
+            }
         }
         assert!(find("reduceMotion").is_none());
         assert!(!allowed("reduceMotion", "开"));
@@ -242,10 +300,34 @@ mod tests {
         assert!(is_member_scoped(AWAY_HOURS_KEY));
         assert!(!is_member_scoped("archDays"));
         assert!(!is_member_scoped("nope"));
+        assert!(requires_workspace_owner("quiet"));
+        assert!(requires_workspace_owner("noExecutor"));
+        assert!(!requires_workspace_owner("archDays"));
+        assert!(!requires_workspace_owner(AWAY_HOURS_KEY));
+        assert!(!requires_workspace_owner("nope"));
+        assert_eq!(
+            find("quiet").and_then(|spec| spec.off_value.as_deref()),
+            Some("关闭")
+        );
         assert_eq!(
             find(AWAY_HOURS_KEY).map(|spec| spec.def.as_str()),
             Some(AWAY_HOURS_DEFAULT)
         );
+
+        let mut extended = schema().clone();
+        extended.items.push(SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: SettingScope::Workspace,
+            editor: SettingEditor::WorkspaceOwner,
+            off_value: Some("off".into()),
+            labels: None,
+        });
+        assert!(extended.requires_workspace_owner("customGuard"));
+        assert!(!requires_workspace_owner("customGuard"));
 
         assert!(category("notify").is_none());
         let myconn = category("myconn").expect("myconn category");

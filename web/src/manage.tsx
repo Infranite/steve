@@ -622,7 +622,7 @@ function MobileSettingsIndex() {
                 }
                 sub={
                   <span className="block truncate">
-                    {hasHubUpdate && st.update
+                    {shouldShowUpdateIndicator(st.update)
                       ? t("manage:settings.aboutUpdateSub", { version: st.update.version })
                       : settingsCategoryCopy(t, "about").sub}
                   </span>
@@ -767,14 +767,13 @@ function Pane({ id }: { id: SettingsCatId }) {
       { keys: ["/"], label: t("core:sidebar.shortcuts.slash") },
     ]
     const awayVal = c.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH
-    const awayAccess = settingEditAccess("awayH", { wsOwner: isWorkspaceOwner() })
     return <div className="flex flex-col gap-8">
       <Panel>
         <Row icon={<ActorAvatar actorId="steve" size={36} />} title={t("manage:general.assistantRow", { name: st.bots.steve?.n ?? "Steve" })} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row>
       </Panel>
       <Panel>
-        <Row data-row="away" title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind={awayAccess.scope === "member" ? "user" : awayAccess.editable ? "ws" : "owner"}>{t("manage:settings.scopeMemberWs")}</ScopeHint></span>}>
-          <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} disabled={!awayAccess.editable} on={(v) => setSetting({ awayH: v })} />
+        <Row data-row="away" title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind="user">{t("manage:settings.scopeMemberWs")}</ScopeHint></span>}>
+          <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
         </Row>
       </Panel>
       {(st.owner || !isMobile) && (

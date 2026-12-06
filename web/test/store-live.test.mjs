@@ -1049,6 +1049,16 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
   assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
   assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
   assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+  assert.equal("WORKSPACE_OWNER_SETTINGS" in s, false, "legacy WORKSPACE_OWNER_SETTINGS alias removed")
+  for (const spec of Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA).flat()) {
+    assert.equal(
+      s.touchesWorkspaceOwnerSetting({ [spec.key]: spec.def }),
+      spec.editor === "workspace_owner",
+      `touchesWorkspaceOwnerSetting(${spec.key}) matches schema editor`,
+    )
+  }
+  assert.equal(s.touchesWorkspaceOwnerSetting({ unknownKey: "x" }), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
 
   for (const creator of ["", "  ", "me", "steve", "Steve"]) {
     assert.equal(

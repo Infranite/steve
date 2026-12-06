@@ -24,7 +24,7 @@ import { cn } from "cn"
 import { Trans } from "react-i18next"
 import { ScopeHint, SettingsFrame } from "@/settings-shell"
 import { SetSelect } from "@/settings-controls"
-import { settingEditAccess } from "@/settings-access"
+import { settingEditAccess, settingSpec } from "@/settings-access"
 import { WORKSPACE_SETTING_DEFAULTS, WORKSPACE_SETTING_VALUES } from "@/gen/settings-schema"
 import { isWorkspaceOwner, setSetting, st, useShellStore } from "@/store"
 import { lang, t as tr, useT } from "@/i18n"
@@ -67,6 +67,7 @@ import {
   connectionSubline,
   filterAccountConnections,
   filterDomainSections,
+  feishuQuietAccountInsertIndex,
   feishuQuietInsertIndex,
   providersMissingBot,
   shouldShowBrowseControls,
@@ -683,11 +684,18 @@ function ConnectionsOverview({
               </section>
             )}
           </>
-        ) : (
+        ) : (() => {
+          const showAccountQuietRow =
+            scope === "mine" &&
+            !onlyAttention &&
+            !query.trim() &&
+            (domainFilter === "all" || domainFilter === "im")
+          const accountQuietIdx = showAccountQuietRow ? feishuQuietAccountInsertIndex(filteredAccounts) : -1
+          return (
           <section data-account-list>
             {filteredAccounts.length > 0 ? (
               <Group>
-                {filteredAccounts.map((resolved) => {
+                {filteredAccounts.flatMap((resolved, idx) => {
                   const c = resolved.connection
                   const name = c.name || c.handle
                   const linkedParts = (c.linked ?? [])
@@ -697,7 +705,7 @@ function ConnectionsOverview({
                     connectionSubline(resolved),
                     resolved.domains.map((d) => domainLabel(d)).join(" · "),
                   ].filter(Boolean).join(" · ")
-                  return (
+                  const row = (
                     <Row
                       key={c.id}
                       icon={<DomainGlyph domain={resolved.domains[0] ?? "im"} />}
@@ -720,7 +728,15 @@ function ConnectionsOverview({
                       </div>
                     </Row>
                   )
+                  return idx === accountQuietIdx
+                    ? [row, <FeishuPullQuietRow key="feishu-pull-quiet" indented />]
+                    : [row]
                 })}
+                {showAccountQuietRow && accountQuietIdx < 0 && <FeishuPullQuietRow key="feishu-pull-quiet" />}
+              </Group>
+            ) : showAccountQuietRow ? (
+              <Group data-feishu-quiet-section>
+                <FeishuPullQuietRow />
               </Group>
             ) : visiblePlugins.length === 0 ? (
               <Empty
@@ -742,7 +758,8 @@ function ConnectionsOverview({
               </div>
             )}
           </section>
-        )}
+          )
+        })()}
         {footerSlot}
       </div>
     </>
@@ -762,17 +779,17 @@ function FeishuPullQuietRow({ indented = false }: { indented?: boolean }) {
   useShellStore()
   const t = useT()
   const access = settingEditAccess("quiet", { wsOwner: isWorkspaceOwner() })
+  const quietSpec = settingSpec("quiet")
   const values = WORKSPACE_SETTING_VALUES.quiet as readonly string[]
   const raw = st.settings?.quiet
   const quietVal = raw && values.includes(raw) ? raw : WORKSPACE_SETTING_DEFAULTS.quiet
-  const [, , quietOff] = WORKSPACE_SETTING_VALUES.quiet
   const opts: [string, string][] = WORKSPACE_SETTING_VALUES.quiet.map((v) => [
     v,
-    v === quietOff ? t("manage:connections.pullQuietOff") : v,
+    v === quietSpec.offValue ? t("manage:connections.pullQuietOff") : v,
   ])
   return (
     <Row
-      className={cn("max-sm:flex-col max-sm:items-stretch max-sm:gap-2", indented && "sm:pl-14!")}
+      className={cn("max-sm:flex-col max-sm:items-stretch max-sm:gap-2", indented && "pl-9.5!")}
       title={t("manage:connections.pullQuietTitle")}
       sub={
         <span className="flex flex-col gap-1">

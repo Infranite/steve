@@ -219,7 +219,7 @@ export function DeviceMap() {
                   <span className="truncate">{[machineName, machine?.cpus ? t("devices:hub.cores", { n: machine.cpus }) : "", machine?.memGb ? t("devices:vitals.gb", { n: machine.memGb }) : ""].filter(Boolean).join(" · ") || t("devices:map.thisComputer")}</span></span>
                 {card("hub", "is-hub", () => go("#/devices/hub"),
                   <><span className="dmap-l1"><span className="dmap-hub-mark" aria-hidden><NetworkIcon /></span><span className="dmap-name">Hub</span><StatusBadge status={{ kind: "online", tone: "ok" }} /></span>
-                    <span className="dmap-l2"><span>{[t("devices:map.hubRole"), hubVersion].filter(Boolean).join(" · ")}{shouldShowUpdateIndicator(st.update) && st.update && <> · <span className="text-blue">{t("devices:hub.updateAvailable", { version: st.update.version })}</span></>}</span></span>
+                    <span className="dmap-l2"><span>{[t("devices:map.hubRole"), hubVersion].filter(Boolean).join(" · ")}{shouldShowUpdateIndicator(st.update) && <> · <span className="text-blue" data-map-hub-update>{t("devices:hub.updateAvailable", { version: st.update.version })}</span></>}</span></span>
                     {hubFacts}</>,
                   <HubHover nodesOff={nodesOff} policy={upgradeDefault?.policy} />, {})}
                 {local && <LocalCard v={local} card={card} />}

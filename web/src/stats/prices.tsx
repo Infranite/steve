@@ -345,7 +345,7 @@ export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) 
       <section>
         <SectionLabel right={v.custom ? <span className="type-footnote">{t("stats:prices.custom")}</span> : <span className="type-footnote">{t("stats:prices.default")}</span>}>{t("stats:prices.table")} <span className="font-normal">{t("stats:prices.tableSub")}</span></SectionLabel>
         <p className="mb-3 type-callout text-muted-foreground">{t("stats:prices.tableIntro")}</p>
-        {!wsOwner && <Notice tone="neutral" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</Notice>}
+        {!wsOwner && <ScopeHint kind="owner" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</ScopeHint>}
         <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
           <table className="w-full min-w-[620px] type-callout" aria-label={t("stats:prices.table")}>
             <thead className="border-b text-left type-footnote text-muted-foreground"><tr><th className="py-2 font-medium">{t("stats:col.model")}</th>{cols.map(([, l]) => <th key={l} className="w-20 py-2 pl-2 font-medium">{l}</th>)}<th className="py-2 pl-2 font-medium">{t("stats:col.note")}</th><th className="w-8" /></tr></thead>

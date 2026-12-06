@@ -497,3 +497,11 @@ export function feishuQuietInsertIndex(entries: readonly DomainEntry[]): number 
   }
   return -1
 }
+
+/** Index of the last Feishu connection in an account-view list (`-1` when absent). Uses structured `providerId`. */
+export function feishuQuietAccountInsertIndex(accounts: readonly ResolvedConnection[]): number {
+  for (let i = accounts.length - 1; i >= 0; i--) {
+    if (accounts[i].providerId === "feishu") return i
+  }
+  return -1
+}

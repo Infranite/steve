@@ -2,17 +2,20 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 
 import {
-  WORKSPACE_OWNER_SETTING_KEYS,
+  createSettingsAccess,
   settingEditAccess,
+  settingRequiresWorkspaceOwner,
   settingScope,
   settingSpec,
   shouldShowUpdateIndicator,
 } from "../src/settings-access.ts"
 import { WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
-import { feishuQuietInsertIndex } from "../src/integrations/connections-model.ts"
+import { feishuQuietAccountInsertIndex, feishuQuietInsertIndex } from "../src/integrations/connections-model.ts"
 
-test("settingScope and settingEditAccess derive permissions from Hub schema + WORKSPACE_OWNER_SETTING_KEYS", () => {
+test("settingScope, editor, and settingEditAccess derive directly from Hub schema", () => {
   assert.equal(settingScope("awayH"), "member")
+  assert.equal(settingSpec("awayH").editor, "member")
+  assert.equal(settingRequiresWorkspaceOwner("awayH"), false)
   assert.deepEqual(settingEditAccess("awayH", { wsOwner: false }), {
     scope: "member",
     ownerOnly: false,
@@ -25,7 +28,9 @@ test("settingScope and settingEditAccess derive permissions from Hub schema + WO
   })
 
   assert.equal(settingScope("quiet"), "workspace")
-  assert.equal(WORKSPACE_OWNER_SETTING_KEYS.has("quiet"), true)
+  assert.equal(settingSpec("quiet").editor, "workspace_owner")
+  assert.equal(settingSpec("quiet").offValue, "关闭")
+  assert.equal(settingRequiresWorkspaceOwner("quiet"), true)
   assert.deepEqual(settingEditAccess("quiet", { wsOwner: true }), {
     scope: "workspace",
     ownerOnly: true,
@@ -38,7 +43,8 @@ test("settingScope and settingEditAccess derive permissions from Hub schema + WO
   })
 
   assert.equal(settingScope("noExecutor"), "workspace")
-  assert.equal(WORKSPACE_OWNER_SETTING_KEYS.has("noExecutor"), true)
+  assert.equal(settingSpec("noExecutor").editor, "workspace_owner")
+  assert.equal(settingRequiresWorkspaceOwner("noExecutor"), true)
   assert.deepEqual(settingEditAccess("noExecutor", { wsOwner: true }), {
     scope: "workspace",
     ownerOnly: true,
@@ -50,11 +56,28 @@ test("settingScope and settingEditAccess derive permissions from Hub schema + WO
     editable: false,
   })
 
+  assert.equal(settingRequiresWorkspaceOwner("depsAfter"), false)
   assert.deepEqual(settingEditAccess("depsAfter", { wsOwner: false }), {
     scope: "workspace",
     ownerOnly: false,
     editable: true,
   })
+  assert.equal(settingRequiresWorkspaceOwner("nonexistentKey"), false)
+
+  for (const spec of Object.values(WORKSPACE_SETTINGS_SCHEMA).flat()) {
+    assert.equal(
+      spec.scope === "member" && spec.editor === "workspace_owner",
+      false,
+      `${spec.key} must not combine member scope with workspace_owner editor`,
+    )
+    if (spec.offValue !== undefined) {
+      assert.equal(
+        spec.values.includes(spec.offValue),
+        true,
+        `${spec.key} offValue ${spec.offValue} must be a valid option`,
+      )
+    }
+  }
 
   assert.deepEqual(
     WORKSPACE_SETTINGS_SCHEMA.myconn.map((s) => s.key),
@@ -67,6 +90,57 @@ test("settingScope and settingEditAccess derive permissions from Hub schema + WO
     WORKSPACE_SETTINGS_SCHEMA.look.some((s) => s.key === "reduceMotion"),
     false,
   )
+})
+
+test("adding editor: workspace_owner to schema alone enforces non-owner read-only with zero allowlists", () => {
+  const withOwnerCustom = {
+    ...WORKSPACE_SETTINGS_SCHEMA,
+    items: [
+      ...WORKSPACE_SETTINGS_SCHEMA.items,
+      {
+        key: "customGuard",
+        values: ["off", "on"],
+        def: "off",
+        live: true,
+        scope: "workspace",
+        editor: "workspace_owner",
+      },
+    ],
+  }
+  const ownerAccess = createSettingsAccess(withOwnerCustom)
+  assert.equal(ownerAccess.requiresWorkspaceOwner("customGuard"), true)
+  assert.deepEqual(ownerAccess.settingEditAccess("customGuard", { wsOwner: false }), {
+    scope: "workspace",
+    ownerOnly: true,
+    editable: false,
+  })
+  assert.deepEqual(ownerAccess.settingEditAccess("customGuard", { wsOwner: true }), {
+    scope: "workspace",
+    ownerOnly: true,
+    editable: true,
+  })
+
+  const withMemberCustom = {
+    ...WORKSPACE_SETTINGS_SCHEMA,
+    items: [
+      ...WORKSPACE_SETTINGS_SCHEMA.items,
+      {
+        key: "customGuard",
+        values: ["off", "on"],
+        def: "off",
+        live: true,
+        scope: "workspace",
+        editor: "member",
+      },
+    ],
+  }
+  const memberAccess = createSettingsAccess(withMemberCustom)
+  assert.equal(memberAccess.requiresWorkspaceOwner("customGuard"), false)
+  assert.deepEqual(memberAccess.settingEditAccess("customGuard", { wsOwner: false }), {
+    scope: "workspace",
+    ownerOnly: false,
+    editable: true,
+  })
 })
 
 test("shouldShowUpdateIndicator strictly requires update.owner === true", () => {
@@ -96,6 +170,25 @@ test("feishuQuietInsertIndex places quiet hours right after the last Feishu conn
       entry("feishu", "王磊-1"),
       entry("feishu", "王磊-2"),
       entry("slack", "Slack"),
+    ]),
+    1,
+  )
+})
+
+test("feishuQuietAccountInsertIndex places quiet hours right after the last Feishu account by structured providerId", () => {
+  const account = (providerId, name) => ({
+    providerId,
+    connection: { id: `${providerId}_1`, name },
+  })
+
+  assert.equal(feishuQuietAccountInsertIndex([]), -1)
+  assert.equal(feishuQuietAccountInsertIndex([account("slack", "飞书")]), -1)
+  assert.equal(feishuQuietAccountInsertIndex([account("slack", "Slack"), account("feishu", "王磊")]), 1)
+  assert.equal(
+    feishuQuietAccountInsertIndex([
+      account("feishu", "王磊-1"),
+      account("feishu", "王磊-2"),
+      account("mail", "Mail"),
     ]),
     1,
   )
