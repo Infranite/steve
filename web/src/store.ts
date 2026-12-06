@@ -489,7 +489,11 @@ function choiceLabel(d: DecisionView) {
   if (d.kind === "ask") return String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.kind === "confirm") return r.choice === "yes" ? t("core:choice.confirmYes") : t("core:choice.confirmNo")
-  if (d.kind === "propose") return r.choice === "yes" ? t("core:choice.proposeYes") : t("core:choice.proposeNo")
+  if (d.kind === "propose") {
+    if (r.choice === "set_record") return t("core:choice.botNoticeSetRecord")
+    if (r.choice === "set_item") return t("core:choice.botNoticeSetItem")
+    return r.choice === "yes" ? t("core:choice.proposeYes") : t("core:choice.proposeNo")
+  }
   if (MODULE_CHOICE_SUBJECTS.has(d.subject_type)) return MODULE_CHOICE[r.choice] ?? String(r.choice ?? t("core:choice.handled"))
   if (d.subject_type === "session_start" && r.choice === "retry") return t("core:card.retrySession")
   if (d.kind === "fail") {

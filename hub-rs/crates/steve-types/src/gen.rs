@@ -246,6 +246,8 @@ fn bindings_match() {
         DecisionView,
         DecisionStatus,
         DecisionPrompt,
+        BotNoticeSample,
+        BotNoticeProposalPrompt,
         CiFailureTarget,
         CiFailedCheck,
         CiFailureCategory,
