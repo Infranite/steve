@@ -121,6 +121,11 @@ class CompatGuardTests(unittest.TestCase):
                 "// the provider's own legacy_id field  bridge-guard-exception: third-party field name\n"
                 "#[cfg(test)]\nmod tests {\n    fn legacy_rows_are_deleted() {}\n}\n",
             )
+            write(
+                root,
+                "hub-rs/crates/steve-hub/src/wire/node_tools.rs",
+                "fn current() {}\n#[cfg(test)]\npub(crate) mod tests {\n    const HOME: &str = \"test-dm-downgrade\";\n}\n",
+            )
             self.assertEqual(guard.scan(root), {})
 
     def test_ratchet_is_one_way(self) -> None:

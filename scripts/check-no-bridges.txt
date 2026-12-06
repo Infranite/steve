@@ -37,7 +37,7 @@
 2 hub-rs/crates/steve-hub/src/nodes/upgrade.rs
 4 hub-rs/crates/steve-hub/src/notify.rs
 1 hub-rs/crates/steve-hub/src/plugins/audit.rs
-2 hub-rs/crates/steve-hub/src/plugins/install.rs
+1 hub-rs/crates/steve-hub/src/plugins/install.rs
 10 hub-rs/crates/steve-hub/src/plugins/mod.rs
 2 hub-rs/crates/steve-hub/src/upgrades/cli.rs
 1 hub-rs/crates/steve-hub/src/upgrades/client.rs

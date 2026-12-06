@@ -93,6 +93,10 @@ def tracked_files(repo: Path) -> list[str]:
     return sorted({p for p in out.split("\0") if p and Path(p).suffix in TEXT_SUFFIXES})
 
 
+# `mod tests {`, `pub mod tests {`, `pub(crate) mod tests {`.
+TEST_MODULE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s")
+
+
 def production_lines(path: str, text: str) -> list[tuple[int, str]]:
     """Numbered lines to scan: a Rust file stops at its `#[cfg(test)] mod` block."""
     lines = text.splitlines()
@@ -100,7 +104,7 @@ def production_lines(path: str, text: str) -> list[tuple[int, str]]:
     for i, line in enumerate(lines):
         if path.endswith(".rs") and line.strip() == "#[cfg(test)]":
             following = next((l.strip() for l in lines[i + 1 :] if l.strip()), "")
-            if following.startswith(("mod ", "pub mod ")):
+            if TEST_MODULE.match(following):
                 break
         out.append((i + 1, line))
     return out
