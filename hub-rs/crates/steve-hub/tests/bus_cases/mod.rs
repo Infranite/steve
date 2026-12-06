@@ -194,6 +194,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         "space" => DomainEvent::from(ChannelsEvent::Space {
             id: "entity".into(),
             ws: ws.into(),
+            kind: steve_types::SpaceEventKind::Config,
         })
         .into(),
         "space_cleanup" => DomainEvent::from(ChannelsEvent::SpaceCleanup {

@@ -8105,6 +8105,7 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok::<_, steve_store::StoreError>(())
@@ -8497,6 +8498,7 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok::<_, steve_store::StoreError>(())

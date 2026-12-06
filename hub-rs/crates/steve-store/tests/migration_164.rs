@@ -22,7 +22,7 @@ use steve_store::connections::v2::{
     SaveConnectionV2Outcome, load_state, save_state, set_org_party_id, update_capabilities,
 };
 use steve_store::{BusEvent, FnPublisher, NoPublisher, Store, StoreError, db};
-use steve_types::{ChannelsEvent, DomainEvent};
+use steve_types::{ChannelsEvent, DomainEvent, SpaceEventKind};
 
 fn sample_capabilities() -> ChannelCapabilities {
     let unavail = CapabilityGapReason::PlatformUnsupported;
@@ -217,6 +217,7 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                     bot_member_count: Some(1),
                     verified_conn: Some("conn_1"),
                 },
+                SpaceEventKind::Data,
                 200,
             )?;
             assert!(ok);
@@ -241,6 +242,7 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                     bot_member_count: Some(1),
                     verified_conn: Some("conn_1"),
                 },
+                SpaceEventKind::Data,
                 210,
             )?;
             let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
@@ -273,6 +275,7 @@ fn v2_repositories_round_trip_messages_spaces_connections_reactions_and_task_bin
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                SpaceEventKind::Data,
                 220,
             )?;
             let row = steve_store::channel_spaces::rows::get(w, "spc_1")?.unwrap();
@@ -951,17 +954,17 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
         })
         .unwrap();
 
-    let take_space_events = |ev: &Mutex<Vec<BusEvent>>| -> usize {
+    let take_space_events = |ev: &Mutex<Vec<BusEvent>>| -> Vec<SpaceEventKind> {
         ev.lock()
             .unwrap()
             .drain(..)
-            .filter(|e| {
-                matches!(
-                    e,
-                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { .. }))
-                )
+            .filter_map(|e| match e {
+                BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { kind, .. })) => {
+                    Some(kind)
+                }
+                _ => None,
             })
-            .count()
+            .collect()
     };
     let read_timestamps = |store: &Store| -> (i64, Option<String>, Option<i64>) {
         store
@@ -993,12 +996,13 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: None,
                     verified_conn: None,
                 },
+                SpaceEventKind::Data,
                 200,
             )
         })
         .unwrap();
     assert!(changed_first);
-    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Data]);
     assert_eq!(read_timestamps(&store), (200, None, None));
 
     let changed_repeat = store
@@ -1017,6 +1021,7 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: None,
                     verified_conn: None,
                 },
+                SpaceEventKind::Data,
                 300,
             )
         })
@@ -1025,9 +1030,8 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
         !changed_repeat,
         "identical incomplete update_meta must return false"
     );
-    assert_eq!(
-        take_space_events(&events),
-        0,
+    assert!(
+        take_space_events(&events).is_empty(),
         "identical incomplete update_meta must emit 0 Space events"
     );
     assert_eq!(
@@ -1054,12 +1058,13 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: Some(1),
                     verified_conn: Some("conn_1"),
                 },
+                SpaceEventKind::Data,
                 400,
             )
         })
         .unwrap();
     assert!(verified_first);
-    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Data]);
     assert_eq!(
         read_timestamps(&store),
         (400, Some("conn_1".into()), Some(400))
@@ -1081,12 +1086,13 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: Some(1),
                     verified_conn: Some("conn_1"),
                 },
+                SpaceEventKind::Data,
                 40_400,
             )
         })
         .unwrap();
     assert!(!verified_early_repeat);
-    assert_eq!(take_space_events(&events), 0);
+    assert!(take_space_events(&events).is_empty());
     assert_eq!(
         read_timestamps(&store),
         (400, Some("conn_1".into()), Some(400))
@@ -1109,6 +1115,7 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: Some(1),
                     verified_conn: Some("conn_1"),
                 },
+                SpaceEventKind::Data,
                 160_400,
             )
         })
@@ -1117,7 +1124,7 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
         !renewed,
         "TTL renewal alone must not report metadata change or emit Space"
     );
-    assert_eq!(take_space_events(&events), 0);
+    assert!(take_space_events(&events).is_empty());
     assert_eq!(
         read_timestamps(&store),
         (400, Some("conn_1".into()), Some(160_400))
@@ -1140,15 +1147,16 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                SpaceEventKind::Data,
                 160_500,
             )
         })
         .unwrap();
     assert!(cleared);
-    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Data]);
     assert_eq!(read_timestamps(&store), (160_500, None, None));
 
-    // 4. update_presentation_meta: no-op emits 0 and leaves updated untouched; real change emits 1.
+    // 4. update_presentation_meta: no-op emits 0 and leaves updated untouched; real change emits Config.
     let pres_noop = store
         .write(|w| {
             update_presentation_meta(
@@ -1157,25 +1165,46 @@ fn update_meta_and_presentation_meta_suppress_noop_writes_and_events() {
                 "spc_1",
                 Some("a.c.chat_1.YWJj"),
                 Some("https://chat.example.invalid/c/chat_1"),
+                SpaceEventKind::Config,
                 170_000,
             )
         })
         .unwrap();
     assert!(!pres_noop);
-    assert_eq!(take_space_events(&events), 0);
+    assert!(take_space_events(&events).is_empty());
     assert_eq!(read_timestamps(&store).0, 160_500);
 
     let pres_changed = store
-        .write(|w| update_presentation_meta(w, "default", "spc_1", None, None, 170_100))
+        .write(|w| {
+            update_presentation_meta(
+                w,
+                "default",
+                "spc_1",
+                None,
+                None,
+                SpaceEventKind::Config,
+                170_100,
+            )
+        })
         .unwrap();
     assert!(pres_changed);
-    assert_eq!(take_space_events(&events), 1);
+    assert_eq!(take_space_events(&events), vec![SpaceEventKind::Config]);
     assert_eq!(read_timestamps(&store).0, 170_100);
 
     let pres_none_repeat = store
-        .write(|w| update_presentation_meta(w, "default", "spc_1", None, None, 170_200))
+        .write(|w| {
+            update_presentation_meta(
+                w,
+                "default",
+                "spc_1",
+                None,
+                None,
+                SpaceEventKind::Config,
+                170_200,
+            )
+        })
         .unwrap();
     assert!(!pres_none_repeat);
-    assert_eq!(take_space_events(&events), 0);
+    assert!(take_space_events(&events).is_empty());
     assert_eq!(read_timestamps(&store).0, 170_100);
 }

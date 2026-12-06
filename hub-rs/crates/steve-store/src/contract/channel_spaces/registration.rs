@@ -150,6 +150,7 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: n.ws.into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(true)
 }
@@ -485,7 +486,7 @@ pub fn fill_empty_metadata_cas(
     if w.exec(&update)? == 0 {
         return Ok(EmptySpaceFill::Stale);
     }
-    emit(w, p.ws, p.space_id);
+    emit(w, p.ws, p.space_id, steve_types::SpaceEventKind::Data);
     Ok(EmptySpaceFill::Updated)
 }
 
@@ -607,14 +608,15 @@ pub fn name_direct_message(w: &mut W<'_>, ws: &str, space: &str, name: &str) -> 
             .and_where(Expr::col("id").eq(space))
             .and_where(Expr::col("workspace_id").eq(ws)),
     )?;
-    emit(w, ws, space);
+    emit(w, ws, space, steve_types::SpaceEventKind::Config);
     Ok(())
 }
 
-pub fn emit(w: &mut W<'_>, ws: &str, space: &str) {
+pub fn emit(w: &mut W<'_>, ws: &str, space: &str, kind: steve_types::SpaceEventKind) {
     w.emit(steve_types::ChannelsEvent::Space {
         id: space.into(),
         ws: ws.into(),
+        kind,
     });
 }
 

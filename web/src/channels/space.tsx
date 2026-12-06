@@ -31,8 +31,6 @@ import { useT } from "@/i18n"
 /** how many recent messages the page shows before “全部 N 条” */
 const MSG_PREVIEW = 5
 
-export { matchesSpaceViewEvent }
-
 export function SpaceView({ id }: { id: string }) {
   const t = useT()
   const L = useHubQuery(["channels", "space", id], async () => {

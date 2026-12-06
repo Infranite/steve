@@ -1,7 +1,7 @@
-//! Where GitHub changes go: signal events to S1's `steve_flow::ingest`, and
-//! the `{type:"gh", id, ws}` SSE notices. Both are small traits here so this crate does not depend
-//! on steve-flow or on a `BusEvent` variant that does not exist yet; the integrator forwards them
-//! (see the crate docs). `{type:"item", id}` goes straight through the store (`WorkEvent::Item`).
+//! Where GitHub changes go: signal events to S1's `steve_flow::ingest`, and the split
+//! `{type:"gh", id, ws}` (data-plane sync/PR/issue/delivery) vs `{type:"gh_config", id, ws}`
+//! (repository/manifest/grant config) SSE notices. Both are small traits here so this crate does not
+//! depend on steve-flow or on a `BusEvent` variant; `{type:"item", id}` goes straight through the store.
 
 use std::sync::{Arc, Mutex};
 

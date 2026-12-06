@@ -191,6 +191,7 @@ pub fn set_space(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space.id.clone().into(),
         ws: ws.clone().into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(())
 }
@@ -266,10 +267,15 @@ fn used_by_map(
     } else {
         None
     };
-    let cross_bindings = if has_space_bots && (space_ws != account_ws || !has_acct_bots) {
+    let space_bindings_owned = if has_space_bots && space_ws != account_ws {
         Some(repo::list_map(r, space_ws)?)
     } else {
         None
+    };
+    let space_bindings = if space_ws == account_ws {
+        acct_bindings.as_ref()
+    } else {
+        space_bindings_owned.as_ref()
     };
 
     let resolve_account = |bindings: &HashMap<String, HashMap<String, String>>,
@@ -311,11 +317,7 @@ fn used_by_map(
         }
     }
 
-    if has_space_bots {
-        let space_bindings = cross_bindings
-            .as_ref()
-            .or(acct_bindings.as_ref())
-            .expect("space_bindings loaded whenever has_space_bots is true");
+    if let Some(space_bindings) = space_bindings {
         for s in rows::list_active_voices(r, space_ws)? {
             if s.connection_id.is_empty() {
                 continue;

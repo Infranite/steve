@@ -960,6 +960,7 @@ fn update_presentation_only(
     ws: &str,
     space_id: &str,
     meta: &SpaceMetadata,
+    kind: steve_types::SpaceEventKind,
     now: i64,
 ) -> ChannelResult<PresentationUpdate> {
     let existing = space_v2::get_meta(w, space_id)?;
@@ -981,6 +982,7 @@ fn update_presentation_only(
         space_id,
         avatar_asset_id.as_deref(),
         native_url.as_deref(),
+        kind,
         now,
     )?;
     Ok(PresentationUpdate {
@@ -2391,7 +2393,15 @@ fn apply_empty_space_metadata(
             .increment(1);
         }
     }
-    Ok(update_presentation_only(w, ws, &snap.id, meta, now)?.updated)
+    Ok(update_presentation_only(
+        w,
+        ws,
+        &snap.id,
+        meta,
+        steve_types::SpaceEventKind::Data,
+        now,
+    )?
+    .updated)
 }
 
 struct AvatarBackfillSnapshot {
@@ -2944,8 +2954,17 @@ async fn handle_space_updated(
                 && has_presentation_update(meta, None, None)
             {
                 let space_id = change.space_id.clone();
-                ch.store()
-                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now).map(|_| ()))?;
+                ch.store().write(|w| {
+                    update_presentation_only(
+                        w,
+                        ws,
+                        &space_id,
+                        meta,
+                        steve_types::SpaceEventKind::Data,
+                        now,
+                    )
+                    .map(|_| ())
+                })?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
@@ -2979,7 +2998,14 @@ async fn handle_space_updated(
                     let space_id = change.space_id.clone();
                     ch.store().write(|w| {
                         crate::avatars::sync_space_v2_metadata(
-                            w, ws, &space_id, meta, false, None, now,
+                            w,
+                            ws,
+                            &space_id,
+                            meta,
+                            false,
+                            None,
+                            steve_types::SpaceEventKind::Data,
+                            now,
                         )?;
                         invalidate_space_avatar_backfills(w, ch, &space_id, conn, ext)?;
                         invalidate_space_member_syncs(w, ch, &space_id, conn, ext)?;
@@ -3052,9 +3078,21 @@ async fn handle_space_updated(
                             // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
                             let renamed = !meta.name.trim().is_empty()
                                 && registration::rename_only(w, &space.id, meta.name.trim(), now)?;
-                            let pres = update_presentation_only(w, ws, &space.id, meta, now)?;
+                            let pres = update_presentation_only(
+                                w,
+                                ws,
+                                &space.id,
+                                meta,
+                                steve_types::SpaceEventKind::Config,
+                                now,
+                            )?;
                             if renamed && !pres.updated {
-                                registration::emit(w, ws, &space.id);
+                                registration::emit(
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    steve_types::SpaceEventKind::Config,
+                                );
                             }
                             if ev.change == SpaceChangeKind::Renamed && pres.avatar_changed {
                                 renamed_avatar_changed = true;
@@ -3062,7 +3100,14 @@ async fn handle_space_updated(
                             // Fail-closed escalation if the update reports external members.
                             if meta.external_boundary == ExternalBoundary::HasExternal {
                                 crate::avatars::sync_space_v2_metadata(
-                                    w, ws, &space.id, meta, false, None, now,
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    meta,
+                                    false,
+                                    None,
+                                    steve_types::SpaceEventKind::Data,
+                                    now,
                                 )?;
                                 invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
                             }
@@ -3072,6 +3117,8 @@ async fn handle_space_updated(
                             // paginated member sync re-verifies completeness (`members_complete = false`,
                             // `verified_conn = None`).
                             let trimmed_name = meta.name.trim();
+                            let name_changed =
+                                !trimmed_name.is_empty() && space.name != trimmed_name;
                             let described = if !trimmed_name.is_empty() {
                                 let next_members = meta
                                     .member_count
@@ -3080,7 +3127,7 @@ async fn handle_space_updated(
                                 let next_bot_count = meta.bot_member_count.map(i64::from);
                                 let next_has_external = space.has_external
                                     || meta.external_boundary == ExternalBoundary::HasExternal;
-                                let changed = space.name != trimmed_name
+                                let changed = name_changed
                                     || (next_members > 0 && space.member_count != next_members)
                                     || space.bot_count != next_bot_count
                                     || space.has_external != next_has_external
@@ -3107,6 +3154,11 @@ async fn handle_space_updated(
                             if invalidated.external_boundary != ExternalBoundary::HasExternal {
                                 invalidated.external_boundary = ExternalBoundary::Unknown;
                             }
+                            let event_kind = if unarchived || name_changed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
                             let meta_emitted = crate::avatars::sync_space_v2_metadata(
                                 w,
                                 ws,
@@ -3114,10 +3166,11 @@ async fn handle_space_updated(
                                 &invalidated,
                                 false,
                                 None,
+                                event_kind,
                                 now,
                             )?;
                             if (unarchived || described) && !meta_emitted {
-                                registration::emit(w, ws, &space.id);
+                                registration::emit(w, ws, &space.id, event_kind);
                             }
                         }
                     }
@@ -3139,7 +3192,12 @@ async fn handle_space_updated(
                         registration::clear_membership_verified(w, &space.id, now)?;
                     }
                     if unarchived || had_verified_state {
-                        registration::emit(w, ws, &space.id);
+                        let event_kind = if unarchived {
+                            steve_types::SpaceEventKind::Config
+                        } else {
+                            steve_types::SpaceEventKind::Data
+                        };
+                        registration::emit(w, ws, &space.id, event_kind);
                     }
                 }
                 // Invalidate caches *inside* the SQLite write transaction (lock order:
@@ -3435,8 +3493,17 @@ async fn handle_message_created(
         && has_presentation_update(meta, None, None)
     {
         let space_id_pres = inbound.space_id.clone();
-        ch.store()
-            .write(|w| update_presentation_only(w, ws, &space_id_pres, meta, now).map(|_| ()))?;
+        ch.store().write(|w| {
+            update_presentation_only(
+                w,
+                ws,
+                &space_id_pres,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )
+            .map(|_| ())
+        })?;
     }
 
     if !inbound.blocked
@@ -3674,7 +3741,14 @@ async fn handle_system_notice(
             now,
         )?;
         if let Some(meta) = prefetched_meta {
-            let _ = update_presentation_only(w, ws, &space.id, meta, now)?;
+            let _ = update_presentation_only(
+                w,
+                ws,
+                &space.id,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )?;
         }
         if let (Some(actor_ref), Some(asset_id)) =
             (notice_actor.as_ref(), notice_actor_avatar.as_deref())

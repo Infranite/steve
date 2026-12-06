@@ -58,6 +58,19 @@ try {
  await page.waitForTimeout(350)
  assert.equal(personasGets, 1, 'MeFacts targets must refetch /personas on persona event')
  assert.equal(spacesGets, 1, 'MeFacts targets must refetch /spaces on persona event')
+ personasGets = 0; spacesGets = 0
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'space', id: 'space1', kind: 'data' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(personasGets, 0, 'MeFacts targets must ignore data-plane space events')
+ assert.equal(spacesGets, 0, 'MeFacts targets must ignore data-plane space events')
+ await page.evaluate(() => {
+  window.dispatchEvent(new CustomEvent('fixture-hub-event', { detail: { type: 'space', id: 'space1', kind: 'config' } }))
+ })
+ await page.waitForTimeout(350)
+ assert.equal(personasGets, 1, 'MeFacts targets must refetch /personas on config space event')
+ assert.equal(spacesGets, 1, 'MeFacts targets must refetch /spaces on config space event')
  holdingsGets = 0
  await page.locator('[data-contact-tabs]').getByText('关联账号与资产').click()
  await page.locator('[data-contact-tab="assets"]').waitFor()

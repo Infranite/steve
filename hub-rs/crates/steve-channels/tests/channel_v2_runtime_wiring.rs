@@ -1229,6 +1229,7 @@ fn seed_verified_private_dm(
                     bot_member_count: Some(1),
                     verified_conn: Some(conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             Ok(sp.id)
@@ -1496,6 +1497,7 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 1,
             )
         })
@@ -1530,6 +1532,7 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 3,
             )
         })
@@ -1564,6 +1567,7 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                     bot_member_count: Some(2),
                     verified_conn: Some(&h.con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 5,
             )
         })
@@ -1597,6 +1601,7 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 7,
             )
         })
@@ -1631,6 +1636,7 @@ async fn channel_v2_audience_converges_with_fail_closed_boundary_bot_count_and_m
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 9,
             )
         })

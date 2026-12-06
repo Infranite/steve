@@ -7,3 +7,8 @@ export function matchesSpaceViewEvent(e: HubEvent | ModuleEvent, spaceId: string
   if (e.type === "chan_message") return e.space_id === spaceId
   return true
 }
+
+/** Narrows settings/config pages to structural/config `space` events so data-plane `space` updates do not refetch. */
+export function matchesConfigSpaceEvent(e: HubEvent | ModuleEvent): boolean {
+  return e.type !== "space" || e.kind === "config"
+}

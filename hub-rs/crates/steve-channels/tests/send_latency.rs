@@ -492,6 +492,7 @@ async fn verified_owner_only_dm_skips_disclosure_model_check() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -573,6 +574,7 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -1271,6 +1273,7 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })

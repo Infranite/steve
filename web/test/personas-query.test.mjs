@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import { test } from "node:test"
 import ts from "typescript"
-import { matchesSpaceViewEvent } from "../src/channels/space-events.ts"
+import { matchesConfigSpaceEvent, matchesSpaceViewEvent } from "../src/channels/space-events.ts"
 
 function loadPersonasModule(initialScope = 1) {
   const source = ts.transpileModule(
@@ -72,6 +72,7 @@ function loadPersonasModule(initialScope = 1) {
     exports,
     require: (id) => {
       if (id === "@/api") return { modReq: async () => [] }
+      if (id === "@/channels/space-events") return { matchesConfigSpaceEvent }
       if (id === "@/data/sync") return { qc, scopeKey: () => scope }
       if (id === "@/data/use-hub-query") {
         return {
@@ -86,18 +87,22 @@ function loadPersonasModule(initialScope = 1) {
   return { ...exports, qc, hubSubs, setScope: (s) => { scope = s } }
 }
 
-function readWeb(rel) {
-  return readFileSync(new URL(`../src/${rel}`, import.meta.url), "utf8")
-}
-
 test("SpaceView matches only its own space id for space and chan_message events", () => {
-  assert.equal(matchesSpaceViewEvent({ type: "space", id: "sp_1", ws: "default", rev: 1 }, "sp_1"), true)
-  assert.equal(matchesSpaceViewEvent({ type: "space", id: "sp_2", ws: "default", rev: 2 }, "sp_1"), false)
+  assert.equal(matchesSpaceViewEvent({ type: "space", id: "sp_1", ws: "default", kind: "config" }, "sp_1"), true)
+  assert.equal(matchesSpaceViewEvent({ type: "space", id: "sp_1", ws: "default", kind: "data" }, "sp_1"), true)
+  assert.equal(matchesSpaceViewEvent({ type: "space", id: "sp_2", ws: "default", kind: "data" }, "sp_1"), false)
   assert.equal(matchesSpaceViewEvent({ type: "chan_message", id: "m1", space_id: "sp_1", ws: "default", rev: 3 }, "sp_1"), true)
   assert.equal(matchesSpaceViewEvent({ type: "chan_message", id: "m2", space_id: "sp_2", ws: "default", rev: 4 }, "sp_1"), false)
   assert.equal(matchesSpaceViewEvent({ type: "persona", id: "per_1", ws: "default", rev: 5 }, "sp_1"), true)
   assert.equal(matchesSpaceViewEvent({ type: "channel", id: "conn_1", ws: "default", rev: 6 }, "sp_1"), true)
   assert.equal(matchesSpaceViewEvent({ type: "resync", id: "" }, "sp_1"), true)
+})
+
+test("matchesConfigSpaceEvent filters out data-plane space events and passes config/non-space events", () => {
+  assert.equal(matchesConfigSpaceEvent({ type: "space", id: "sp_1", ws: "default", kind: "config" }), true)
+  assert.equal(matchesConfigSpaceEvent({ type: "space", id: "sp_1", ws: "default", kind: "data" }), false)
+  assert.equal(matchesConfigSpaceEvent({ type: "persona", id: "per_1", ws: "default", rev: 1 }), true)
+  assert.equal(matchesConfigSpaceEvent({ type: "resync", id: "" }), true)
 })
 
 test("shared personas helper caches [" + '"channels", "personas"' + "] and re-fetches on mid-flight invalidation or error", async () => {
@@ -155,67 +160,59 @@ test("shared personas helper caches [" + '"channels", "personas"' + "] and re-fe
   assert.equal(r5[0].name, "Fresh_4")
 })
 
-test("MeFacts targets query subscribes to persona and space rather than PEOPLE_EVENTS/patch", () => {
-  const src = readWeb("people/contact.tsx")
-  const targetsMatch = src.match(/useHubQuery\(\["people",\s*"me-targets"\][\s\S]{0,400}\)/)
-  assert.ok(targetsMatch, "expected [\"people\", \"me-targets\"] useHubQuery call in web/src/people/contact.tsx")
-  assert.equal(targetsMatch[0].includes("PEOPLE_EVENTS"), false, "MeFacts targets must not subscribe to PEOPLE_EVENTS (which includes patch)")
-  assert.ok(targetsMatch[0].includes("ME_TARGET_EVENTS") || /events:\s*\[\s*"persona"\s*,\s*"space"\s*\]/.test(targetsMatch[0]))
+test("shared personas caller joining after mid-flight invalidation does not receive pre-invalidation data", async () => {
+  const { fetchSharedPersonas, invalidatePersonas, resetSharedPersonasForTest } = loadPersonasModule()
+  resetSharedPersonasForTest()
+
+  let calls = 0
+  let releaseFirst
+  const loader = () => {
+    calls++
+    if (calls === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve([{ id: "per_1", name: "First" }])
+      })
+    }
+    return Promise.resolve([{ id: `per_${calls}`, name: `Fresh_${calls}` }])
+  }
+
+  const p1 = fetchSharedPersonas(loader)
+  assert.equal(calls, 1)
+  invalidatePersonas()
+  // Caller #3 arrives AFTER the invalidation while #1 is still in-flight: must not settle on #1's stale data.
+  const p3 = fetchSharedPersonas(loader)
+  releaseFirst()
+  const [r1, r3] = await Promise.all([p1, p3])
+  assert.equal(r1[0].name, "First")
+  assert.equal(r3[0].name, "Fresh_2", "post-invalidation joiner must trigger and receive fresh fetch")
+  assert.equal(calls, 2)
 })
 
-test("All settings/config pages scope subscriptions to config-plane events", () => {
-  const storeSrc = readWeb("store.ts")
-  for (const ev of ["account_config", "steward", "space_cleanup", "vault_config", "gh_config", "mail_config", "delegated_approval_policy"]) {
-    assert.ok(storeSrc.includes(`"${ev}"`), `MODULE_EVENTS must include "${ev}"`)
+test("shared personas hubSubs ignores data-plane space events and invalidates on config space events", async () => {
+  const { fetchSharedPersonas, resetSharedPersonasForTest, hubSubs, usePersonas } = loadPersonasModule()
+  resetSharedPersonasForTest()
+
+  let calls = 0
+  const loader = async () => {
+    calls++
+    return [{ id: `per_${calls}`, name: `Run_${calls}` }]
   }
 
-  // ProfileSettingsPane subscribes only to its own party id (no PEOPLE_EVENTS / mm / patch).
-  const profileSrc = readWeb("profile-settings.tsx")
-  assert.equal(profileSrc.includes("PEOPLE_EVENTS"), false, "ProfileSettingsPane must not subscribe to PEOPLE_EVENTS")
-  assert.ok(profileSrc.includes('events: ["party"]'), "ProfileSettingsPane must scope events to [\"party\"]")
+  const first = await fetchSharedPersonas(loader)
+  assert.equal(calls, 1)
+  assert.equal(first[0].name, "Run_1")
 
-  // DelegatedApprovalPanel subscribes only to delegated_approval_policy (drops data-plane decision).
-  const approvalSrc = readWeb("approval.tsx")
-  assert.ok(
-    approvalSrc.includes('useHubEvents(["delegated_approval_policy"]'),
-    "DelegatedApprovalPanel must subscribe only to [\"delegated_approval_policy\"]",
-  )
+  for (const sub of hubSubs) sub({ type: "space", id: "sp_sync", ws: "default", kind: "data" })
+  const afterData = await fetchSharedPersonas(loader)
+  assert.equal(calls, 1, "data-plane space event must NOT invalidate shared personas")
+  assert.equal(afterData[0].name, "Run_1")
 
-  // Accounts list + AccountDetail use account_config / vault_config rather than data-plane account / vault.
-  const accountsSrc = readWeb("accounts/index.tsx")
-  assert.equal(/events:\s*\[[^\]]*"account"[^\w-]/.test(accountsSrc), false, "accounts/index.tsx must not subscribe to data-plane \"account\"")
-  assert.equal(/events:\s*\[[^\]]*"vault"[^\w-]/.test(accountsSrc), false, "AccountDetail must not subscribe to data-plane \"vault\"")
-  assert.ok(accountsSrc.includes('"account_config"'))
-  assert.ok(accountsSrc.includes('"vault_config"'))
+  for (const sub of hubSubs) sub({ type: "space", id: "sp_sync", ws: "default", kind: "config" })
+  const afterConfig = await fetchSharedPersonas(loader)
+  assert.equal(calls, 2, "config-plane space event must invalidate shared personas")
+  assert.equal(afterConfig[0].name, "Run_2")
 
-  // Mail settings use mail_config instead of data-plane mail.
-  const mailSettingsSrc = readWeb("mail/settings.tsx")
-  assert.ok(mailSettingsSrc.includes('"mail_config"'), "useMailSettings must subscribe to \"mail_config\"")
-  assert.equal(/events:\s*\[[^\]]*"mail"[^\w-]/.test(mailSettingsSrc), false, "useMailSettings must not subscribe to data-plane \"mail\"")
-
-  // GitHub overview uses gh_config instead of data-plane gh.
-  const githubSrc = readWeb("github/index.tsx")
-  assert.ok(githubSrc.includes('"gh_config"'), "GitHub useOverview must subscribe to \"gh_config\"")
-  assert.equal(/GH_CONFIG_EVENTS[\s\S]*?"gh"[^\w-]/.test(githubSrc), false)
-  assert.equal(githubSrc.includes('events: readonly string[] = ["gh"'), false, "GitHub useOverview default must use GH_CONFIG_EVENTS, not \"gh\"")
-
-  // Vault home/item/passkeys/settings use vault_config instead of data-plane vault.
-  for (const file of ["vault/index.tsx", "vault/settings.tsx"]) {
-    const src = readWeb(file)
-    assert.ok(src.includes('"vault_config"'), `${file} must subscribe to "vault_config"`)
-    assert.equal(/events:\s*\[[^\]]*"vault"[^\w-]/.test(src), false, `${file} must not subscribe to data-plane "vault"`)
-  }
-
-  // Channels list/account drop data-plane "account" and include "account_config" / "space_cleanup".
-  for (const file of ["channels/channels.tsx", "channels/account.tsx"]) {
-    const src = readWeb(file)
-    assert.ok(src.includes('"account_config"'), `${file} must subscribe to "account_config"`)
-    assert.ok(src.includes('"space_cleanup"'), `${file} must subscribe to "space_cleanup"`)
-    assert.equal(/events:\s*\[[^\]]*"account"[^\w-]/.test(src), false, `${file} must not subscribe to data-plane "account"`)
-  }
-
-  // Holdings / Responsible / Unowned drop "patch" (and Unowned drops "party").
-  const holdingsSrc = readWeb("people/holdings.tsx")
-  assert.equal(/events:\s*\[[^\]]*"patch"/.test(holdingsSrc), false, "people/holdings.tsx must not subscribe to \"patch\"")
-  assert.ok(holdingsSrc.includes('"steward"') && holdingsSrc.includes('"account_config"'))
+  const hookRes = usePersonas(loader)
+  assert.equal(hookRes.opts.filter({ type: "space", id: "sp_sync", ws: "default", kind: "data" }), false)
+  assert.equal(hookRes.opts.filter({ type: "space", id: "sp_sync", ws: "default", kind: "config" }), true)
 })

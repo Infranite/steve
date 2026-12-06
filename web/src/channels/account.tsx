@@ -12,6 +12,7 @@ import { Select } from "@/view-shared"
 import { tm, toast } from "@/store"
 import { useBusy } from "@/accounts/load"
 import { fetchSharedPersonas } from "@/data/personas"
+import { matchesConfigSpaceEvent } from "@/channels/space-events"
 import { useHubQuery } from "@/data/use-hub-query"
 import { accountsApi, CONN_STATUS } from "@/api/accounts"
 import { channelsApi, type ChannelAccount, type Rule, type Space, type Trigger } from "@/api/channels"
@@ -39,7 +40,7 @@ export function AccountView({ id }: { id: string }) {
     const self = all.filter((c) => sides.some((x) => x.id === c.adapter))
     const side = (sides[0] as IAdapter | undefined) ?? null
     return { a, personas, self, side }
-  }, { events: ["connection", "account_config", "space", "space_cleanup", "persona", "channel"] })
+  }, { events: ["connection", "account_config", "space", "space_cleanup", "persona", "channel"], filter: matchesConfigSpaceEvent })
   const [busy, act] = useBusy(), [rules, setRules] = useState<Rule[] | null>(null)
   const back: [string, string] = ["#/channels", t("channels:list.title")]
   if (L.loading) return <Page title={t("channels:account.title")} back={back}><div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div></Page>

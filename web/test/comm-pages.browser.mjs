@@ -91,15 +91,16 @@ const run = async ({ width, scheme }) => {
     assert.equal(counts.personas, 1, "SpaceView must reuse shared /personas cache across initial load")
     counts.spaceDetail = 0; counts.personas = 0
     await emitEvents([
-      { type: "space", id: "sp_other" },
+      { type: "space", id: "sp_other", kind: "data" },
       { type: "chan_message", id: "cm_other", space_id: "sp_other" },
     ])
     await page.waitForTimeout(350)
     assert.equal(counts.spaceDetail, 0, "SpaceView must ignore space/chan_message events for other spaces")
     assert.equal(counts.personas, 0, "unrelated space event must not refetch /personas from SpaceView")
-    await emitEvents([{ type: "space", id: "sp_ops" }])
+    await emitEvents([{ type: "space", id: "sp_ops", kind: "data" }])
     await page.waitForTimeout(350)
-    assert.equal(counts.spaceDetail, 1, "SpaceView must still refresh when its own space id changes")
+    assert.equal(counts.spaceDetail, 1, "SpaceView must still refresh on data-plane space events for its own space")
+    assert.equal(counts.personas, 0, "SpaceView data-plane refresh must reuse cached /personas without refetching")
     assert.match(await page.locator("[data-space-waiting]").innerText(), /1 条回复等你批准/)
     assert.equal(await page.locator("[data-recent] [data-msg]").count(), 5)
     await page.locator("[data-all-msgs]").click()
@@ -124,9 +125,18 @@ const run = async ({ width, scheme }) => {
     await page.waitForTimeout(100)
     assert.equal(counts.integrations, 1, "AccountView must fetch /connections/integrations only once (passing ig into channelsApi.account)")
     counts.integrations = 0; counts.personas = 0
-    await emitEvents([{ type: "account", id: "acc_sync" }])
+    await emitEvents([
+      { type: "account", id: "acc_sync" },
+      { type: "space", id: "sp_ops", kind: "data" },
+    ])
     await page.waitForTimeout(350)
-    assert.equal(counts.integrations, 0, "AccountView must ignore data-plane account event")
+    assert.equal(counts.integrations, 0, "AccountView must ignore data-plane account and space(data) events")
+    assert.equal(counts.personas, 0, "AccountView must not refetch /personas on data-plane space(data) events")
+    await emitEvents([{ type: "space", id: "sp_ops", kind: "config" }])
+    await page.waitForTimeout(350)
+    assert.equal(counts.integrations, 1, "AccountView must refresh once on config-plane space(config) event")
+    assert.equal(counts.personas, 1, "AccountView must refetch invalidated /personas on space(config) event")
+    counts.integrations = 0; counts.personas = 0
     await emitEvents([{ type: "account_config", id: "acc_bot" }])
     await page.waitForTimeout(350)
     assert.equal(counts.integrations, 1, "AccountView must refresh once on account_config event")

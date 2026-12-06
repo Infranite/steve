@@ -551,9 +551,19 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
         ChannelsEvent::Space {
             id: "entity-1".into(),
             ws: "workspace-a".into(),
+            kind: SpaceEventKind::Config,
         },
         "space",
         Scope::Ws("workspace-a".into()),
+    );
+    assert_eq!(
+        serde_json::to_value(ChannelsEvent::Space {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+            kind: SpaceEventKind::Data,
+        })
+        .unwrap(),
+        serde_json::json!({"type": "space", "id": "entity-1", "ws": "workspace-a", "kind": "data"}),
     );
     fixtures.insert("space.json".to_owned());
     channelsevent.insert("space");

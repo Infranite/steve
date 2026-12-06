@@ -20,6 +20,7 @@ import { AskSteve, type Ctx } from "@/config-ui"
 import { nameOf, people, type AccountBrief, type Attr, type Contact, type Level, type Mem, type ProfileField } from "@/api/people"
 import { channelsApi } from "@/api/channels"
 import { fetchSharedPersonas } from "@/data/personas"
+import { matchesConfigSpaceEvent } from "@/channels/space-events"
 import { useHubQuery } from "@/data/use-hub-query"
 import { LevelSel, Loading, PEOPLE_EVENTS, Section, act, codes, day, joinList, label, orgLine, relLabel, visLabel } from "@/people/common"
 import { disambiguateActors, formatActorName, partyActor } from "@/actor"
@@ -250,7 +251,7 @@ function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact
   const targets = useHubQuery(["people", "me-targets"], async () => {
     const [personas, spaces] = await Promise.all([fetchSharedPersonas(), channelsApi.spaces()])
     return { persona: personas.map(p => ({ v: p.id, l: p.name })), space: spaces.filter(s => s.status === "active").map(s => ({ v: s.id, l: s.title || s.name })) }
-  }, { events: ME_TARGET_EVENTS })
+  }, { events: ME_TARGET_EVENTS, filter: matchesConfigSpaceEvent })
   const options = targets.data?.[scope as "persona" | "space"] ?? []
   // Preferences (starting with Timezone) sits directly below Address on the first screen so
   // the single timezone setting is immediately visible whenever "我" opens.

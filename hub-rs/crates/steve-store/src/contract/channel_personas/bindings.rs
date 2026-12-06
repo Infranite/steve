@@ -123,6 +123,7 @@ pub fn release(w: &mut W<'_>, ws: &str, persona: &str, fallback: &str, now: i64)
                 w.emit(steve_types::ChannelsEvent::Space {
                     id: space.clone().into(),
                     ws: ws.into(),
+                    kind: steve_types::SpaceEventKind::Config,
                 });
             }
         }

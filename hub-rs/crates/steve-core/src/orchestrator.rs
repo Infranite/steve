@@ -366,6 +366,7 @@ pub(crate) fn apply_bot_notices_pref_in(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space_id.into(),
         ws: ws.into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(())
 }

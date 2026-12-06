@@ -314,6 +314,7 @@ fn seed_private_dm_space_and_msg(
                     bot_member_count: Some(1),
                     verified_conn: Some(conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);
@@ -728,6 +729,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: false,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 10,
             )
         })
@@ -892,6 +894,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: true,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 50,
             )
         })
@@ -2062,6 +2065,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2097,6 +2101,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2291,6 +2296,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 17,
             )
         })
@@ -2545,6 +2551,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2608,6 +2615,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 20,
             )?;
             registration::clear_membership_verified_for_connection(w, &h.bot_con, now + 30)?;
@@ -3798,7 +3806,7 @@ async fn command_turn_audience_classification_and_tier_c_audit_follow_disclosure
                     bot_member_count,
                     verified_conn,
                 };
-                space_v2::update_meta(w, WS, &sp, &update, now)?;
+                space_v2::update_meta(w, WS, &sp, &update, steve_types::SpaceEventKind::Data, now)?;
                 Ok(sp)
             })
             .unwrap();

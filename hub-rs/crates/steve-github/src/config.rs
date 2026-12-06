@@ -647,7 +647,9 @@ impl ChangeOp for GrantOp {
                 repo,
                 &json!({"grant": id, "capability": COMMENT_CAP, "undo": true}),
             )?;
-            crate::events::emit_config(tx, cx.ws, repo);
+            if !repo.is_empty() {
+                crate::events::emit_config(tx, cx.ws, repo);
+            }
         }
         Ok(())
     }

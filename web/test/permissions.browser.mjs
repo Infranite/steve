@@ -224,11 +224,19 @@ try {
     await page.close()
   }
 
-  // 4. DelegatedApprovalPanel ignores data-plane `decision` events and refreshes once on `delegated_approval_policy`
+  // 4. DelegatedApprovalPanel ignores `decision`, refreshes once on `delegated_approval_policy`,
+  //    refreshes when tab becomes visible after cooldown, and refetches on remount (`refetchOnMount: "always"`).
   {
+    const PERMISSIONS_CLOCK_START_MS = Date.UTC(2030, 0, 1, 12, 0, 0)
+    // Exceeds DELEGATED_POLICY_DEBOUNCE_MS (400ms) so any unintended debounced refetch would fire.
+    const DELEGATED_DEBOUNCE_FLUSH_MS = 550
+    // Exceeds VISIBLE_REFETCH_COOLDOWN_MS (30_000ms) so the visibility transition passes cooldown.
+    const VISIBLE_REFETCH_COOLDOWN_ADVANCE_MS = 31_000
+
     let delegatedGets = 0
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
     page.on("pageerror", (e) => errors.push(e.message))
+    await page.clock.install({ time: PERMISSIONS_CLOCK_START_MS })
     await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
     await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
       const req = route.request(), u = new URL(req.url())
@@ -242,22 +250,54 @@ try {
     })
     await page.goto(base + "/test/fixtures/settings-panes.html#/settings/permissions")
     await page.locator('[data-delegated-approval]').waitFor()
-    await page.waitForTimeout(100)
+    await page.clock.runFor(50)
     delegatedGets = 0
+
     await page.evaluate(() => {
       window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "decision", id: "dec_1" } }))
     })
-    await page.waitForTimeout(550)
+    await page.clock.runFor(DELEGATED_DEBOUNCE_FLUSH_MS)
     assert.equal(delegatedGets, 0, `DelegatedApprovalPanel must ignore data-plane decision events, got ${delegatedGets}`)
+
     const [delegatedRefresh] = await Promise.all([
       page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
-      page.evaluate(() => {
-        window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "delegated_approval_policy" } }))
-      }),
+      (async () => {
+        await page.evaluate(() => {
+          window.dispatchEvent(new CustomEvent("fixture-hub-event", { detail: { type: "delegated_approval_policy" } }))
+        })
+        await page.clock.runFor(DELEGATED_DEBOUNCE_FLUSH_MS)
+      })(),
     ])
     assert.equal(delegatedRefresh.status(), 200)
-    await page.waitForTimeout(150)
+    await page.clock.runFor(50)
     assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refresh once on delegated_approval_policy, got ${delegatedGets}`)
+
+    delegatedGets = 0
+    await page.clock.fastForward(VISIBLE_REFETCH_COOLDOWN_ADVANCE_MS)
+    const [visibleRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true })
+        document.dispatchEvent(new Event("visibilitychange"))
+        Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true })
+        document.dispatchEvent(new Event("visibilitychange"))
+      }),
+    ])
+    assert.equal(visibleRefresh.status(), 200)
+    await page.clock.runFor(50)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refresh once when tab becomes visible, got ${delegatedGets}`)
+
+    delegatedGets = 0
+    await page.evaluate(() => { location.hash = "#/settings/look" })
+    await page.locator('[data-delegated-approval]').waitFor({ state: "detached" })
+    const [remountRefresh] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/permission-policy/delegated"),
+      page.evaluate(() => { location.hash = "#/settings/permissions" }),
+    ])
+    assert.equal(remountRefresh.status(), 200)
+    await page.locator('[data-delegated-approval]').waitFor()
+    await page.clock.runFor(50)
+    assert.equal(delegatedGets, 1, `DelegatedApprovalPanel must refetch on remount (refetchOnMount: "always"), got ${delegatedGets}`)
     await page.close()
   }
 

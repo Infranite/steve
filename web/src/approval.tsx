@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { HandIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldOffIcon, SparklesIcon } from "lucide-react"
 import { approvalApi } from "@/api/approval"
@@ -11,6 +11,7 @@ import { Select } from "@/components/affect/select-clean"
 import { Switch } from "@/components/affect/switch-clean"
 import { HarnessMark } from "@/components/harness-mark"
 import { qc, scopeKey } from "@/data/sync"
+import { VISIBLE_REFETCH_COOLDOWN_MS } from "@/data/use-hub-query"
 import type {
   ApprovalMode,
   DelegatedApprovalCategories,
@@ -191,14 +192,68 @@ const OUTCOME_TONE: Record<DelegatedApprovalOutcome, BadgeTone> = {
   error: "danger",
 }
 
+// Coalesces rapid `delegated_approval_policy` updates so toggling settings does not hammer GET /delegated.
+const DELEGATED_POLICY_DEBOUNCE_MS = 400
+
 function DelegatedApprovalPanel() {
   const t = useT()
   const key = ["detail", scopeKey(), "delegated-approval"]
+  const lastFetchedAtRef = useRef(0)
   const delegated = useQuery({
     queryKey: key,
-    queryFn: ({ signal }) => approvalApi.getDelegated(signal),
+    // Omit `ctx.signal` (matching `useHubQuery`'s default `abortable = false`) so React <StrictMode> remounts
+    // coalesce onto the single in-flight fetch instead of aborting request #1 and firing two HTTP requests.
+    queryFn: () => {
+      lastFetchedAtRef.current = Date.now()
+      return approvalApi.getDelegated()
+    },
+    refetchOnMount: "always",
   }, qc)
-  useHubEvents(["delegated_approval_policy"], () => void delegated.refetch(), 400)
+  if (delegated.dataUpdatedAt > lastFetchedAtRef.current) {
+    lastFetchedAtRef.current = delegated.dataUpdatedAt
+  }
+  const refetchRef = useRef(delegated.refetch)
+  refetchRef.current = delegated.refetch
+  useHubEvents(["delegated_approval_policy"], () => void refetchRef.current(), DELEGATED_POLICY_DEBOUNCE_MS)
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return
+    let wasHidden = document.visibilityState !== "visible"
+    let wasBlurred = false
+    const maybeRefetch = () => {
+      const now = Date.now()
+      if (now - lastFetchedAtRef.current < VISIBLE_REFETCH_COOLDOWN_MS) return
+      lastFetchedAtRef.current = now
+      void refetchRef.current()
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        if (wasHidden) {
+          wasHidden = false
+          wasBlurred = false
+          maybeRefetch()
+        }
+      } else {
+        wasHidden = true
+      }
+    }
+    const onBlur = () => { wasBlurred = true }
+    const onFocus = () => {
+      if (wasBlurred && document.visibilityState === "visible") {
+        wasBlurred = false
+        wasHidden = false
+        maybeRefetch()
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    window.addEventListener("blur", onBlur)
+    window.addEventListener("focus", onFocus)
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility)
+      window.removeEventListener("blur", onBlur)
+      window.removeEventListener("focus", onFocus)
+    }
+  }, [])
 
   const save = useMutation({
     mutationFn: (body: {
