@@ -27,7 +27,6 @@
 1 hub-rs/crates/steve-github/src/sync.rs
 1 hub-rs/crates/steve-harness-spec/src/effort.rs
 1 hub-rs/crates/steve-hub/src/api/node_tags.rs
-1 hub-rs/crates/steve-hub/src/api/updates.rs
 1 hub-rs/crates/steve-hub/src/extension.rs
 1 hub-rs/crates/steve-hub/src/health_watch/config.rs
 60 hub-rs/crates/steve-hub/src/health_watch/inspect.rs
@@ -91,7 +90,7 @@
 1 hub-rs/crates/steve-store/src/testkit/hub/node_fixtures.rs
 2 hub-rs/crates/steve-store/src/testkit/stats.rs
 1 hub-rs/crates/steve-store/src/types.rs
-3 hub-rs/crates/steve-types/src/devices.rs
+2 hub-rs/crates/steve-types/src/devices.rs
 1 hub-rs/crates/steve-types/src/effort.rs
 6 hub-rs/crates/steve-types/src/health_watch.rs
 9 ops/cut-release.py
@@ -102,8 +101,8 @@
 1 web/src/dispatch-timeline.ts
 2 web/src/i18n/locales/en/auto.ts
 7 web/src/i18n/locales/en/devices.ts
-3 web/src/i18n/locales/en/manage.ts
-10 web/src/i18n/locales/en/pages.ts
+4 web/src/i18n/locales/en/manage.ts
+24 web/src/i18n/locales/en/pages.ts
 1 web/src/i18n/locales/en/reason.ts
 1 web/src/i18n/locales/en/shell.ts
 3 web/src/i18n/locales/en/views.ts
