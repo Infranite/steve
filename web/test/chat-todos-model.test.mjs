@@ -476,7 +476,6 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
   })
 })
 
-<<<<<<< HEAD
 test("buildChatTodoRows excludes folded bot notices and expired channel fail decisions from decide", () => {
   const built = buildChatTodoRows({
     now: NOW,
