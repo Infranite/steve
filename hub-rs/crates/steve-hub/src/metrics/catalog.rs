@@ -1296,6 +1296,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Links lost or replaced. Labels: node.",
     ),
+    MetricSpec::counter(
+        "steve_node_link_failure_reports_discarded_total",
+        Count,
+        "Node handshake failure reports discarded instead of overwriting link state. Labels: node, reason (live_link, stale_attempt).",
+    ),
     MetricSpec::gauge(
         "steve_node_link_mode",
         Count,

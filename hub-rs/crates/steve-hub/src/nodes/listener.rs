@@ -77,6 +77,8 @@ pub fn split(ws: WebSocket) -> (FrameSink, FrameStream) {
 /// The store's side of a handshake, for one connection.
 struct Admit {
     svc: Arc<NodeService>,
+    /// Monotonic token for this handshake/report attempt so stale failures cannot overwrite newer state.
+    attempt: super::fleet::LinkAttempt,
     /// How this link reached the Hub, kept with the Node when it is admitted.
     arrival: Arrival,
     /// The incarnation before this link (a change: the Node restarted).
@@ -162,9 +164,16 @@ impl Admission for Admit {
     }
 
     async fn reported(&self, node: &NodeId, error: &str) {
-        tracing::warn!(node = %node, "node could not link: {error}");
-        self.svc.fleet.link_failed(node, now(), error);
-        super::tell(&self.svc.store, node.as_str()).await;
+        if self.svc.fleet.link_failed(node, now(), error, self.attempt) {
+            tracing::warn!(node = %node, "node could not link: {error}");
+            super::tell(&self.svc.store, node.as_str()).await;
+        } else {
+            tracing::debug!(
+                node = %node,
+                attempt = ?self.attempt,
+                "discarded stale node link failure report"
+            );
+        }
     }
 }
 
@@ -233,6 +242,7 @@ async fn serve_after(
     }
     let admit = Admit {
         svc: svc.clone(),
+        attempt: svc.fleet.begin_link_attempt(),
         arrival,
         previous: Mutex::new(None),
         incarnation: Mutex::new(None),
@@ -285,11 +295,10 @@ async fn serve_after(
         .zip(incarnation)
         .is_some_and(|(p, inc)| p != inc as i64);
     let remote = svc.fleet.remote(&node);
-    let Some(paused) = install_link(&svc, &node, conn.clone(), restarted).await else {
+    let Some(paused) = install_link(&svc, &node, conn.clone(), restarted, hello.proto).await else {
         return;
     };
     let _ = installed.send(true);
-    svc.fleet.linked(&node, hello.proto);
     let protocol_delta = i64::from(PROTOCOL) - i64::from(hello.proto);
     ::metrics::gauge!("steve_node_link_protocol_delta", "node" => node.to_string())
         .set(protocol_delta as f64);
@@ -488,6 +497,7 @@ pub async fn install_link(
     node: &NodeId,
     conn: Arc<Conn>,
     restarted: bool,
+    proto: u32,
 ) -> Option<bool> {
     let generation = conn.generation();
     let _g = svc.links.lock().await;
@@ -537,7 +547,7 @@ pub async fn install_link(
     } else {
         paused
     };
-    if !svc.fleet.remote(node).attach(conn.clone(), restarted) {
+    if !svc.fleet.attach_link(node, conn.clone(), restarted, proto) {
         // cannot happen while both are installed under the lock; never leave the two disagreeing
         svc.registry.remove(node.as_str(), generation);
         conn.close(None, close::FENCED, "fenced");

@@ -2757,7 +2757,13 @@ mod routed_tests {
         assert_eq!(fleet.link_failure("n2"), None, "nothing reported yet");
         // a remote Node's reason arrives in its handshake report, and goes once it links
         let n2 = steve_node_api::NodeId::new("n2").unwrap();
-        fleet.link_failed(&n2, 7, "invalid: a welcome whose signature does not hold");
+        let attempt = fleet.begin_link_attempt();
+        assert!(fleet.link_failed(
+            &n2,
+            7,
+            "invalid: a welcome whose signature does not hold",
+            attempt
+        ));
         assert_eq!(
             fleet.link_failure("n2"),
             Some((7, "invalid: a welcome whose signature does not hold".into()))
@@ -2766,8 +2772,28 @@ mod routed_tests {
             fleet.offline(&n2).as_deref(),
             Some("invalid: a welcome whose signature does not hold")
         );
-        fleet.linked(&n2, steve_node_api::PROTOCOL);
+        let (h_end, n_end) = steve_node_wire::testkit::pair();
+        let fake_n2 = steve_node_api::testkit::FakeNode::new("n2");
+        let node_conn = steve_node_wire::Conn::spawn(
+            n_end.sink,
+            n_end.stream,
+            1,
+            steve_node_wire::NodeServer::new(fake_n2),
+            Default::default(),
+        );
+        let hub_conn = steve_node_wire::Conn::spawn(
+            h_end.sink,
+            h_end.stream,
+            1,
+            steve_node_wire::NodeServer::new(steve_node_api::testkit::FakeNode::new("hub")),
+            Default::default(),
+        );
+        assert!(fleet.attach_link(&n2, hub_conn.clone(), false, steve_node_api::PROTOCOL));
         assert_eq!(fleet.link_failure("n2"), None);
+        assert_eq!(fleet.offline(&n2), None);
+        assert_eq!(fleet.protocol("n2"), Some(steve_node_api::PROTOCOL));
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+        node_conn.close(None, steve_node_wire::close::GOODBYE, "done");
     }
 
     /// A RoutedRuntime with the local Node on (a fake one), item `i1` with an idle session `s1`

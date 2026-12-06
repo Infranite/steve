@@ -8,17 +8,36 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use steve_node_api::*;
-use steve_node_wire::RemoteNode;
+use steve_node_wire::{Conn, RemoteNode};
 use steve_store::Store;
 
 use crate::wire::node_files::NodeFiles;
 use crate::wire::node_runtime::{NodeDomain, NodeRuntime, Sink};
 use crate::wire::node_tools::{NodeTools, Service};
+
+/// Monotonic identifier of one Hub-side Node link or handshake-report attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinkAttempt(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkFailureDiscardReason {
+    LiveLink,
+    StaleAttempt,
+}
+
+impl LinkFailureDiscardReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveLink => "live_link",
+            Self::StaleAttempt => "stale_attempt",
+        }
+    }
+}
 
 struct Entry {
     remote: Arc<RemoteNode>,
@@ -30,6 +49,8 @@ struct Entry {
     /// What a remote Node last reported it could not link with, and when (ms), since it last
     /// linked (handshake `report`).
     link_failure: Option<(i64, String)>,
+    /// Highest attempt watermark that either established a link or recorded a failure report.
+    last_attempt: Option<LinkAttempt>,
 }
 
 pub struct NodeFleet {
@@ -40,6 +61,7 @@ pub struct NodeFleet {
     service: OnceLock<Arc<dyn Service>>,
     deliveries: OnceLock<crate::deliveries::Service>,
     nodes: Mutex<HashMap<String, Entry>>,
+    next_attempt: AtomicU64,
     /// The Hub's release hold, for every coordinator (and the ones started later).
     holding: AtomicBool,
     /// An attempt's deadline for the coordinators started from now on (ms; 0: their default).
@@ -102,6 +124,7 @@ impl NodeFleet {
             service: OnceLock::new(),
             deliveries: OnceLock::new(),
             nodes: Mutex::new(HashMap::new()),
+            next_attempt: AtomicU64::new(1),
             holding: AtomicBool::new(false),
             turn_limit: AtomicI64::new(0),
             idle_release: AtomicI64::new(-1),
@@ -182,8 +205,14 @@ impl NodeFleet {
             files: None,
             proto: None,
             link_failure: None,
+            last_attempt: None,
         });
         f(e)
+    }
+
+    /// Allocates a monotonically increasing attempt identifier for a handshake or report.
+    pub fn begin_link_attempt(&self) -> LinkAttempt {
+        LinkAttempt(self.next_attempt.fetch_add(1, Ordering::SeqCst))
     }
 
     /// The Hub's handle on the Node, linked or not.
@@ -191,12 +220,23 @@ impl NodeFleet {
         self.entry(node, |e| e.remote.clone())
     }
 
-    /// Records the protocol the Node's hello said, for each link it opens.
-    pub fn linked(&self, node: &NodeId, proto: u32) {
+    /// Atomically attaches `conn` on the Node's handle and, on success, records `proto`, clears
+    /// any pending `link_failure`, and advances the attempt watermark in the same `entry` lock.
+    ///
+    /// Lock order: `NodeFleet::nodes` -> `RemoteNode::slot` / `RemoteNode::connected` (never the
+    /// reverse, as `steve-node-wire` has no dependency on `steve-hub` and `RemoteNode` holds no
+    /// callbacks into `NodeFleet`).
+    pub fn attach_link(&self, node: &NodeId, conn: Arc<Conn>, restarted: bool, proto: u32) -> bool {
         self.entry(node, |e| {
+            if !e.remote.attach(conn, restarted) {
+                return false;
+            }
             e.proto = Some(proto);
             e.link_failure = None;
-        });
+            let watermark = self.begin_link_attempt();
+            e.last_attempt = Some(e.last_attempt.map_or(watermark, |prev| prev.max(watermark)));
+            true
+        })
     }
 
     /// Which peer runs the older application protocol, based on the authenticated handshake.
@@ -221,9 +261,33 @@ impl NodeFleet {
     }
 
     /// A remote Node said why it could not link (a handshake `report`): shown until it links.
-    pub fn link_failed(&self, node: &NodeId, at: i64, why: &str) {
+    /// Discards the report when `node` currently has a live link or when `attempt` is not newer
+    /// than the latest accepted report/link watermark, incrementing a counter metric.
+    pub fn link_failed(&self, node: &NodeId, at: i64, why: &str, attempt: LinkAttempt) -> bool {
         let why = steve_node_wire::handshake::clip_report(why).to_string();
-        self.entry(node, |e| e.link_failure = Some((at, why)));
+        let outcome = self.entry(node, |e| {
+            if e.remote.generation().is_some() {
+                return Err(LinkFailureDiscardReason::LiveLink);
+            }
+            if e.last_attempt.is_some_and(|last| attempt <= last) {
+                return Err(LinkFailureDiscardReason::StaleAttempt);
+            }
+            e.last_attempt = Some(attempt);
+            e.link_failure = Some((at, why));
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => true,
+            Err(reason) => {
+                ::metrics::counter!(
+                    "steve_node_link_failure_reports_discarded_total",
+                    "node" => node.to_string(),
+                    "reason" => reason.as_str(),
+                )
+                .increment(1);
+                false
+            }
+        }
     }
 
     /// Gives `node` a coordinator the Hub built itself (the Hub's own Node in a process of its
@@ -307,10 +371,24 @@ impl NodeFleet {
 
     /// `node` has no live link: why, as far as the Hub knows. `None`: it is linked.
     pub fn offline(&self, node: &NodeId) -> Option<String> {
-        if self.remote(node).generation().is_some() {
-            return None;
+        if node.as_str() == crate::wire::local_service::NODE_ID {
+            if self.remote(node).generation().is_some() {
+                return None;
+            }
+            return Some(match self.link_failure(node.as_str()) {
+                Some((_, why)) => Self::link_failure_diagnostic(&why).into(),
+                None => "未连接".into(),
+            });
         }
-        Some(match self.link_failure(node.as_str()) {
+        let failure = {
+            let nodes = self.nodes.lock().unwrap();
+            match nodes.get(node.as_str()) {
+                Some(e) if e.remote.generation().is_some() => return None,
+                Some(e) => e.link_failure.clone(),
+                None => None,
+            }
+        };
+        Some(match failure {
             Some((_, why)) => Self::link_failure_diagnostic(&why).into(),
             None => "未连接".into(),
         })
@@ -367,5 +445,201 @@ impl NodeFleet {
                 })
                 .clone()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use steve_node_api::NodeId;
+    use steve_node_api::PROTOCOL;
+    use steve_node_api::testkit::FakeNode;
+    use steve_node_wire::{Conn, NodeServer, close};
+
+    use super::NodeFleet;
+
+    fn test_fleet() -> (tempfile::TempDir, Arc<NodeFleet>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
+                .unwrap();
+        let fleet = NodeFleet::new(store, dir.path().to_path_buf(), None, None);
+        (dir, fleet)
+    }
+
+    fn spawn_conn(generation: u64) -> (Arc<Conn>, Arc<Conn>) {
+        let (h_end, n_end) = steve_node_wire::testkit::pair();
+        let node_conn = Conn::spawn(
+            n_end.sink,
+            n_end.stream,
+            generation,
+            NodeServer::new(FakeNode::new("n")),
+            Default::default(),
+        );
+        let hub_conn = Conn::spawn(
+            h_end.sink,
+            h_end.stream,
+            generation,
+            NodeServer::new(FakeNode::new("hub")),
+            Default::default(),
+        );
+        (hub_conn, node_conn)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_link_clears_failure_and_sets_proto_atomically_and_rejects_older_generation() {
+        let (_dir, fleet) = test_fleet();
+        let node = NodeId::new("n_atomic").unwrap();
+
+        // Older generation rejected by RemoteNode::attach leaves proto & link_failure intact.
+        let initial_attempt = fleet.begin_link_attempt();
+        assert!(fleet.link_failed(&node, 10, "invalid: before link", initial_attempt));
+        let (conn10_h, conn10_n) = spawn_conn(10);
+        let (conn5_h, conn5_n) = spawn_conn(5);
+        assert!(fleet.attach_link(&node, conn10_h.clone(), false, PROTOCOL));
+        assert_eq!(fleet.protocol(node.as_str()), Some(PROTOCOL));
+        assert_eq!(fleet.link_failure(node.as_str()), None);
+        assert!(!fleet.attach_link(&node, conn5_h.clone(), false, PROTOCOL - 1));
+        assert_eq!(fleet.protocol(node.as_str()), Some(PROTOCOL));
+        assert_eq!(fleet.link_failure(node.as_str()), None);
+        fleet.remote(&node).detach(10);
+        conn5_h.close(None, close::GOODBYE, "done");
+        conn5_n.close(None, close::GOODBYE, "done");
+        conn10_h.close(None, close::GOODBYE, "done");
+        conn10_n.close(None, close::GOODBYE, "done");
+
+        // Concurrent reader observing `generation() == Some(g)` must immediately observe
+        // `link_failure() == None`, `offline() == None`, and the new generation's `proto`.
+        let rounds = 48u64;
+        let conns: Vec<_> = (1..=rounds)
+            .map(|i| {
+                let generation = 20 + i;
+                let proto = PROTOCOL + (i as u32 % 3);
+                let (hc, nc) = spawn_conn(generation);
+                (generation, proto, hc, nc)
+            })
+            .collect();
+
+        let expected_gen = Arc::new(AtomicU64::new(0));
+        let expected_proto = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let b_start = Arc::new(Barrier::new(2));
+        let b_end = Arc::new(Barrier::new(2));
+
+        let fleet_r = fleet.clone();
+        let node_r = node.clone();
+        let expected_gen_r = expected_gen.clone();
+        let expected_proto_r = expected_proto.clone();
+        let stop_r = stop.clone();
+        let b_start_r = b_start.clone();
+        let b_end_r = b_end.clone();
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while {
+                    b_start_r.wait();
+                    !stop_r.load(Ordering::Acquire)
+                } {
+                    let want_gen = expected_gen_r.load(Ordering::Acquire);
+                    let want_proto = expected_proto_r.load(Ordering::Acquire);
+                    while fleet_r.remote(&node_r).generation() != Some(want_gen) {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(fleet_r.link_failure(node_r.as_str()), None);
+                    assert_eq!(fleet_r.offline(&node_r), None);
+                    assert_eq!(fleet_r.protocol(node_r.as_str()), Some(want_proto));
+                    b_end_r.wait();
+                }
+            });
+
+            let mut prev_gen = None;
+            for (generation, proto, hc, _) in &conns {
+                if let Some(pg) = prev_gen {
+                    fleet.remote(&node).detach(pg);
+                }
+                let a = fleet.begin_link_attempt();
+                assert!(fleet.link_failed(
+                    &node,
+                    *generation as i64,
+                    &format!("fault-{generation}"),
+                    a
+                ));
+                expected_gen.store(*generation, Ordering::Release);
+                expected_proto.store(*proto, Ordering::Release);
+                b_start.wait();
+                assert!(fleet.attach_link(&node, hc.clone(), false, *proto));
+                b_end.wait();
+                prev_gen = Some(*generation);
+            }
+            stop.store(true, Ordering::Release);
+            b_start.wait();
+        });
+
+        for (_, _, hc, nc) in conns {
+            hc.close(None, close::GOODBYE, "done");
+            nc.close(None, close::GOODBYE, "done");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_failed_discards_live_link_and_stale_attempts_with_metrics() {
+        let (_dir, fleet) = test_fleet();
+        let node = NodeId::new("n_guard").unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            let a1 = fleet.begin_link_attempt();
+            let a2 = fleet.begin_link_attempt();
+            assert!(fleet.link_failed(&node, 20, "newer failure", a2));
+            assert!(!fleet.link_failed(&node, 10, "older failure", a1));
+            assert!(!fleet.link_failed(&node, 21, "duplicate attempt", a2));
+            assert_eq!(
+                fleet.link_failure(node.as_str()),
+                Some((20, "newer failure".into()))
+            );
+        });
+
+        let a_pre_link = fleet.begin_link_attempt();
+        let (hc, nc) = spawn_conn(1);
+        assert!(fleet.attach_link(&node, hc.clone(), false, PROTOCOL));
+
+        metrics::with_local_recorder(&recorder, || {
+            let a_while_live = fleet.begin_link_attempt();
+            assert!(!fleet.link_failed(&node, 30, "arrived while linked", a_while_live));
+            assert_eq!(fleet.link_failure(node.as_str()), None);
+        });
+
+        fleet.remote(&node).detach(1);
+        hc.close(None, close::GOODBYE, "done");
+        nc.close(None, close::GOODBYE, "done");
+
+        metrics::with_local_recorder(&recorder, || {
+            assert!(!fleet.link_failed(&node, 40, "stale after disconnect", a_pre_link));
+            assert_eq!(fleet.link_failure(node.as_str()), None);
+            let a_after = fleet.begin_link_attempt();
+            assert!(fleet.link_failed(&node, 50, "fresh after disconnect", a_after));
+            assert_eq!(
+                fleet.link_failure(node.as_str()),
+                Some((50, "fresh after disconnect".into()))
+            );
+        });
+
+        let text = handle.render();
+        let count_for = |reason: &str| -> u64 {
+            text.lines()
+                .find_map(|l| {
+                    (l.starts_with("steve_node_link_failure_reports_discarded_total{")
+                        && l.contains("node=\"n_guard\"")
+                        && l.contains(&format!("reason=\"{reason}\"")))
+                    .then(|| l.split_whitespace().last()?.parse().ok())
+                    .flatten()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(count_for("stale_attempt"), 3, "\n{text}");
+        assert_eq!(count_for("live_link"), 1, "\n{text}");
     }
 }
