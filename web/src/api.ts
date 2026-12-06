@@ -310,7 +310,16 @@ async function apiFetch(method: string, path: string, body?: unknown, signal?: A
   return scope ? p : p.catch(refused)
 }
 /** what a command on a decision answers: the decision as it now stands */
-export type DecisionAnswer = { id: string; revision: number; status: string; kind: string; subject_type: string; result?: any }
+export type DecisionAnswer = {
+  id: string
+  revision: number
+  status: string
+  kind: string
+  subject_type: string
+  result?: any
+  undo?: { operation: string } | null
+  undo_until?: number | null
+}
 /* the newest revision a command committed (`x-steve-rev`), by its answer: the views catch up to it (data/sync.ts) */
 const writeRevs = new WeakMap<object, number>()
 export const revOf = (answer: unknown): number => (answer && typeof answer === "object" ? writeRevs.get(answer) ?? 0 : 0)

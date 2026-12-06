@@ -129,6 +129,7 @@ export type BuildChatTodosLabels = {
   formatDecisionQuestion?: (d: DecisionView) => string
   cleanPermissionQuestion?: (text: string) => string
   draftReady?: string
+  sendFailed?: string
   stepText?: (done: number, total: number) => string
   itemStateText?: (kind: StateKind) => string
   runningStateText?: string
@@ -415,12 +416,14 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const session = d.session_id ? sessionById.get(d.session_id) : undefined
     const question = cleanQ(formatQ(d))
     const title = linked?.t || session?.title || question || labels.orphanTitle || d.id
-    const hasDraft = Boolean(
-      d.draft?.trim() && (d.subject_type === "chan_message" || d.subject_type === "mail_draft"),
-    )
-    const note = hasDraft
+    const isMessageSubject = d.subject_type === "chan_message" || d.subject_type === "mail_draft"
+    const isDraftApproval = isMessageSubject && d.kind === "approve" && Boolean(d.draft?.trim())
+    const isSendFailure = isMessageSubject && d.kind === "fail"
+    const note = isDraftApproval
       ? (labels.draftReady ?? "Draft ready")
-      : (question && question !== title ? question : "")
+      : isSendFailure
+        ? (labels.sendFailed ?? "Not sent")
+        : (question && question !== title ? question : "")
     const proj = projectInfo(linked?.project ?? (session ? matchSessionProject(session.cwd, projects) : null))
     const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
     const harness = visibleHarness(

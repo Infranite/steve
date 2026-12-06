@@ -2585,3 +2585,328 @@ async fn record_older_http_route_validates_pages_beyond_7d_for_members_and_isola
     assert_eq!(st_foreign, axum::http::StatusCode::NOT_FOUND);
     assert_eq!(drv.history_call_count(), calls_before_foreign);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chan_message_fail_dismiss_discards_active_and_closes_stale_cleanly() {
+    use steve_core::DecisionCommand;
+    use steve_store::base::DecisionKind;
+    use steve_store::channel_message_repo::outbound as chan_out;
+    use steve_store::channel_spaces::registration::{self as space_reg, Space as NewSpace};
+    use steve_store::{DecisionRows, DecisionSource, DecisionUndo, NewDecision};
+    use steve_types::DecisionStatus;
+
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(Arc::new(Models::default())),
+        fast: vec!["next".into()],
+        smart: vec!["next".into()],
+        models: None,
+    }));
+    h.core.attach_modules(h.modules.clone());
+    let now = h.channels.now();
+    let owner = caller(WS, ME);
+    let space_id = h
+        .store
+        .write(|w| -> steve_store::Result<String> {
+            space_reg::create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: &h.me,
+                    kind: "group",
+                    external: "ext_fail_dismiss",
+                    name: "只读运维群",
+                    member_count: 3,
+                    bot_count: Some(1),
+                    membership_verified_conn: Some(&h.me),
+                    has_external: false,
+                    disclosure: "public",
+                    muted: false,
+                    platform: Some(FakeChannel::SYSTEM),
+                    now,
+                },
+            )?;
+            let sp = steve_store::channel_spaces::rows::by_chat(w, WS, "ext_fail_dismiss")?
+                .pop()
+                .expect("seeded space");
+            Ok(sp.id)
+        })
+        .unwrap();
+
+    let seed_out = |id: &str, status: &str, text: &str, created: i64| {
+        h.store
+            .write(|w| {
+                chan_out::insert(
+                    w,
+                    &chan_out::NewMessage {
+                        id,
+                        ws: WS,
+                        space: &space_id,
+                        thread: None,
+                        reply_to: None,
+                        account: Some(&h.me),
+                        persona: None,
+                        on_behalf: "self",
+                        text: Some(text),
+                        status,
+                        created,
+                    },
+                )
+            })
+            .unwrap();
+    };
+    let open_chan_dec = |kind: DecisionKind,
+                         msg_id: &str,
+                         rev_key: &str,
+                         options: Vec<&str>,
+                         recovery_kind: Option<&str>| {
+        h.store
+            .write(|w| -> steve_store::Result<steve_store::Decision> {
+                let mut d = DecisionRows(w).open(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: kind.code().into(),
+                    subject_type: SUBJECT_MESSAGE.into(),
+                    subject_id: msg_id.into(),
+                    question: format!("Status for {msg_id}"),
+                    draft: Some(format!("Draft for {msg_id}")),
+                    options: Some(options.into_iter().map(str::to_owned).collect()),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Revision {
+                        revision: rev_key.into(),
+                    }),
+                    ..Default::default()
+                })?;
+                if let Some(rk) = recovery_kind {
+                    let result = json!({
+                        "recovery": {
+                            "kind": rk,
+                            "source": "steve.channel",
+                            "scope": "target",
+                            "code": "target_forbidden",
+                            "rpc_code": -32006,
+                            "error": "渠道服务返回只读 (-32006)"
+                        }
+                    });
+                    DecisionRows(w).set_result(&d.id, &result)?;
+                    d.result = result;
+                }
+                chan_out::link_decision(w, msg_id, &d.id)?;
+                Ok(d)
+            })
+            .unwrap()
+    };
+
+    // Matrix of outbound lifecycle states & open/closed decisions for `out.decision` verification.
+    seed_out("cm_blocked", "failed", "被拒绝的消息", now + 1);
+    let dec_blocked = open_chan_dec(
+        DecisionKind::Fail,
+        "cm_blocked",
+        "fail:cm_blocked",
+        vec!["retry", "rewrite", "discard"],
+        Some("channel_refusal"),
+    );
+
+    seed_out("cm_failed", "failed", "普通失败消息", now + 2);
+    let dec_failed = open_chan_dec(
+        DecisionKind::Fail,
+        "cm_failed",
+        "fail:cm_failed",
+        vec!["retry", "discard"],
+        None,
+    );
+
+    seed_out("cm_unknown", "unknown", "结果未知消息", now + 3);
+    let dec_unknown = open_chan_dec(
+        DecisionKind::Fail,
+        "cm_unknown",
+        "fail:cm_unknown",
+        vec!["sent", "retry", "discard"],
+        None,
+    );
+
+    seed_out("cm_draft", "draft", "待审草稿", now + 4);
+    let dec_draft = open_chan_dec(
+        DecisionKind::Approve,
+        "cm_draft",
+        "approve:cm_draft",
+        vec!["yes", "no"],
+        None,
+    );
+
+    seed_out("cm_pending", "pending", "发送中消息", now + 5);
+    seed_out("cm_sent", "sent", "已发出消息", now + 6);
+    seed_out("cm_discarded", "discarded", "已放弃消息", now + 7);
+
+    // Stale open fail card pointing at an already-sent outbound row.
+    let dec_stale = h
+        .store
+        .write(|w| {
+            DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: DecisionKind::Fail.code().into(),
+                subject_type: SUBJECT_MESSAGE.into(),
+                subject_id: "cm_sent".into(),
+                question: "Stale card for already-sent message".into(),
+                draft: Some("已发出消息".into()),
+                options: Some(vec!["retry".into(), "rewrite".into(), "discard".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "fail:cm_sent:stale".into(),
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    h.store
+        .write(|w| chan_out::link_decision(w, "cm_sent", &dec_stale.id))
+        .unwrap();
+
+    let conv_param = format!("chan%3A{space_id}");
+    let find_rec = |body: &serde_json::Value, id: &str| -> serde_json::Value {
+        body["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing record {id}: {body}"))
+    };
+
+    let (st_rec, body) = get_record(&h, owner.clone(), &conv_param, "limit=50").await;
+    assert_eq!(st_rec, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(find_rec(&body, "cm_blocked")["out"]["status"], "blocked");
+    assert_eq!(
+        find_rec(&body, "cm_blocked")["out"]["decision"],
+        dec_blocked.id
+    );
+    assert_eq!(find_rec(&body, "cm_failed")["out"]["status"], "failed");
+    assert_eq!(
+        find_rec(&body, "cm_failed")["out"]["decision"],
+        dec_failed.id
+    );
+    assert_eq!(find_rec(&body, "cm_unknown")["out"]["status"], "unknown");
+    assert_eq!(
+        find_rec(&body, "cm_unknown")["out"]["decision"],
+        dec_unknown.id
+    );
+    assert_eq!(find_rec(&body, "cm_draft")["out"]["status"], "draft");
+    assert_eq!(find_rec(&body, "cm_draft")["out"]["decision"], dec_draft.id);
+    assert_eq!(find_rec(&body, "cm_pending")["out"]["status"], "pending");
+    assert_eq!(
+        find_rec(&body, "cm_pending")["out"]["decision"],
+        json!(null)
+    );
+    assert_eq!(find_rec(&body, "cm_sent")["out"]["status"], "sent");
+    assert_eq!(find_rec(&body, "cm_sent")["out"]["decision"], json!(null));
+    assert_eq!(
+        find_rec(&body, "cm_discarded")["out"]["status"],
+        "discarded"
+    );
+    assert_eq!(
+        find_rec(&body, "cm_discarded")["out"]["decision"],
+        json!(null)
+    );
+
+    // Dismissing an active blocked fail card settles it as `discard` and makes Undo available.
+    let dismissed_active = h
+        .core
+        .decision_command(
+            &owner,
+            &dec_blocked.id,
+            Some(dec_blocked.revision),
+            DecisionCommand::Dismiss,
+        )
+        .expect("dismiss active blocked fail card");
+    assert_eq!(dismissed_active.status, DecisionStatus::Resolved);
+    assert_eq!(dismissed_active.result["choice"], "discard");
+    assert_eq!(dismissed_active.undo, Some(DecisionUndo::Domain));
+    assert!(
+        dismissed_active.undo_until().is_some(),
+        "active fail dismiss via discard must be undoable"
+    );
+    assert_eq!(
+        h.store
+            .read(|r| chan_out::approval(r, WS, "cm_blocked"))
+            .unwrap()
+            .unwrap()
+            .status,
+        "discarded"
+    );
+    let (st_after_dismiss, body_after_dismiss) =
+        get_record(&h, owner.clone(), &conv_param, "limit=50").await;
+    assert_eq!(st_after_dismiss, axum::http::StatusCode::OK);
+    assert_eq!(
+        find_rec(&body_after_dismiss, "cm_blocked")["out"]["status"],
+        "discarded"
+    );
+    assert_eq!(
+        find_rec(&body_after_dismiss, "cm_blocked")["out"]["decision"],
+        json!(null)
+    );
+
+    // Undoing restores `failed` row + open blocked card + refusal recovery facts.
+    let undone = h
+        .core
+        .decision_command(
+            &owner,
+            &dec_blocked.id,
+            Some(dismissed_active.revision),
+            DecisionCommand::Undo,
+        )
+        .expect("undo discarded fail card");
+    assert_eq!(undone.status, DecisionStatus::Open);
+    assert_eq!(undone.result["recovery"]["kind"], "channel_refusal");
+    assert_eq!(
+        h.store
+            .read(|r| chan_out::approval(r, WS, "cm_blocked"))
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    let (st_after_undo, body_after_undo) =
+        get_record(&h, owner.clone(), &conv_param, "limit=50").await;
+    assert_eq!(st_after_undo, axum::http::StatusCode::OK);
+    assert_eq!(
+        find_rec(&body_after_undo, "cm_blocked")["out"]["status"],
+        "blocked"
+    );
+    assert_eq!(
+        find_rec(&body_after_undo, "cm_blocked")["out"]["decision"],
+        dec_blocked.id
+    );
+
+    // Dismissing a stale fail card (already `sent`) dismisses the card without mutating `sent`
+    // and leaves `undo = None` (`undo_until() == None`) so the toast won't offer a broken Undo.
+    let dismissed_stale = h
+        .core
+        .decision_command(
+            &owner,
+            &dec_stale.id,
+            Some(dec_stale.revision),
+            DecisionCommand::Dismiss,
+        )
+        .expect("dismiss stale fail card");
+    assert_eq!(dismissed_stale.status, DecisionStatus::Dismissed);
+    assert_eq!(dismissed_stale.result["dismissed"], true);
+    assert_eq!(dismissed_stale.undo, None);
+    assert_eq!(dismissed_stale.undo_until(), None);
+    assert_eq!(
+        h.store
+            .read(|r| chan_out::approval(r, WS, "cm_sent"))
+            .unwrap()
+            .unwrap()
+            .status,
+        "sent"
+    );
+    let undo_stale = h.core.decision_command(
+        &owner,
+        &dec_stale.id,
+        Some(dismissed_stale.revision),
+        DecisionCommand::Undo,
+    );
+    assert!(
+        undo_stale.is_err(),
+        "stale fail dismiss must not be undoable"
+    );
+}

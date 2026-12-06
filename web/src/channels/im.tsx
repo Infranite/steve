@@ -396,14 +396,21 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
   }, [data, ownedDrafts])
   const items = useMemo(() => imTimeline(visibleRecords, me), [visibleRecords, me])
   const shownOut = useMemo(() => {
-    const ids = new Set<string>(), decisions = new Set<string>()
+    const ids = new Set<string>()
+    const decisions = new Set<string>()
+    const actionableIds = new Set<string>()
+    const errorIds = new Set<string>()
     for (const r of visibleRecords) {
       if (r.direction === "out" && r.out && r.out.status !== "sent") {
         ids.add(r.id)
-        if (r.out.decision) decisions.add(r.out.decision)
+        if (r.out.decision) {
+          decisions.add(r.out.decision)
+          actionableIds.add(r.id)
+        }
+        if (r.out.error?.trim()) errorIds.add(r.id)
       }
     }
-    return { ids, decisions }
+    return { ids, decisions, actionableIds, errorIds }
   }, [visibleRecords])
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
   const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
@@ -726,8 +733,9 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
           {items.map((x, n) => {
             const h = x.k === "msg" ? x.r.handling : undefined
             const hideHandling = !!h && (
-              (h.state === "drafted" && ((!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id)))) ||
-              ((h.state === "failed" || h.state === "blocked" || h.state === "unknown") && ((!!h.decision && shownOut.decisions.has(h.decision)) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id))))
+              (!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) ||
+              (!!h.out_message_id && (shownOut.actionableIds.has(h.out_message_id) || shownOut.errorIds.has(h.out_message_id))) ||
+              (h.state === "drafted" && !!h.out_message_id && shownOut.ids.has(h.out_message_id))
             )
             const stoppable = x.k === "msg" && canStopHandling(h)
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
@@ -833,10 +841,11 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
       {outStatusText(label, out.error)}
     </span>
   )
-  if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>
-  const discard = async () => { if (await discardOut(decision)) setClosed(true) }
+  const activeDecision = closed && out.status === "draft" ? undefined : decision
+  if (!activeDecision) return <div className="px-1">{note}</div>
+  const discard = async () => { if (await discardOut(activeDecision)) setClosed(true) }
   return (
-    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={decision}>
+    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={activeDecision}>
       {note}
       {shown === "draft" && <Button size="xs" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void discard()} data-chan-out-discard>{t("thread:chanOut.discard")}</Button>}
       <Button size="xs" variant="outline" disabled={busy} onClick={() => go("#/inbox")} data-chan-out-review>{t("thread:record.open")}</Button>

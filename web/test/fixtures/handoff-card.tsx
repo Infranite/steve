@@ -22,6 +22,8 @@ st.ready = true
 if (recovery) { w.options = ["retry", "rewrite", "discard"]; w.recovery = recovery }
 seedDecisions([w])
 const calls: unknown[] = (window.__calls = [])
+const dismissCalls: unknown[] = (window.__dismissCalls = [])
+const undoCalls: unknown[] = (window.__undoCalls = [])
 let resolved = false
 let rev = 10
 const refresh = () => readViews("decision", [...new Set([w.decision, window.__decisionId ?? w.decision])]).catch(() => {})
@@ -32,6 +34,40 @@ api.decide = async (id, choice, text) => {
   resolved = true
   await refresh()
   return fixtureDecisionAnswer({ id, status: "resolved", kind: w.type, subject_type: w.subject, result: { choice } })
+}
+api.dismiss = async (id, revision) => {
+  dismissCalls.push({ id, revision })
+  const undoable = window.__dismissUndoable ?? true
+  resolved = true
+  await refresh()
+  if (undoable) {
+    return fixtureDecisionAnswer({
+      id,
+      revision: revision + 1,
+      status: "resolved",
+      kind: w.type,
+      subject_type: w.subject,
+      result: w.type === "fail" ? { choice: "discard" } : { choice: "no" },
+      undo: { operation: "domain" },
+      undo_until: Date.now() + 86_400_000,
+    })
+  }
+  return fixtureDecisionAnswer({
+    id,
+    revision: revision + 1,
+    status: "dismissed",
+    kind: w.type,
+    subject_type: w.subject,
+    result: { dismissed: true },
+    undo: null,
+    undo_until: null,
+  })
+}
+api.undo = async (id, revision) => {
+  undoCalls.push({ id, revision })
+  resolved = false
+  await refresh()
+  return fixtureDecisionAnswer({ id, revision: revision + 1, status: "open", kind: w.type, subject_type: w.subject })
 }
 api.views = async (_kind, ids) => {
   if (window.__stateError) throw new Error("fixture state unavailable")
