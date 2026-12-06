@@ -63,3 +63,14 @@ export function formatAnalysisReportShort(
 ): string {
   return t(analysisReportShortKey(report.state))
 }
+
+/**
+ * Only show structured report publish status once the item lifecycle itself is completed (`done`).
+ * Open / reopened items keep their live active lifecycle status so restarting a cycle stays honest.
+ */
+export function closedAnalysisReport<T extends Pick<ItemAnalysisReport, "kind" | "state">>(
+  stateKind: string,
+  report?: T,
+): T | undefined {
+  return stateKind === "done" ? report : undefined
+}

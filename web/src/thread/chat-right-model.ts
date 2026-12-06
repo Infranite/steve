@@ -39,10 +39,18 @@ export const TIMELINE_PX_PER_MIN = TIMELINE_HOUR_HEIGHT_PX / 60
 export const DONE_MARKER_MIN_GAP_MIN = Math.ceil(
   (DONE_MARKER_HEIGHT_PX + DONE_MARKER_VERTICAL_GAP_PX) / TIMELINE_PX_PER_MIN,
 )
+/** Minimum visual height (px) of a timed calendar event block (~33 min on a 40 px/hr grid). */
+export const TIMELINE_EVENT_MIN_HEIGHT_PX = 22
+/** Threshold height (px) below which timed calendar events switch to compact inline layout. */
+export const TIMELINE_EVENT_COMPACT_HEIGHT_PX = 36
+/** Vertical pixel clearance required between a done/report marker pill and a timed meeting block. */
+export const TIMELINE_EVENT_MARKER_CLEARANCE_PX = 2
+/** Percentage of the timeline track width allocated to meetings when sharing a row with a marker. */
+export const TIMELINE_EVENT_SHARE_WITH_MARKER_PCT = 50
+/** Horizontal pixel gap between shared meeting column and beside-meeting marker pill. */
+export const TIMELINE_MARKER_BESIDE_EVENT_GAP_PX = 4
 /** Edge padding (in minutes) so markers anchored near start/end of day stay inside the grid. */
 export const DONE_MARKER_EDGE_PAD_MIN = Math.ceil(DONE_MARKER_HEIGHT_PX / 2 / TIMELINE_PX_PER_MIN)
-/** Clearance window (in minutes) used to offset markers/hour labels adjacent to timed meetings. */
-export const DONE_MARKER_EVENT_CLEARANCE_MIN = DONE_MARKER_EDGE_PAD_MIN
 export const ACTION_ROW_HEIGHT_PX = 24
 export const ACTION_ROW_GAP_PX = 4
 export const ACTION_DEFAULT_VISIBLE_COUNT = 4
@@ -499,6 +507,10 @@ export type TodayTimedBlock = {
   endHm: string
   topMin: number
   bottomMin: number
+  topPx: number
+  heightPx: number
+  bottomPx: number
+  besideMarker: boolean
   col: number
   cols: number
   span: number
@@ -519,6 +531,7 @@ export type TodayDoneMarker = {
   slotMinutes: number
   topPx: number
   bottomPx: number
+  hasEventNear: boolean
   firstHm: string
   lastHm: string
   entries: TodayDoneEntry[]
@@ -549,6 +562,7 @@ export type TodayTimelineModel = {
   timedEvents: TodayTimedBlock[]
   doneMarkers: TodayDoneMarker[]
   totalDoneCount: number
+  totalReportCount: number
   tomorrowEntries: TomorrowAgendaEntry[]
 }
 
@@ -598,9 +612,14 @@ export function buildTodayTimelineModel(input: {
     (_, i) => minStartHour + i,
   )
 
-  const timedEvents: TodayTimedBlock[] = placed.map((p, idx) => {
+  const rawEvents = placed.map((p, idx) => {
     const status: TodayTimedBlock["status"] =
       p.e.end_ms <= nowMs ? "past" : p.e.start_ms <= nowMs ? "current" : "upcoming"
+    const topMin = Math.max(startMin, p.top)
+    const bottomMin = Math.min(endMin, Math.max(p.bottom, p.top + 1))
+    const topPx = (topMin - startMin) * TIMELINE_PX_PER_MIN
+    const heightPx = Math.max(TIMELINE_EVENT_MIN_HEIGHT_PX, (bottomMin - topMin) * TIMELINE_PX_PER_MIN)
+    const bottomPx = topPx + heightPx
     return {
       id: p.e.id,
       title: p.e.title || "",
@@ -610,8 +629,12 @@ export function buildTodayTimelineModel(input: {
       color: colorOf(p.e.calendar.color, idx),
       startHm: hmIn(p.e.start_ms, tz),
       endHm: hmIn(p.e.end_ms, tz),
-      topMin: Math.max(startMin, p.top),
-      bottomMin: Math.min(endMin, Math.max(p.bottom, p.top + 22)),
+      topMin,
+      bottomMin,
+      topPx,
+      heightPx,
+      bottomPx,
+      besideMarker: false,
       col: p.col,
       cols: p.cols,
       span: p.span,
@@ -663,18 +686,62 @@ export function buildTodayTimelineModel(input: {
     const rawTop = ((g.slotMinutes - startMin) * TIMELINE_HOUR_HEIGHT_PX) / 60 - DONE_MARKER_HEIGHT_PX / 2
     const topPx = Math.max(0, Math.min(gridHeightPx - DONE_MARKER_HEIGHT_PX, rawTop))
     const bottomPx = topPx + DONE_MARKER_HEIGHT_PX
-    const key =
-      g.entries.length === 1 ? g.entries[0].key : `cluster:${g.entries[0].key}:${g.entries.length}`
+    const key = g.entries.length === 1 ? g.entries[0].key : `cluster:${g.entries[0].key}`
+    const hasEventNear = rawEvents.some(
+      (ev) =>
+        bottomPx > ev.topPx - TIMELINE_EVENT_MARKER_CLEARANCE_PX &&
+        topPx < ev.bottomPx + TIMELINE_EVENT_MARKER_CLEARANCE_PX,
+    )
     return {
       key,
       slotMinutes: g.slotMinutes,
       topPx,
       bottomPx,
+      hasEventNear,
       firstHm: g.firstHm,
       lastHm: g.lastHm,
       entries: g.entries,
     }
   })
+
+  // Any timed event directly adjacent to a marker forces its entire visually overlapping event
+  // component (`cols >= 2` sibling columns included) into the shared left track so sibling columns
+  // neither overlap each other nor slide under the marker pill.
+  const directlyNear = rawEvents.map((ev) =>
+    doneMarkers.some(
+      (m) =>
+        m.bottomPx > ev.topPx - TIMELINE_EVENT_MARKER_CLEARANCE_PX &&
+        m.topPx < ev.bottomPx + TIMELINE_EVENT_MARKER_CLEARANCE_PX,
+    ),
+  )
+  const visited = new Array<boolean>(rawEvents.length).fill(false)
+  for (let i = 0; i < rawEvents.length; i += 1) {
+    if (visited[i]) continue
+    const component: number[] = []
+    const queue = [i]
+    visited[i] = true
+    let componentNear = false
+    while (queue.length > 0) {
+      const idx = queue.pop()!
+      component.push(idx)
+      if (directlyNear[idx]) componentNear = true
+      const a = rawEvents[idx]
+      for (let j = 0; j < rawEvents.length; j += 1) {
+        if (visited[j]) continue
+        const b = rawEvents[j]
+        if (b.topPx < a.bottomPx && b.bottomPx > a.topPx) {
+          visited[j] = true
+          queue.push(j)
+        }
+      }
+    }
+    if (componentNear) {
+      for (const idx of component) rawEvents[idx].besideMarker = true
+    }
+  }
+  const timedEvents: TodayTimedBlock[] = rawEvents
+  const totalReportCount = rawDone.filter(({ row }) => Boolean(row.analysisReport)).length
+  const totalDoneCount = rawDone.length - totalReportCount
 
   const tomorrowEvents = input.events
     .filter(
@@ -727,7 +794,8 @@ export function buildTodayTimelineModel(input: {
     allDayEvents,
     timedEvents,
     doneMarkers,
-    totalDoneCount: rawDone.length,
+    totalDoneCount,
+    totalReportCount,
     tomorrowEntries: [...tomorrowMeetings, ...tomorrowTodos],
   }
 }

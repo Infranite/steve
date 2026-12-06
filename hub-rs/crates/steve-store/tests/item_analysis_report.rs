@@ -7,6 +7,7 @@ use steve_store::base::{
     ObjRef,
     links::{Links, NewLink},
 };
+use steve_store::testkit::{SqliteFixtures, sqlite_writer};
 use steve_store::views::{Page, Views as _};
 use steve_store::*;
 use steve_types::{
@@ -25,6 +26,22 @@ fn has_item_event(events: &[BusEvent], item_id: &str) -> bool {
                 if ws.as_str() == WS && id.as_str() == item_id
         )
     })
+}
+
+fn seed_steve_bot(store: &Store) {
+    store
+        .bots()
+        .seed(
+            "steve",
+            true,
+            &NewBot {
+                name: "Steve".into(),
+                harness: "claude".into(),
+                ..Default::default()
+            },
+            WS,
+        )
+        .unwrap();
 }
 
 fn create_completed_item(store: &Store, title: &str, archived: bool) -> Item {
@@ -192,14 +209,7 @@ fn upsert_pr_row(
 fn link_analysis(store: &Store, item_id: &str, subject: &github::AnalysisSubject, event_id: &str) {
     store
         .write(|tx| {
-            let mut link = NewLink::new(
-                ObjRef::new("item", item_id),
-                github::ANALYSIS_RESULT_PREDICATE,
-                ObjRef::new("event", event_id),
-                "github",
-            );
-            link.props = json!({ "subject": subject, "report": "Findings attached." });
-            Links(tx).add(WS, &link)?;
+            github::add_analysis_link(tx, WS, item_id, event_id, subject, "Findings attached.")?;
             Ok::<_, StoreError>(())
         })
         .unwrap();
@@ -637,5 +647,464 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
             .as_ref()
             .map(|r| r.state),
         Some(AnalysisPublishState::Stale)
+    );
+}
+
+#[test]
+fn expire_gh_effects_delete_repo_and_new_pr_after_delete_emit_item_events() {
+    let t = fresh();
+    t.store
+        .bots()
+        .seed(
+            "steve",
+            true,
+            &NewBot {
+                name: "Steve".into(),
+                harness: "claude".into(),
+                ..Default::default()
+            },
+            WS,
+        )
+        .unwrap();
+
+    let pending_item = create_completed_item(&t.store, "PR 评审 #50 acme/demo", false);
+    let running_item = create_completed_item(&t.store, "PR 评审 #51 acme/demo", false);
+    seed_repo(&t.store, "ghr_exp", true);
+    upsert_pr_row(&t.store, "ghr_exp", 50, "open", false, HEAD_1);
+    upsert_pr_row(&t.store, "ghr_exp", 51, "open", false, HEAD_1);
+
+    let seed_effect = |item_id: &str, number: i64, ev: &str, mark_running: bool| {
+        let subj = github::AnalysisSubject {
+            kind: AnalysisReportKind::PrReview,
+            repo_id: "ghr_exp".into(),
+            number,
+            head: Some(HEAD_1.into()),
+            base: Some(BASE_SHA.into()),
+        };
+        link_analysis(&t.store, item_id, &subj, ev);
+        let rev = format!(
+            "{}digest",
+            github::analysis_decision_subject_prefix(item_id, &subj)
+        );
+        let dec = t
+            .store
+            .write(|tx| {
+                let d = DecisionRows(tx).open(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "approve".into(),
+                    subject_type: github::COMMENT_SUBJECT_TYPE.into(),
+                    subject_id: format!("ghp_{number}"),
+                    item_id: Some(item_id.to_owned()),
+                    session_id: None,
+                    question: "Allow?".into(),
+                    question_template: None,
+                    draft: Some("draft".into()),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: github::ANALYSIS_APPROVAL_ACTOR.into(),
+                    source: Some(DecisionSource::Revision { revision: rev }),
+                    wait: None,
+                })?;
+                DecisionRows(tx).apply(
+                    &d,
+                    decision_repo::DecisionChange::Resolve,
+                    &json!({"choice": "yes"}),
+                    None,
+                )?;
+                github::insert_effect(tx, WS, &d.id, "comment", 1_000)?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        if mark_running {
+            let eff = t
+                .store
+                .read(|c| github::effect_of(c, &dec.id))
+                .unwrap()
+                .unwrap();
+            t.store
+                .write(|tx| github::claim_effect(tx, &eff.id, 0, 2_000))
+                .unwrap();
+        }
+    };
+
+    seed_effect(&pending_item.id, 50, "ev_exp_50", false);
+    seed_effect(&running_item.id, 51, "ev_exp_51", true);
+    t.events.take();
+
+    // 1. Timeout expiry (`pending -> failed` and `running -> unknown`) must emit WorkEvent::Item.
+    let expired = t
+        .store
+        .write(|tx| wait_repo::expire_gh_effects(tx, i64::MAX / 2, 10))
+        .unwrap();
+    assert_eq!(expired, 2);
+    let events = t.events.take();
+    assert!(
+        has_item_event(&events, &pending_item.id),
+        "expire_gh_effects pending->failed must emit WorkEvent::Item"
+    );
+    assert!(
+        has_item_event(&events, &running_item.id),
+        "expire_gh_effects running->unknown must emit WorkEvent::Item"
+    );
+    assert_eq!(
+        t.store
+            .read(|c| c
+                .item_views()
+                .of(WS, std::slice::from_ref(&pending_item.id)))
+            .unwrap()[0]
+            .analysis_report
+            .as_ref()
+            .map(|r| r.state),
+        Some(AnalysisPublishState::Failed)
+    );
+    assert_eq!(
+        t.store
+            .read(|c| c
+                .item_views()
+                .of(WS, std::slice::from_ref(&running_item.id)))
+            .unwrap()[0]
+            .analysis_report
+            .as_ref()
+            .map(|r| r.state),
+        Some(AnalysisPublishState::Unknown)
+    );
+
+    // 2. delete_repo and re-adding repo/PR (prev.is_none()) must emit WorkEvent::Item.
+    let fresh_report = create_completed_item(&t.store, "PR 评审 #52 acme/demo", false);
+    upsert_pr_row(&t.store, "ghr_exp", 52, "open", false, HEAD_1);
+    let subj_52 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_exp".into(),
+        number: 52,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    link_analysis(&t.store, &fresh_report.id, &subj_52, "ev_exp_52");
+    t.events.take();
+
+    t.store
+        .write(|tx| github::delete_repo(tx, "ghr_exp"))
+        .unwrap();
+    assert!(
+        has_item_event(&t.events.take(), &fresh_report.id),
+        "delete_repo must emit WorkEvent::Item"
+    );
+    assert_eq!(
+        t.store
+            .read(|c| c
+                .item_views()
+                .of(WS, std::slice::from_ref(&fresh_report.id)))
+            .unwrap()[0]
+            .analysis_report
+            .as_ref()
+            .map(|r| r.state),
+        Some(AnalysisPublishState::Stale)
+    );
+
+    seed_repo(&t.store, "ghr_exp", true);
+    t.events.take();
+    upsert_pr_row(&t.store, "ghr_exp", 52, "open", false, HEAD_1);
+    assert!(
+        has_item_event(&t.events.take(), &fresh_report.id),
+        "re-inserting PR after repo re-add must emit WorkEvent::Item"
+    );
+    assert_eq!(
+        t.store
+            .read(|c| c
+                .item_views()
+                .of(WS, std::slice::from_ref(&fresh_report.id)))
+            .unwrap()[0]
+            .analysis_report
+            .as_ref()
+            .map(|r| r.state),
+        Some(AnalysisPublishState::Available)
+    );
+}
+
+#[test]
+fn legacy_pr_carrier_link_without_index_links_still_emits_on_pr_and_repo_change() {
+    let t = fresh();
+    seed_steve_bot(&t.store);
+    seed_repo(&t.store, "ghr_leg", true);
+    upsert_pr_row(&t.store, "ghr_leg", 77, "open", false, HEAD_1);
+    let legacy_item = create_completed_item(&t.store, "Legacy PR 评审 #77 acme/demo", false);
+    let subj = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_leg".into(),
+        number: 77,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    // Insert only the main `github_analysis` link + `github_pr_review_carrier`, omitting
+    // `github_analysis_target` and `github_analysis_repo` to simulate pre-index rows.
+    t.store
+        .write(|tx| {
+            let mut main = NewLink::new(
+                ObjRef::new("item", &legacy_item.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_leg_77"),
+                "github",
+            );
+            main.props = json!({ "subject": subj, "report": "Legacy report." });
+            Links(tx).add(WS, &main)?;
+            Links(tx).add(
+                WS,
+                &NewLink::new(
+                    ObjRef::new("item", &legacy_item.id),
+                    github::PR_CARRIER_PREDICATE,
+                    ObjRef::new(github::PR_TARGET_OBJECT_KIND, "ghr_leg:77"),
+                    "github",
+                ),
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    t.events.take();
+
+    upsert_pr_row(&t.store, "ghr_leg", 77, "open", false, HEAD_2);
+    assert!(
+        has_item_event(&t.events.take(), &legacy_item.id),
+        "legacy PR carrier must still receive WorkEvent::Item on PR update"
+    );
+
+    t.store
+        .write(|tx| github::delete_repo(tx, "ghr_leg"))
+        .unwrap();
+    assert!(
+        has_item_event(&t.events.take(), &legacy_item.id),
+        "legacy PR carrier must still receive WorkEvent::Item on delete_repo"
+    );
+}
+
+#[test]
+fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
+    let t = fresh();
+    seed_steve_bot(&t.store);
+    seed_repo(&t.store, "ghr_bad", true);
+    upsert_pr_row(&t.store, "ghr_bad", 1, "open", false, HEAD_1);
+    upsert_pr_row(&t.store, "ghr_bad", 2, "open", false, HEAD_1);
+
+    let ok1 = create_completed_item(&t.store, "Valid 1", false);
+    let corrupt = create_completed_item(&t.store, "Corrupt object subject", false);
+    let scalar = create_completed_item(&t.store, "Scalar subject", false);
+    let ok2 = create_completed_item(&t.store, "Valid 2", false);
+
+    let subj1 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_bad".into(),
+        number: 1,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    let subj2 = github::AnalysisSubject {
+        kind: AnalysisReportKind::PrReview,
+        repo_id: "ghr_bad".into(),
+        number: 2,
+        head: Some(HEAD_1.into()),
+        base: Some(BASE_SHA.into()),
+    };
+    link_analysis(&t.store, &ok1.id, &subj1, "ev_ok1");
+    link_analysis(&t.store, &ok2.id, &subj2, "ev_ok2");
+
+    t.store
+        .write(|tx| {
+            let mut c_link = NewLink::new(
+                ObjRef::new("item", &corrupt.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_corrupt"),
+                "github",
+            );
+            c_link.props = json!({ "subject": { "kind": "bogus" }, "report": "bad" });
+            Links(tx).add(WS, &c_link)?;
+
+            let mut s_link = NewLink::new(
+                ObjRef::new("item", &scalar.id),
+                github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_scalar"),
+                "github",
+            );
+            s_link.props = json!({ "subject": 123, "report": "scalar" });
+            Links(tx).add(WS, &s_link)?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let ids: Vec<String> = vec![
+        ok1.id.clone(),
+        corrupt.id.clone(),
+        scalar.id.clone(),
+        ok2.id.clone(),
+    ];
+    let views = t.store.read(|c| c.item_views().of(WS, &ids)).unwrap();
+    let by_id: std::collections::HashMap<String, _> =
+        views.into_iter().map(|v| (v.id.to_string(), v)).collect();
+
+    assert_eq!(
+        by_id[&ok1.id].analysis_report.as_ref().map(|r| r.state),
+        Some(AnalysisPublishState::Available)
+    );
+    assert_eq!(by_id[&corrupt.id].analysis_report, None);
+    assert_eq!(by_id[&scalar.id].analysis_report, None);
+    assert_eq!(
+        by_id[&ok2.id].analysis_report.as_ref().map(|r| r.state),
+        Some(AnalysisPublishState::Available)
+    );
+}
+
+#[test]
+fn emit_analysis_queries_use_links_object_index() {
+    let t = fresh();
+    let queries = [
+        (
+            "emit_analysis_items_for_target",
+            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = ? AND object_id = ?",
+        ),
+        (
+            "emit_analysis_items_for_repo_direct",
+            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = 'gh_repo' AND object_id = ?",
+        ),
+        (
+            "emit_analysis_items_for_repo_legacy_carrier",
+            "SELECT subject_type, subject_id, predicate, created FROM links WHERE workspace_id = ? AND object_type = 'gh_pr_review' AND object_id >= ? AND object_id < ?",
+        ),
+    ];
+
+    t.store
+        .fixture_read(|conn| {
+            for (name, sql) in queries {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let mut rows = stmt.raw_query();
+                let mut details = Vec::new();
+                while let Some(r) = rows.next().unwrap() {
+                    details.push(r.get::<_, String>(3).unwrap());
+                }
+                assert!(
+                    details.iter().any(|d| d.contains("INDEX links_object")),
+                    "{name} must use INDEX links_object, got {details:?}"
+                );
+                assert!(
+                    !details
+                        .iter()
+                        .any(|d| d.contains("sqlite_autoindex_links_1")
+                            || d.starts_with("SCAN links")),
+                    "{name} must not scan primary key or table, got {details:?}"
+                );
+            }
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn batch_hydration_query_count_is_o1_and_matches_single_view() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let t = fresh();
+    seed_steve_bot(&t.store);
+    seed_repo(&t.store, "ghr_batch", true);
+    let mut report_ids: Vec<String> = Vec::new();
+    for idx in 1..=12_i64 {
+        let state = if idx % 3 == 0 { "closed" } else { "open" };
+        upsert_pr_row(&t.store, "ghr_batch", idx, state, false, HEAD_1);
+        let item = create_completed_item(&t.store, &format!("Batch PR #{idx}"), false);
+        let subj = github::AnalysisSubject {
+            kind: AnalysisReportKind::PrReview,
+            repo_id: "ghr_batch".into(),
+            number: idx,
+            head: Some(HEAD_1.into()),
+            base: Some(BASE_SHA.into()),
+        };
+        link_analysis(&t.store, &item.id, &subj, &format!("ev_batch_{idx}"));
+
+        if idx == 2 || idx == 5 {
+            let rev = format!(
+                "{}digest{idx}",
+                github::analysis_decision_subject_prefix(&item.id, &subj)
+            );
+            t.store
+                .write(|tx| {
+                    let d = DecisionRows(tx).open(&NewDecision {
+                        workspace_id: WS.into(),
+                        kind: "approve".into(),
+                        subject_type: github::COMMENT_SUBJECT_TYPE.into(),
+                        subject_id: format!("ghp_{idx}"),
+                        item_id: Some(item.id.to_string()),
+                        session_id: None,
+                        question: "Allow?".into(),
+                        question_template: None,
+                        draft: Some("draft".into()),
+                        options: Some(vec!["yes".into(), "no".into()]),
+                        requested_by: github::ANALYSIS_APPROVAL_ACTOR.into(),
+                        source: Some(DecisionSource::Revision { revision: rev }),
+                        wait: None,
+                    })?;
+                    let choice = if idx == 2 { "no" } else { "yes" };
+                    DecisionRows(tx).apply(
+                        &d,
+                        decision_repo::DecisionChange::Resolve,
+                        &json!({"choice": choice}),
+                        None,
+                    )?;
+                    if idx == 5 {
+                        github::insert_effect(tx, WS, &d.id, "comment", 1_000)?;
+                    }
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+        }
+        report_ids.push(item.id);
+    }
+
+    // Compare batch item_views projection against single-item analysis_report_view.
+    let batch_views = t
+        .store
+        .read(|c| c.item_views().of(WS, &report_ids))
+        .unwrap();
+    assert_eq!(batch_views.len(), report_ids.len());
+    for view in &batch_views {
+        let single = t
+            .store
+            .read(|c| github::analysis_report_view(c, WS, view.id.as_str(), None))
+            .unwrap();
+        assert_eq!(view.analysis_report, single, "mismatch for {}", view.id);
+    }
+
+    let measure = |subset: &[String]| -> usize {
+        let refs: Vec<(&str, &str)> = subset.iter().map(|id| (WS, id.as_str())).collect();
+        t.store
+            .write(|tx| {
+                let conn = sqlite_writer(tx);
+                conn.flush_prepared_statement_cache();
+                let count = Arc::new(AtomicUsize::new(0));
+                let count_cb = Arc::clone(&count);
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if matches!(ctx.action, AuthAction::Select) {
+                        count_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Authorization::Allow
+                }))
+                .unwrap();
+                let batch = github::analysis_report_views_batch(tx, &refs);
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                    .unwrap();
+                assert_eq!(batch?.len(), subset.len());
+                Ok::<_, StoreError>(count.load(Ordering::Relaxed))
+            })
+            .unwrap()
+    };
+
+    let q_one = measure(&report_ids[..1]);
+    let q_six = measure(&report_ids[..6]);
+    let q_twelve = measure(&report_ids);
+    assert!(
+        q_one <= 6 && q_six <= 6 && q_twelve <= 6,
+        "expected <= 6 SELECTs per workspace chunk, got 1={q_one} 6={q_six} 12={q_twelve}"
+    );
+    assert_eq!(
+        q_six, q_twelve,
+        "SELECT query count must remain constant when scaling from 6 ({q_six}) to 12 ({q_twelve}) items"
     );
 }

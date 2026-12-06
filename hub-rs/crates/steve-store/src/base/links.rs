@@ -410,17 +410,6 @@ impl Links<'_, W<'_>> {
                 ])
                 .on_conflict(OnConflict::columns(KEY).do_nothing().to_owned()),
         )? != 0;
-        if inserted
-            && subject.kind == "item"
-            && predicate == crate::github::ANALYSIS_RESULT_PREDICATE
-        {
-            self.0.emit(steve_types::DomainEvent::from(
-                steve_types::WorkEvent::Item {
-                    ws: ws.into(),
-                    id: subject.id.as_str().into(),
-                },
-            ));
-        }
         Ok(inserted)
     }
 

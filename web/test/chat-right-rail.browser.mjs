@@ -1113,20 +1113,31 @@ try {
       mkReport(406, "PR 评审 #406 acme/demo-app", 12, 19, "available"),
       mkReport(407, "PR 评审 #407 acme/demo-app", 12, 31, "stale"),
       mkDone(408, "清理过期配置", 12, 45),
-      // Standalone PR review report (well-spaced at 14:10)
-      mkReport(410, "PR 评审 #410 acme/demo-app", 14, 10, "available"),
+      // Standalone PR review report (well-spaced at 14:30)
+      mkReport(410, "PR 评审 #410 acme/demo-app", 14, 30, "available"),
       // Standalone ordinary item whose title starts with "PR 评审" — must STILL say 办完!
-      mkDone(411, "PR 评审会议纪要", 16, 10),
+      mkDone(411, "PR 评审会议纪要", 15, 20),
       // 4 consecutive evening items after 18:00 -> clustered without end-of-day pile-up
       mkReport(412, "PR 评审 #412 acme/demo-app", 18, 5, "available"),
       mkReport(413, "PR 评审 #413 acme/demo-app", 18, 16, "available"),
       mkReport(414, "PR 评审 #414 acme/demo-app", 18, 30, "available"),
       mkReport(415, "PR 评审 #415 acme/demo-app", 18, 48, "failed", { error: "GitHub 403" }),
+      // Report marker beside 16:00-17:00 meeting
+      mkReport(416, "PR 评审 #416 acme/demo-app", 16, 35, "available"),
+      // Ordinary done item beside short 13:00-13:15 meeting (visual height >= 22px -> overlaps 13:42 slot)
+      mkDone(417, "补齐配置文件", 13, 42),
+      // Ordinary done item beside two side-by-side cols=2 meetings at 10:00-11:00 / 10:00-10:30
+      mkDone(418, "核对发布脚本", 10, 45),
+      // Open (reopened) item with an analysis_report attached: UI must show live open status, NOT report status
+      {
+        ...mkReport(419, "PR 评审 #419 acme/demo-app", 15, 0, "available"),
+        state: { kind: "open", run: "run_419" },
+      },
     ]
     const denseEvents = [
       {
-        id: "ev_dense_sync",
-        meeting_id: "m_dense_sync",
+        id: "ev_dense_sync_1",
+        meeting_id: "m_dense_sync_1",
         calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
         title: "周会同步",
         all_day: false,
@@ -1137,6 +1148,51 @@ try {
         status: "confirmed",
         busy_only: false,
         location: "Zoom",
+        version: 1,
+      },
+      {
+        id: "ev_dense_sync_2",
+        meeting_id: "m_dense_sync_2",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "架构串讲",
+        all_day: false,
+        start_ms: at(0, 10, 0),
+        end_ms: at(0, 10, 30),
+        start: "2026-12-06 10:00",
+        end: "2026-12-06 10:30",
+        status: "confirmed",
+        busy_only: false,
+        location: "Room A",
+        version: 1,
+      },
+      {
+        id: "ev_dense_short",
+        meeting_id: "m_dense_short",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "15分钟快会",
+        all_day: false,
+        start_ms: at(0, 13, 0),
+        end_ms: at(0, 13, 15),
+        start: "2026-12-06 13:00",
+        end: "2026-12-06 13:15",
+        status: "confirmed",
+        busy_only: false,
+        location: "Meet",
+        version: 1,
+      },
+      {
+        id: "ev_dense_review",
+        meeting_id: "m_dense_review",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "设计评审会议",
+        all_day: false,
+        start_ms: at(0, 16, 0),
+        end_ms: at(0, 17, 0),
+        start: "2026-12-06 16:00",
+        end: "2026-12-06 17:00",
+        status: "confirmed",
+        busy_only: false,
+        location: "Room B",
         version: 1,
       },
     ]
@@ -1197,6 +1253,10 @@ try {
         }
         if (/^\/api\/items\/[^/]+\/git$/.test(p)) return json({ status: "no_branch", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false })
         if (/^\/api\/items\/[^/]+\/workflow$/.test(p)) return json({ run: null })
+        if (/^\/api\/stats\/items\/[^/]+$/.test(p)) {
+          const id = p.split("/").pop()
+          return json({ item_id: id, no: 410, title: id, status: "done", age_ms: 0, usage: { coverage: { state: "complete", expected: 0, reported: 0, complete: 0, pending: 0, unavailable: 0, total: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost_reported: 0 }, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, total: 0, hit_rate: null, est: 0, reported: 0, unpriced_tokens: 0 }, facts: { created: 0, first_turn: null, first_deliver: null, last_deliver: null, accepted: null, done_at: null, dropped_at: null, lead_ms: null, cycle_ms: null, wait_ms: null, agent_ms: null, turns: 0, delivers: 0, reworks: 0, first_pass: null, fails: 0, stalls: 0, releases: 0, release_fails: 0, decisions: 0 } })
+        }
         if (/^\/api\/sessions\/[^/]+\/events$/.test(p)) return json({ events: [], next: null })
         if (/^\/api\/sessions\/[^/]+\/queued$/.test(p)) return json([])
         return route.fulfill({ status: 404, json: {} }).catch(() => {})
@@ -1204,18 +1264,44 @@ try {
     }
 
     const assertMarkersDisjoint = async (page, label) => {
-      const boxes = await page.evaluate(() =>
-        [...document.querySelectorAll('[data-chat-right-done-marker], [data-chat-right-done-cluster]')].map((el) => {
+      const layout = await page.evaluate(() => {
+        const track = document.querySelector('[data-chat-right-panel="today"] .left-11.right-0')
+        const trackRect = track ? track.getBoundingClientRect() : null
+        const markers = [...document.querySelectorAll('[data-chat-right-done-marker], [data-chat-right-done-cluster]')].map((el) => {
           const r = el.getBoundingClientRect()
+          const titleEl = el.querySelector('span.truncate')
+          const titleRect = titleEl ? titleEl.getBoundingClientRect() : r
           return {
             key: el.getAttribute("data-chat-right-done-marker") || el.getAttribute("data-chat-right-done-cluster"),
             top: r.top,
             bottom: r.bottom,
             left: r.left,
             right: r.right,
+            width: r.width,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            titleWidth: titleRect.width,
+            hasPopup: el.getAttribute("aria-haspopup"),
+            isCluster: el.hasAttribute("data-chat-right-done-cluster"),
           }
-        }).sort((a, b) => a.top - b.top),
-      )
+        }).sort((a, b) => a.top - b.top)
+        const events = [...document.querySelectorAll('[data-chat-right-today-event]')].map((el) => {
+          const r = el.getBoundingClientRect()
+          return {
+            id: el.getAttribute("data-chat-right-today-event"),
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+          }
+        })
+        return {
+          trackRight: trackRect ? trackRect.right : Infinity,
+          markers,
+          events,
+        }
+      })
+      const boxes = layout.markers
       assert.ok(boxes.length >= 4, `${label}: expected multiple rendered markers/clusters, got ${boxes.length}`)
       for (let i = 1; i < boxes.length; i += 1) {
         const prev = boxes[i - 1]
@@ -1224,6 +1310,39 @@ try {
           cur.top >= prev.bottom + 2,
           `${label}: marker ${cur.key} (top=${cur.top}) overlaps ${prev.key} (bottom=${prev.bottom})`,
         )
+      }
+      const rectsOverlap = (a, b) =>
+        a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5
+      for (const m of boxes) {
+        assert.ok(
+          m.scrollWidth <= m.clientWidth + 1 && m.right <= layout.trackRight + 1,
+          `${label}: marker ${m.key} overflows horizontally (scrollWidth=${m.scrollWidth}, clientWidth=${m.clientWidth}, right=${m.right}, trackRight=${layout.trackRight})`,
+        )
+        assert.ok(
+          m.titleWidth >= 20,
+          `${label}: marker ${m.key} title too narrow (titleWidth=${m.titleWidth})`,
+        )
+        if (m.isCluster) {
+          assert.equal(m.hasPopup, "dialog", `${label}: cluster ${m.key} must expose aria-haspopup="dialog"`)
+        }
+        for (const ev of layout.events) {
+          assert.equal(
+            rectsOverlap(m, ev),
+            false,
+            `${label}: marker ${m.key} (${JSON.stringify(m)}) overlaps meeting ${ev.id} (${JSON.stringify(ev)})`,
+          )
+        }
+      }
+      for (let i = 0; i < layout.events.length; i += 1) {
+        for (let j = i + 1; j < layout.events.length; j += 1) {
+          const a = layout.events[i]
+          const b = layout.events[j]
+          assert.equal(
+            rectsOverlap(a, b),
+            false,
+            `${label}: meeting ${a.id} overlaps meeting ${b.id}`,
+          )
+        }
       }
     }
 
@@ -1239,8 +1358,15 @@ try {
       await page.locator('[data-chat-right-done-marker="done:item:ST-410"]').waitFor()
       await page.evaluate(() => document.fonts.ready)
 
-      // Pairwise non-overlapping geometry on desktop (1440x900)
+      // Pairwise non-overlapping geometry & zero overflow at 1440px AND 1280px
       await assertMarkersDisjoint(page, "1440-today")
+      const headerText = await page.locator('[data-rail-head]').innerText()
+      assert.ok(headerText.includes("5 项已办") && headerText.includes("12 份报告"), `header must separate done vs report counts, got: ${headerText}`)
+
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await assertMarkersDisjoint(page, "1280-today")
+      await page.setViewportSize({ width: 1440, height: 900 })
 
       // Truthful report vs ordinary item text
       const reportMarkerText = await page.locator('[data-chat-right-done-marker="done:item:ST-410"]').innerText()
@@ -1251,10 +1377,15 @@ try {
       assert.ok(ordinaryMarkerText.includes("办完"), `ordinary item titled PR 评审会议纪要 must still say 办完, got: ${ordinaryMarkerText}`)
       assert.equal(ordinaryMarkerText.includes("报告已生成"), false, `ordinary item must not be guessed by title: ${ordinaryMarkerText}`)
 
-      // Expand first cluster pill -> inspect popover entries -> click report item ST-401 -> see right-rail overview status & Prepare Comment button
+      // Expand first cluster pill -> check focus moves inside dialog & inspect popover entries -> click report item ST-401 -> see right-rail overview status & Prepare Comment button
       const firstCluster = page.locator('[data-chat-right-done-cluster]').first()
       await firstCluster.click()
       await page.locator('[data-chat-right-cluster-item="done:item:ST-401"]').waitFor()
+      const focusInsidePopover = await page.evaluate(() => {
+        const active = document.activeElement
+        return Boolean(active && active.closest('[role="dialog"]'))
+      })
+      assert.equal(focusInsidePopover, true, "cluster popover must receive keyboard focus when opened")
       const clusterReportText = await page.locator('[data-chat-right-cluster-item="done:item:ST-401"]').innerText()
       assert.ok(clusterReportText.includes("评审报告已生成 · 未发到 GitHub"), `cluster entry must show full report status: ${clusterReportText}`)
       const clusterOrdText = await page.locator('[data-chat-right-cluster-item="done:item:ST-403"]').innerText()
@@ -1288,12 +1419,31 @@ try {
       await page.locator('[data-analysis-prepare-comment]').click()
       assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
 
-      // Items list (#/items): truthful report label on ST-410, ordinary ST-411 intact
+      // Items list (#/items): truthful report label on closed ST-410, ordinary ST-411 intact,
+      // and open/reopened ST-419 keeps its active status (NOT report status)!
       await page.goto(`${base}/#/items`)
       await page.locator('[data-item-row="ST-410"] [data-analysis-report-state="available"]').waitFor()
       const listRowText = await page.locator('[data-item-row="ST-410"]').innerText()
       assert.ok(listRowText.includes("评审报告已生成 · 未发到 GitHub"), `items list row must show report status, got: ${listRowText}`)
       assert.equal(await page.locator('[data-item-row="ST-411"] [data-analysis-report-state]').count(), 0, "ordinary item must not have analysis-report badge")
+      await page.locator('[data-item-row="ST-419"]').waitFor()
+      assert.equal(await page.locator('[data-item-row="ST-419"] [data-analysis-report-state]').count(), 0, "open item must not show analysis-report badge")
+      assert.equal(await page.locator('[data-item-row="ST-419"]').getAttribute("data-item-status"), "run", "open item must keep active dot status")
+
+      // Board view: open ST-419 keeps running status, never "评审报告已生成 · 未发到 GitHub"
+      await page.locator('[data-testid="items-view-board"]').click().catch(async () => {
+        await page.getByRole("tab", { name: "看板" }).click()
+      })
+      await page.locator('[data-items-board]').waitFor()
+      const boardText = await page.locator('[data-items-board]').innerText()
+      assert.ok(!boardText.includes("PR 评审 #419 acme/demo-app\n评审报告已生成"), "board open column must not show report publish status for open ST-419")
+
+      // Reopened item stage (#/items/ST-419): shows active status, hides report badge & Prepare Comment
+      await page.goto(`${base}/#/items/ST-419`)
+      await page.locator('[data-state-title]').waitFor()
+      const openStageTitle = await page.locator('[data-state-title]').innerText()
+      assert.equal(openStageTitle.includes("评审报告已生成"), false, `open item stage must not say report status, got: ${openStageTitle}`)
+      assert.equal(await page.locator('[data-analysis-prepare-comment]').count(), 0, "open item stage must not offer Prepare Comment")
 
       // Mobile 390x844: sheet recent deliveries, items list & item page have no horizontal overflow and truthful report status
       await page.setViewportSize({ width: 390, height: 844 })

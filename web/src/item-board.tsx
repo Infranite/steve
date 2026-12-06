@@ -1,7 +1,7 @@
 /* The items board, on affectUI's Agent Inbox, with Steve's own data: every item's one state (item-state.ts via
  * itemDisplayState) decides its column the way the items page counts and filters it (item-lanes.ts).
  * Plan counts are projected with the list. The plan text is loaded when the item is opened. */
-import { analysisReportLabelKey, analysisReportTone } from "@/analysis-report"
+import { analysisReportLabelKey, analysisReportTone, closedAnalysisReport } from "@/analysis-report"
 import { AgentInbox, type AgentTask } from "@/components/affect/agent-inbox"
 import { besideState, laneOf } from "@/item-lanes"
 import { stepOf } from "@/running-pill"
@@ -16,8 +16,9 @@ export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
   const tasks: AgentTask[] = xs.flatMap((i) => {
     const s = itemDisplayState(i), lane = laneOf(s)
     if (!lane) return []
-    const said = i.analysisReport ? t(analysisReportLabelKey(i.analysisReport)) : t(`views:itemState.${s.kind}`)
-    const tone = i.analysisReport ? analysisReportTone(i.analysisReport.state) : s.tone
+    const closedReport = closedAnalysisReport(s.kind, i.analysisReport)
+    const said = closedReport ? t(analysisReportLabelKey(closedReport)) : t(`views:itemState.${s.kind}`)
+    const tone = closedReport ? analysisReportTone(closedReport.state) : s.tone
     // the line under the title: what it is on, without the state the pill beside it already says
     const desc = besideState(stepOf(i, ""), said)
     const details = (i.project || i.due || i.tags?.length) ? (

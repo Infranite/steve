@@ -628,14 +628,15 @@ test("today timeline derives spacing from marker height and prevents overlap acr
   )
   assert.equal(chatRightModel.DONE_MARKER_MIN_GAP_MIN, expectedMinGap)
 
-  // 3 items in one hour
+  // 3 items in one hour (all analysis reports -> counted under totalReportCount, not totalDoneCount)
   const threeInHour = [
     makeDoneRow(1, 9, 5, "PR 评审 #1", { kind: "pr_review", state: "available" }),
     makeDoneRow(2, 9, 18, "PR 评审 #2", { kind: "pr_review", state: "available" }),
     makeDoneRow(3, 9, 35, "PR 评审 #3", { kind: "pr_review", state: "done", url: "https://github.com/acme/demo/pull/3#issuecomment-1" }),
   ]
   const m3 = buildTodayTimelineModel({ events: [], todos: [], doneRows: threeInHour, nowMs, tz })
-  assert.equal(m3.totalDoneCount, 3)
+  assert.equal(m3.totalDoneCount, 0)
+  assert.equal(m3.totalReportCount, 3)
   assert.deepEqual(m3.doneMarkers.flatMap((m) => m.entries.map((e) => e.key)), threeInHour.map((r) => r.key))
   assertMarkersNeverOverlap(m3, "3-in-hour")
 
@@ -649,6 +650,7 @@ test("today timeline derives spacing from marker height and prevents overlap acr
   ]
   const m5 = buildTodayTimelineModel({ events: [], todos: [], doneRows: fiveInHour, nowMs, tz })
   assert.equal(m5.totalDoneCount, 5)
+  assert.equal(m5.totalReportCount, 0)
   assert.deepEqual(m5.doneMarkers.flatMap((m) => m.entries.map((e) => e.key)), fiveInHour.map((r) => r.key))
   assertMarkersNeverOverlap(m5, "5-in-hour")
 
@@ -677,4 +679,58 @@ test("today timeline derives spacing from marker height and prevents overlap acr
   assert.equal(mSpaced.doneMarkers.length, 3)
   assert.deepEqual(mSpaced.doneMarkers.map((m) => m.key), spaced.map((r) => r.key))
   assertMarkersNeverOverlap(mSpaced, "well-spaced")
+})
+
+test("today timeline handles short min-height meetings, cols=2 clusters, stable cluster keys, and separate report counts", () => {
+  const tz = "Asia/Shanghai"
+  const nowMs = Date.UTC(2026, 11, 6, 18 - 8, 30, 0)
+  const ev = (id, sh, sm, eh, em) => ({
+    id,
+    meeting_id: id,
+    calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" },
+    title: id,
+    all_day: false,
+    start_ms: Date.UTC(2026, 11, 6, sh - 8, sm, 0),
+    end_ms: Date.UTC(2026, 11, 6, eh - 8, em, 0),
+    status: "confirmed",
+    busy_only: false,
+    location: "",
+  })
+
+  // Short 15-min meeting (13:00-13:15, visually 22px tall -> down to 13:33) near 13:42 marker (top 13:24)
+  // AND two cols=2 meetings (10:00-11:00 and 10:00-10:30) where only the first reaches 10:45 marker
+  const rows = [
+    makeDoneRow(50, 10, 45, "PR 评审 #50", { kind: "pr_review", state: "available" }),
+    makeDoneRow(51, 13, 42, "补齐核对清单"),
+    makeDoneRow(52, 16, 10, "Cluster one"),
+    makeDoneRow(53, 16, 20, "Cluster two"),
+  ]
+  const events = [
+    ev("ev_col_long", 10, 0, 11, 0),
+    ev("ev_col_short", 10, 0, 10, 30),
+    ev("ev_short_15", 13, 0, 13, 15),
+  ]
+
+  const m = buildTodayTimelineModel({ events, todos: [], doneRows: rows, nowMs, tz })
+  assert.equal(m.totalDoneCount, 3, "ordinary done count must exclude analysis reports")
+  assert.equal(m.totalReportCount, 1, "report count must track analysis reports separately")
+
+  const mShort = m.doneMarkers.find((x) => x.key === "done:item:ST-51")
+  assert.equal(mShort?.hasEventNear, true, "short 13:00-13:15 min-height meeting must mark 13:42 marker as hasEventNear")
+
+  const evColShort = m.timedEvents.find((x) => x.id === "ev_col_short")
+  const evColLong = m.timedEvents.find((x) => x.id === "ev_col_long")
+  assert.equal(evColLong?.besideMarker, true, "10:00-11:00 must share row beside 10:45 marker")
+  assert.equal(evColShort?.besideMarker, true, "sibling cols=2 event in same overlap group must share tracked width cleanly")
+
+  const cluster = m.doneMarkers.find((x) => x.entries.length === 2)
+  const mGrown = buildTodayTimelineModel({
+    events,
+    todos: [],
+    doneRows: [...rows, makeDoneRow(54, 16, 28, "Cluster three")],
+    nowMs,
+    tz,
+  })
+  const grownCluster = mGrown.doneMarkers.find((x) => x.entries.length === 3)
+  assert.equal(cluster?.key, grownCluster?.key, "cluster key must stay stable when count grows")
 })

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{DELIVERY_COLS, DeliveryRow};
 use crate::contract::{Q, Row};
@@ -614,6 +614,7 @@ pub fn set_last_delivery(c: &mut W<'_>, id: &str, at: i64) -> Result<()> {
 
 /// Deletes the repo with its PRs, checks and issues (links and artifacts on items stay).
 pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
+    let ws = repo_get(c, id)?.map(|r| r.workspace_id);
     for table in ["gh_checks", "gh_prs", "gh_issues"] {
         c.exec(
             Query::delete()
@@ -626,6 +627,9 @@ pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
             .from_table("gh_repos")
             .and_where(Expr::col("id").eq(id)),
     )?;
+    if let Some(ws) = ws {
+        super::analysis::emit_analysis_items_for_repo(c, &ws, id)?;
+    }
     Ok(())
 }
 
@@ -714,7 +718,7 @@ pub fn upsert_pr(c: &mut W<'_>, p: &PrRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
-    if prev.is_some_and(|old| {
+    if prev.is_none_or(|old| {
         old.state != p.state || old.draft != p.draft || old.head_sha != p.head_sha
     }) {
         super::analysis::emit_analysis_items_for_target(
@@ -908,7 +912,7 @@ pub fn upsert_issue(c: &mut W<'_>, i: &IssueRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
-    if prev.is_some_and(|old| old.state != i.state) {
+    if prev.is_none_or(|old| old.state != i.state) {
         super::analysis::emit_analysis_items_for_target(
             c,
             &i.workspace_id,
@@ -1105,6 +1109,86 @@ pub fn effect_of(c: &mut impl Read, decision: &str) -> Result<Option<EffectRow>>
             .and_where(Expr::col("decision_id").eq(decision)),
         effect_row,
     )
+}
+
+pub(crate) fn effects_of_decisions(
+    c: &mut impl Read,
+    decisions: &[&str],
+) -> Result<Vec<EffectRow>> {
+    if decisions.is_empty() {
+        return Ok(Vec::new());
+    }
+    c.all(
+        Query::select()
+            .columns(EFFECT_COLS)
+            .from("gh_effects")
+            .and_where(Expr::col("decision_id").is_in(decisions.iter().copied())),
+        effect_row,
+    )
+}
+
+pub(crate) fn enabled_repo_ids(
+    c: &mut impl Read,
+    ws: &str,
+    repo_ids: &[&str],
+) -> Result<HashSet<String>> {
+    if repo_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<String> = c.all(
+        Query::select()
+            .column("id")
+            .from("gh_repos")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("enabled").eq(1_i64))
+            .and_where(Expr::col("id").is_in(repo_ids.iter().copied())),
+        |r| r.get(0),
+    )?;
+    Ok(ids.into_iter().collect())
+}
+
+pub(crate) fn pr_heads_for_numbers(
+    c: &mut impl Read,
+    repo_ids: &[&str],
+    numbers: &[i64],
+) -> Result<HashMap<(String, i64), Option<String>>> {
+    if repo_ids.is_empty() || numbers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, i64, String, i64, String)> = c.all(
+        Query::select()
+            .columns(["repo_id", "number", "state", "draft", "head_sha"])
+            .from("gh_prs")
+            .and_where(Expr::col("repo_id").is_in(repo_ids.iter().copied()))
+            .and_where(Expr::col("number").is_in(numbers.iter().copied())),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for (repo_id, number, state, draft, head_sha) in rows {
+        let open_head = (state == "open" && draft == 0).then_some(head_sha);
+        out.insert((repo_id, number), open_head);
+    }
+    Ok(out)
+}
+
+pub(crate) fn open_issue_numbers(
+    c: &mut impl Read,
+    repo_ids: &[&str],
+    numbers: &[i64],
+) -> Result<HashSet<(String, i64)>> {
+    if repo_ids.is_empty() || numbers.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<(String, i64)> = c.all(
+        Query::select()
+            .columns(["repo_id", "number"])
+            .from("gh_issues")
+            .and_where(Expr::col("repo_id").is_in(repo_ids.iter().copied()))
+            .and_where(Expr::col("number").is_in(numbers.iter().copied()))
+            .and_where(Expr::col("state").eq("open")),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Earliest `next_at` (ms) among pending or unknown effects, or `None` when none are scheduled.

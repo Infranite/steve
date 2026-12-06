@@ -300,7 +300,7 @@ export function MuseItemStage({
           <Robot k={stageBotId} size={mascotSize} live cue={effectiveCue} listenGlobalCue={false} />
         </button>
 
-        <div className={cn("min-w-0 flex-1", !detail && !speechText && !item.analysisReport && "self-center")}>
+        <div className={cn("min-w-0 flex-1", !detail && !speechText && state.kind !== "done" && "self-center")}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
             {item.analysisReport && state.kind === "done" ? (
               <>
@@ -356,7 +356,7 @@ export function MuseItemStage({
             <p className="mt-0.5 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
           )}
 
-          {item.analysisReport && (
+          {item.analysisReport && state.kind === "done" && (
             <AnalysisReportActions itemId={item.id} report={item.analysisReport} />
           )}
 

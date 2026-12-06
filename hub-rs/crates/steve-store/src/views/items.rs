@@ -255,16 +255,16 @@ fn hydrate_analysis_reports(
     c: &mut impl Read,
     rows: Vec<(ItemView, bool)>,
 ) -> Result<Vec<ItemView>> {
+    let targets: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|(_, has_analysis)| *has_analysis)
+        .map(|(v, _)| (v.ws.as_str(), v.id.as_str()))
+        .collect();
+    let mut reports = crate::github::analysis_report_views_batch(c, &targets)?;
     let mut out = Vec::with_capacity(rows.len());
     for (mut v, has_analysis) in rows {
         if has_analysis {
-            match crate::github::analysis_report_view(c, v.ws.as_str(), v.id.as_str(), None) {
-                Ok(report) => v.analysis_report = report,
-                Err(crate::StoreError::Json(err)) => {
-                    tracing::warn!(item = %v.id, error = %err, "ignoring corrupt github_analysis link on item view");
-                }
-                Err(err) => return Err(err),
-            }
+            v.analysis_report = reports.remove(&(v.ws.to_string(), v.id.to_string()));
         }
         out.push(v);
     }

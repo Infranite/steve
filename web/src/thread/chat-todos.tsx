@@ -381,7 +381,7 @@ export function ChatTodosPane({
     const timeText = formatTime(row.time, now)
     const doneNote =
       variant === "done" && report ? t(analysisReportLabelKey(report)) : row.note
-    const rowLabel = [row.title, row.projectName ?? row.sourceLabel, doneNote, timeText].filter(Boolean).join(" · ")
+    const rowLabel = [row.title, row.projectName ?? row.sourceLabel, timeText].filter(Boolean).join(" · ")
     return (
       <div
         key={row.key}
