@@ -1682,6 +1682,11 @@ pub enum NodeUpgradeFailureCode {
     UnpackTimeout,
     DownloadStall,
     DownloadFailed,
+    ClockSkew,
+    AuthRefused,
+    StageConflict,
+    RedirectRefused,
+    LocalStorage,
     ChecksumMismatch,
     SizeMismatch,
     UnpackFailed,
@@ -1693,6 +1698,53 @@ pub enum NodeUpgradeFailureCode {
     HubRestarted,
     HubRestartedUnknown,
     NodeFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeUpgradeFailureCode {
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::PrepareFailed => "prepare_failed",
+            Self::StageRefused => "stage_refused",
+            Self::StageStall => "stage_stall",
+            Self::UnpackTimeout => "unpack_timeout",
+            Self::DownloadStall => "download_stall",
+            Self::DownloadFailed => "download_failed",
+            Self::ClockSkew => "clock_skew",
+            Self::AuthRefused => "auth_refused",
+            Self::StageConflict => "stage_conflict",
+            Self::RedirectRefused => "redirect_refused",
+            Self::LocalStorage => "local_storage",
+            Self::ChecksumMismatch => "checksum_mismatch",
+            Self::SizeMismatch => "size_mismatch",
+            Self::UnpackFailed => "unpack_failed",
+            Self::DrainTimeout => "drain_timeout",
+            Self::SwitchRefused => "switch_refused",
+            Self::SwitchUnknown => "switch_unknown",
+            Self::RolledBack => "rolled_back",
+            Self::RollbackFailedHealth => "rollback_failed_health",
+            Self::HubRestarted => "hub_restarted",
+            Self::HubRestartedUnknown => "hub_restarted_unknown",
+            Self::NodeFailed => "node_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Last transient failure kind observed while retrying an HTTP upgrade download before giving up
+/// with [`NodeUpgradeFailureCode::DownloadStall`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeTransientError {
+    TunnelFailed,
+    TlsError,
+    ConnectFailed,
+    ReadTimeout,
+    RateLimited,
+    ServerError,
+    StreamInterrupted,
     #[serde(other)]
     Unknown,
 }
@@ -1725,6 +1777,14 @@ pub struct NodeUpgradeFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub duration_ms: Option<u64>,
+    /// Signed clock difference (`hub_ms - local_ms`) in milliseconds when `code` is `ClockSkew`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub skew_ms: Option<i64>,
+    /// Last transient error kind observed before giving up with `DownloadStall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub transient_error: Option<NodeUpgradeTransientError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub running_turns: Option<i64>,
@@ -1750,6 +1810,8 @@ impl NodeUpgradeFailure {
             total: None,
             offset: None,
             duration_ms: None,
+            skew_ms: None,
+            transient_error: None,
             running_turns: None,
             expected_sha256: None,
             actual_sha256: None,
@@ -2015,12 +2077,49 @@ mod login_shell_path_tests {
         );
 
         let forward_compat: NodeUpgradeFailure = serde_json::from_str(
-            r#"{"step":"future_step","code":"future_code","switched":false,"path":"future_path","extra_hint":"ignored"}"#,
+            r#"{"step":"future_step","code":"future_code","switched":false,"path":"future_path","transient_error":"future_transient","extra_hint":"ignored"}"#,
         )
         .expect("future enum variants and extra fields must decode as Unknown");
         assert_eq!(forward_compat.step, NodeUpgradeStep::Unknown);
         assert_eq!(forward_compat.code, NodeUpgradeFailureCode::Unknown);
         assert_eq!(forward_compat.path, Some(NodeUpgradeTransferPath::Unknown));
+        assert_eq!(
+            forward_compat.transient_error,
+            Some(NodeUpgradeTransientError::Unknown)
+        );
         assert!(!forward_compat.switched);
+
+        let mut skew = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::ClockSkew,
+            false,
+        );
+        skew.path = Some(NodeUpgradeTransferPath::Http);
+        skew.skew_ms = Some(-420_000);
+        let skew_raw = serde_json::to_string(&skew).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(&skew_raw).unwrap(),
+            skew
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::ClockSkew.metric_label(),
+            "clock_skew"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::AuthRefused.metric_label(),
+            "auth_refused"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::StageConflict.metric_label(),
+            "stage_conflict"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::RedirectRefused.metric_label(),
+            "redirect_refused"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::LocalStorage.metric_label(),
+            "local_storage"
+        );
     }
 }

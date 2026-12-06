@@ -140,7 +140,9 @@ rpc_table! {
     // Host-confirmed policy proposals only (no remote approve/set RPCs exist on the wire).
     NODE_POLICY_REQUEST = "node.policy_request": HubToNode Control Command false;
     NODE_POLICY_CANCEL = "node.policy_cancel": HubToNode Control Command false;
-    // Lost after it was written: ask its state (`node.upgrade_status`), never stage or switch again.
+    // Capability-gated by `FEATURE_NODE_UPGRADE_STATUS`: returns `NodeUpgradeState` with
+    // structured failure details; `upgrade_v1::UPGRADE_STATUS` remains the permanent channel for
+    // upgrade-only links and older peers.
     NODE_UPGRADE_STATUS = "node.upgrade_status": HubToNode Control Read false;
     // Lost after it was written: ask its state (`node.remove_status`), never begin or commit again.
     NODE_REMOVE = "node.remove": HubToNode Control Command true;

@@ -13,15 +13,11 @@ use tokio::time::Instant;
 use super::now;
 
 /// Maximum silence without any transfer progress or unpack completion before staging fails.
-pub const STAGE_STALL: Duration = Duration::from_secs(10 * 60);
-/// Total cap on reconnect-only HTTP retries that deliver zero newly received bytes, aligned with
-/// [`STAGE_STALL`] so idle reconnect loops cannot reset the stall deadline indefinitely.
-pub const MAX_RECONNECT_WITHOUT_NEW_BYTES: Duration = STAGE_STALL;
+pub const STAGE_STALL: Duration = steve_node_wire::identity::UPGRADE_STAGE_STALL;
 /// Window after the last progress instant during which a measured throughput rate stays fresh.
 pub const RATE_FRESH: Duration = Duration::from_secs(3);
-/// Extended rate freshness window when throughput is driven by periodic Node progress reports
-/// (covers three 15-second report intervals).
-pub const NODE_RATE_FRESH: Duration = Duration::from_secs(45);
+/// Extended rate freshness window when throughput is driven by periodic Node progress reports.
+pub const NODE_RATE_FRESH: Duration = steve_node_wire::identity::UPGRADE_NODE_RATE_FRESH;
 /// Minimum transfer duration before a throughput estimate is published.
 pub const RATE_MIN_ELAPSED: Duration = Duration::from_secs(1);
 
@@ -157,7 +153,7 @@ impl TransferBoard {
     /// cancel receiver (`None` if `op` has not begun or already left `staging`).
     /// Only refreshes the stall watchdog on reconnect when `start` strictly advances past the
     /// Node's previously confirmed offset, capping reconnect-only loops with zero newly received
-    /// bytes to [`MAX_RECONNECT_WITHOUT_NEW_BYTES`].
+    /// bytes to [`STAGE_STALL`].
     pub fn open_http(&self, op: &str, start: u64) -> Option<watch::Receiver<bool>> {
         let mut map = self.lock();
         let entry = map.get_mut(op)?;

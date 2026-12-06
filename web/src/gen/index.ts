@@ -172,6 +172,7 @@ export type { NodeUpgradeFailure } from "./NodeUpgradeFailure";
 export type { NodeUpgradeFailureCode } from "./NodeUpgradeFailureCode";
 export type { NodeUpgradeStep } from "./NodeUpgradeStep";
 export type { NodeUpgradeTransferPath } from "./NodeUpgradeTransferPath";
+export type { NodeUpgradeTransientError } from "./NodeUpgradeTransientError";
 export type { NodeVitalsDay } from "./NodeVitalsDay";
 export type { NodeVitalsLatest } from "./NodeVitalsLatest";
 export type { NodeVitalsPoint } from "./NodeVitalsPoint";

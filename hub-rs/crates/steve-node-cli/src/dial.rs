@@ -73,11 +73,48 @@ const PROGRESS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Short timeout for pairing and key-rotation control requests.
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn client_with_trust(trust: &Trust, mut b: reqwest::ClientBuilder) -> Result<reqwest::Client> {
-    if let Some(cfg) = tls::client_config(trust).map_err(|e| anyhow!(e))? {
+#[derive(Debug)]
+pub(crate) struct UpgradeHttpOpenError {
+    pub(crate) kind: steve_node_api::NodeUpgradeTransientError,
+    pub(crate) source: anyhow::Error,
+}
+
+impl UpgradeHttpOpenError {
+    fn new(kind: steve_node_api::NodeUpgradeTransientError, source: anyhow::Error) -> Self {
+        Self { kind, source }
+    }
+}
+
+impl std::fmt::Display for UpgradeHttpOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for UpgradeHttpOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn client_with_trust(
+    trust: &Trust,
+    mut b: reqwest::ClientBuilder,
+) -> std::result::Result<reqwest::Client, UpgradeHttpOpenError> {
+    if let Some(cfg) = tls::client_config(trust).map_err(|e| {
+        UpgradeHttpOpenError::new(
+            steve_node_api::NodeUpgradeTransientError::TlsError,
+            anyhow!(e),
+        )
+    })? {
         b = b.use_preconfigured_tls((*cfg).clone());
     }
-    Ok(b.build()?)
+    b.build().map_err(|e| {
+        UpgradeHttpOpenError::new(
+            steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+            anyhow!(e),
+        )
+    })
 }
 
 fn http(trust: &Trust) -> Result<reqwest::Client> {
@@ -85,6 +122,7 @@ fn http(trust: &Trust) -> Result<reqwest::Client> {
         trust,
         reqwest::Client::builder().timeout(CONTROL_HTTP_TIMEOUT),
     )
+    .map_err(|e| e.source)
 }
 
 async fn resolve_http_target(
@@ -92,19 +130,43 @@ async fn resolve_http_target(
     pin: Option<&str>,
     plain_ok: bool,
     tailcat_program: Option<&Path>,
-) -> Result<(Trust, String, Option<Tunnel>)> {
+) -> std::result::Result<(Trust, String, Option<Tunnel>), UpgradeHttpOpenError> {
     let tunnel = match tailcat::parse(hub_url) {
-        Some((addr, port)) => Some(match tailcat_program {
-            Some(prog) => Tunnel::open_with(prog, addr, port).await?,
-            None => Tunnel::open(addr, port).await?,
-        }),
+        Some((addr, port)) => Some(
+            match tailcat_program {
+                Some(prog) => Tunnel::open_with(prog, addr, port).await,
+                None => Tunnel::open(addr, port).await,
+            }
+            .map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::TunnelFailed,
+                    e,
+                )
+            })?,
+        ),
         None => None,
     };
     let (trust, base) = match &tunnel {
         Some(t) => (Trust::LoopbackPlaintext, t.url.clone()),
         None => {
-            let trust = tls::policy(&ws_url(hub_url)?, pin, plain_ok).map_err(|e| anyhow!(e))?;
-            same_host(hub_url)?;
+            let ws = ws_url(hub_url).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+                    e,
+                )
+            })?;
+            let trust = tls::policy(&ws, pin, plain_ok).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::TlsError,
+                    anyhow!(e),
+                )
+            })?;
+            same_host(hub_url).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+                    e,
+                )
+            })?;
             (trust, hub_url.trim_end_matches('/').to_string())
         }
     };
@@ -118,7 +180,9 @@ async fn hub_http(
     pin: Option<&str>,
     plain_ok: bool,
 ) -> Result<(reqwest::Client, String, Option<Tunnel>)> {
-    let (trust, base, tunnel) = resolve_http_target(hub_url, pin, plain_ok, None).await?;
+    let (trust, base, tunnel) = resolve_http_target(hub_url, pin, plain_ok, None)
+        .await
+        .map_err(|e| e.source)?;
     Ok((http(&trust)?, base, tunnel))
 }
 
@@ -139,7 +203,7 @@ pub(crate) async fn hub_upgrade_http(
     connect_timeout: Duration,
     read_timeout: Duration,
     tailcat_program: Option<&Path>,
-) -> Result<HubUpgradeHttp> {
+) -> std::result::Result<HubUpgradeHttp, UpgradeHttpOpenError> {
     let (trust, base, tunnel) =
         resolve_http_target(hub_url, pin, plain_ok, tailcat_program).await?;
     let download = client_with_trust(

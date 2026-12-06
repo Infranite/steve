@@ -19,7 +19,8 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -37,22 +38,15 @@ pub const DIR: &str = "updates/node";
 const ARCHIVE_MAX: u64 = 512 * 1024 * 1024;
 /// The most an archive may unpack to.
 const UNPACKED_MAX: u64 = 2 * 1024 * 1024 * 1024;
-/// Inactivity limit with zero newly received bytes before HTTP staging gives up (matches Hub's
-/// 10-minute inactivity watchdog).
-const STALL_PATIENCE: Duration = Duration::from_secs(10 * 60);
-/// Hard cap on reconnect-only HTTP loops delivering zero newly received bytes.
-const MAX_RECONNECT_WITHOUT_BYTES: Duration = STALL_PATIENCE;
 /// Initial exponential backoff delay between transient download reconnects.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 /// Maximum exponential backoff delay between transient download reconnects; kept well below
-/// [`STALL_PATIENCE`] even when added to [`crate::dial::DOWNLOAD_READ_TIMEOUT`].
+/// [`identity::UPGRADE_STAGE_STALL`] even when added to [`crate::dial::DOWNLOAD_READ_TIMEOUT`].
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// Minimum interval between best-effort `POST /node/upgrades/{operation}/progress` reports
-/// (stays comfortably under the Hub's 1-per-10 s GCRA token bucket).
-const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(15);
 /// Read buffer size when re-hashing an existing `.partial-<sha256>` file before resuming.
 const PARTIAL_HASH_BUF_BYTES: usize = 256 * 1024;
-/// Maximum response body size inspected for a structured `clock_skew` JSON payload on `403`.
+/// Maximum response body size inspected for a structured [`identity::UpgradeHttpRefusal`] JSON
+/// payload on `403`.
 const CLOCK_SKEW_BODY_MAX_BYTES: usize = 512;
 /// Maximum byte length persisted in `error` and `failure.detail` so records fit every frame budget.
 const MAX_PERSISTED_ERROR_BYTES: usize = 2048;
@@ -336,7 +330,6 @@ impl Upgrader for ServiceUpgrader {
             plain_ok: pairing.loopback && loopback_plaintext_allowed(),
             identity,
             timing: DownloadTiming::default(),
-            #[cfg(test)]
             tailcat_program: None,
         };
         let mut r = Record {
@@ -466,10 +459,10 @@ impl Default for DownloadTiming {
         Self {
             connect_timeout: crate::dial::DOWNLOAD_CONNECT_TIMEOUT,
             read_timeout: crate::dial::DOWNLOAD_READ_TIMEOUT,
-            stall_patience: MAX_RECONNECT_WITHOUT_BYTES,
+            stall_patience: identity::UPGRADE_STAGE_STALL,
             backoff_initial: BACKOFF_INITIAL,
             backoff_max: BACKOFF_MAX,
-            progress_interval: PROGRESS_REPORT_INTERVAL,
+            progress_interval: identity::UPGRADE_PROGRESS_REPORT_INTERVAL,
         }
     }
 }
@@ -483,7 +476,6 @@ struct UpgradeDownloadConfig {
     plain_ok: bool,
     identity: Arc<Identity>,
     timing: DownloadTiming,
-    #[cfg(test)]
     tailcat_program: Option<PathBuf>,
 }
 
@@ -502,14 +494,29 @@ impl std::fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
-#[derive(Deserialize)]
-struct ClockSkewResponse {
-    error: String,
-    hub_ms: i64,
-}
-
 fn partial_path(releases: &Path, sha256_lower: &str) -> PathBuf {
     releases.join(format!(".partial-{sha256_lower}"))
+}
+
+fn staging_stage_error(
+    code: NodeUpgradeFailureCode,
+    offset: Option<u64>,
+    total: Option<u64>,
+    delete_partial: bool,
+    msg: impl Into<String>,
+) -> StageError {
+    let message = msg.into();
+    let mut failure = NodeUpgradeFailure::new(NodeUpgradeStep::Staging, code, false);
+    failure.path = Some(NodeUpgradeTransferPath::Http);
+    failure.done = offset;
+    failure.offset = offset;
+    failure.total = total;
+    failure.detail = Some(message.clone());
+    StageError {
+        message,
+        failure: Box::new(failure),
+        delete_partial,
+    }
 }
 
 fn download_failed_error(
@@ -517,16 +524,75 @@ fn download_failed_error(
     total: Option<u64>,
     msg: impl Into<String>,
 ) -> StageError {
-    let message = msg.into();
+    staging_stage_error(
+        NodeUpgradeFailureCode::DownloadFailed,
+        offset,
+        total,
+        false,
+        msg,
+    )
+}
+
+fn local_storage_error(
+    offset: Option<u64>,
+    total: Option<u64>,
+    msg: impl Into<String>,
+) -> StageError {
+    staging_stage_error(
+        NodeUpgradeFailureCode::LocalStorage,
+        offset,
+        total,
+        false,
+        msg,
+    )
+}
+
+fn stage_conflict_error(offset: u64, total: u64) -> StageError {
+    staging_stage_error(
+        NodeUpgradeFailureCode::StageConflict,
+        Some(offset),
+        Some(total),
+        false,
+        "fetching stopped: upgrade is no longer staging (HTTP 409 Conflict)",
+    )
+}
+
+fn auth_refused_error(offset: u64, total: u64) -> StageError {
+    staging_stage_error(
+        NodeUpgradeFailureCode::AuthRefused,
+        Some(offset),
+        Some(total),
+        false,
+        "fetching refused (HTTP 403 Forbidden)",
+    )
+}
+
+fn redirect_refused_error(offset: u64, total: u64, status: reqwest::StatusCode) -> StageError {
+    staging_stage_error(
+        NodeUpgradeFailureCode::RedirectRefused,
+        Some(offset),
+        Some(total),
+        false,
+        format!("the paired hub returned an unexpected redirect ({status}); refusing to follow"),
+    )
+}
+
+fn clock_skew_error(offset: u64, total: u64, hub_ms: i64, local_ms: i64) -> StageError {
+    let skew_ms = hub_ms.saturating_sub(local_ms);
+    let delta_s = skew_ms / 1000;
+    let message = format!(
+        "fetching refused (HTTP 403 clock skew: hub clock {hub_ms} ms vs node clock {local_ms} ms, delta {delta_s} s)"
+    );
     let mut failure = NodeUpgradeFailure::new(
         NodeUpgradeStep::Staging,
-        NodeUpgradeFailureCode::DownloadFailed,
+        NodeUpgradeFailureCode::ClockSkew,
         false,
     );
     failure.path = Some(NodeUpgradeTransferPath::Http);
-    failure.done = offset;
-    failure.offset = offset;
-    failure.total = total;
+    failure.done = Some(offset);
+    failure.offset = Some(offset);
+    failure.total = Some(total);
+    failure.skew_ms = Some(skew_ms);
     failure.detail = Some(message.clone());
     StageError {
         message,
@@ -581,10 +647,35 @@ fn checksum_mismatch_error(
     }
 }
 
-fn download_stall_error(offset: u64, total: u64, elapsed: Duration) -> StageError {
+fn transient_error_label(kind: NodeUpgradeTransientError) -> &'static str {
+    match kind {
+        NodeUpgradeTransientError::TunnelFailed => "tunnel failed",
+        NodeUpgradeTransientError::TlsError => "TLS error",
+        NodeUpgradeTransientError::ConnectFailed => "connection failed",
+        NodeUpgradeTransientError::ReadTimeout => "read timeout",
+        NodeUpgradeTransientError::RateLimited => "rate limited",
+        NodeUpgradeTransientError::ServerError => "hub server error",
+        NodeUpgradeTransientError::StreamInterrupted => "stream interrupted",
+        NodeUpgradeTransientError::Unknown => "transient error",
+    }
+}
+
+fn download_stall_error(
+    offset: u64,
+    total: u64,
+    elapsed: Duration,
+    transient_error: Option<NodeUpgradeTransientError>,
+) -> StageError {
     let secs = elapsed.as_secs();
-    let message =
-        format!("fetching stalled at byte {offset} of {total} with no new data for {secs} s");
+    let message = match transient_error {
+        Some(kind) => format!(
+            "fetching stalled at byte {offset} of {total} with no new data for {secs} s (last error: {})",
+            transient_error_label(kind)
+        ),
+        None => {
+            format!("fetching stalled at byte {offset} of {total} with no new data for {secs} s")
+        }
+    };
     let mut failure = NodeUpgradeFailure::new(
         NodeUpgradeStep::Staging,
         NodeUpgradeFailureCode::DownloadStall,
@@ -595,12 +686,46 @@ fn download_stall_error(offset: u64, total: u64, elapsed: Duration) -> StageErro
     failure.offset = Some(offset);
     failure.total = Some(total);
     failure.duration_ms = Some(duration_ms_u64(elapsed));
+    failure.transient_error = transient_error;
     failure.detail = Some(message.clone());
     StageError {
         message,
         failure: Box::new(failure),
         delete_partial: false,
     }
+}
+
+fn classify_reqwest_error(e: &reqwest::Error) -> NodeUpgradeTransientError {
+    if e.is_timeout() {
+        return NodeUpgradeTransientError::ReadTimeout;
+    }
+    let mut has_tls_hint = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        let lower = err.to_string().to_ascii_lowercase();
+        if [
+            "tls",
+            "certificate",
+            "handshake",
+            "invalid peer",
+            "webpki",
+            "rustls",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            has_tls_hint = true;
+            break;
+        }
+        cur = err.source();
+    }
+    if has_tls_hint {
+        return NodeUpgradeTransientError::TlsError;
+    }
+    if e.is_connect() {
+        return NodeUpgradeTransientError::ConnectFailed;
+    }
+    NodeUpgradeTransientError::StreamInterrupted
 }
 
 fn etag_matches(raw: &str, sha_lower: &str) -> bool {
@@ -650,21 +775,41 @@ fn signed_fetch_headers(cfg: &UpgradeDownloadConfig, op: &str) -> (i64, String) 
 
 async fn open_upgrade_http(
     cfg: &UpgradeDownloadConfig,
-) -> anyhow::Result<crate::dial::HubUpgradeHttp> {
-    let plain = cfg.plain_ok;
-    #[cfg(test)]
-    let tailcat_prog = cfg.tailcat_program.as_deref();
-    #[cfg(not(test))]
-    let tailcat_prog: Option<&Path> = None;
+) -> std::result::Result<crate::dial::HubUpgradeHttp, crate::dial::UpgradeHttpOpenError> {
     crate::dial::hub_upgrade_http(
         &cfg.hub_url,
         cfg.pin.as_deref(),
-        plain,
+        cfg.plain_ok,
         cfg.timing.connect_timeout,
         cfg.timing.read_timeout,
-        tailcat_prog,
+        cfg.tailcat_program.as_deref(),
     )
     .await
+}
+
+/// Removes leftover `.partial-*` archives from other builds so switched versions leave no
+/// multi-hundred-megabyte orphan files behind.
+fn prune_stale_partials(releases: &Path, expected_sha_lower: &str) {
+    let keep = format!(".partial-{expected_sha_lower}");
+    let Ok(entries) = std::fs::read_dir(releases) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with(".partial-")
+            && s != keep
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            tracing::debug!(
+                path = %entry.path().display(),
+                error = %e,
+                "could not remove stale partial upgrade archive"
+            );
+        }
+    }
 }
 
 /// Opens an existing `.partial-<sha256>` (or creates a `0600` regular file) and streams existing
@@ -676,14 +821,24 @@ async fn open_and_hash_partial(
     tokio::task::spawn_blocking(move || {
         match std::fs::symlink_metadata(&partial) {
             Ok(meta) => {
-                if !meta.is_file() {
-                    return Err(download_failed_error(
+                if meta.file_type().is_symlink() {
+                    if let Err(e) = std::fs::remove_file(&partial) {
+                        return Err(local_storage_error(
+                            None,
+                            Some(expected_size),
+                            format!(
+                                "removing symlink at partial archive {}: {e}",
+                                partial.display()
+                            ),
+                        ));
+                    }
+                } else if !meta.is_file() {
+                    return Err(local_storage_error(
                         None,
                         Some(expected_size),
                         format!("{} is not a regular file", partial.display()),
                     ));
-                }
-                if meta.len() > expected_size {
+                } else if meta.len() > expected_size {
                     return Err(size_mismatch_error(
                         meta.len(),
                         expected_size,
@@ -696,7 +851,7 @@ async fn open_and_hash_partial(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(download_failed_error(
+                return Err(local_storage_error(
                     None,
                     Some(expected_size),
                     format!("inspecting partial archive: {e}"),
@@ -711,23 +866,24 @@ async fn open_and_hash_partial(
             .custom_flags(libc::O_NOFOLLOW)
             .open(&partial)
             .map_err(|e| {
-                download_failed_error(
+                local_storage_error(
                     None,
                     Some(expected_size),
                     format!("opening partial archive: {e}"),
                 )
             })?;
-        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            download_failed_error(
-                None,
-                Some(expected_size),
-                format!("restricting partial archive permissions: {e}"),
-            )
-        })?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                local_storage_error(
+                    None,
+                    Some(expected_size),
+                    format!("restricting partial archive permissions: {e}"),
+                )
+            })?;
         let len = file
             .metadata()
             .map_err(|e| {
-                download_failed_error(
+                local_storage_error(
                     None,
                     Some(expected_size),
                     format!("reading partial archive metadata: {e}"),
@@ -748,7 +904,7 @@ async fn open_and_hash_partial(
         let mut buf = vec![0u8; PARTIAL_HASH_BUF_BYTES];
         while offset < len {
             let n = file.read(&mut buf).map_err(|e| {
-                download_failed_error(
+                local_storage_error(
                     Some(offset),
                     Some(expected_size),
                     format!("hashing partial archive: {e}"),
@@ -761,7 +917,7 @@ async fn open_and_hash_partial(
             offset += n as u64;
         }
         file.seek(SeekFrom::Start(offset)).map_err(|e| {
-            download_failed_error(
+            local_storage_error(
                 Some(offset),
                 Some(expected_size),
                 format!("seeking partial archive: {e}"),
@@ -771,7 +927,7 @@ async fn open_and_hash_partial(
     })
     .await
     .map_err(|e| {
-        download_failed_error(
+        local_storage_error(
             None,
             Some(expected_size),
             format!("partial archive task failed: {e}"),
@@ -816,20 +972,22 @@ enum ProgressReportOutcome {
     Transient,
 }
 
-async fn post_progress(
-    http: &crate::dial::HubUpgradeHttp,
-    cfg: &UpgradeDownloadConfig,
+async fn post_progress_parts(
+    client: &reqwest::Client,
+    base: &str,
+    hub_id: &str,
+    node_id: &str,
+    identity: &Identity,
     op: &str,
     received: u64,
 ) -> ProgressReportOutcome {
     let at_ms = now();
-    let msg = identity::upgrade_progress_message(&cfg.hub_id, &cfg.node_id, op, at_ms, received);
-    let sig_hex = hex::encode(cfg.identity.sign(&msg));
-    let url = format!("{}/node/upgrades/{op}/progress", http.base);
-    match http
-        .progress
+    let msg = identity::upgrade_progress_message(hub_id, node_id, op, at_ms, received);
+    let sig_hex = hex::encode(identity.sign(&msg));
+    let url = format!("{base}/node/upgrades/{op}/progress");
+    match client
         .post(url)
-        .header(identity::UPGRADE_FETCH_NODE_HEADER, &cfg.node_id)
+        .header(identity::UPGRADE_FETCH_NODE_HEADER, node_id)
         .header(identity::UPGRADE_FETCH_AT_HEADER, at_ms.to_string())
         .header(identity::UPGRADE_FETCH_SIG_HEADER, sig_hex)
         .json(&serde_json::json!({ "received": received }))
@@ -849,15 +1007,209 @@ async fn post_progress(
     }
 }
 
+struct ProgressReporter {
+    tx: tokio::sync::watch::Sender<Option<u64>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ProgressReporter {
+    fn spawn(
+        http: &crate::dial::HubUpgradeHttp,
+        cfg: &UpgradeDownloadConfig,
+        op: &str,
+        conflict: Arc<AtomicBool>,
+        last_reported: Arc<Mutex<Option<u64>>>,
+    ) -> Self {
+        let (tx, mut rx) = tokio::sync::watch::channel(None::<u64>);
+        let client = http.progress.clone();
+        let base = http.base.clone();
+        let hub_id = cfg.hub_id.clone();
+        let node_id = cfg.node_id.clone();
+        let identity = Arc::clone(&cfg.identity);
+        let op = op.to_string();
+        let interval = cfg.timing.progress_interval;
+        let task = tokio::spawn(async move {
+            let mut next_allowed = tokio::time::Instant::now() + interval;
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                if !interval.is_zero() {
+                    let sleep = tokio::time::sleep_until(next_allowed);
+                    tokio::pin!(sleep);
+                    while tokio::time::Instant::now() < next_allowed {
+                        tokio::select! {
+                            () = &mut sleep => break,
+                            res = rx.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                let latest = *rx.borrow_and_update();
+                let Some(received) = latest else {
+                    continue;
+                };
+                if *last_reported.lock().unwrap_or_else(|e| e.into_inner()) == Some(received) {
+                    continue;
+                }
+                match post_progress_parts(
+                    &client, &base, &hub_id, &node_id, &identity, &op, received,
+                )
+                .await
+                {
+                    ProgressReportOutcome::Sent => {
+                        *last_reported.lock().unwrap_or_else(|e| e.into_inner()) = Some(received);
+                    }
+                    ProgressReportOutcome::Conflict => {
+                        conflict.store(true, Ordering::Release);
+                        break;
+                    }
+                    ProgressReportOutcome::Transient => {}
+                }
+                next_allowed = tokio::time::Instant::now() + interval;
+            }
+        });
+        Self { tx, task }
+    }
+
+    fn report(&self, offset: u64) {
+        let _ = self.tx.send(Some(offset));
+    }
+}
+
+fn drop_download_http(
+    http: &mut Option<crate::dial::HubUpgradeHttp>,
+    reporter: &mut Option<ProgressReporter>,
+) {
+    if http.as_ref().is_some_and(|h| h.tunnel.is_some()) {
+        *reporter = None;
+    }
+    *http = None;
+}
+
+struct StallTracker {
+    highest_offset: u64,
+    last_new_byte: tokio::time::Instant,
+    backoff: Duration,
+    backoff_initial: Duration,
+    backoff_max: Duration,
+    stall_patience: Duration,
+    last_transient: Option<NodeUpgradeTransientError>,
+}
+
+impl StallTracker {
+    fn new(initial_offset: u64, timing: &DownloadTiming) -> Self {
+        Self {
+            highest_offset: initial_offset,
+            last_new_byte: tokio::time::Instant::now(),
+            backoff: timing.backoff_initial,
+            backoff_initial: timing.backoff_initial,
+            backoff_max: timing.backoff_max,
+            stall_patience: timing.stall_patience,
+            last_transient: None,
+        }
+    }
+
+    fn observe_offset(&mut self, next_offset: u64) {
+        if next_offset > self.highest_offset {
+            self.highest_offset = next_offset;
+            self.last_new_byte = tokio::time::Instant::now();
+            self.backoff = self.backoff_initial;
+            self.last_transient = None;
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.stall_patience
+            .saturating_sub(self.last_new_byte.elapsed())
+    }
+
+    fn clear_transient(&mut self) {
+        self.last_transient = None;
+    }
+
+    fn record_transient(
+        &mut self,
+        kind: NodeUpgradeTransientError,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        self.last_transient = Some(kind);
+        let remaining = self.remaining();
+        let ra = retry_after.map(|d| d.min(self.backoff_max));
+        let wait = ra
+            .map_or(self.backoff, |d| self.backoff.max(d))
+            .min(remaining);
+        self.backoff = (self.backoff * 2).min(self.backoff_max);
+        wait
+    }
+
+    fn stall_error(
+        &self,
+        offset: u64,
+        total: u64,
+        fallback: Option<NodeUpgradeTransientError>,
+    ) -> StageError {
+        download_stall_error(
+            offset,
+            total,
+            self.last_new_byte.elapsed(),
+            self.last_transient.or(fallback),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchOutcome {
+    Ok,
+    CachedPartial,
+}
+
+impl FetchOutcome {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::CachedPartial => "cached_partial",
+        }
+    }
+}
+
 /// Fetch, check, unpack and verify; the staged release's directory.
 async fn stage_release(
     home: &Path,
     cfg: &UpgradeDownloadConfig,
     u: &NodeUpgrade,
 ) -> Result<PathBuf, StageError> {
+    let started = Instant::now();
+    let res = stage_release_inner(home, cfg, u).await;
+    let outcome = match &res {
+        Ok((_, fetch_outcome)) => fetch_outcome.metric_label(),
+        Err(e) => e.failure.code.metric_label(),
+    };
+    metrics::histogram!(
+        "steve_node_upgrade_http_duration_seconds",
+        "outcome" => outcome,
+    )
+    .record(started.elapsed().as_secs_f64());
+    res.map(|(dir, _)| dir)
+}
+
+async fn stage_release_inner(
+    home: &Path,
+    cfg: &UpgradeDownloadConfig,
+    u: &NodeUpgrade,
+) -> Result<(PathBuf, FetchOutcome), StageError> {
     let releases = home.join("releases");
     if let Err(e) = std::fs::create_dir_all(&releases) {
-        return Err(download_failed_error(
+        return Err(local_storage_error(
             None,
             Some(u.size),
             format!("creating releases dir: {e}"),
@@ -865,15 +1217,19 @@ async fn stage_release(
     }
     let op = u.operation.as_str();
     let sha_lower = u.sha256.to_ascii_lowercase();
+    prune_stale_partials(&releases, &sha_lower);
     let partial = partial_path(&releases, &sha_lower);
     let staging = releases.join(format!(".upgrade-{op}"));
 
-    if let Err(e) = fetch_http(cfg, u, &partial, &sha_lower).await {
-        if e.delete_partial {
-            let _ = std::fs::remove_file(&partial);
+    let fetch_outcome = match fetch_http(cfg, u, &partial, &sha_lower).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if e.delete_partial {
+                let _ = std::fs::remove_file(&partial);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     let (a, s, b) = (partial.clone(), staging.clone(), u.build.clone());
     let home_dir = home.to_owned();
@@ -929,23 +1285,13 @@ async fn stage_release(
         if staging.exists() {
             let _ = std::fs::remove_dir_all(&staging);
         }
-        let message = format!("moving staged release into place: {e}");
-        let mut failure = NodeUpgradeFailure::new(
-            NodeUpgradeStep::Staging,
-            NodeUpgradeFailureCode::UnpackFailed,
-            false,
-        );
-        failure.path = Some(NodeUpgradeTransferPath::Http);
-        failure.done = Some(u.size);
-        failure.total = Some(u.size);
-        failure.detail = Some(message.clone());
-        return Err(StageError {
-            message,
-            failure: Box::new(failure),
-            delete_partial: true,
-        });
+        return Err(local_storage_error(
+            Some(u.size),
+            Some(u.size),
+            format!("moving staged release into place: {e}"),
+        ));
     }
-    Ok(dest)
+    Ok((dest, fetch_outcome))
 }
 
 async fn read_clock_skew_detail(
@@ -972,22 +1318,14 @@ async fn read_clock_skew_detail(
             }
         }
     }
-    let msg = if !overflow_or_err && !buf.is_empty() {
-        if let Ok(parsed) = serde_json::from_slice::<ClockSkewResponse>(&buf)
-            && parsed.error == "clock_skew"
-        {
-            let delta_s = (parsed.hub_ms - local_ms) / 1000;
-            format!(
-                "fetching refused (HTTP 403 clock_skew: hub clock {} ms vs node clock {} ms, delta {delta_s} s)",
-                parsed.hub_ms, local_ms
-            )
-        } else {
-            "fetching refused (HTTP 403 Forbidden)".to_string()
-        }
-    } else {
-        "fetching refused (HTTP 403 Forbidden)".to_string()
-    };
-    download_failed_error(Some(offset), Some(total), msg)
+    if !overflow_or_err
+        && !buf.is_empty()
+        && let Ok(identity::UpgradeHttpRefusal::ClockSkew { hub_ms }) =
+            serde_json::from_slice::<identity::UpgradeHttpRefusal>(&buf)
+    {
+        return clock_skew_error(offset, total, hub_ms, local_ms);
+    }
+    auth_refused_error(offset, total)
 }
 
 async fn fetch_http(
@@ -995,50 +1333,61 @@ async fn fetch_http(
     u: &NodeUpgrade,
     partial: &Path,
     sha_lower: &str,
-) -> Result<(), StageError> {
-    let started = Instant::now();
-    let (mut file, mut hash, mut offset) =
-        open_and_hash_partial(partial.to_path_buf(), u.size).await?;
+) -> Result<FetchOutcome, StageError> {
+    match fetch_http_once(cfg, u, partial, sha_lower).await {
+        Ok(outcome) => Ok(outcome),
+        Err((e, true)) if e.failure.code == NodeUpgradeFailureCode::ChecksumMismatch => {
+            tracing::warn!(
+                "node upgrade {}: resumed partial failed SHA256 verification; removing and retrying from offset 0",
+                u.operation
+            );
+            metrics::counter!("steve_node_upgrade_http_retries_total").increment(1);
+            let _ = std::fs::remove_file(partial);
+            fetch_http_once(cfg, u, partial, sha_lower)
+                .await
+                .map_err(|(err, _)| err)
+        }
+        Err((e, _)) => Err(e),
+    }
+}
+
+async fn fetch_http_once(
+    cfg: &UpgradeDownloadConfig,
+    u: &NodeUpgrade,
+    partial: &Path,
+    sha_lower: &str,
+) -> std::result::Result<FetchOutcome, (StageError, bool)> {
+    let (mut file, mut hash, mut offset) = open_and_hash_partial(partial.to_path_buf(), u.size)
+        .await
+        .map_err(|e| (e, false))?;
+    let mut resumed_from_partial = offset > 0;
     if offset == u.size {
         let actual = hex::encode(hash.finalize());
         if actual == sha_lower {
-            metrics::histogram!(
-                "steve_node_upgrade_http_duration_seconds",
-                "outcome" => "cached_partial",
-            )
-            .record(started.elapsed().as_secs_f64());
-            return Ok(());
+            return Ok(FetchOutcome::CachedPartial);
         }
-        return Err(checksum_mismatch_error(
-            offset,
-            u.size,
-            sha_lower.to_string(),
-            actual,
+        return Err((
+            checksum_mismatch_error(offset, u.size, sha_lower.to_string(), actual),
+            resumed_from_partial,
         ));
     }
 
     let op = u.operation.as_str();
     let mut http: Option<crate::dial::HubUpgradeHttp> = None;
-    let mut last_new_byte = tokio::time::Instant::now();
-    let mut backoff = cfg.timing.backoff_initial;
-    let mut last_progress_at = tokio::time::Instant::now();
-    let mut last_reported: Option<u64> = None;
+    let mut reporter: Option<ProgressReporter> = None;
+    let conflict = Arc::new(AtomicBool::new(false));
+    let last_reported = Arc::new(Mutex::new(None::<u64>));
+    let mut stall = StallTracker::new(offset, &cfg.timing);
 
     while offset < u.size {
-        let remaining = cfg
-            .timing
-            .stall_patience
-            .saturating_sub(last_new_byte.elapsed());
+        if conflict.load(Ordering::Acquire) {
+            return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
+        }
+        let remaining = stall.remaining();
         if remaining.is_zero() {
-            metrics::histogram!(
-                "steve_node_upgrade_http_duration_seconds",
-                "outcome" => "stall",
-            )
-            .record(started.elapsed().as_secs_f64());
-            return Err(download_stall_error(
-                offset,
-                u.size,
-                last_new_byte.elapsed(),
+            return Err((
+                stall.stall_error(offset, u.size, None),
+                resumed_from_partial,
             ));
         }
 
@@ -1046,31 +1395,40 @@ async fn fetch_http(
             && let Some(t) = h.tunnel.as_mut()
             && !t.alive()
         {
+            reporter = None;
             http = None;
         }
         if http.is_none() {
             match tokio::time::timeout(remaining, open_upgrade_http(cfg)).await {
-                Ok(Ok(h)) => http = Some(h),
+                Ok(Ok(h)) => {
+                    if reporter.is_none() || h.tunnel.is_some() {
+                        reporter = Some(ProgressReporter::spawn(
+                            &h,
+                            cfg,
+                            op,
+                            Arc::clone(&conflict),
+                            Arc::clone(&last_reported),
+                        ));
+                    }
+                    http = Some(h);
+                }
                 Ok(Err(e)) => {
                     tracing::debug!("node upgrade {op}: opening HTTP download failed: {e:#}");
                     metrics::counter!("steve_node_upgrade_http_retries_total").increment(1);
-                    let wait = backoff.min(remaining);
+                    let wait = stall.record_transient(e.kind, None);
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
                     }
-                    backoff = (backoff * 2).min(cfg.timing.backoff_max);
                     continue;
                 }
                 Err(_) => {
-                    metrics::histogram!(
-                        "steve_node_upgrade_http_duration_seconds",
-                        "outcome" => "stall",
-                    )
-                    .record(started.elapsed().as_secs_f64());
-                    return Err(download_stall_error(
-                        offset,
-                        u.size,
-                        last_new_byte.elapsed(),
+                    return Err((
+                        stall.stall_error(
+                            offset,
+                            u.size,
+                            Some(NodeUpgradeTransientError::ConnectFailed),
+                        ),
+                        resumed_from_partial,
                     ));
                 }
             }
@@ -1095,24 +1453,17 @@ async fn fetch_http(
             Ok(Err(e)) => {
                 tracing::debug!("node upgrade {op}: GET failed at {offset}: {e}");
                 metrics::counter!("steve_node_upgrade_http_retries_total").increment(1);
-                http = None;
-                let wait = backoff.min(remaining);
+                drop_download_http(&mut http, &mut reporter);
+                let wait = stall.record_transient(classify_reqwest_error(&e), None);
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }
-                backoff = (backoff * 2).min(cfg.timing.backoff_max);
                 continue;
             }
             Err(_) => {
-                metrics::histogram!(
-                    "steve_node_upgrade_http_duration_seconds",
-                    "outcome" => "stall",
-                )
-                .record(started.elapsed().as_secs_f64());
-                return Err(download_stall_error(
-                    offset,
-                    u.size,
-                    last_new_byte.elapsed(),
+                return Err((
+                    stall.stall_error(offset, u.size, Some(NodeUpgradeTransientError::ReadTimeout)),
+                    resumed_from_partial,
                 ));
             }
         };
@@ -1125,32 +1476,18 @@ async fn fetch_http(
         .increment(1);
 
         if status == reqwest::StatusCode::CONFLICT {
-            metrics::histogram!(
-                "steve_node_upgrade_http_duration_seconds",
-                "outcome" => "conflict",
-            )
-            .record(started.elapsed().as_secs_f64());
-            return Err(download_failed_error(
-                Some(offset),
-                Some(u.size),
-                "fetching stopped: upgrade is no longer staging (HTTP 409 Conflict)",
-            ));
+            return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            metrics::histogram!(
-                "steve_node_upgrade_http_duration_seconds",
-                "outcome" => "forbidden",
-            )
-            .record(started.elapsed().as_secs_f64());
-            return Err(read_clock_skew_detail(resp, offset, u.size).await);
+            return Err((
+                read_clock_skew_detail(resp, offset, u.size).await,
+                resumed_from_partial,
+            ));
         }
         if status.is_redirection() {
-            return Err(download_failed_error(
-                Some(offset),
-                Some(u.size),
-                format!(
-                    "the paired hub returned an unexpected redirect ({status}); refusing to follow"
-                ),
+            return Err((
+                redirect_refused_error(offset, u.size, status),
+                resumed_from_partial,
             ));
         }
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
@@ -1159,39 +1496,48 @@ async fn fetch_http(
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_unsatisfiable_total);
-            return Err(size_mismatch_error(
-                offset,
-                server_total.unwrap_or(u.size),
-                format!("the partial archive size ({offset}) cannot be resumed (HTTP 416)"),
+            return Err((
+                size_mismatch_error(
+                    offset,
+                    server_total.unwrap_or(u.size),
+                    format!("the partial archive size ({offset}) cannot be resumed (HTTP 416)"),
+                ),
+                resumed_from_partial,
             ));
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::REQUEST_TIMEOUT
             || status.is_server_error()
         {
+            let kind = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                NodeUpgradeTransientError::RateLimited
+            } else if status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                NodeUpgradeTransientError::ReadTimeout
+            } else {
+                NodeUpgradeTransientError::ServerError
+            };
             let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
                 .then(|| parse_retry_after(resp.headers()))
-                .flatten()
-                .map(|d| d.min(cfg.timing.backoff_max));
-            let wait = retry_after
-                .map_or(backoff, |ra| backoff.max(ra))
-                .min(remaining);
+                .flatten();
             tracing::debug!("node upgrade {op}: transient HTTP {status} at {offset}");
             metrics::counter!("steve_node_upgrade_http_retries_total").increment(1);
+            let wait = stall.record_transient(kind, retry_after);
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            backoff = (backoff * 2).min(cfg.timing.backoff_max);
             continue;
         }
         if !matches!(
             status,
             reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT
         ) {
-            return Err(download_failed_error(
-                Some(offset),
-                Some(u.size),
-                format!("fetching failed with terminal status {status}"),
+            return Err((
+                download_failed_error(
+                    Some(offset),
+                    Some(u.size),
+                    format!("fetching failed with terminal status {status}"),
+                ),
+                resumed_from_partial,
             ));
         }
 
@@ -1201,10 +1547,13 @@ async fn fetch_http(
                 .ok()
                 .is_some_and(|raw| etag_matches(raw, sha_lower));
             if !valid {
-                return Err(download_failed_error(
-                    Some(offset),
-                    Some(u.size),
-                    "the hub served an ETag differing from the offered SHA256",
+                return Err((
+                    download_failed_error(
+                        Some(offset),
+                        Some(u.size),
+                        "the hub served an ETag differing from the offered SHA256",
+                    ),
+                    resumed_from_partial,
                 ));
             }
         }
@@ -1213,26 +1562,33 @@ async fn fetch_http(
             if let Some(cl) = resp.content_length()
                 && cl != u.size
             {
-                return Err(size_mismatch_error(
-                    cl,
-                    u.size,
-                    format!(
-                        "the archive's size ({cl}) differs from the offer ({})",
-                        u.size
+                return Err((
+                    size_mismatch_error(
+                        cl,
+                        u.size,
+                        format!(
+                            "the archive's size ({cl}) differs from the offer ({})",
+                            u.size
+                        ),
                     ),
+                    resumed_from_partial,
                 ));
             }
             if offset > 0 {
                 file = reset_partial_blocking(file).await.map_err(|e| {
-                    download_failed_error(
-                        Some(offset),
-                        Some(u.size),
-                        format!("resetting partial archive after full 200 response: {e}"),
+                    (
+                        local_storage_error(
+                            Some(offset),
+                            Some(u.size),
+                            format!("resetting partial archive after full 200 response: {e}"),
+                        ),
+                        resumed_from_partial,
                     )
                 })?;
                 hash = Sha256::new();
                 offset = 0;
-                last_reported = None;
+                resumed_from_partial = false;
+                *last_reported.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         } else {
             let Some(cr_raw) = resp
@@ -1240,66 +1596,76 @@ async fn fetch_http(
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
             else {
-                return Err(download_failed_error(
-                    Some(offset),
-                    Some(u.size),
-                    "HTTP 206 Partial Content response lacked Content-Range",
+                return Err((
+                    download_failed_error(
+                        Some(offset),
+                        Some(u.size),
+                        "HTTP 206 Partial Content response lacked Content-Range",
+                    ),
+                    resumed_from_partial,
                 ));
             };
             let Some((start, end, total)) = parse_content_range(cr_raw) else {
-                return Err(download_failed_error(
-                    Some(offset),
-                    Some(u.size),
-                    format!("malformed Content-Range header: {cr_raw}"),
+                return Err((
+                    download_failed_error(
+                        Some(offset),
+                        Some(u.size),
+                        format!("malformed Content-Range header: {cr_raw}"),
+                    ),
+                    resumed_from_partial,
                 ));
             };
             if total != u.size {
-                return Err(size_mismatch_error(
-                    total,
-                    u.size,
-                    format!(
-                        "the archive's size ({total}) differs from the offer ({})",
-                        u.size
+                return Err((
+                    size_mismatch_error(
+                        total,
+                        u.size,
+                        format!(
+                            "the archive's size ({total}) differs from the offer ({})",
+                            u.size
+                        ),
                     ),
+                    resumed_from_partial,
                 ));
             }
             if start != offset || end < start || end >= total {
-                return Err(download_failed_error(
-                    Some(offset),
-                    Some(u.size),
-                    format!("unexpected Content-Range {cr_raw} for local offset {offset}"),
+                return Err((
+                    download_failed_error(
+                        Some(offset),
+                        Some(u.size),
+                        format!("unexpected Content-Range {cr_raw} for local offset {offset}"),
+                    ),
+                    resumed_from_partial,
                 ));
             }
             let expected_len = end - start + 1;
             if let Some(cl) = resp.content_length()
                 && cl != expected_len
             {
-                return Err(download_failed_error(
-                    Some(offset),
-                    Some(u.size),
-                    format!(
-                        "Content-Length ({cl}) does not match Content-Range span ({expected_len})"
+                return Err((
+                    download_failed_error(
+                        Some(offset),
+                        Some(u.size),
+                        format!(
+                            "Content-Length ({cl}) does not match Content-Range span ({expected_len})"
+                        ),
                     ),
+                    resumed_from_partial,
                 ));
             }
         }
 
-        let mut stream_broken = false;
+        stall.clear_transient();
+        let mut stream_err: Option<NodeUpgradeTransientError> = None;
         loop {
-            let chunk_budget = cfg
-                .timing
-                .stall_patience
-                .saturating_sub(last_new_byte.elapsed());
+            if conflict.load(Ordering::Acquire) {
+                return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
+            }
+            let chunk_budget = stall.remaining();
             if chunk_budget.is_zero() {
-                metrics::histogram!(
-                    "steve_node_upgrade_http_duration_seconds",
-                    "outcome" => "stall",
-                )
-                .record(started.elapsed().as_secs_f64());
-                return Err(download_stall_error(
-                    offset,
-                    u.size,
-                    last_new_byte.elapsed(),
+                return Err((
+                    stall.stall_error(offset, u.size, Some(NodeUpgradeTransientError::ReadTimeout)),
+                    resumed_from_partial,
                 ));
             }
             match tokio::time::timeout(chunk_budget, resp.chunk()).await {
@@ -1308,150 +1674,137 @@ async fn fetch_http(
                         continue;
                     }
                     let Some(next_offset) = offset.checked_add(chunk.len() as u64) else {
-                        return Err(size_mismatch_error(
-                            u64::MAX,
-                            u.size,
-                            "the archive is larger than offered",
+                        return Err((
+                            size_mismatch_error(
+                                u64::MAX,
+                                u.size,
+                                "the archive is larger than offered",
+                            ),
+                            resumed_from_partial,
                         ));
                     };
                     if next_offset > u.size {
-                        return Err(size_mismatch_error(
-                            next_offset,
-                            u.size,
-                            "the archive is larger than offered",
+                        return Err((
+                            size_mismatch_error(
+                                next_offset,
+                                u.size,
+                                "the archive is larger than offered",
+                            ),
+                            resumed_from_partial,
                         ));
                     }
                     hash.update(&chunk);
                     let chunk_len = chunk.len() as u64;
                     file = write_chunk_blocking(file, chunk).await.map_err(|e| {
-                        download_failed_error(
-                            Some(offset),
-                            Some(u.size),
-                            format!("writing partial archive: {e}"),
+                        (
+                            local_storage_error(
+                                Some(offset),
+                                Some(u.size),
+                                format!("writing partial archive: {e}"),
+                            ),
+                            resumed_from_partial,
                         )
                     })?;
                     offset = next_offset;
                     metrics::counter!("steve_node_upgrade_http_bytes_total").increment(chunk_len);
-                    last_new_byte = tokio::time::Instant::now();
-                    backoff = cfg.timing.backoff_initial;
-
-                    if last_progress_at.elapsed() >= cfg.timing.progress_interval
-                        && last_reported != Some(offset)
-                    {
-                        let client_ref = http.as_ref().expect("live client");
-                        match post_progress(client_ref, cfg, op, offset).await {
-                            ProgressReportOutcome::Sent => {
-                                last_reported = Some(offset);
-                            }
-                            ProgressReportOutcome::Conflict => {
-                                return Err(download_failed_error(
-                                    Some(offset),
-                                    Some(u.size),
-                                    "fetching stopped: upgrade is no longer staging (HTTP 409 Conflict)",
-                                ));
-                            }
-                            ProgressReportOutcome::Transient => {}
-                        }
-                        last_progress_at = tokio::time::Instant::now();
+                    stall.observe_offset(next_offset);
+                    if let Some(rep) = reporter.as_ref() {
+                        rep.report(offset);
+                    }
+                    if conflict.load(Ordering::Acquire) {
+                        return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
                     }
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => {
                     tracing::debug!("node upgrade {op}: stream interrupted at {offset}: {e}");
-                    stream_broken = true;
+                    stream_err = Some(classify_reqwest_error(&e));
                     break;
                 }
                 Err(_) => {
-                    metrics::histogram!(
-                        "steve_node_upgrade_http_duration_seconds",
-                        "outcome" => "stall",
-                    )
-                    .record(started.elapsed().as_secs_f64());
-                    return Err(download_stall_error(
-                        offset,
-                        u.size,
-                        last_new_byte.elapsed(),
+                    return Err((
+                        stall.stall_error(
+                            offset,
+                            u.size,
+                            Some(NodeUpgradeTransientError::ReadTimeout),
+                        ),
+                        resumed_from_partial,
                     ));
                 }
             }
         }
 
         if offset < u.size {
-            let remaining = cfg
-                .timing
-                .stall_patience
-                .saturating_sub(last_new_byte.elapsed());
-            if remaining.is_zero() {
-                metrics::histogram!(
-                    "steve_node_upgrade_http_duration_seconds",
-                    "outcome" => "stall",
-                )
-                .record(started.elapsed().as_secs_f64());
-                return Err(download_stall_error(
-                    offset,
-                    u.size,
-                    last_new_byte.elapsed(),
+            if stall.remaining().is_zero() {
+                return Err((
+                    stall.stall_error(
+                        offset,
+                        u.size,
+                        Some(stream_err.unwrap_or(NodeUpgradeTransientError::StreamInterrupted)),
+                    ),
+                    resumed_from_partial,
                 ));
             }
-            if stream_broken {
-                http = None;
+            if stream_err.is_some() {
+                drop_download_http(&mut http, &mut reporter);
             }
             metrics::counter!("steve_node_upgrade_http_retries_total").increment(1);
-            let wait = backoff.min(remaining);
+            let kind = stream_err.unwrap_or(NodeUpgradeTransientError::StreamInterrupted);
+            let wait = stall.record_transient(kind, None);
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            backoff = (backoff * 2).min(cfg.timing.backoff_max);
         }
     }
 
+    drop(reporter);
+    if conflict.load(Ordering::Acquire) {
+        return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
+    }
+
     sync_partial_blocking(file).await.map_err(|e| {
-        download_failed_error(
-            Some(offset),
-            Some(u.size),
-            format!("syncing downloaded archive: {e}"),
+        (
+            local_storage_error(
+                Some(offset),
+                Some(u.size),
+                format!("syncing downloaded archive: {e}"),
+            ),
+            resumed_from_partial,
         )
     })?;
     if offset != u.size {
-        return Err(size_mismatch_error(
-            offset,
-            u.size,
-            "the archive's size differs from the offer",
+        return Err((
+            size_mismatch_error(offset, u.size, "the archive's size differs from the offer"),
+            resumed_from_partial,
         ));
     }
     let actual = hex::encode(hash.finalize());
     if actual != sha_lower {
-        metrics::histogram!(
-            "steve_node_upgrade_http_duration_seconds",
-            "outcome" => "checksum_mismatch",
-        )
-        .record(started.elapsed().as_secs_f64());
-        return Err(checksum_mismatch_error(
-            offset,
-            u.size,
-            sha_lower.to_string(),
-            actual,
+        return Err((
+            checksum_mismatch_error(offset, u.size, sha_lower.to_string(), actual),
+            resumed_from_partial,
         ));
     }
-    if last_reported != Some(offset)
+    let final_sent = *last_reported.lock().unwrap_or_else(|e| e.into_inner());
+    if final_sent != Some(offset)
         && let Some(ref client_ref) = http
         && matches!(
-            post_progress(client_ref, cfg, op, offset).await,
+            post_progress_parts(
+                &client_ref.progress,
+                &client_ref.base,
+                &cfg.hub_id,
+                &cfg.node_id,
+                &cfg.identity,
+                op,
+                offset,
+            )
+            .await,
             ProgressReportOutcome::Conflict
         )
     {
-        return Err(download_failed_error(
-            Some(offset),
-            Some(u.size),
-            "fetching stopped: upgrade is no longer staging (HTTP 409 Conflict)",
-        ));
+        return Err((stage_conflict_error(offset, u.size), resumed_from_partial));
     }
-    metrics::histogram!(
-        "steve_node_upgrade_http_duration_seconds",
-        "outcome" => "ok",
-    )
-    .record(started.elapsed().as_secs_f64());
-    Ok(())
+    Ok(FetchOutcome::Ok)
 }
 
 /// Plain files and directories under `dest`, nothing outside it, no links, no devices.
@@ -1855,17 +2208,25 @@ mod tests {
 
     struct HttpTestServer {
         url: String,
-        requests: Arc<std::sync::Mutex<Vec<RecordedReq>>>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
+        requests: Arc<Mutex<Vec<RecordedReq>>>,
+        stop: Arc<AtomicBool>,
+        shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
         join: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Drop for HttpTestServer {
         fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            *self.shutdown.0.lock().unwrap() = true;
+            self.shutdown.1.notify_all();
             let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
             if let Some(j) = self.join.take() {
                 let _ = j.join();
+            }
+            let workers: Vec<_> = self.workers.lock().unwrap().drain(..).collect();
+            for w in workers {
+                let _ = w.join();
             }
         }
     }
@@ -1925,38 +2286,51 @@ mod tests {
         })
     }
 
-    fn start_http_server<F>(mut handler: F) -> HttpTestServer
+    fn start_http_server<F>(handler: F) -> HttpTestServer
     where
-        F: FnMut(usize, &RecordedReq, &mut std::net::TcpStream) + Send + 'static,
+        F: Fn(usize, &RecordedReq, &mut std::net::TcpStream) + Send + Sync + 'static,
     {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reqs_ref = requests.clone();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_ref = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_ref = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let workers = Arc::new(Mutex::new(Vec::<std::thread::JoinHandle<()>>::new()));
+        let workers_ref = Arc::clone(&workers);
+        let handler = Arc::new(handler);
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let join = std::thread::spawn(move || {
-            let mut idx = 0usize;
-            while !stop_ref.load(std::sync::atomic::Ordering::Acquire) {
+            while !stop_ref.load(Ordering::Acquire) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                if stop_ref.load(std::sync::atomic::Ordering::Acquire) {
+                if stop_ref.load(Ordering::Acquire) {
                     break;
                 }
-                let Some(req) = read_http_request(&mut stream) else {
-                    continue;
-                };
-                let cur_idx = idx;
-                idx += 1;
-                reqs_ref.lock().unwrap().push(req.clone());
-                handler(cur_idx, &req, &mut stream);
+                let handler = Arc::clone(&handler);
+                let reqs_ref = Arc::clone(&reqs_ref);
+                let next_idx = Arc::clone(&next_idx);
+                let w = std::thread::spawn(move || {
+                    let Some(req) = read_http_request(&mut stream) else {
+                        return;
+                    };
+                    let cur_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    reqs_ref.lock().unwrap().push(req.clone());
+                    handler(cur_idx, &req, &mut stream);
+                });
+                let mut list = workers_ref.lock().unwrap();
+                list.retain(|h| !h.is_finished());
+                list.push(w);
             }
         });
         HttpTestServer {
             url: format!("http://{addr}"),
             requests,
             stop,
+            shutdown,
+            workers,
             join: Some(join),
         }
     }
@@ -2013,17 +2387,6 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn fast_timing() -> DownloadTiming {
-        DownloadTiming {
-            connect_timeout: Duration::from_secs(2),
-            read_timeout: Duration::from_millis(80),
-            stall_patience: Duration::from_secs(3),
-            backoff_initial: Duration::from_millis(20),
-            backoff_max: Duration::from_millis(60),
-            progress_interval: Duration::from_millis(10),
-        }
-    }
-
     fn dl_cfg(url: &str, id: &Identity) -> UpgradeDownloadConfig {
         UpgradeDownloadConfig {
             hub_url: url.to_string(),
@@ -2033,12 +2396,12 @@ mod tests {
             plain_ok: true,
             identity: Arc::new(Identity::from_seed(id_seed_of(id))),
             timing: DownloadTiming {
-                connect_timeout: Duration::from_secs(5),
-                read_timeout: Duration::from_secs(5),
-                stall_patience: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(10),
+                read_timeout: Duration::from_secs(10),
+                stall_patience: Duration::from_secs(30),
                 backoff_initial: Duration::from_millis(10),
                 backoff_max: Duration::from_millis(30),
-                progress_interval: Duration::from_secs(60),
+                progress_interval: Duration::from_secs(3600),
             },
             tailcat_program: None,
         }
@@ -2256,7 +2619,7 @@ mod tests {
         });
         let cfg = dl_cfg(&srv.url, &id);
         let e = stage_release(home.path(), &cfg, &u).await.unwrap_err();
-        assert_eq!(e.failure.code, NodeUpgradeFailureCode::DownloadFailed);
+        assert_eq!(e.failure.code, NodeUpgradeFailureCode::AuthRefused);
         assert!(e.message.contains("403"), "{}", e.message);
         // 403 is terminal: zero retries.
         assert_eq!(srv.requests.lock().unwrap().len(), 1);
@@ -2583,8 +2946,36 @@ mod tests {
 
     #[test]
     fn read_stall_and_backoff_stay_well_under_ten_minute_patience() {
-        assert!(crate::dial::DOWNLOAD_READ_TIMEOUT + BACKOFF_MAX < STALL_PATIENCE);
-        assert_eq!(MAX_RECONNECT_WITHOUT_BYTES, STALL_PATIENCE);
+        assert!(crate::dial::DOWNLOAD_READ_TIMEOUT + BACKOFF_MAX < identity::UPGRADE_STAGE_STALL);
+        assert!(identity::UPGRADE_PROGRESS_REPORT_INTERVAL > identity::UPGRADE_HTTP_RATE_LIMIT_PER);
+    }
+
+    struct CondvarNotifyGuard(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for CondvarNotifyGuard {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    fn wait_until_ready_or_shutdown(
+        signal: &Arc<(Mutex<bool>, std::sync::Condvar)>,
+        shutdown: &Arc<(Mutex<bool>, std::sync::Condvar)>,
+        timeout: Duration,
+    ) {
+        let mut guard = signal.0.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !*guard && !*shutdown.0.lock().unwrap() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, _) = signal
+                .1
+                .wait_timeout(guard, left.min(Duration::from_millis(200)))
+                .unwrap();
+            guard = g;
+        }
     }
 
     #[tokio::test]
@@ -2599,9 +2990,10 @@ mod tests {
         let (id, _) = test_identity();
         let pubkey = id.public();
         let payload = bytes.clone();
-        let saw_progress = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
-        let saw_prog_ref = saw_progress.clone();
-        let srv = start_http_server(move |idx, req, stream| {
+        let saw_progress = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let saw_prog_ref = Arc::clone(&saw_progress);
+        let get_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv = start_http_server(move |_idx, req, stream| {
             let at = req
                 .headers
                 .get(identity::UPGRADE_FETCH_AT_HEADER)
@@ -2614,7 +3006,8 @@ mod tests {
                 let msg =
                     identity::upgrade_fetch_message("hub_test", "node_test", "nup_resume", at);
                 assert!(identity::verify(&pubkey, &msg, &sig));
-                if idx == 0 {
+                let cur_get = get_idx.fetch_add(1, Ordering::Relaxed);
+                if cur_get == 0 {
                     assert!(!req.headers.contains_key("range"));
                     write_archive_response(stream, req, &payload, &sha, Some(cut));
                 } else {
@@ -2669,20 +3062,60 @@ mod tests {
         let partial = partial_path(&home.path().join("releases"), &u1.sha256);
         let p1 = bytes.clone();
         let sha1 = u1.sha256.clone();
-        let srv1 = start_http_server(move |idx, req, stream| {
-            if idx == 0 {
+        let get_idx1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ready1 = Arc::new(tokio::sync::Notify::new());
+        let ready1_srv = Arc::clone(&ready1);
+        let dummy_wait1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let srv1_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv1_shutdown_ref = Arc::clone(&srv1_shutdown);
+        let srv1 = start_http_server(move |_idx, req, stream| {
+            let cur_get = get_idx1.fetch_add(1, Ordering::Relaxed);
+            if cur_get == 0 {
                 write_archive_response(stream, req, &p1, &sha1, Some(cut));
-            } else {
+            } else if cur_get == 1 {
+                assert_eq!(
+                    req.headers.get("range").map(String::as_str),
+                    Some(format!("bytes={cut}-").as_str())
+                );
                 let _ = stream.write_all(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+            } else {
+                ready1_srv.notify_one();
+                if let Some(sd) = srv1_shutdown_ref.lock().unwrap().as_ref() {
+                    wait_until_ready_or_shutdown(&dummy_wait1, sd, Duration::from_secs(15));
+                }
             }
         });
+        *srv1_shutdown.lock().unwrap() = Some(Arc::clone(&srv1.shutdown));
         let mut cfg1 = dl_cfg(&srv1.url, &id);
-        cfg1.timing = fast_timing();
-        let err1 = stage_release(home.path(), &cfg1, &u1).await.unwrap_err();
+        cfg1.timing.read_timeout = Duration::from_secs(700);
+        cfg1.timing.stall_patience = identity::UPGRADE_STAGE_STALL;
+        cfg1.timing.backoff_initial = Duration::from_millis(5);
+        cfg1.timing.backoff_max = Duration::from_secs(60);
+        let home1 = home.path().to_path_buf();
+        let u1_task = u1.clone();
+        let handle = tokio::spawn(async move { stage_release(&home1, &cfg1, &u1_task).await });
+        ready1.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
+        let err1 = handle.await.unwrap().unwrap_err();
+        tokio::time::resume();
+        drop(srv1);
+
         assert_eq!(err1.failure.code, NodeUpgradeFailureCode::DownloadStall);
         assert_eq!(err1.failure.offset, Some(cut as u64));
+        assert!(
+            err1.failure
+                .duration_ms
+                .is_some_and(|ms| ms >= duration_ms_u64(identity::UPGRADE_STAGE_STALL)),
+            "duration_ms={:?}",
+            err1.failure.duration_ms
+        );
+        assert_eq!(
+            err1.failure.transient_error,
+            Some(NodeUpgradeTransientError::ServerError)
+        );
         assert!(partial.is_file(), "partial must stay after stall");
         assert_eq!(std::fs::metadata(&partial).unwrap().len(), cut as u64);
         assert_eq!(
@@ -2721,31 +3154,75 @@ mod tests {
         let releases = home.path().join("releases");
         std::fs::create_dir_all(&releases).unwrap();
         let partial = partial_path(&releases, &u.sha256);
+        let (id, _) = test_identity();
 
-        // 1. Corrupt partial byte before offset N -> SHA256 mismatch deletes partial.
+        // 1a. Corrupt partial prefix before offset N -> retry once from offset 0 recovers cleanly.
         let cut = bytes.len() / 2;
         let mut bad_prefix = bytes[..cut].to_vec();
         bad_prefix[0] ^= 0xff;
         std::fs::write(&partial, &bad_prefix).unwrap();
         let sha = u.sha256.clone();
         let payload = bytes.clone();
-        let (id, _) = test_identity();
-        let srv = start_http_server(move |_idx, req, stream| {
-            write_archive_response(stream, req, &payload, &sha, None);
+        let ranges_prefix = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let rp_ref = Arc::clone(&ranges_prefix);
+        let srv_recover = start_http_server(move |_idx, req, stream| {
+            if req.path == "/node/upgrades/nup_corrupt_p" {
+                rp_ref
+                    .lock()
+                    .unwrap()
+                    .push(req.headers.get("range").cloned());
+                write_archive_response(stream, req, &payload, &sha, None);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
         });
-        let cfg = dl_cfg(&srv.url, &id);
-        let err = stage_release(home.path(), &cfg, &u).await.unwrap_err();
+        let cfg_recover = dl_cfg(&srv_recover.url, &id);
+        let recovered = stage_release(home.path(), &cfg_recover, &u).await.unwrap();
+        assert!(recovered.join("bin/steve-node").is_file());
+        assert!(!partial.exists());
+        assert_eq!(
+            ranges_prefix.lock().unwrap().clone(),
+            vec![Some(format!("bytes={cut}-")), None]
+        );
+        std::fs::remove_dir_all(&recovered).unwrap();
+
+        // 1b. Corrupt full-size cached partial -> deleted and redownloaded once cleanly.
+        let mut bad_full = bytes.clone();
+        bad_full[0] ^= 0xff;
+        std::fs::write(&partial, &bad_full).unwrap();
+        let recovered_full = stage_release(home.path(), &cfg_recover, &u).await.unwrap();
+        assert!(recovered_full.join("bin/steve-node").is_file());
+        assert!(!partial.exists());
+        std::fs::remove_dir_all(&recovered_full).unwrap();
+
+        // 1c. Server serving corrupted bytes after retry -> ChecksumMismatch deletes partial.
+        std::fs::write(&partial, &bad_prefix).unwrap();
+        let mut corrupted_server = bytes.clone();
+        corrupted_server[0] ^= 0x55;
+        let sha_bad = u.sha256.clone();
+        let bad_srv_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad_srv_count_ref = Arc::clone(&bad_srv_count);
+        let srv_bad = start_http_server(move |_idx, req, stream| {
+            bad_srv_count_ref.fetch_add(1, Ordering::Relaxed);
+            write_archive_response(stream, req, &corrupted_server, &sha_bad, None);
+        });
+        let cfg_bad = dl_cfg(&srv_bad.url, &id);
+        let err = stage_release(home.path(), &cfg_bad, &u).await.unwrap_err();
         assert_eq!(err.failure.code, NodeUpgradeFailureCode::ChecksumMismatch);
         assert!(err.failure.expected_sha256.is_some());
         assert!(err.failure.actual_sha256.is_some());
+        assert_eq!(bad_srv_count.load(Ordering::Relaxed), 2);
         assert!(!partial.exists(), "corrupt partial must be removed");
 
         // 2. Oversized partial -> SizeMismatch and deleted before any HTTP call.
         let mut oversized = bytes.clone();
         oversized.push(0x99);
         std::fs::write(&partial, &oversized).unwrap();
-        let err_big = stage_release(home.path(), &cfg, &u).await.unwrap_err();
+        let err_big = stage_release(home.path(), &cfg_bad, &u).await.unwrap_err();
         assert_eq!(err_big.failure.code, NodeUpgradeFailureCode::SizeMismatch);
+        assert_eq!(bad_srv_count.load(Ordering::Relaxed), 2);
         assert!(!partial.exists());
     }
 
@@ -2792,17 +3269,53 @@ mod tests {
         let partial = partial_path(&releases, &u.sha256);
         std::fs::write(&partial, &bytes[..cut]).unwrap();
         let (id, _) = test_identity();
-        let srv = start_http_server(move |_idx, _req, stream| {
-            // Reconnects accept cleanly then return empty EOF (zero new bytes).
-            let _ = stream.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let ready_srv = Arc::clone(&ready);
+        let dummy_wait = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv_shutdown_ref = Arc::clone(&srv_shutdown);
+        let srv = start_http_server(move |idx, _req, stream| {
+            if idx < 2 {
+                // Reconnects return 502 with zero new bytes.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            } else {
+                ready_srv.notify_one();
+                if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                    wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
+                }
+            }
         });
+        *srv_shutdown.lock().unwrap() = Some(Arc::clone(&srv.shutdown));
         let mut cfg = dl_cfg(&srv.url, &id);
-        cfg.timing = fast_timing();
-        let err = stage_release(home.path(), &cfg, &u).await.unwrap_err();
+        cfg.timing.read_timeout = Duration::from_secs(700);
+        cfg.timing.stall_patience = identity::UPGRADE_STAGE_STALL;
+        cfg.timing.backoff_initial = Duration::from_millis(5);
+        cfg.timing.backoff_max = Duration::from_secs(60);
+        let home_dir = home.path().to_path_buf();
+        let u_task = u.clone();
+        let handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
+        ready.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
+        let err = handle.await.unwrap().unwrap_err();
+        tokio::time::resume();
+
         assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadStall);
         assert_eq!(err.failure.offset, Some(cut as u64));
+        assert!(
+            err.failure
+                .duration_ms
+                .is_some_and(|ms| ms >= duration_ms_u64(identity::UPGRADE_STAGE_STALL)),
+            "duration_ms={:?}",
+            err.failure.duration_ms
+        );
+        assert_eq!(
+            err.failure.transient_error,
+            Some(NodeUpgradeTransientError::ServerError)
+        );
         assert!(srv.requests.lock().unwrap().len() >= 2);
         assert!(partial.is_file(), "partial preserved on stall");
     }
@@ -2815,7 +3328,7 @@ mod tests {
         std::fs::create_dir_all(&releases).unwrap();
         let (id, _) = test_identity();
 
-        // 1. HTTP 409 Conflict -> zero retries, partial preserved.
+        // 1. HTTP 409 Conflict -> zero retries, typed StageConflict, partial preserved.
         let u409 = request("nup_409", "1.2.8", &bytes);
         let p409 = partial_path(&releases, &u409.sha256);
         std::fs::write(&p409, &bytes[..100]).unwrap();
@@ -2828,13 +3341,16 @@ mod tests {
         let e409 = stage_release(home.path(), &cfg409, &u409)
             .await
             .unwrap_err();
-        assert_eq!(e409.failure.code, NodeUpgradeFailureCode::DownloadFailed);
+        assert_eq!(e409.failure.code, NodeUpgradeFailureCode::StageConflict);
         assert_eq!(srv409.requests.lock().unwrap().len(), 1);
         assert!(p409.is_file());
 
-        // 2. HTTP 403 clock_skew -> zero retries, skew detail surfaced, partial preserved.
+        // 2a. HTTP 403 UpgradeHttpRefusal::ClockSkew -> zero retries, typed ClockSkew + skew_ms.
         let srv_skew = start_http_server(move |_idx, _req, stream| {
-            let body = r#"{"error":"clock_skew","hub_ms":1700000000000}"#;
+            let body = serde_json::to_string(&identity::UpgradeHttpRefusal::ClockSkew {
+                hub_ms: 1_700_000_000_000,
+            })
+            .unwrap();
             let resp = format!(
                 "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -2845,11 +3361,29 @@ mod tests {
         let e_skew = stage_release(home.path(), &cfg_skew, &u409)
             .await
             .unwrap_err();
-        assert_eq!(e_skew.failure.code, NodeUpgradeFailureCode::DownloadFailed);
-        assert!(e_skew.message.contains("clock_skew"), "{}", e_skew.message);
+        assert_eq!(e_skew.failure.code, NodeUpgradeFailureCode::ClockSkew);
+        assert!(
+            e_skew.failure.skew_ms.is_some_and(|ms| ms < 0),
+            "skew_ms={:?}",
+            e_skew.failure.skew_ms
+        );
         assert_eq!(srv_skew.requests.lock().unwrap().len(), 1);
 
-        // 3. HTTP 302 redirect -> never followed, 1 request only.
+        // 2b. HTTP 403 without structured refusal body -> typed AuthRefused, skew_ms None.
+        let srv_auth = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let cfg_auth = dl_cfg(&srv_auth.url, &id);
+        let e_auth = stage_release(home.path(), &cfg_auth, &u409)
+            .await
+            .unwrap_err();
+        assert_eq!(e_auth.failure.code, NodeUpgradeFailureCode::AuthRefused);
+        assert_eq!(e_auth.failure.skew_ms, None);
+        assert_eq!(srv_auth.requests.lock().unwrap().len(), 1);
+
+        // 3. HTTP 302 redirect -> never followed, typed RedirectRefused, 1 request only.
         let srv_redir = start_http_server(move |_idx, _req, stream| {
             let _ = stream.write_all(
                 b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -2859,7 +3393,10 @@ mod tests {
         let e_redir = stage_release(home.path(), &cfg_redir, &u409)
             .await
             .unwrap_err();
-        assert_eq!(e_redir.failure.code, NodeUpgradeFailureCode::DownloadFailed);
+        assert_eq!(
+            e_redir.failure.code,
+            NodeUpgradeFailureCode::RedirectRefused
+        );
         assert!(e_redir.message.contains("redirect"));
         assert_eq!(srv_redir.requests.lock().unwrap().len(), 1);
     }
@@ -2872,13 +3409,17 @@ mod tests {
         let sha = u.sha256.clone();
         let payload = bytes.clone();
         let (id, _) = test_identity();
-        let srv = start_http_server(move |idx, req, stream| {
-            if idx < 2 && req.path == "/node/upgrades/nup_429" {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            } else if req.path == "/node/upgrades/nup_429" {
-                write_archive_response(stream, req, &payload, &sha, None);
+        let get_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv = start_http_server(move |_idx, req, stream| {
+            if req.path == "/node/upgrades/nup_429" {
+                let cur_get = get_idx.fetch_add(1, Ordering::Relaxed);
+                if cur_get < 2 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    write_archive_response(stream, req, &payload, &sha, None);
+                }
             } else {
                 let _ = stream.write_all(
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -2886,7 +3427,8 @@ mod tests {
             }
         });
         let mut cfg = dl_cfg(&srv.url, &id);
-        cfg.timing = fast_timing();
+        cfg.timing.backoff_initial = Duration::from_millis(5);
+        cfg.timing.backoff_max = Duration::from_millis(20);
         let dir = stage_release(home.path(), &cfg, &u).await.unwrap();
         assert!(dir.join("bin/steve-node").is_file());
         assert!(srv.requests.lock().unwrap().len() >= 3);
@@ -2901,19 +3443,37 @@ mod tests {
         let cut = bytes.len() / 2;
         let payload = bytes.clone();
         let (id, _) = test_identity();
+        let prog_409_sent = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let prog_409_get = Arc::clone(&prog_409_sent);
+        let get_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv_shutdown_ref = Arc::clone(&srv_shutdown);
         let srv = start_http_server(move |_idx, req, stream| {
             if req.path == "/node/upgrades/nup_p409" {
-                write_archive_response(stream, req, &payload, &sha, Some(cut));
+                let cur_get = get_idx.fetch_add(1, Ordering::Relaxed);
+                if cur_get == 0 {
+                    write_archive_response(stream, req, &payload, &sha, Some(cut));
+                } else {
+                    if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                        wait_until_ready_or_shutdown(&prog_409_get, sd, Duration::from_secs(10));
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
             } else if req.path == "/node/upgrades/nup_p409/progress" {
+                let _guard = CondvarNotifyGuard(Arc::clone(&prog_409_sent));
                 let _ = stream.write_all(
                     b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+                let _ = stream.flush();
             }
         });
+        *srv_shutdown.lock().unwrap() = Some(Arc::clone(&srv.shutdown));
         let mut cfg = dl_cfg(&srv.url, &id);
         cfg.timing.progress_interval = Duration::ZERO;
         let err = stage_release(home.path(), &cfg, &u).await.unwrap_err();
-        assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadFailed);
+        assert_eq!(err.failure.code, NodeUpgradeFailureCode::StageConflict);
         assert!(err.message.contains("409"));
         assert!(partial_path(&home.path().join("releases"), &u.sha256).is_file());
     }
@@ -2927,9 +3487,11 @@ mod tests {
         let cut = bytes.len() / 2;
         let payload = bytes.clone();
         let (id, _) = test_identity();
-        let srv = start_http_server(move |idx, req, stream| {
+        let get_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv = start_http_server(move |_idx, req, stream| {
             if req.path == "/node/upgrades/nup_tc" {
-                write_archive_response(stream, req, &payload, &sha, (idx == 0).then_some(cut));
+                let cur_get = get_idx.fetch_add(1, Ordering::Relaxed);
+                write_archive_response(stream, req, &payload, &sha, (cur_get == 0).then_some(cut));
             } else {
                 let _ = stream.write_all(
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -3037,9 +3599,13 @@ mod tests {
         let payload = bytes.clone();
         let cut = payload.len() / 2;
         assert!(cut > 0);
-        let ranges = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let ranges_seen = Arc::clone(&ranges);
-        let mut get_idx = 0usize;
+        let get_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release_first = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_first_srv = Arc::clone(&release_first);
+        let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv_shutdown_ref = Arc::clone(&srv_shutdown);
         let srv = start_http_server(move |_idx, req, stream| {
             if req.method == "POST" {
                 let _ = stream.write_all(
@@ -3054,25 +3620,518 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(req.headers.get("range").cloned());
-            let cur_get = get_idx;
-            get_idx += 1;
+            let cur_get = get_idx.fetch_add(1, Ordering::Relaxed);
             if cur_get == 0 {
                 write_archive_response(stream, req, &payload, &sha, Some(cut));
-                // Exceed fast_timing().read_timeout (80 ms) while holding the socket open.
-                std::thread::sleep(Duration::from_millis(250));
+                if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                    wait_until_ready_or_shutdown(&release_first_srv, sd, Duration::from_secs(15));
+                }
             } else {
+                let _guard = CondvarNotifyGuard(Arc::clone(&release_first_srv));
                 write_archive_response(stream, req, &payload, &sha, None);
             }
         });
+        *srv_shutdown.lock().unwrap() = Some(Arc::clone(&srv.shutdown));
         let mut cfg = dl_cfg(&srv.url, &id);
-        cfg.timing = fast_timing();
-        cfg.timing.stall_patience = Duration::from_secs(2);
+        cfg.timing = DownloadTiming {
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(1),
+            stall_patience: Duration::from_secs(15),
+            backoff_initial: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(60),
+            progress_interval: Duration::from_secs(3600),
+        };
         let dir = stage_release(home.path(), &cfg, &u).await.unwrap();
         assert_eq!(dir, home.path().join("releases/1.2.3"));
         assert!(dir.join("bin/steve-node").is_file());
-        assert_eq!(
-            ranges.lock().unwrap().clone(),
-            vec![None, Some(format!("bytes={cut}-"))]
+        let recorded = ranges.lock().unwrap().clone();
+        assert!(
+            recorded.len() >= 2,
+            "expected read-timeout reconnect: {recorded:?}"
         );
+        assert_eq!(recorded[0], None);
+        let expected_range = format!("bytes={cut}-");
+        assert!(
+            recorded[1..]
+                .iter()
+                .all(|r| r.as_deref() == Some(expected_range.as_str())),
+            "every resume GET after read timeout must request {expected_range}: {recorded:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_tracker_pauses_backoff_and_ignores_non_advancing_offsets() {
+        let timing = DownloadTiming {
+            connect_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(60),
+            stall_patience: identity::UPGRADE_STAGE_STALL,
+            backoff_initial: BACKOFF_INITIAL,
+            backoff_max: BACKOFF_MAX,
+            progress_interval: identity::UPGRADE_PROGRESS_REPORT_INTERVAL,
+        };
+        let mut tracker = StallTracker::new(100, &timing);
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert_eq!(tracker.remaining(), Duration::from_secs(500));
+
+        // Re-downloading up to `highest_offset` after a 200 reset must not refresh the deadline.
+        tracker.observe_offset(100);
+        assert_eq!(tracker.remaining(), Duration::from_secs(500));
+
+        // Strictly passing `highest_offset` refreshes the stall deadline and resets backoff.
+        tracker.observe_offset(101);
+        assert_eq!(tracker.remaining(), Duration::from_secs(600));
+
+        let mut sleeps = Vec::new();
+        for _ in 0..7 {
+            sleeps.push(tracker.record_transient(NodeUpgradeTransientError::ServerError, None));
+        }
+        assert_eq!(
+            sleeps,
+            vec![2, 4, 8, 16, 32, 60, 60]
+                .into_iter()
+                .map(Duration::from_secs)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tracker.record_transient(
+                NodeUpgradeTransientError::RateLimited,
+                Some(Duration::from_secs(90))
+            ),
+            Duration::from_secs(60)
+        );
+        tokio::time::advance(identity::UPGRADE_STAGE_STALL).await;
+        assert!(tracker.remaining().is_zero());
+        let err = tracker.stall_error(101, 1000, None);
+        assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadStall);
+        assert_eq!(err.failure.duration_ms, Some(600_000));
+        assert_eq!(
+            err.failure.transient_error,
+            Some(NodeUpgradeTransientError::RateLimited)
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_200_reset_without_advancing_highest_offset_stalls() {
+        let home = tempfile::tempdir().unwrap();
+        let bytes = archive("1.2.12", &info("1.2.12"), None);
+        let cut = bytes.len() / 2;
+        let u = request("nup_200_stall", "1.2.12", &bytes);
+        let sha = u.sha256.clone();
+        let payload = bytes.clone();
+        let (id, _) = test_identity();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let ready_srv = Arc::clone(&ready);
+        let dummy_wait = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv_shutdown_ref = Arc::clone(&srv_shutdown);
+        let srv = start_http_server(move |idx, _req, stream| {
+            if idx < 2 {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{sha}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload[..cut]);
+                let _ = stream.flush();
+            } else {
+                ready_srv.notify_one();
+                if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                    wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
+                }
+            }
+        });
+        *srv_shutdown.lock().unwrap() = Some(Arc::clone(&srv.shutdown));
+        let mut cfg = dl_cfg(&srv.url, &id);
+        cfg.timing.read_timeout = Duration::from_secs(700);
+        cfg.timing.stall_patience = identity::UPGRADE_STAGE_STALL;
+        cfg.timing.backoff_initial = Duration::from_millis(5);
+        cfg.timing.backoff_max = Duration::from_secs(60);
+        let home_dir = home.path().to_path_buf();
+        let u_task = u.clone();
+        let handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
+        ready.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
+        let err = handle.await.unwrap().unwrap_err();
+        tokio::time::resume();
+
+        assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadStall);
+        assert_eq!(err.failure.offset, Some(cut as u64));
+        assert_eq!(
+            err.failure.transient_error,
+            Some(NodeUpgradeTransientError::StreamInterrupted)
+        );
+        assert!(err.failure.duration_ms.is_some_and(|ms| ms >= 600_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tailcat_missing_reports_tunnel_failed_on_stall() {
+        let home = tempfile::tempdir().unwrap();
+        let bytes = archive("1.2.13", &info("1.2.13"), None);
+        let u = request("nup_missing_tc", "1.2.13", &bytes);
+        let (id, _) = test_identity();
+        let mut cfg = dl_cfg(
+            "tailcat:tcpGFwWCB4nRddSA5iOpp6k0zTflr20JYFvzjEHFNyeJ:8442",
+            &id,
+        );
+        cfg.plain_ok = false;
+        cfg.timing.stall_patience = identity::UPGRADE_STAGE_STALL;
+        cfg.timing.backoff_initial = Duration::from_secs(2);
+        cfg.timing.backoff_max = Duration::from_secs(60);
+        cfg.tailcat_program = Some(home.path().join("no-such-tailcat"));
+        let err = stage_release(home.path(), &cfg, &u).await.unwrap_err();
+        assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadStall);
+        assert_eq!(
+            err.failure.transient_error,
+            Some(NodeUpgradeTransientError::TunnelFailed)
+        );
+        assert!(err.failure.duration_ms.is_some_and(|ms| ms >= 600_000));
+    }
+
+    #[tokio::test]
+    async fn progress_report_does_not_block_download_stream() {
+        let home = tempfile::tempdir().unwrap();
+        let bytes = archive("1.2.14", &info("1.2.14"), None);
+        let u = request("nup_nonblock", "1.2.14", &bytes);
+        let sha = u.sha256.clone();
+        let payload = bytes.clone();
+        let cut = payload.len() / 2;
+        assert!(cut > 0);
+        let (id, _) = test_identity();
+        let prog_started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let prog_finished = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let prog_started_srv = Arc::clone(&prog_started);
+        let prog_finished_srv = Arc::clone(&prog_finished);
+        let prog_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prog_calls_srv = Arc::clone(&prog_calls);
+        let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
+        let srv_shutdown_ref = Arc::clone(&srv_shutdown);
+        let srv = start_http_server(move |_idx, req, stream| {
+            if req.path == "/node/upgrades/nup_nonblock" {
+                let etag = format!("\"{sha}\"");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload[..cut]);
+                let _ = stream.flush();
+                // Wait for the background /progress request to be in-flight and stalled before
+                // writing the rest of the body on this same GET socket.
+                if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                    wait_until_ready_or_shutdown(&prog_started_srv, sd, Duration::from_secs(10));
+                }
+                let _ = stream.write_all(&payload[cut..]);
+                let _ = stream.flush();
+            } else if req.path == "/node/upgrades/nup_nonblock/progress" {
+                let call = prog_calls_srv.fetch_add(1, Ordering::Relaxed);
+                if call == 0 {
+                    *prog_started_srv.0.lock().unwrap() = true;
+                    prog_started_srv.1.notify_all();
+                    if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                        wait_until_ready_or_shutdown(
+                            &prog_finished_srv,
+                            sd,
+                            Duration::from_secs(10),
+                        );
+                    }
+                } else {
+                    *prog_finished_srv.0.lock().unwrap() = true;
+                    prog_finished_srv.1.notify_all();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        *srv_shutdown.lock().unwrap() = Some(Arc::clone(&srv.shutdown));
+        let mut cfg = dl_cfg(&srv.url, &id);
+        cfg.timing.progress_interval = Duration::ZERO;
+        let dir = stage_release(home.path(), &cfg, &u).await.unwrap();
+        assert!(dir.join("bin/steve-node").is_file());
+        assert!(prog_calls.load(Ordering::Relaxed) >= 2);
+        assert!(*prog_started.0.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stage_prunes_stale_partials_and_unlinks_symlink_without_removing_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let bytes = archive("1.2.15", &info("1.2.15"), None);
+        let u = request("nup_prune", "1.2.15", &bytes);
+        let sha = u.sha256.clone();
+        let payload = bytes.clone();
+        let (id, _) = test_identity();
+        let releases = home.path().join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+
+        let stale_other = releases.join(format!(".partial-{}", "b".repeat(64)));
+        std::fs::write(&stale_other, b"stale").unwrap();
+        let keep_dir = releases.join("1.0.0");
+        std::fs::create_dir(&keep_dir).unwrap();
+
+        let partial = partial_path(&releases, &u.sha256);
+        let decoy = home.path().join("decoy.txt");
+        std::fs::write(&decoy, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&decoy, &partial).unwrap();
+
+        let srv = start_http_server(move |_idx, req, stream| {
+            write_archive_response(stream, req, &payload, &sha, None);
+        });
+        let cfg = dl_cfg(&srv.url, &id);
+        let dir = stage_release(home.path(), &cfg, &u).await.unwrap();
+        assert!(dir.join("bin/steve-node").is_file());
+        assert!(!stale_other.exists(), "stale partial must be cleaned up");
+        assert!(keep_dir.is_dir(), "existing release dir must remain");
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+
+        // Directory at `.partial-<sha>` returns typed LocalStorage and is not removed.
+        let u2 = request("nup_dir_err", "1.2.15", &bytes);
+        std::fs::create_dir(&partial).unwrap();
+        let err = stage_release(home.path(), &cfg, &u2).await.unwrap_err();
+        assert_eq!(err.failure.code, NodeUpgradeFailureCode::LocalStorage);
+        assert!(partial.is_dir(), "directory at partial path stays intact");
+    }
+
+    struct RecordedOutcomeHandle(Option<String>, Arc<Mutex<Vec<String>>>);
+
+    impl metrics::HistogramFn for RecordedOutcomeHandle {
+        fn record(&self, _value: f64) {
+            if let Some(outcome) = &self.0 {
+                self.1.lock().unwrap().push(outcome.clone());
+            }
+        }
+    }
+
+    struct HistogramRecorder {
+        outcomes: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HistogramRecorder {
+        fn new() -> Self {
+            Self {
+                outcomes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn take(&self) -> Vec<String> {
+            self.outcomes.lock().unwrap().drain(..).collect()
+        }
+    }
+
+    impl metrics::Recorder for HistogramRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            if key.name() == "steve_node_upgrade_http_duration_seconds" {
+                let outcome = key
+                    .labels()
+                    .find(|l| l.key() == "outcome")
+                    .map(|l| l.value().to_string());
+                metrics::Histogram::from_arc(Arc::new(RecordedOutcomeHandle(
+                    outcome,
+                    Arc::clone(&self.outcomes),
+                )))
+            } else {
+                metrics::Histogram::noop()
+            }
+        }
+    }
+
+    struct WithRecorder<F>(std::pin::Pin<Box<F>>, Arc<HistogramRecorder>);
+
+    impl<F: std::future::Future> std::future::Future for WithRecorder<F> {
+        type Output = F::Output;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let rec = Arc::clone(&self.1);
+            metrics::with_local_recorder(rec.as_ref(), || self.0.as_mut().poll(cx))
+        }
+    }
+
+    async fn run_stage_with_recorder(
+        rec: &Arc<HistogramRecorder>,
+        home: &Path,
+        cfg: &UpgradeDownloadConfig,
+        u: &NodeUpgrade,
+    ) -> Result<PathBuf, StageError> {
+        WithRecorder(Box::pin(stage_release(home, cfg, u)), Arc::clone(rec)).await
+    }
+
+    #[tokio::test]
+    async fn stage_release_records_histogram_exactly_once_per_outcome() {
+        let home = tempfile::tempdir().unwrap();
+        let bytes = archive("1.2.16", &info("1.2.16"), None);
+        let (id, _) = test_identity();
+        let rec = Arc::new(HistogramRecorder::new());
+        let releases = home.path().join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+
+        // 1. redirect_refused
+        let u_redir = request("nup_m_redir", "1.2.16", &bytes);
+        let srv_redir = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_redir.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["redirect_refused"]);
+
+        // 2. download_failed (ETag mismatch)
+        let srv_etag = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nETag: \"deadbeef\"\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            );
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_etag.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["download_failed"]);
+
+        // 3. size_mismatch (416)
+        let partial = partial_path(&releases, &u_redir.sha256);
+        std::fs::write(&partial, &bytes[..10]).unwrap();
+        let srv_416 = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_416.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["size_mismatch"]);
+
+        // 4. unpack_failed (valid archive hash, invalid release binary)
+        let bad_bin = archive("1.2.16", &info("9.9.9"), None);
+        let u_unpack = request("nup_m_unpack", "1.2.16", &bad_bin);
+        let sha_u = u_unpack.sha256.clone();
+        let payload_u = bad_bin.clone();
+        let srv_unpack = start_http_server(move |_idx, req, stream| {
+            write_archive_response(stream, req, &payload_u, &sha_u, None);
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_unpack.url, &id), &u_unpack)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["unpack_failed"]);
+
+        // 5. cached_partial
+        std::fs::write(&partial, &bytes).unwrap();
+        let _ = run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_416.url, &id), &u_redir)
+            .await
+            .unwrap();
+        assert_eq!(rec.take(), vec!["cached_partial"]);
+
+        // 6. stage_conflict (409)
+        let srv_409 = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_409.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["stage_conflict"]);
+
+        // 7. clock_skew (403 UpgradeHttpRefusal::ClockSkew)
+        let srv_skew = start_http_server(move |_idx, _req, stream| {
+            let body = serde_json::to_string(&identity::UpgradeHttpRefusal::ClockSkew {
+                hub_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_skew.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["clock_skew"]);
+
+        // 8. auth_refused (403 empty)
+        let srv_403 = start_http_server(move |_idx, _req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_403.url, &id), &u_redir)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["auth_refused"]);
+
+        // 9. local_storage (directory at `.partial-<sha>`)
+        let dir_conflict_bytes = archive("1.2.17", &info("1.2.17"), None);
+        let u_local = request("nup_m_local", "1.2.17", &dir_conflict_bytes);
+        let local_partial = partial_path(&releases, &u_local.sha256);
+        std::fs::create_dir(&local_partial).unwrap();
+        assert!(
+            run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_403.url, &id), &u_local)
+                .await
+                .is_err()
+        );
+        assert_eq!(rec.take(), vec!["local_storage"]);
+
+        // 10. ok
+        let u_ok = request("nup_m_ok", "1.2.16", &bytes);
+        let sha_ok = u_ok.sha256.clone();
+        let payload_ok = bytes.clone();
+        let srv_ok = start_http_server(move |_idx, req, stream| {
+            write_archive_response(stream, req, &payload_ok, &sha_ok, None);
+        });
+        let _ = run_stage_with_recorder(&rec, home.path(), &dl_cfg(&srv_ok.url, &id), &u_ok)
+            .await
+            .unwrap();
+        assert_eq!(rec.take(), vec!["ok"]);
     }
 }

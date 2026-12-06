@@ -639,14 +639,27 @@ impl Discovery for RemoteNode {
         state.try_into().map_err(Error::from)
     }
     async fn upgrade_status(&self, operation: OperationId) -> ApiResult<NodeUpgradeState> {
+        // `upgrade_v1::UPGRADE_STATUS` is the permanent minimum upgrade protocol channel (required
+        // for mismatched-protocol upgrade links and peers without `FEATURE_NODE_UPGRADE_STATUS`).
+        // `NODE_UPGRADE_STATUS` is the full same-protocol form returning structured failure details;
+        // both channels stay permanently supported.
         let use_ordinary = match self.cached_capabilities() {
             Some(c) => c.supports_node_upgrade_status(),
             None => {
-                !self.is_upgrade()
-                    && self
-                        .ensure_capabilities()
-                        .await
-                        .is_ok_and(|c| c.supports_node_upgrade_status())
+                if self.is_upgrade() {
+                    false
+                } else {
+                    match self.ensure_capabilities().await {
+                        Ok(c) => c.supports_node_upgrade_status(),
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                "node capabilities unavailable; querying permanent v1 upgrade_status channel"
+                            );
+                            false
+                        }
+                    }
+                }
             }
         };
         if use_ordinary {

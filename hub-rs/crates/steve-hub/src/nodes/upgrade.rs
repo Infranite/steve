@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    COOKIE, ETAG, IF_RANGE, RANGE,
+    COOKIE, ETAG, IF_RANGE, RANGE, RETRY_AFTER,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
@@ -1895,6 +1895,10 @@ struct AuthenticatedUpgradePeer {
     pubkey: [u8; 32],
 }
 
+fn retry_after_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
 async fn authenticate_upgrade_peer(
     svc: &NodeService,
     peer: Option<std::net::SocketAddr>,
@@ -1918,19 +1922,23 @@ async fn authenticate_upgrade_peer(
     let (Ok(at_ms), Ok(sig)) = (at_raw.trim().parse::<i64>(), hex::decode(sig_hex.trim())) else {
         return Err(Box::new(endpoint.denied("malformed_headers")));
     };
-    if !svc.limiter.take(&super::pairing::code_hash(&format!(
+    if let Err(wait) = svc.limiter.check_wait(&super::pairing::code_hash(&format!(
         "{}:{node_id}:{operation}",
         endpoint.limiter_prefix()
     ))) {
         endpoint.count("429", "rate_limit");
-        return Err(Box::new(err(429, "slow down")));
+        let mut resp = err(429, "slow down");
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, v);
+        }
+        return Err(Box::new(resp));
     }
     let hub_ms = now();
     if hub_ms.abs_diff(at_ms) > identity::UPGRADE_FETCH_MAX_SKEW_MS as u64 {
         endpoint.count("403", "clock_skew");
         return Err(Box::new(json_response(
             403,
-            &json!({ "error": "clock_skew", "hub_ms": hub_ms }),
+            &json!(identity::UpgradeHttpRefusal::ClockSkew { hub_ms }),
         )));
     }
     let node_id = node_id.to_string();
@@ -1985,8 +1993,12 @@ async fn load_staging_upgrade_row(
             return Err(Box::new(err(500, "internal")));
         }
     };
-    if row.node_id != node_id || row.phase != "staging" || row.size <= 0 || row.sha256.is_empty() {
-        return Err(Box::new(endpoint.denied("not_staging")));
+    if row.node_id != node_id {
+        return Err(Box::new(endpoint.denied("wrong_node")));
+    }
+    if row.phase != "staging" || row.size <= 0 || row.sha256.is_empty() {
+        endpoint.count("409", "not_staging");
+        return Err(Box::new(err(409, "upgrade is no longer staging")));
     }
     Ok(row)
 }

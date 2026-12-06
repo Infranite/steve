@@ -222,11 +222,11 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         .collect();
     let res = send_router(&app, local, "/node/upgrades/nup_stale", &hdrs).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let skew: Value =
+    let skew: identity::UpgradeHttpRefusal =
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
             .unwrap();
-    assert_eq!(skew["error"], "clock_skew");
-    assert!(skew["hub_ms"].as_i64().is_some());
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew;
+    assert!(hub_ms > 0);
     let future = signed_headers(
         &h.svc.hub_id,
         node_a.as_str(),
@@ -249,11 +249,11 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         .collect();
     let res = send_router(&app, local, "/node/upgrades/nup_future", &hdrs).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let skew_future: Value =
+    let skew_future: identity::UpgradeHttpRefusal =
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
             .unwrap();
-    assert_eq!(skew_future["error"], "clock_skew");
-    assert!(skew_future["hub_ms"].as_i64().is_some());
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew_future;
+    assert!(hub_ms > 0);
 
     // 6b. Trusted-proxy ingress requires exactly `x-forwarded-proto: https`.
     let proxy_svc = nodes::from_vars(&h.store, h.fleet.clone(), |k| {
@@ -326,7 +326,7 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         StatusCode::FORBIDDEN
     );
 
-    // 7. Operations outside `staging`.
+    // 7. Operations outside `staging` owned by the authenticated Node return 409 Conflict.
     for (i, phase) in [
         "preparing",
         "staged",
@@ -351,7 +351,7 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
         let sig = signed_headers(&h.svc.hub_id, node_a.as_str(), &op, now(), &id_a);
         let hdrs: Vec<(&str, &str)> = sig.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let res = send_router(&app, local, &format!("/node/upgrades/{op}"), &hdrs).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "phase {phase}");
+        assert_eq!(res.status(), StatusCode::CONFLICT, "phase {phase}");
     }
 
     // 8. Archive path outside `<data>/node-upgrades` is refused.
@@ -1132,7 +1132,7 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
         StatusCode::FORBIDDEN
     );
 
-    // Stale timestamp returns 403 JSON clock_skew.
+    // Stale timestamp returns 403 typed ClockSkew JSON.
     let stale = prog_headers(
         &id_a,
         node_a.as_str(),
@@ -1143,16 +1143,17 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
     let refs_stale: Vec<(&str, &str)> = stale.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let r_stale = send_progress("nup_prog_ok", &refs_stale, br#"{"received":700}"#.to_vec()).await;
     assert_eq!(r_stale.status(), StatusCode::FORBIDDEN);
-    let skew_json: Value = serde_json::from_slice(
+    let skew_refusal: identity::UpgradeHttpRefusal = serde_json::from_slice(
         &axum::body::to_bytes(r_stale.into_body(), 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(skew_json["error"], "clock_skew");
+    let identity::UpgradeHttpRefusal::ClockSkew { hub_ms } = skew_refusal;
+    assert!(hub_ms > 0);
 
-    // Non-staging operation refused (403); seeded after nup_prog_ok assertions so
-    // seed_upgrade_with_path does not abandon nup_prog_ok beforehand.
+    // Non-staging operation owned by this Node returns 409 Conflict (consistent with GET); seeded
+    // after nup_prog_ok assertions so seed_upgrade_with_path does not abandon nup_prog_ok beforehand.
     seed_upgrade(
         &h.store,
         h.fleet.data_dir(),
@@ -1167,10 +1168,11 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
         send_progress("nup_prog_done", &refs_done, br#"{"received":100}"#.to_vec())
             .await
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::CONFLICT
     );
 
-    // Exhausting POST /progress limiter (burst 5 -> 429) must NOT throttle GET /node/upgrades/{op}.
+    // Exhausting POST /progress limiter (burst 5 -> 429 with Retry-After) must NOT throttle
+    // GET /node/upgrades/{op}.
     seed_upgrade(
         &h.store,
         h.fleet.data_dir(),
@@ -1185,8 +1187,19 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
         let ph = prog_headers(&id_a, node_a.as_str(), "nup_rl_sep", now(), step * 10);
         let refs_ph: Vec<(&str, &str)> = ph.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = serde_json::to_vec(&json!({ "received": step * 10 })).unwrap();
-        let st = send_progress("nup_rl_sep", &refs_ph, body).await.status();
+        let resp = send_progress("nup_rl_sep", &refs_ph, body).await;
+        let st = resp.status();
         if st == StatusCode::TOO_MANY_REQUESTS {
+            let ra = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .expect("429 response must include integer Retry-After header");
+            assert!(
+                (1..=identity::UPGRADE_HTTP_RATE_LIMIT_PER.as_secs()).contains(&ra),
+                "unexpected Retry-After seconds: {ra}"
+            );
             saw_429 = true;
             break;
         }
