@@ -838,6 +838,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
     ),
     MetricSpec::counter(
+        "steve_github_notices_total",
+        Count,
+        "Typed GitHub thread notice lifecycle events. Labels: code (github.ci.consecutive_infra_alert, github.ci.rerun_done, github.pr.comment_not_delivered), action (emitted, closed, write_failed), reason (none, recovered, reset, branch_changed, repo_disabled, repo_unlinked, connection_disconnected, storage_error).",
+    ),
+    MetricSpec::counter(
         "steve_github_pr_link_total",
         Count,
         "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
@@ -1959,6 +1964,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_store_transactions_total",
         Count,
         "Write transactions begun.",
+    ),
+    MetricSpec::counter(
+        "steve_store_untyped_message_rejections_total",
+        Count,
+        "Untyped main-thread Steve message writes rejected by the storage guard. Labels: op (insert, patch).",
     ),
     MetricSpec::counter(
         "steve_subtask_cancels_total",

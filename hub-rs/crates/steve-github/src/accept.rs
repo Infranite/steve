@@ -1201,7 +1201,7 @@ impl GitHub {
             .or_else(|| d.result["decided_by"].as_str())
             .unwrap_or("owner")
             .to_owned();
-        let _ = self.store().write(|tx| {
+        match self.store().write(|tx| {
             tx.audit(
                 &ws,
                 &actor,
@@ -1223,13 +1223,34 @@ impl GitHub {
                 "system",
                 "success",
                 &msg,
-                "github.ci.rerun_done",
+                crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
                 &notice_params,
                 d.item_id.as_deref(),
             )
             .map_err(ApiError::from)?;
             Ok::<_, ApiError>(())
-        });
+        }) {
+            Ok(()) => crate::ci_triage::record_notice_metric(
+                crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
+                "emitted",
+                "none",
+                1,
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws,
+                    repo = %repo.full_name,
+                    error = %err,
+                    "failed to record github ci rerun audit and notice"
+                );
+                crate::ci_triage::record_notice_metric(
+                    crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
+                    "write_failed",
+                    "storage_error",
+                    1,
+                );
+            }
+        }
         Ran::Done(
             json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),
         )

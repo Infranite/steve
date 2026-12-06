@@ -144,44 +144,65 @@ impl GitHub {
             s.external_id.clone(),
             s.text.clone(),
         );
-        store
-            .write(move |tx| {
-                if let Some(reason) = undelivered.as_deref() {
-                    let note = steve_i18n::t!(
-                        "github.pr.comment_not_delivered",
-                        item = item,
-                        reason = reason,
-                        text = text
-                    );
-                    let params = serde_json::json!({
-                        "item": item,
-                        "external_id": external_id,
-                        "reason": reason,
-                    });
-                    steve_store::notify::notify_in_with_code(
-                        tx,
-                        &ws2,
-                        "system",
-                        "warn",
-                        &note,
-                        "github.pr.comment_not_delivered",
-                        &params,
-                        Some(&item),
-                    )?;
-                }
-                steve_store::base::links::Links(tx).add(
+        let had_undelivered = undelivered.is_some();
+        match store.write(move |tx| {
+            if let Some(reason) = undelivered.as_deref() {
+                let note = steve_i18n::t!(
+                    "github.pr.comment_not_delivered",
+                    item = item,
+                    reason = reason,
+                    text = text
+                );
+                let params = serde_json::json!({
+                    "item": item,
+                    "external_id": external_id,
+                    "reason": reason,
+                });
+                steve_store::notify::notify_in_with_code(
+                    tx,
                     &ws2,
-                    &steve_store::base::links::NewLink::new(
-                        steve_store::base::ObjRef::new("item", &item),
-                        "from",
-                        steve_store::base::ObjRef::new("gh_signal", &key),
-                        "github",
-                    ),
+                    "system",
+                    "warn",
+                    &note,
+                    crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
+                    &params,
+                    Some(&item),
                 )?;
-                Ok::<_, steve_store::StoreError>(())
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            }
+            steve_store::base::links::Links(tx).add(
+                &ws2,
+                &steve_store::base::links::NewLink::new(
+                    steve_store::base::ObjRef::new("item", &item),
+                    "from",
+                    steve_store::base::ObjRef::new("gh_signal", &key),
+                    "github",
+                ),
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        }) {
+            Ok(()) => {
+                if had_undelivered {
+                    crate::ci_triage::record_notice_metric(
+                        crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
+                        "emitted",
+                        "none",
+                        1,
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if had_undelivered {
+                    crate::ci_triage::record_notice_metric(
+                        crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
+                        "write_failed",
+                        "storage_error",
+                        1,
+                    );
+                }
+                Err(e.to_string())
+            }
+        }
     }
 
     /// The outbox consumer of this module (registered by the Hub with its dispatcher).

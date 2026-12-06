@@ -1598,13 +1598,10 @@ pub fn commit_reply(w: &mut W<'_>, input: &CommitReplyInput<'_>) -> Result<Commi
     let at = now();
     let receipt_id = uid("rcpt");
     let reply_message_id = if let Some(text) = input.reply_text {
-        let mut meta = match input.reply_meta {
-            Value::Object(map) => Value::Object(map.clone()),
-            _ => Value::Object(serde_json::Map::new()),
+        let mut obj = match input.reply_meta {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
         };
-        let obj = meta
-            .as_object_mut()
-            .expect("reply_meta normalized to JSON object");
         obj.entry("origin")
             .or_insert_with(|| Value::String(task.origin_message_id.clone()));
         obj.entry("run")
@@ -1613,6 +1610,7 @@ pub fn commit_reply(w: &mut W<'_>, input: &CommitReplyInput<'_>) -> Result<Commi
         if input.record_attention_commit {
             obj.insert("run_receipt".into(), Value::Bool(true));
         }
+        let meta = Value::Object(obj);
         Some(insert_message(
             w,
             &task.workspace_id,
@@ -2915,24 +2913,13 @@ pub fn close_notice(
     Ok(inserted > 0)
 }
 
-/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
-/// corresponding notification/main-space events in the same transaction.
-pub fn close_open_notices_by_causal_key(
+fn close_open_notice_rows(
     w: &mut W<'_>,
     ws: &str,
-    causal_key: &str,
+    open: Vec<(String, Option<String>)>,
     closed_by: &str,
     at: i64,
 ) -> Result<u64> {
-    let open: Vec<(String, Option<String>)> = w.all(
-        Query::select()
-            .columns(["id", "host_message_id"])
-            .from("thread_notices")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("causal_key").eq(causal_key))
-            .and_where(Expr::col("closed_at").is_null()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
     let mut closed = 0u64;
     for (id, host_mid) in open {
         let n = w.exec(
@@ -2961,6 +2948,55 @@ pub fn close_open_notices_by_causal_key(
         }));
     }
     Ok(closed)
+}
+
+/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
+/// corresponding notification/main-space events in the same transaction.
+pub fn close_open_notices_by_causal_key(
+    w: &mut W<'_>,
+    ws: &str,
+    causal_key: &str,
+    closed_by: &str,
+    at: i64,
+) -> Result<u64> {
+    let open: Vec<(String, Option<String>)> = w.all(
+        Query::select()
+            .columns(["id", "host_message_id"])
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .and_where(Expr::col("closed_at").is_null()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    close_open_notice_rows(w, ws, open, closed_by, at)
+}
+
+/// Closes every open `thread_notices` row in `ws` whose `causal_key` starts with `prefix`
+/// (optionally keeping `except_key` open). Filters with `str::starts_with` in Rust to avoid
+/// SQL `LIKE` wildcard ambiguity on underscores inside IDs (e.g. `ghr_...`).
+pub fn close_open_notices_by_causal_key_prefix(
+    w: &mut W<'_>,
+    ws: &str,
+    prefix: &str,
+    except_key: Option<&str>,
+    closed_by: &str,
+    at: i64,
+) -> Result<u64> {
+    let rows: Vec<(String, Option<String>, String)> = w.all(
+        Query::select()
+            .columns(["id", "host_message_id", "causal_key"])
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").is_not_null())
+            .and_where(Expr::col("closed_at").is_null()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let open = rows
+        .into_iter()
+        .filter(|(_, _, key)| key.starts_with(prefix) && except_key != Some(key.as_str()))
+        .map(|(id, host_mid, _)| (id, host_mid))
+        .collect();
+    close_open_notice_rows(w, ws, open, closed_by, at)
 }
 
 /// Closes pre-B-24 open disk notices (`causal_key IS NULL`) once disk space has recovered.

@@ -818,6 +818,15 @@ impl GitHub {
                     }
                     r.updated = now;
                     steve_store::github::update_repo(tx, &r)?;
+                    if !enable {
+                        crate::ci_triage::close_repo_infra_streak_notices(
+                            tx,
+                            ws,
+                            &r.id,
+                            "repo_disabled",
+                            now,
+                        )?;
+                    }
                     fx.gh.insert(r.id.clone());
                 }
             }
@@ -2577,12 +2586,13 @@ impl GitHub {
             CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiFailureOwner, SignalCheckOutcome,
             build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
             ci_failure_external_id_for_pr, classify_ci_failure,
-            classify_owned_pr_ci_notice_suppression, default_branch_infra_streak_causal_key,
+            classify_owned_pr_ci_notice_suppression, close_branch_infra_streak_notices,
+            close_stale_branch_infra_streak_notices, default_branch_infra_streak_causal_key,
             effective_required_checks, evaluate_checks_for_signal,
             evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
             is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
-            record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
-            store_required_checks, update_default_branch_head,
+            record_default_branch_infra_streak, record_emitted_ci_failure, record_notice_metric,
+            resolve_pr_owner, store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2603,6 +2613,13 @@ impl GitHub {
         {
             poll_state_dirty = true;
         }
+        close_stale_branch_infra_streak_notices(
+            tx,
+            &repo.workspace_id,
+            &repo.id,
+            &repo.default_branch,
+            now,
+        )?;
         let mut repo_view = repo.clone();
         repo_view.poll_state = poll_state.clone();
 
@@ -2919,11 +2936,11 @@ impl GitHub {
                         true,
                     );
                     poll_state_dirty |= dirty;
-                    let causal_key = default_branch_infra_streak_causal_key(&repo.id, b);
-                    steve_store::thread::close_open_notices_by_causal_key(
+                    close_branch_infra_streak_notices(
                         tx,
                         &repo.workspace_id,
-                        &causal_key,
+                        &repo.id,
+                        b,
                         "recovered",
                         now,
                     )?;
@@ -3059,6 +3076,12 @@ impl GitHub {
                                                 false,
                                                 now,
                                             )?;
+                                            record_notice_metric(
+                                                CI_INFRA_STREAK_NOTICE_CODE,
+                                                "emitted",
+                                                "none",
+                                                1,
+                                            );
                                         }
                                         open_or_merge_ci_rerun_decision(
                                             tx, repo, &prompt, &payload, &fail_key,
@@ -3073,13 +3096,12 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
-                                        let causal_key =
-                                            default_branch_infra_streak_causal_key(&repo.id, b);
-                                        steve_store::thread::close_open_notices_by_causal_key(
+                                        close_branch_infra_streak_notices(
                                             tx,
                                             &repo.workspace_id,
-                                            &causal_key,
-                                            "recovered",
+                                            &repo.id,
+                                            b,
+                                            "reset",
                                             now,
                                         )?;
                                         if merge_open_ci_item_proposal(

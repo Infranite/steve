@@ -1528,3 +1528,203 @@ fn main_thread_steve_messages_require_non_empty_meta_or_item_and_commit_reply_po
     assert_eq!(r2.meta["receipt"], json!(rcpt2.id));
     assert!(r2.meta.get("run_receipt").is_none());
 }
+
+#[test]
+fn patch_meta_and_text_meta_enforce_guard_record_metrics_and_prefix_close_is_exact() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CounterRec(Mutex<BTreeMap<String, u64>>);
+    struct Handle(Arc<CounterRec>, String);
+    impl metrics::CounterFn for Handle {
+        fn increment(&self, v: u64) {
+            *self.0.0.lock().unwrap().entry(self.1.clone()).or_default() += v;
+        }
+        fn absolute(&self, v: u64) {
+            self.0.0.lock().unwrap().insert(self.1.clone(), v);
+        }
+    }
+    struct LocalRec(Arc<CounterRec>);
+    impl metrics::Recorder for LocalRec {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let mut labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            labels.sort();
+            let id = format!("{}[{}]", key.name(), labels.join(","));
+            metrics::Counter::from_arc(Arc::new(Handle(self.0.clone(), id)))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    let t = with_steve();
+    let s = &t.store;
+    let counts = Arc::new(CounterRec::default());
+    let rec = LocalRec(counts.clone());
+    metrics::with_local_recorder(&rec, || {
+        let _ = s
+            .messages()
+            .add(WS, "steve", "blocked", None, &json!({}), thread::MAIN_SPACE)
+            .unwrap_err();
+    });
+
+    let typed_id = s
+        .messages()
+        .add(
+            WS,
+            "steve",
+            "initial text",
+            None,
+            &json!({"origin": "msg_1"}),
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+    let user_id = s
+        .messages()
+        .add(
+            WS,
+            "me",
+            "user text",
+            None,
+            &serde_json::Value::Null,
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+    let it = item(s, "Task");
+    let item_steve_id = s
+        .messages()
+        .add(
+            WS,
+            "steve",
+            "item text",
+            Some(&it),
+            &json!({"step": 1}),
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+
+    metrics::with_local_recorder(&rec, || {
+        for bad in [&serde_json::Value::Null, &json!({}), &json!("str")] {
+            let e1 = s.messages().patch_meta(&typed_id, bad).unwrap_err();
+            assert!(matches!(e1, StoreError::UntypedSteveMessage));
+            let e2 = s
+                .messages()
+                .patch_text_meta(&typed_id, "overwritten", bad)
+                .unwrap_err();
+            assert!(matches!(e2, StoreError::UntypedSteveMessage));
+        }
+    });
+    let preserved = s.messages().get(&typed_id).unwrap().unwrap();
+    assert_eq!(preserved.text, "initial text");
+    assert_eq!(preserved.meta, json!({"origin": "msg_1"}));
+
+    // Allowed patches: non-empty object on main-thread steve row, and Null/{} on user or item rows.
+    s.messages()
+        .patch_text_meta(&typed_id, "updated", &json!({"origin": "msg_2"}))
+        .unwrap();
+    assert_eq!(
+        s.messages().get(&typed_id).unwrap().unwrap().text,
+        "updated"
+    );
+    s.messages().patch_meta(&user_id, &json!({})).unwrap();
+    s.messages()
+        .patch_text_meta(&item_steve_id, "item v2", &serde_json::Value::Null)
+        .unwrap();
+
+    let map = counts.0.lock().unwrap();
+    assert_eq!(
+        map.get("steve_store_untyped_message_rejections_total[op=insert]"),
+        Some(&1)
+    );
+    assert_eq!(
+        map.get("steve_store_untyped_message_rejections_total[op=patch]"),
+        Some(&6)
+    );
+    drop(map);
+
+    // `close_open_notices_by_causal_key_prefix` must respect `except_key` and not treat `_` as wildcard.
+    s.write(|w| {
+        for (ck, txt) in [
+            ("ci_infra_streak:ghr_1:old", "old branch"),
+            ("ci_infra_streak:ghr_1:new", "new branch"),
+            ("ci_infra_streak:ghrX1:main", "wildcard trap"),
+        ] {
+            thread::post_notice_with_causal_key(
+                w,
+                WS,
+                "system",
+                "warn",
+                txt,
+                Some("github.ci.consecutive_infra_alert"),
+                None,
+                None,
+                Some(ck),
+                false,
+                100,
+            )?;
+        }
+        let closed = thread::close_open_notices_by_causal_key_prefix(
+            w,
+            WS,
+            "ci_infra_streak:ghr_1:",
+            Some("ci_infra_streak:ghr_1:new"),
+            "branch_changed",
+            200,
+        )?;
+        assert_eq!(closed, 1);
+        Ok::<_, StoreError>(())
+    })
+    .unwrap();
+    let notices = s.read(|r| thread::list_notices(r, WS, 20)).unwrap();
+    let old_n = notices
+        .iter()
+        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghr_1:old"))
+        .unwrap();
+    let new_n = notices
+        .iter()
+        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghr_1:new"))
+        .unwrap();
+    let wild_n = notices
+        .iter()
+        .find(|n| n.causal_key.as_deref() == Some("ci_infra_streak:ghrX1:main"))
+        .unwrap();
+    assert_eq!(old_n.closed_by.as_deref(), Some("branch_changed"));
+    assert!(new_n.closed_at.is_none());
+    assert!(wild_n.closed_at.is_none());
+}

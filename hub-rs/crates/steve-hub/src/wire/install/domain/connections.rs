@@ -32,6 +32,8 @@ install! { install(reg, cx) [declared, modules, plugins, ports, vault] => [conns
     .usage(Arc::new(steve_channels::usage::ChannelUsage))
     // plugin instance secrets live in the system vault and are destroyed atomically on disconnect
     .usage(plugins.usage_hook())
+    // disconnecting a GitHub connection closes its repo notices and unlinks its repos
+    .usage(Arc::new(steve_github::usage::GitHubUsage))
     // a claim into 我 moves the merged contact's accounts and channel members along
     .party_hooks(ports.hooks.clone());
     for p in &declared.providers {

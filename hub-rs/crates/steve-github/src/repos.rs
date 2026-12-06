@@ -930,6 +930,14 @@ impl GitHub {
         self.remove_hook(&who.ws, &who.me, &r, item.as_deref())
             .await;
         self.store().write(|tx| {
+            crate::ci_triage::close_repo_infra_streak_notices(
+                tx,
+                &r.workspace_id,
+                &r.id,
+                "repo_unlinked",
+                self.now(),
+            )
+            .map_err(ApiError::from)?;
             steve_store::github::delete_repo(tx, &r.id).map_err(ApiError::from)?;
             tx.audit(
                 &who.ws,
@@ -1184,6 +1192,7 @@ pub fn patch_repo_tx(
     if let Some(m) = &p.settings {
         r.settings = Settings::patched(&r.settings, m)?;
     }
+    let was_enabled = r.enabled;
     if let Some(e) = p.enabled {
         if e && conn.status == "revoked" {
             return Err(ApiError::conflict(steve_i18n::t!(
@@ -1201,6 +1210,9 @@ pub fn patch_repo_tx(
         r.revision += 1;
         r.updated = now;
         steve_store::github::update_repo(tx, &r)?;
+        if was_enabled && !r.enabled {
+            crate::ci_triage::close_repo_infra_streak_notices(tx, ws, &r.id, "repo_disabled", now)?;
+        }
         steve_store::audit_repo::revise(
             tx, ws, "gh_repo", &r.id, r.revision, &before, &after, actor,
         )?;

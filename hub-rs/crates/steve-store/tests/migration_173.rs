@@ -57,16 +57,18 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
          INSERT INTO thread_notices(id, workspace_id, causal_key, host_message_id, kind, level, item_id, text, code, params, created) VALUES
            ('ntc_host', 'ws1', 'ck:1', 'msg_keep_notice_host', 'system', 'fail', NULL, 'disk low', 'hub.notice.disk_low', '{}', 10);
 
-         -- Messages to DELETE (unreferenced untyped Steve main-thread rows).
+         -- Messages to DELETE (unreferenced empty-object Steve main-thread GitHub notice rows).
          INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
            ('msg_del_gh_empty_obj', 'ws1', 'steve', 'steve', 'PR #1046 check failed', NULL, '{}', 10),
-           ('msg_del_ts_null', 'ws1', 'steve', 'steve', 'Pre-11-01 TS notice', NULL, NULL, 11),
-           ('msg_del_blank', 'ws1', 'steve', 'steve', 'Blank meta notice', NULL, '   ', 12),
-           ('msg_del_json_null', 'ws2', 'steve', 'steve', 'JSON null notice', NULL, 'null', 13),
            ('msg_del_spaced_obj', 'ws2', 'steve', 'steve', 'Spaced empty obj notice', NULL, ' { } ', 14);
 
-         -- Messages to KEEP: user / non-main-space / item-linked / typed meta / conservative invalid JSON.
+         -- Messages to KEEP: user / non-main-space / item-linked / typed meta / pre-11-04 NULL replies / blank / JSON null / invalid JSON.
          INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
+           ('msg_keep_ts_null', 'ws1', 'steve', 'steve', 'Pre-11-04 reply null meta', NULL, NULL, 11),
+           ('msg_keep_ts_stop_ack', 'ws1', 'steve', 'steve', '好，停下了。要我换个方式就直接说。', NULL, NULL, 1101),
+           ('msg_keep_ts_digest_reply', 'ws1', 'steve', 'steve', '现在：0 件等你，1 件在进行', NULL, NULL, 1102),
+           ('msg_keep_blank', 'ws1', 'steve', 'steve', 'Blank meta message', NULL, '   ', 12),
+           ('msg_keep_json_null', 'ws2', 'steve', 'steve', 'JSON null meta message', NULL, 'null', 13),
            ('msg_keep_onboard_meta', 'ws1', 'steve', 'steve', 'Hi, I am Steve.', NULL, '{\"onboard\":true}', 20),
            ('msg_keep_item_null', 'ws1', 'steve', 'steve', 'Item msg null meta', 'ST-1', NULL, 21),
            ('msg_keep_item_empty', 'ws1', 'steve', 'steve', 'Item msg empty meta', 'ST-1', '{}', 22),
@@ -173,11 +175,22 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
            ('ws2', 'workspace', 'ws2', 'from', 'gh_notice', 'conn2:ci_infra_streak:ghr_1:main:sha2:k', 'github', 1.0, 2),
            ('ws1', 'item', 'ST-1', 'from', 'gh_signal', 'conn1:comment:99', 'github', 1.0, 3),
            ('ws1', 'message', 'msg_keep_link_subj', 'from', 'item', 'ST-1', 'core', 1.0, 4),
-           ('ws1', 'item', 'ST-1', 'about', 'message', 'msg_keep_link_obj', 'core', 1.0, 5);",
+           ('ws1', 'item', 'ST-1', 'about', 'message', 'msg_keep_link_obj', 'core', 1.0, 5);
+
+         INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated) VALUES
+           ('pty_1', 'ws1', 'person', 'Owner', 'me', 1, 1);
+         INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES
+           ('acc_1', 'ws1', 'github', 'github_user', 'pty_1', 'personal', 'owner', 'owner', 'connect', 1, 1);
+         INSERT INTO connections(id, workspace_id, account_id, adapter, auth, created_by, created, updated) VALUES
+           ('conn_1', 'ws1', 'acc_1', 'github_pat', 'credential', 'me', 1, 1);
+         INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, poll_state, created, updated) VALUES
+           ('ghr_1', 'ws1', 'conn_1', 101, 'org', 'one', 'org/one', 'main', 0, '{\"pulls_etag\":\"e1\",\"pr_ci_notices\":{\"ghp_1\":{\"sha\":\"abc\"}}}', 1, 1),
+           ('ghr_2', 'ws1', 'conn_1', 102, 'org', 'two', 'org/two', 'main', 0, '{\"pr_ci_notices\":null,\"keep\":1}', 1, 1),
+           ('ghr_3', 'ws1', 'conn_1', 103, 'org', 'three', 'org/three', 'main', 0, '{\"pulls_etag\":\"e2\"}', 1, 1);",
     )
     .unwrap();
 
-    assert_eq!(count(&c, "SELECT count(*) FROM messages"), 36);
+    assert_eq!(count(&c, "SELECT count(*) FROM messages"), 38);
     assert_eq!(
         count(
             &c,
@@ -194,20 +207,19 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
     );
 
     let after_first = surviving_message_ids(&c);
-    assert_eq!(after_first.len(), 31);
-    for deleted_id in [
-        "msg_del_gh_empty_obj",
-        "msg_del_ts_null",
-        "msg_del_blank",
-        "msg_del_json_null",
-        "msg_del_spaced_obj",
-    ] {
+    assert_eq!(after_first.len(), 36);
+    for deleted_id in ["msg_del_gh_empty_obj", "msg_del_spaced_obj"] {
         assert!(
             !after_first.contains(&deleted_id.to_string()),
             "{deleted_id} must be deleted"
         );
     }
     for kept_id in [
+        "msg_keep_ts_null",
+        "msg_keep_ts_stop_ack",
+        "msg_keep_ts_digest_reply",
+        "msg_keep_blank",
+        "msg_keep_json_null",
         "msg_keep_onboard_meta",
         "msg_keep_item_null",
         "msg_keep_item_empty",
@@ -262,10 +274,37 @@ fn migration_173_purges_untyped_github_notices_and_preserves_referenced_rows_ide
     let links_after_first = surviving_link_keys(&c);
     assert_eq!(links_after_first.len(), 3);
 
+    let poll_state_of = |repo_id: &str| -> String {
+        c.query_row(
+            "SELECT poll_state FROM gh_repos WHERE id = ?",
+            [repo_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let ps1: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_1")).unwrap();
+    let ps2: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_2")).unwrap();
+    let ps3: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_3")).unwrap();
+    assert_eq!(ps1, serde_json::json!({"pulls_etag": "e1"}));
+    assert_eq!(ps2, serde_json::json!({"keep": 1}));
+    assert_eq!(ps3, serde_json::json!({"pulls_etag": "e2"}));
+
     // Executing migration 173 a second time must be idempotent and leave identical rows.
     c.execute_batch(db::MIGRATIONS[idx]).unwrap();
     assert_eq!(surviving_message_ids(&c), after_first);
     assert_eq!(surviving_link_keys(&c), links_after_first);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_1")).unwrap(),
+        ps1
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_2")).unwrap(),
+        ps2
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_3")).unwrap(),
+        ps3
+    );
     assert_eq!(
         count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
         0

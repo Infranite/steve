@@ -56,13 +56,103 @@ pub const CI_DEDUPE_SCAN_LIMIT: u64 = 200;
 pub const CI_RAW_DETAIL_MAX_CHARS: usize = 16_384;
 /// Maximum recently emitted `github.check_failed` external IDs retained per repo in `poll_state`.
 pub const MAX_EMITTED_CI_FAILURES: usize = 128;
+/// Metric recording typed GitHub thread notice lifecycle events.
+pub const GITHUB_NOTICES_METRIC: &str = "steve_github_notices_total";
+
 /// Typed notice code emitted when default-branch CI hits consecutive infrastructure failures.
 pub const CI_INFRA_STREAK_NOTICE_CODE: &str = "github.ci.consecutive_infra_alert";
+/// Typed notice code emitted when a manual CI rerun action is dispatched.
+pub const CI_RERUN_DONE_NOTICE_CODE: &str = "github.ci.rerun_done";
+/// Typed notice code emitted when an automatic PR review/CI comment could not be delivered.
+pub const PR_COMMENT_NOT_DELIVERED_NOTICE_CODE: &str = "github.pr.comment_not_delivered";
+
+/// Records typed GitHub thread-notice lifecycle telemetry at the module boundary.
+pub fn record_notice_metric(
+    code: &'static str,
+    action: &'static str,
+    reason: &'static str,
+    count: u64,
+) {
+    if count > 0 {
+        metrics::counter!(
+            GITHUB_NOTICES_METRIC,
+            "code" => code,
+            "action" => action,
+            "reason" => reason
+        )
+        .increment(count);
+    }
+}
 
 /// Causal key scoping an open default-branch consecutive infrastructure failure notice to
 /// `(repo_id, branch)`, so recovery or branch pass auto-closes it cleanly.
 pub fn default_branch_infra_streak_causal_key(repo_id: &str, branch: &str) -> String {
     format!("ci_infra_streak:{repo_id}:{branch}")
+}
+
+/// Causal key prefix matching all branch-scoped consecutive-infra notices for `repo_id`.
+/// Keeps the trailing `:` so `ghr_1:` never matches `ghr_10:main`.
+pub fn default_branch_infra_streak_causal_key_prefix(repo_id: &str) -> String {
+    format!("ci_infra_streak:{repo_id}:")
+}
+
+/// Closes open consecutive-infra notices for `(repo_id, branch)` and records closed metrics.
+pub fn close_branch_infra_streak_notices(
+    tx: &mut W<'_>,
+    ws: &str,
+    repo_id: &str,
+    branch: &str,
+    reason: &'static str,
+    now: i64,
+) -> StoreResult<u64> {
+    let causal_key = default_branch_infra_streak_causal_key(repo_id, branch);
+    let closed =
+        steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason, now)?;
+    record_notice_metric(CI_INFRA_STREAK_NOTICE_CODE, "closed", reason, closed);
+    Ok(closed)
+}
+
+/// Closes all open consecutive-infra notices for `repo_id` across every branch.
+pub fn close_repo_infra_streak_notices(
+    tx: &mut W<'_>,
+    ws: &str,
+    repo_id: &str,
+    reason: &'static str,
+    now: i64,
+) -> StoreResult<u64> {
+    let prefix = default_branch_infra_streak_causal_key_prefix(repo_id);
+    let closed = steve_store::thread::close_open_notices_by_causal_key_prefix(
+        tx, ws, &prefix, None, reason, now,
+    )?;
+    record_notice_metric(CI_INFRA_STREAK_NOTICE_CODE, "closed", reason, closed);
+    Ok(closed)
+}
+
+/// Closes open consecutive-infra notices for `repo_id` whose branch is no longer `current_branch`.
+pub fn close_stale_branch_infra_streak_notices(
+    tx: &mut W<'_>,
+    ws: &str,
+    repo_id: &str,
+    current_branch: &str,
+    now: i64,
+) -> StoreResult<u64> {
+    let prefix = default_branch_infra_streak_causal_key_prefix(repo_id);
+    let current_key = default_branch_infra_streak_causal_key(repo_id, current_branch);
+    let closed = steve_store::thread::close_open_notices_by_causal_key_prefix(
+        tx,
+        ws,
+        &prefix,
+        Some(&current_key),
+        "branch_changed",
+        now,
+    )?;
+    record_notice_metric(
+        CI_INFRA_STREAK_NOTICE_CODE,
+        "closed",
+        "branch_changed",
+        closed,
+    );
+    Ok(closed)
 }
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.

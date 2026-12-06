@@ -1,23 +1,22 @@
--- 173: remove untyped Steve main-thread notices and obsolete gh_notice dedupe links.
+-- 173: remove unreferenced empty-object Steve main-thread GitHub notices, obsolete gh_notice dedupe
+-- links, and stale gh_repos.poll_state.pr_ci_notices entries.
+--
+-- Scope rationale: `post_steve_message(ws, text, json!({}))` persisted `meta = '{}'` (because
+-- `truthy(&json!({})) == true`), and its only `{}` callers across the entire codebase history were
+-- in steve-github (introduced in 21f2d0838, 94a6ebdd3, f27720504). Rows with `meta IS NULL`,
+-- empty string, or JSON `null` are deliberately preserved because TypeScript and early Rust
+-- builds through 2026-11-04 (d2070a4a1) stored legitimate Steve replies (stop acknowledgements,
+-- /digest answers, error replies, early chat answers) with `meta = NULL` before `thread_reply_*`
+-- existed (migration 130).
 
 DELETE FROM messages
  WHERE space = 'steve'
    AND author = 'steve'
    AND item_id IS NULL
-   AND (
-     meta IS NULL
-     OR trim(meta) = ''
-     OR (
-       json_valid(meta)
-       AND (
-         json_type(meta) = 'null'
-         OR (
-           json_type(meta) = 'object'
-           AND NOT EXISTS (SELECT 1 FROM json_each(messages.meta))
-         )
-       )
-     )
-   )
+   AND meta IS NOT NULL
+   AND json_valid(meta)
+   AND json_type(meta) = 'object'
+   AND NOT EXISTS (SELECT 1 FROM json_each(messages.meta))
    AND NOT EXISTS (
      SELECT 1 FROM thread_reply_commits c
       WHERE c.message_id = messages.id
@@ -106,3 +105,8 @@ DELETE FROM links
  WHERE subject_type = 'workspace'
    AND predicate = 'from'
    AND object_type = 'gh_notice';
+
+UPDATE gh_repos
+   SET poll_state = json_remove(poll_state, '$.pr_ci_notices')
+ WHERE json_valid(poll_state)
+   AND json_type(poll_state, '$.pr_ci_notices') IS NOT NULL;

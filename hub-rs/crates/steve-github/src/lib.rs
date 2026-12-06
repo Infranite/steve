@@ -105,6 +105,7 @@ pub mod repos;
 pub mod resolve;
 pub mod signature;
 pub mod sync;
+pub mod usage;
 pub mod workflow_yaml;
 
 #[cfg(feature = "fake")]

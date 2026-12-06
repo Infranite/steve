@@ -542,6 +542,7 @@ impl ChangeOp for RepoPatchOp {
         if !r.settings.is_object() {
             r.settings = json!({});
         }
+        let was_enabled = r.enabled;
         if let Some(e) = before["enabled"].as_bool() {
             if e && !r.enabled && conn.status == "revoked" {
                 return Err(ApiError::conflict(steve_i18n::t!(
@@ -555,6 +556,15 @@ impl ChangeOp for RepoPatchOp {
             r.revision += 1;
             r.updated = now_of(&self.0);
             steve_store::github::update_repo(tx, &r)?;
+            if was_enabled && !r.enabled {
+                crate::ci_triage::close_repo_infra_streak_notices(
+                    tx,
+                    cx.ws,
+                    &r.id,
+                    "repo_disabled",
+                    r.updated,
+                )?;
+            }
             steve_store::audit_repo::revise(
                 tx, cx.ws, "gh_repo", &r.id, r.revision, &was, &after, cx.actor,
             )?;
