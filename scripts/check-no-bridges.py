@@ -59,7 +59,7 @@ TERMS: dict[str, re.Pattern[str]] = {
         ("compat", r"(?<!in)com" + r"pat(?!ib)"),  # compat, schema_compat; not "compatible" or "incompat"
         ("backward-compatible", r"backwards?[\s_-]*" + "com" + "patib"),
         ("rekey", r"(?<![a-z])re-?" + "key(?!board)"),
-        ("downgrade", r"(?<!::)down" + "grad"),  # not Rust's Arc::downgrade
+        ("downgrade", r"(?<![:.])down" + "grad"),  # not Rust's Arc::downgrade(&x) or x.downgrade() (Weak pointers)
         ("rehearsal", "rehe" + "ars"),
         (
             "version rollback",

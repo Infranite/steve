@@ -13,10 +13,7 @@
 1 hub-rs/crates/steve-channel-conformance/src/lib.rs
 1 hub-rs/crates/steve-channels/src/adapters/feishu/app_registration/mod.rs
 1 hub-rs/crates/steve-channels/src/drivers.rs
-1 hub-rs/crates/steve-channels/src/flow_actions.rs
-2 hub-rs/crates/steve-channels/src/names.rs
 1 hub-rs/crates/steve-channels/src/notifications.rs
-2 hub-rs/crates/steve-channels/src/outbound.rs
 1 hub-rs/crates/steve-channels/src/outbound_v2/degrade.rs
 1 hub-rs/crates/steve-channels/src/service.rs
 1 hub-rs/crates/steve-channels/src/spaces.rs
@@ -47,7 +44,6 @@
 18 hub-rs/crates/steve-hub/src/upgrades/install.rs
 7 hub-rs/crates/steve-hub/src/upgrades/maintenance.rs
 1 hub-rs/crates/steve-hub/src/wire/acp_stats.rs
-1 hub-rs/crates/steve-hub/src/wire/install/domain/channels.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/apply.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/heads.rs
 5 hub-rs/crates/steve-install/src/release.rs
@@ -87,7 +83,7 @@
 7 hub-rs/crates/steve-store/src/contract/health_watch.rs
 1 hub-rs/crates/steve-store/src/contract/projects.rs
 1 hub-rs/crates/steve-store/src/contract/thread.rs
-3 hub-rs/crates/steve-store/src/contract/tool_journal.rs
+2 hub-rs/crates/steve-store/src/contract/tool_journal.rs
 41 hub-rs/crates/steve-store/src/db.rs
 1 hub-rs/crates/steve-store/src/maintenance.rs
 1 hub-rs/crates/steve-store/src/repo/items.rs
@@ -108,13 +104,12 @@
 7 web/src/i18n/locales/en/devices.ts
 3 web/src/i18n/locales/en/manage.ts
 10 web/src/i18n/locales/en/pages.ts
-2 web/src/i18n/locales/en/reason.ts
+1 web/src/i18n/locales/en/reason.ts
 1 web/src/i18n/locales/en/shell.ts
 3 web/src/i18n/locales/en/views.ts
 3 web/src/i18n/locales/zh-CN/devices.ts
 2 web/src/i18n/locales/zh-CN/manage.ts
 5 web/src/i18n/locales/zh-CN/pages.ts
-1 web/src/i18n/locales/zh-CN/reason.ts
 1 web/src/plugins-model.ts
 3 web/src/plugins.tsx
 1 web/src/tool-icons.ts

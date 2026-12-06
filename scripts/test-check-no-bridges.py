@@ -39,6 +39,7 @@ REAL_MISTAKES = (
 NOT_COMPAT = (
     ("hub-rs/crates/steve-store/src/tx.rs", "    tx.rollback()?;\n"),
     ("hub-rs/crates/steve-acp/src/rpc.rs", "    let weak = Arc::downgrade(&conn);\n"),
+    ("hub-rs/crates/steve-channels/src/membership.rs", "    let ch_weak = ch.downgrade();\n"),
     ("hub-rs/crates/steve-hub/src/plugins/index.rs", "    compatible_version: String,\n"),
     ("hub-rs/crates/steve-hub/src/check.rs", "    for incompat in &preflight.incompatible_harnesses {}\n"),
     ("hub-rs/crates/steve-store/src/db.rs", '    conn.execute_batch("PRAGMA legacy_alter_table=ON;")?;\n'),
