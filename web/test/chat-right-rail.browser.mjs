@@ -18,6 +18,9 @@ if (shots) await mkdir(shots, { recursive: true })
 const TZ = "Asia/Shanghai"
 const at = (dayOffset, h, m) => Date.UTC(2026, 11, 6 + dayOffset, h - 8, m, 0)
 const NOW = at(0, 14, 20)
+// Exceeds `MAX_VISIBLE_ACTIONS` (28) in `web/src/thread/chat-right-model.ts` so M4 always overflows
+// and renders `[data-chat-right-actions-toggle]` regardless of OS font metrics or viewport height.
+const M4_ACTION_COUNT = 32
 
 const ws = { id: "ws_c2", name: "Acme Engineering", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
 const projects = [
@@ -184,7 +187,7 @@ const patchLimits = [
   " }",
 ].join("\n")
 
-function buildTranscriptEvents() {
+function buildTranscriptEvents(count = 16) {
   const specs = [
     ["Read", "read", "src/worker/reconcile.rs"],
     ["Search", "search", "fetch_pages_serial"],
@@ -203,13 +206,31 @@ function buildTranscriptEvents() {
     ["Edit", "edit", "docs/reconcile-bench.md", 20, 5],
     ["Bash", "exec", "cargo test --workspace --no-fail-fast"],
   ]
-  const events = [{ seq: 1, kind: "user", ts: NOW - 22 * 60_000, data: { text: "修并发拉取与重试", via: "me" } }]
-  specs.forEach(([name, category, target, add, rem], idx) => {
-    const isLast = idx === specs.length - 1
+  const extraTemplates = [
+    ["Read", "read"],
+    ["Search", "search"],
+    ["Edit", "edit"],
+    ["Bash", "exec"],
+  ]
+  const selectedSpecs = [...specs]
+  for (let i = specs.length; i < count; i += 1) {
+    const [name, category] = extraTemplates[i % extraTemplates.length]
+    const target =
+      category === "exec"
+        ? `cargo test -p billing-worker -- shard_${i + 1}`
+        : category === "search"
+          ? `reconcile_symbol_${i + 1}`
+          : `src/worker/extra_${i + 1}.rs`
+    selectedSpecs.push(category === "edit" ? [name, category, target, 4, 1] : [name, category, target])
+  }
+  const activeSpecs = selectedSpecs.slice(0, count)
+  const events = [{ seq: 1, kind: "user", ts: NOW - (activeSpecs.length + 6) * 60_000, data: { text: "修并发拉取与重试", via: "me" } }]
+  activeSpecs.forEach(([name, category, target, add, rem], idx) => {
+    const isLast = idx === activeSpecs.length - 1
     events.push({
       seq: idx + 2,
       kind: "tool",
-      ts: NOW - (18 - idx) * 60_000,
+      ts: NOW - (activeSpecs.length + 2 - idx) * 60_000,
       data: {
         tool: {
           id: `tool_${idx + 1}`,
@@ -808,7 +829,7 @@ try {
           return json({ status: "ready", path: fp, old_path: null, added: 1, removed: 0, binary: false, truncated: false, patch: `@@ -1 +1,2 @@\n+// changed ${fp}` })
         }
         if (/^\/api\/items\/[^/]+\/git$/.test(p)) return json({ status: "no_branch", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false })
-        if (p === "/api/sessions/sess_205/events") return json({ events: buildTranscriptEvents(), next: null })
+        if (p === "/api/sessions/sess_205/events") return json({ events: buildTranscriptEvents(M4_ACTION_COUNT), next: null })
         if (/^\/api\/sessions\/[^/]+\/events$/.test(p)) return json({ events: [], next: null })
         if (/^\/api\/sessions\/[^/]+\/queued$/.test(p)) return json([])
         return route.fulfill({ status: 404, json: {} }).catch(() => {})
@@ -876,7 +897,7 @@ try {
       await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
       await page.keyboard.press("Enter")
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
-      await page.waitForFunction(() => (document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") ?? "0") === "16")
+      await page.waitForFunction((expected) => (document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") ?? "0") === String(expected), M4_ACTION_COUNT)
 
       await check("M1 no fake CI badge & M6 flat outputs", async () => {
         const outText = await page.locator('[data-chat-right-section="outputs"]').innerText()
@@ -887,18 +908,36 @@ try {
       })
 
       await check("M4 SSE preserves expanded actions", async () => {
+        const initialVisible = Number(await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count"))
+        assert.ok(initialVisible >= 2 && initialVisible < M4_ACTION_COUNT && initialVisible <= 28, `expected collapsed count in [2, 28] < ${M4_ACTION_COUNT}, got ${initialVisible}`)
+        assert.equal(await page.locator('[data-chat-right-actions-toggle]').count(), 1, "expand toggle must be present when action count exceeds MAX_VISIBLE_ACTIONS")
         await page.locator('[data-chat-right-actions-toggle]').click()
-        await page.waitForFunction(() => document.querySelector('[data-chat-right-actions-count]')?.getAttribute("data-chat-right-actions-count") === "16")
+        await page.waitForFunction((expected) => document.querySelector('[data-chat-right-actions-count]')?.getAttribute("data-chat-right-actions-count") === String(expected), M4_ACTION_COUNT)
         sendSse({
           type: "event",
           session_id: "sess_205",
-          seq: 18,
+          seq: M4_ACTION_COUNT + 2,
           kind: "tool",
-          data: { tool: { id: "tool_17", origin: "harness", name: "Read", category: "read", title: "Read README.md", target: "README.md", phase: "succeeded", action: { type: "tool", args: { path: "README.md" } } } },
+          data: { tool: { id: `tool_${M4_ACTION_COUNT + 1}`, origin: "harness", name: "Read", category: "read", title: "Read README.md", target: "README.md", phase: "succeeded", action: { type: "tool", args: { path: "README.md" } } } },
         })
-        await page.waitForFunction(() => document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") === "17")
+        await page.waitForFunction((expected) => document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") === String(expected), M4_ACTION_COUNT + 1)
         const vis = await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count")
-        assert.equal(vis, "17", `expanded list must stay expanded after SSE tool event, got ${vis}`)
+        assert.equal(vis, String(M4_ACTION_COUNT + 1), `expanded list must stay expanded after SSE tool event, got ${vis}`)
+
+        // Switching to another item and back must collapse the expanded state cleanly.
+        await page.locator('[data-chat-todo-row="item:ST-MULTI"]').click()
+        await page.locator('[data-chat-right-panel="overview"]').waitFor()
+        await page.waitForFunction(() => document.querySelector('[data-chat-right-section="outputs"]')?.textContent?.includes("Update docs"))
+        await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
+        await page.keyboard.press("Enter")
+        await page.locator('[data-chat-right-panel="overview"]').waitFor()
+        await page.locator('[data-chat-right-branch]').waitFor()
+        await page.waitForFunction((minTotal) => Number(document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") ?? "0") >= minTotal, M4_ACTION_COUNT)
+        const resetTotal = Number(await page.locator('[data-chat-right-actions-total]').getAttribute("data-chat-right-actions-total"))
+        const resetVisible = Number(await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count"))
+        assert.ok(resetVisible >= 2 && resetVisible < resetTotal && resetVisible <= 28, `item switch must reset expanded state, got ${resetVisible}/${resetTotal}`)
+        assert.equal(await page.locator('[data-chat-right-actions-toggle]').count(), 1, "expand toggle must reappear after item switch collapse")
+        await page.waitForTimeout(100)
       })
 
       await check("M7 no redundant /git fetch on tab switch & M6 1280 single-line summary", async () => {
