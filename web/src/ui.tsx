@@ -433,18 +433,30 @@ export function Disclosure({ label, children, open, onOpenChange, defaultOpen, c
 export const PANEL_W = "w-[320px]"
 /** Allocate the final docked width once, then reveal only the panel. Animating width makes the neighbouring
  * conversation rewrap and run its ResizeObserver/scroll anchoring on every animation frame. */
-export function SidePanel({ open, children, className, test }: { open: boolean; children: ReactNode; className?: string; test: Record<string, string> }) {
+export function SidePanel({ open, children, className, widthClass = PANEL_W, fallbackFocusSelector, test }: { open: boolean; children: ReactNode; className?: string; widthClass?: string; fallbackFocusSelector?: string; test: Record<string, string> }) {
   const [mounted, setMounted] = useState(open)
   const body = useRef<HTMLElement>(null), opener = useRef<HTMLElement | null>(null), focused = useRef(false)
   // Capture before a child such as history's search field takes focus in its mount effect.
   useLayoutEffect(() => {
-    if (open) { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; focused.current = false }
+    if (open) {
+      const active = document.activeElement
+      opener.current = active instanceof HTMLElement && active !== document.body ? active : null
+      focused.current = false
+    }
   }, [open])
   useEffect(() => {
     if (open) { setMounted(true); return }
     // Inert may already have blurred a keyboard user to body. Restore only their opener, not focus
     // elsewhere (including the other panel's toggle during a mutual switch).
-    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) opener.current?.focus({ preventScroll: true })
+    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) {
+      const target =
+        opener.current && opener.current !== document.body && opener.current.isConnected
+          ? opener.current
+          : fallbackFocusSelector
+            ? document.querySelector<HTMLElement>(fallbackFocusSelector)
+            : null
+      target?.focus({ preventScroll: true })
+    }
     let live = true
     // Includes reduced motion, a canceled animation (e.g. a mutual panel switch), and no animation at all.
     // An old exit must not unmount a panel that was reopened in the meantime.
@@ -456,8 +468,8 @@ export function SidePanel({ open, children, className, test }: { open: boolean; 
   }, [open])
   if (!open && !mounted) return null
   return (
-    <div className={cn("flex shrink-0 justify-end overflow-hidden", PANEL_W)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
-      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", PANEL_W, className)} {...(open ? test : {})}>{children}</aside>
+    <div className={cn("flex shrink-0 justify-end overflow-hidden", widthClass)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
+      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", widthClass, className)} {...(open ? test : {})}>{children}</aside>
     </div>
   )
 }
