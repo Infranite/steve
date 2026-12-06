@@ -1745,6 +1745,7 @@ pub enum NodeUpgradeTransientError {
     RateLimited,
     ServerError,
     StreamInterrupted,
+    /// Decodes unrecognized future values as `Unknown` when read by an older reader.
     #[serde(other)]
     Unknown,
 }
@@ -2076,18 +2077,21 @@ mod login_shell_path_tests {
             )
         );
 
-        let forward_compat: NodeUpgradeFailure = serde_json::from_str(
+        let unrecognized_values: NodeUpgradeFailure = serde_json::from_str(
             r#"{"step":"future_step","code":"future_code","switched":false,"path":"future_path","transient_error":"future_transient","extra_hint":"ignored"}"#,
         )
         .expect("future enum variants and extra fields must decode as Unknown");
-        assert_eq!(forward_compat.step, NodeUpgradeStep::Unknown);
-        assert_eq!(forward_compat.code, NodeUpgradeFailureCode::Unknown);
-        assert_eq!(forward_compat.path, Some(NodeUpgradeTransferPath::Unknown));
+        assert_eq!(unrecognized_values.step, NodeUpgradeStep::Unknown);
+        assert_eq!(unrecognized_values.code, NodeUpgradeFailureCode::Unknown);
         assert_eq!(
-            forward_compat.transient_error,
+            unrecognized_values.path,
+            Some(NodeUpgradeTransferPath::Unknown)
+        );
+        assert_eq!(
+            unrecognized_values.transient_error,
             Some(NodeUpgradeTransientError::Unknown)
         );
-        assert!(!forward_compat.switched);
+        assert!(!unrecognized_values.switched);
 
         let mut skew = NodeUpgradeFailure::new(
             NodeUpgradeStep::Staging,

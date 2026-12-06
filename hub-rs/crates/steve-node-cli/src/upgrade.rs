@@ -696,34 +696,14 @@ fn download_stall_error(
 }
 
 fn classify_reqwest_error(e: &reqwest::Error) -> NodeUpgradeTransientError {
-    if e.is_timeout() {
-        return NodeUpgradeTransientError::ReadTimeout;
-    }
-    let mut has_tls_hint = false;
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(err) = cur {
-        let lower = err.to_string().to_ascii_lowercase();
-        if [
-            "tls",
-            "certificate",
-            "handshake",
-            "invalid peer",
-            "webpki",
-            "rustls",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        {
-            has_tls_hint = true;
-            break;
-        }
-        cur = err.source();
-    }
-    if has_tls_hint {
+    if steve_node_wire::tls::is_tls_failure(e) {
         return NodeUpgradeTransientError::TlsError;
     }
     if e.is_connect() {
         return NodeUpgradeTransientError::ConnectFailed;
+    }
+    if e.is_timeout() {
+        return NodeUpgradeTransientError::ReadTimeout;
     }
     NodeUpgradeTransientError::StreamInterrupted
 }
@@ -2206,6 +2186,10 @@ mod tests {
         body: Vec<u8>,
     }
 
+    const TEST_HTTP_READ_POLL: Duration = Duration::from_millis(200);
+    const TEST_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
     struct HttpTestServer {
         url: String,
         requests: Arc<Mutex<Vec<RecordedReq>>>,
@@ -2224,14 +2208,29 @@ mod tests {
             if let Some(j) = self.join.take() {
                 let _ = j.join();
             }
+            let mut first_panic = None;
             let workers: Vec<_> = self.workers.lock().unwrap().drain(..).collect();
             for w in workers {
-                let _ = w.join();
+                if let Err(payload) = w.join()
+                    && first_panic.is_none()
+                {
+                    first_panic = Some(payload);
+                }
+            }
+            if let Some(payload) = first_panic
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(payload);
             }
         }
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedReq> {
+    fn read_http_request(
+        stream: &mut std::net::TcpStream,
+        stop: &AtomicBool,
+    ) -> Option<RecordedReq> {
+        let deadline = std::time::Instant::now() + TEST_HTTP_READ_TIMEOUT;
+        let _ = stream.set_read_timeout(Some(TEST_HTTP_READ_POLL));
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let head_end = loop {
@@ -2243,8 +2242,15 @@ mod tests {
                         break pos + 4;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if stop.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                        return None;
+                    }
                 }
                 Err(_) => return None,
             }
@@ -2273,11 +2279,23 @@ mod tests {
             let n = match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if stop.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    continue;
+                }
                 Err(_) => break,
             };
             body.extend_from_slice(&tmp[..n]);
         }
         body.truncate(content_len);
+        let _ = stream.set_read_timeout(Some(TEST_HTTP_READ_TIMEOUT));
         Some(RecordedReq {
             method,
             path,
@@ -2311,18 +2329,17 @@ mod tests {
                 }
                 let handler = Arc::clone(&handler);
                 let reqs_ref = Arc::clone(&reqs_ref);
+                let stop_w = Arc::clone(&stop_ref);
                 let next_idx = Arc::clone(&next_idx);
                 let w = std::thread::spawn(move || {
-                    let Some(req) = read_http_request(&mut stream) else {
+                    let Some(req) = read_http_request(&mut stream, &stop_w) else {
                         return;
                     };
                     let cur_idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     reqs_ref.lock().unwrap().push(req.clone());
                     handler(cur_idx, &req, &mut stream);
                 });
-                let mut list = workers_ref.lock().unwrap();
-                list.retain(|h| !h.is_finished());
-                list.push(w);
+                workers_ref.lock().unwrap().push(w);
             }
         });
         HttpTestServer {
@@ -2425,6 +2442,14 @@ mod tests {
         let (id, _) = test_identity();
         let payload = bytes.clone();
         let srv = start_http_server(move |_idx, req, stream| {
+            if req.path == "/node/upgrades/nup_1/progress" {
+                assert_eq!(req.method, "POST");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                return;
+            }
             assert_eq!(req.method, "GET");
             assert_eq!(req.path, "/node/upgrades/nup_1");
             write_archive_response(stream, req, &payload, &sha, None);
@@ -2962,11 +2987,11 @@ mod tests {
         signal: &Arc<(Mutex<bool>, std::sync::Condvar)>,
         shutdown: &Arc<(Mutex<bool>, std::sync::Condvar)>,
         timeout: Duration,
-    ) {
+    ) -> bool {
         let mut guard = signal.0.lock().unwrap();
-        let deadline = Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + timeout;
         while !*guard && !*shutdown.0.lock().unwrap() {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -2975,6 +3000,22 @@ mod tests {
                 .wait_timeout(guard, left.min(Duration::from_millis(200)))
                 .unwrap();
             guard = g;
+        }
+        *guard
+    }
+
+    async fn wait_ready_or_task_exit<T: std::fmt::Debug>(
+        ready: &tokio::sync::Notify,
+        handle: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            () = ready.notified() => {}
+            res = &mut *handle => {
+                panic!("stage_release exited before reaching sync point: {res:?}");
+            }
+            () = tokio::time::sleep(TEST_SYNC_WAIT_TIMEOUT) => {
+                panic!("timed out after {TEST_SYNC_WAIT_TIMEOUT:?} waiting for server sync point");
+            }
         }
     }
 
@@ -3083,7 +3124,7 @@ mod tests {
             } else {
                 ready1_srv.notify_one();
                 if let Some(sd) = srv1_shutdown_ref.lock().unwrap().as_ref() {
-                    wait_until_ready_or_shutdown(&dummy_wait1, sd, Duration::from_secs(15));
+                    let _ = wait_until_ready_or_shutdown(&dummy_wait1, sd, Duration::from_secs(15));
                 }
             }
         });
@@ -3095,8 +3136,8 @@ mod tests {
         cfg1.timing.backoff_max = Duration::from_secs(60);
         let home1 = home.path().to_path_buf();
         let u1_task = u1.clone();
-        let handle = tokio::spawn(async move { stage_release(&home1, &cfg1, &u1_task).await });
-        ready1.notified().await;
+        let mut handle = tokio::spawn(async move { stage_release(&home1, &cfg1, &u1_task).await });
+        wait_ready_or_task_exit(&ready1, &mut handle).await;
         tokio::time::pause();
         tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
         let err1 = handle.await.unwrap().unwrap_err();
@@ -3284,7 +3325,7 @@ mod tests {
             } else {
                 ready_srv.notify_one();
                 if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
-                    wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
+                    let _ = wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
                 }
             }
         });
@@ -3296,8 +3337,8 @@ mod tests {
         cfg.timing.backoff_max = Duration::from_secs(60);
         let home_dir = home.path().to_path_buf();
         let u_task = u.clone();
-        let handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
-        ready.notified().await;
+        let mut handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
+        wait_ready_or_task_exit(&ready, &mut handle).await;
         tokio::time::pause();
         tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
         let err = handle.await.unwrap().unwrap_err();
@@ -3455,7 +3496,11 @@ mod tests {
                     write_archive_response(stream, req, &payload, &sha, Some(cut));
                 } else {
                     if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
-                        wait_until_ready_or_shutdown(&prog_409_get, sd, Duration::from_secs(10));
+                        let _ = wait_until_ready_or_shutdown(
+                            &prog_409_get,
+                            sd,
+                            Duration::from_secs(10),
+                        );
                     }
                     let _ = stream.write_all(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -3624,7 +3669,11 @@ mod tests {
             if cur_get == 0 {
                 write_archive_response(stream, req, &payload, &sha, Some(cut));
                 if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
-                    wait_until_ready_or_shutdown(&release_first_srv, sd, Duration::from_secs(15));
+                    let _ = wait_until_ready_or_shutdown(
+                        &release_first_srv,
+                        sd,
+                        Duration::from_secs(15),
+                    );
                 }
             } else {
                 let _guard = CondvarNotifyGuard(Arc::clone(&release_first_srv));
@@ -3681,8 +3730,12 @@ mod tests {
         tracker.observe_offset(101);
         assert_eq!(tracker.remaining(), Duration::from_secs(600));
 
+        // Transient failures or reconnects with zero new bytes must not refresh the stall clock.
+        tokio::time::advance(Duration::from_secs(100)).await;
         let mut sleeps = Vec::new();
-        for _ in 0..7 {
+        sleeps.push(tracker.record_transient(NodeUpgradeTransientError::ServerError, None));
+        assert_eq!(tracker.remaining(), Duration::from_secs(500));
+        for _ in 0..6 {
             sleeps.push(tracker.record_transient(NodeUpgradeTransientError::ServerError, None));
         }
         assert_eq!(
@@ -3699,7 +3752,7 @@ mod tests {
             ),
             Duration::from_secs(60)
         );
-        tokio::time::advance(identity::UPGRADE_STAGE_STALL).await;
+        tokio::time::advance(identity::UPGRADE_STAGE_STALL - Duration::from_secs(100)).await;
         assert!(tracker.remaining().is_zero());
         let err = tracker.stall_error(101, 1000, None);
         assert_eq!(err.failure.code, NodeUpgradeFailureCode::DownloadStall);
@@ -3736,7 +3789,7 @@ mod tests {
             } else {
                 ready_srv.notify_one();
                 if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
-                    wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
+                    let _ = wait_until_ready_or_shutdown(&dummy_wait, sd, Duration::from_secs(15));
                 }
             }
         });
@@ -3748,8 +3801,8 @@ mod tests {
         cfg.timing.backoff_max = Duration::from_secs(60);
         let home_dir = home.path().to_path_buf();
         let u_task = u.clone();
-        let handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
-        ready.notified().await;
+        let mut handle = tokio::spawn(async move { stage_release(&home_dir, &cfg, &u_task).await });
+        wait_ready_or_task_exit(&ready, &mut handle).await;
         tokio::time::pause();
         tokio::time::advance(identity::UPGRADE_STAGE_STALL + Duration::from_secs(1)).await;
         let err = handle.await.unwrap().unwrap_err();
@@ -3790,6 +3843,7 @@ mod tests {
 
     #[tokio::test]
     async fn progress_report_does_not_block_download_stream() {
+        const FIRST_PROGRESS_HOLD_TIMEOUT: Duration = Duration::from_secs(6);
         let home = tempfile::tempdir().unwrap();
         let bytes = archive("1.2.14", &info("1.2.14"), None);
         let u = request("nup_nonblock", "1.2.14", &bytes);
@@ -3804,6 +3858,8 @@ mod tests {
         let prog_finished_srv = Arc::clone(&prog_finished);
         let prog_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prog_calls_srv = Arc::clone(&prog_calls);
+        let first_prog_woken_by_final = Arc::new(AtomicBool::new(false));
+        let first_prog_woken_srv = Arc::clone(&first_prog_woken_by_final);
         let srv_shutdown = Arc::new(Mutex::new(None::<Arc<(Mutex<bool>, std::sync::Condvar)>>));
         let srv_shutdown_ref = Arc::clone(&srv_shutdown);
         let srv = start_http_server(move |_idx, req, stream| {
@@ -3819,7 +3875,11 @@ mod tests {
                 // Wait for the background /progress request to be in-flight and stalled before
                 // writing the rest of the body on this same GET socket.
                 if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
-                    wait_until_ready_or_shutdown(&prog_started_srv, sd, Duration::from_secs(10));
+                    let _ = wait_until_ready_or_shutdown(
+                        &prog_started_srv,
+                        sd,
+                        Duration::from_secs(10),
+                    );
                 }
                 let _ = stream.write_all(&payload[cut..]);
                 let _ = stream.flush();
@@ -3828,13 +3888,14 @@ mod tests {
                 if call == 0 {
                     *prog_started_srv.0.lock().unwrap() = true;
                     prog_started_srv.1.notify_all();
-                    if let Some(sd) = srv_shutdown_ref.lock().unwrap().as_ref() {
+                    let woken = srv_shutdown_ref.lock().unwrap().as_ref().is_some_and(|sd| {
                         wait_until_ready_or_shutdown(
                             &prog_finished_srv,
                             sd,
-                            Duration::from_secs(10),
-                        );
-                    }
+                            FIRST_PROGRESS_HOLD_TIMEOUT,
+                        )
+                    });
+                    first_prog_woken_srv.store(woken, Ordering::Release);
                 } else {
                     *prog_finished_srv.0.lock().unwrap() = true;
                     prog_finished_srv.1.notify_all();
@@ -3848,9 +3909,14 @@ mod tests {
         let mut cfg = dl_cfg(&srv.url, &id);
         cfg.timing.progress_interval = Duration::ZERO;
         let dir = stage_release(home.path(), &cfg, &u).await.unwrap();
+        drop(srv);
         assert!(dir.join("bin/steve-node").is_file());
         assert!(prog_calls.load(Ordering::Relaxed) >= 2);
         assert!(*prog_started.0.lock().unwrap());
+        assert!(
+            first_prog_woken_by_final.load(Ordering::Acquire),
+            "initial /progress POST timed out instead of being woken by the final /progress POST"
+        );
     }
 
     #[tokio::test]
@@ -4133,5 +4199,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec.take(), vec!["ok"]);
+    }
+
+    #[tokio::test]
+    async fn classify_reqwest_error_distinguishes_tls_from_connect_with_tls_hostname() {
+        let tls_cfg =
+            steve_node_wire::tls::client_config(&steve_node_wire::tls::Trust::Pin([0x11; 32]))
+                .unwrap()
+                .unwrap();
+
+        let plaintext_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let plaintext_addr = plaintext_listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = plaintext_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
+        let tls_client = reqwest::Client::builder()
+            .use_preconfigured_tls((*tls_cfg).clone())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let tls_err = tls_client
+            .get(format!("https://{plaintext_addr}/node/upgrades/op"))
+            .send()
+            .await
+            .unwrap_err();
+        let _ = srv.join();
+        assert!(
+            steve_node_wire::tls::is_tls_failure(&tls_err),
+            "expected typed rustls failure in chain: {tls_err:?}"
+        );
+        assert_eq!(
+            classify_reqwest_error(&tls_err),
+            NodeUpgradeTransientError::TlsError
+        );
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let plain_client = reqwest::Client::builder()
+            .resolve("hub-tls.example.invalid", closed_addr)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let plain_connect_err = plain_client
+            .get(format!(
+                "http://hub-tls.example.invalid:{}/node/upgrades/op",
+                closed_addr.port()
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            plain_connect_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("tls")
+        );
+        assert_eq!(
+            classify_reqwest_error(&plain_connect_err),
+            NodeUpgradeTransientError::ConnectFailed
+        );
+
+        let https_closed_client = reqwest::Client::builder()
+            .use_preconfigured_tls((*tls_cfg).clone())
+            .resolve("hub-tls.example.invalid", closed_addr)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let https_connect_err = https_closed_client
+            .get(format!(
+                "https://hub-tls.example.invalid:{}/node/upgrades/op",
+                closed_addr.port()
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            https_connect_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("tls")
+        );
+        assert_eq!(
+            classify_reqwest_error(&https_connect_err),
+            NodeUpgradeTransientError::ConnectFailed
+        );
     }
 }
