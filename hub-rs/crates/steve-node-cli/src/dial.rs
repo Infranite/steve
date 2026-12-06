@@ -62,13 +62,53 @@ fn same_host(hub_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn http(trust: &Trust) -> Result<reqwest::Client> {
-    let b = reqwest::Client::builder().timeout(Duration::from_secs(20));
-    let b = match tls::client_config(trust).map_err(|e| anyhow!(e))? {
-        Some(cfg) => b.use_preconfigured_tls((*cfg).clone()),
-        None => b,
-    };
+/// TCP connect timeout when opening the HTTP upgrade download connection to the paired Hub.
+pub(crate) const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-read stall timeout while streaming bytes from `GET /node/upgrades/{operation}`; paired
+/// with [`crate::upgrade::BACKOFF_MAX`] (total <= 120 s) so multiple read stalls can retry within
+/// the 10-minute stall window without imposing a fixed total download ceiling.
+pub(crate) const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Short timeout for best-effort `POST /node/upgrades/{operation}/progress` reports.
+const PROGRESS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short timeout for pairing and key-rotation control requests.
+const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn client_with_trust(trust: &Trust, mut b: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    if let Some(cfg) = tls::client_config(trust).map_err(|e| anyhow!(e))? {
+        b = b.use_preconfigured_tls((*cfg).clone());
+    }
     Ok(b.build()?)
+}
+
+fn http(trust: &Trust) -> Result<reqwest::Client> {
+    client_with_trust(
+        trust,
+        reqwest::Client::builder().timeout(CONTROL_HTTP_TIMEOUT),
+    )
+}
+
+async fn resolve_http_target(
+    hub_url: &str,
+    pin: Option<&str>,
+    plain_ok: bool,
+    tailcat_program: Option<&Path>,
+) -> Result<(Trust, String, Option<Tunnel>)> {
+    let tunnel = match tailcat::parse(hub_url) {
+        Some((addr, port)) => Some(match tailcat_program {
+            Some(prog) => Tunnel::open_with(prog, addr, port).await?,
+            None => Tunnel::open(addr, port).await?,
+        }),
+        None => None,
+    };
+    let (trust, base) = match &tunnel {
+        Some(t) => (Trust::LoopbackPlaintext, t.url.clone()),
+        None => {
+            let trust = tls::policy(&ws_url(hub_url)?, pin, plain_ok).map_err(|e| anyhow!(e))?;
+            same_host(hub_url)?;
+            (trust, hub_url.trim_end_matches('/').to_string())
+        }
+    };
+    Ok((trust, base.trim_end_matches('/').to_string(), tunnel))
 }
 
 /// How this machine reaches `hub_url` over HTTP: a client, the base to address, and the tunnel
@@ -78,19 +118,50 @@ async fn hub_http(
     pin: Option<&str>,
     plain_ok: bool,
 ) -> Result<(reqwest::Client, String, Option<Tunnel>)> {
-    let tunnel = match tailcat::parse(hub_url) {
-        Some((addr, port)) => Some(Tunnel::open(addr, port).await?),
-        None => None,
-    };
-    let (trust, base) = match &tunnel {
-        Some(t) => (Trust::LoopbackPlaintext, t.url.clone()),
-        None => {
-            let trust = tls::policy(&ws_url(hub_url)?, pin, plain_ok).map_err(|e| anyhow!(e))?;
-            same_host(hub_url)?;
-            (trust, hub_url.to_string())
-        }
-    };
+    let (trust, base, tunnel) = resolve_http_target(hub_url, pin, plain_ok, None).await?;
     Ok((http(&trust)?, base, tunnel))
+}
+
+pub(crate) struct HubUpgradeHttp {
+    pub(crate) download: reqwest::Client,
+    pub(crate) progress: reqwest::Client,
+    pub(crate) base: String,
+    pub(crate) tunnel: Option<Tunnel>,
+}
+
+/// Opens the upgrade HTTP download + progress clients targeting solely the paired Hub (via the
+/// tailcat tunnel when `hub_url` is `tailcat:<addr>:<port>`). Uses per-read timeout without any
+/// total transfer ceiling and disables redirects so signed requests never leave the paired Hub.
+pub(crate) async fn hub_upgrade_http(
+    hub_url: &str,
+    pin: Option<&str>,
+    plain_ok: bool,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    tailcat_program: Option<&Path>,
+) -> Result<HubUpgradeHttp> {
+    let (trust, base, tunnel) =
+        resolve_http_target(hub_url, pin, plain_ok, tailcat_program).await?;
+    let download = client_with_trust(
+        &trust,
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    let progress = client_with_trust(
+        &trust,
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(PROGRESS_HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    Ok(HubUpgradeHttp {
+        download,
+        progress,
+        base,
+        tunnel,
+    })
 }
 
 /// Replaces this Node's key (M4): the new key is made and kept aside, both keys sign the change

@@ -14,8 +14,14 @@ use super::now;
 
 /// Maximum silence without any transfer progress or unpack completion before staging fails.
 pub const STAGE_STALL: Duration = Duration::from_secs(10 * 60);
+/// Total cap on reconnect-only HTTP retries that deliver zero newly received bytes, aligned with
+/// [`STAGE_STALL`] so idle reconnect loops cannot reset the stall deadline indefinitely.
+pub const MAX_RECONNECT_WITHOUT_NEW_BYTES: Duration = STAGE_STALL;
 /// Window after the last progress instant during which a measured throughput rate stays fresh.
 pub const RATE_FRESH: Duration = Duration::from_secs(3);
+/// Extended rate freshness window when throughput is driven by periodic Node progress reports
+/// (covers three 15-second report intervals).
+pub const NODE_RATE_FRESH: Duration = Duration::from_secs(45);
 /// Minimum transfer duration before a throughput estimate is published.
 pub const RATE_MIN_ELAPSED: Duration = Duration::from_secs(1);
 
@@ -84,10 +90,13 @@ struct Entry {
     total: u64,
     done: u64,
     node_received: Option<u64>,
+    highest_resume_start: u64,
     http_requests: u32,
+    reconnects_since_new_bytes: u32,
     restarts: u32,
     path: Option<NodeUpgradeTransferPath>,
     started_at: Instant,
+    node_received_started: Option<Instant>,
     last_byte_instant: Option<Instant>,
     last_byte_at: Option<i64>,
     session_started: Option<Instant>,
@@ -105,10 +114,13 @@ impl Entry {
             total,
             done: 0,
             node_received: None,
+            highest_resume_start: 0,
             http_requests: 0,
+            reconnects_since_new_bytes: 0,
             restarts: 0,
             path: None,
             started_at: now_i,
+            node_received_started: None,
             last_byte_instant: None,
             last_byte_at: None,
             session_started: None,
@@ -143,12 +155,14 @@ impl TransferBoard {
 
     /// Records a Node HTTP `GET /node/upgrades/{op}` stream opening at `start` and returns its
     /// cancel receiver (`None` if `op` has not begun or already left `staging`).
-    /// When resuming below `done` (e.g., behind a buffering proxy), refreshes the stall watchdog
-    /// and clears `completed_at` so unpack timeout is not triggered prematurely while draining.
+    /// Only refreshes the stall watchdog on reconnect when `start` strictly advances past the
+    /// Node's previously confirmed offset, capping reconnect-only loops with zero newly received
+    /// bytes to [`MAX_RECONNECT_WITHOUT_NEW_BYTES`].
     pub fn open_http(&self, op: &str, start: u64) -> Option<watch::Receiver<bool>> {
         let mut map = self.lock();
         let entry = map.get_mut(op)?;
         let now_i = Instant::now();
+        let clamped = start.min(entry.total);
         entry.path = Some(NodeUpgradeTransferPath::Http);
         entry.http_requests = entry.http_requests.saturating_add(1);
         if entry.http_requests > 1 {
@@ -156,12 +170,31 @@ impl TransferBoard {
         }
         entry.session_started = Some(now_i);
         entry.session_served = 0;
-        entry.session_high = start.min(entry.total);
-        if start < entry.done {
-            entry.last_byte_instant = Some(now_i);
-            entry.last_byte_at = Some(now());
-            if entry.node_received.is_none_or(|r| r < entry.total) {
-                entry.completed_at = None;
+        entry.session_high = clamped;
+        if start < entry.done && entry.node_received.is_none_or(|r| r < entry.total) {
+            entry.completed_at = None;
+        }
+        if entry.http_requests > 1 {
+            let advanced = match entry.node_received {
+                Some(prev) => {
+                    if clamped > prev {
+                        entry.node_received = Some(clamped);
+                        entry.node_received_started.get_or_insert(entry.started_at);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => start < entry.done && clamped > entry.highest_resume_start,
+            };
+            if advanced {
+                entry.highest_resume_start = entry.highest_resume_start.max(clamped);
+                entry.reconnects_since_new_bytes = 0;
+                entry.last_byte_instant = Some(now_i);
+                entry.last_byte_at = Some(now());
+            } else {
+                entry.reconnects_since_new_bytes =
+                    entry.reconnects_since_new_bytes.saturating_add(1);
             }
         }
         Some(entry.cancel_tx.subscribe())
@@ -202,10 +235,16 @@ impl TransferBoard {
         if path == NodeUpgradeTransferPath::Http && end > entry.session_high {
             entry.session_high = end;
         }
-        // Refresh the stall watchdog when advancing the global high watermark, advancing a resumed
-        // HTTP session stream, or on the very first byte.
-        if advanced_total || advanced_http_resume || entry.last_byte_instant.is_none() {
+        if advanced_total {
             entry.done = entry.done.max(end);
+            entry.reconnects_since_new_bytes = 0;
+            entry.last_byte_instant = Some(now_i);
+            entry.last_byte_at = Some(now());
+        } else if (advanced_http_resume
+            && entry.node_received.is_none()
+            && entry.reconnects_since_new_bytes == 0)
+            || entry.last_byte_instant.is_none()
+        {
             entry.last_byte_instant = Some(now_i);
             entry.last_byte_at = Some(now());
         }
@@ -228,8 +267,14 @@ impl TransferBoard {
         if entry.node_received.is_none_or(|prev| clamped > prev) {
             let now_i = Instant::now();
             entry.node_received = Some(clamped);
+            entry.node_received_started.get_or_insert(entry.started_at);
+            entry.highest_resume_start = entry.highest_resume_start.max(clamped);
+            entry.reconnects_since_new_bytes = 0;
             entry.last_byte_instant = Some(now_i);
             entry.last_byte_at = Some(now());
+            if clamped >= entry.total {
+                entry.completed_at.get_or_insert(now_i);
+            }
         }
     }
 
@@ -249,15 +294,31 @@ impl TransferBoard {
 
     pub fn snapshot(&self, op: &str) -> Option<TransferSnapshot> {
         self.lock().get(op).map(|e| {
-            let done = e.node_received.unwrap_or(e.done);
-            let rate = if done < e.total
-                && e.last_byte_instant
-                    .is_some_and(|t| t.elapsed() <= RATE_FRESH)
-            {
-                e.session_started
-                    .and_then(|s| compute_rate(e.session_served, s.elapsed()))
-            } else {
-                None
+            let (done, rate) = match e.node_received {
+                Some(received) => {
+                    let rate = if received < e.total
+                        && e.last_byte_instant
+                            .is_some_and(|t| t.elapsed() <= NODE_RATE_FRESH)
+                    {
+                        e.node_received_started
+                            .and_then(|s| compute_rate(received, s.elapsed()))
+                    } else {
+                        None
+                    };
+                    (received, rate)
+                }
+                None => {
+                    let rate = if e.done < e.total
+                        && e.last_byte_instant
+                            .is_some_and(|t| t.elapsed() <= RATE_FRESH)
+                    {
+                        e.session_started
+                            .and_then(|s| compute_rate(e.session_served, s.elapsed()))
+                    } else {
+                        None
+                    };
+                    (e.done, rate)
+                }
             };
             TransferSnapshot {
                 done,
@@ -492,5 +553,67 @@ mod tests {
                 .completed_at
                 .is_some()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_http_reconnects_without_new_bytes_never_refresh_watchdog() {
+        let board = TransferBoard::default();
+        board.begin("op_reconn", 1000);
+        assert!(board.open_http("op_reconn", 0).is_some());
+        board.record_chunk("op_reconn", NodeUpgradeTransferPath::Http, 0, 1000, 1000);
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        // First resume at 400 advances past initial offset 0 and refreshes once.
+        assert!(board.open_http("op_reconn", 400).is_some());
+        let t_first = board
+            .staging_state("op_reconn")
+            .unwrap()
+            .last_byte_instant
+            .unwrap();
+
+        // Repeated reconnects at the same (or lower) offset — even if a buffering proxy absorbs
+        // replayed bytes — never advance the stall watchdog.
+        for start in [400, 300, 0, 400] {
+            tokio::time::advance(Duration::from_secs(120)).await;
+            assert!(board.open_http("op_reconn", start).is_some());
+            board.record_chunk(
+                "op_reconn",
+                NodeUpgradeTransferPath::Http,
+                start,
+                1000 - start,
+                1000,
+            );
+            assert_eq!(
+                board.staging_state("op_reconn").unwrap().last_byte_instant,
+                Some(t_first)
+            );
+        }
+
+        // Reporting node_received locks out unadvanced proxy drains too; only strictly higher
+        // offsets or higher node_received advance the deadline.
+        board.begin("op_reported", 1000);
+        assert!(board.open_http("op_reported", 0).is_some());
+        board.record_chunk("op_reported", NodeUpgradeTransferPath::Http, 0, 1000, 1000);
+        board.record_node_received("op_reported", 250);
+        let t_rep = board
+            .staging_state("op_reported")
+            .unwrap()
+            .last_byte_instant
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(180)).await;
+        assert!(board.open_http("op_reported", 250).is_some());
+        board.record_chunk("op_reported", NodeUpgradeTransferPath::Http, 250, 750, 1000);
+        assert_eq!(
+            board
+                .staging_state("op_reported")
+                .unwrap()
+                .last_byte_instant,
+            Some(t_rep)
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(board.open_http("op_reported", 400).is_some());
+        let st_adv = board.staging_state("op_reported").unwrap();
+        assert_eq!(st_adv.node_received, Some(400));
+        assert!(st_adv.last_byte_instant.unwrap() > t_rep);
     }
 }

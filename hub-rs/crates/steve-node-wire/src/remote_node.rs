@@ -639,6 +639,19 @@ impl Discovery for RemoteNode {
         state.try_into().map_err(Error::from)
     }
     async fn upgrade_status(&self, operation: OperationId) -> ApiResult<NodeUpgradeState> {
+        let use_ordinary = match self.cached_capabilities() {
+            Some(c) => c.supports_node_upgrade_status(),
+            None => {
+                !self.is_upgrade()
+                    && self
+                        .ensure_capabilities()
+                        .await
+                        .is_ok_and(|c| c.supports_node_upgrade_status())
+            }
+        };
+        if use_ordinary {
+            return self.go(NODE_UPGRADE_STATUS, &operation, None, false).await;
+        }
         let state: upgrade_v1::StatusResponse = self
             .upgrade_go(
                 upgrade_v1::UPGRADE_STATUS,

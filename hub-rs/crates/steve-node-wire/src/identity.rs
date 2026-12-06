@@ -67,6 +67,31 @@ pub fn upgrade_fetch_message(hub_id: &str, node_id: &str, operation: &str, at_ms
     m
 }
 
+/// The bytes signed by a Node for `POST /node/upgrades/{operation}/progress`: bound to this Hub,
+/// this Node, this upgrade operation, the request timestamp (`at_ms`), and monotonic `received`.
+pub fn upgrade_progress_message(
+    hub_id: &str,
+    node_id: &str,
+    operation: &str,
+    at_ms: i64,
+    received: u64,
+) -> Vec<u8> {
+    let at = at_ms.to_string();
+    let rec = received.to_string();
+    let mut m = b"steve-node-upgrade-progress-v1".to_vec();
+    for part in [
+        hub_id.as_bytes(),
+        node_id.as_bytes(),
+        operation.as_bytes(),
+        at.as_bytes(),
+        rec.as_bytes(),
+    ] {
+        m.push(0);
+        m.extend_from_slice(part);
+    }
+    m
+}
+
 pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(k) = VerifyingKey::from_bytes(pubkey) else {
         return false;
@@ -228,5 +253,30 @@ mod tests {
             rotate_message("hub_abc", "node_1", &id.public(), &id.public())
         );
         assert_ne!(msg, pair_message("hub_abc", &id.public()));
+
+        let pmsg = upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_000, 128);
+        let psig = id.sign(&pmsg);
+        assert!(verify(&id.public(), &pmsg, &psig));
+        assert_ne!(pmsg, msg);
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_other", "node_1", "nup_42", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_2", "nup_42", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_43", 1_700_000_000_000, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_001, 128)
+        );
+        assert_ne!(
+            pmsg,
+            upgrade_progress_message("hub_abc", "node_1", "nup_42", 1_700_000_000_000, 129)
+        );
     }
 }

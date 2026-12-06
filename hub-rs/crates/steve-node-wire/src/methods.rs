@@ -141,6 +141,7 @@ rpc_table! {
     NODE_POLICY_REQUEST = "node.policy_request": HubToNode Control Command false;
     NODE_POLICY_CANCEL = "node.policy_cancel": HubToNode Control Command false;
     // Lost after it was written: ask its state (`node.upgrade_status`), never stage or switch again.
+    NODE_UPGRADE_STATUS = "node.upgrade_status": HubToNode Control Read false;
     // Lost after it was written: ask its state (`node.remove_status`), never begin or commit again.
     NODE_REMOVE = "node.remove": HubToNode Control Command true;
     NODE_REMOVE_COMMIT = "node.remove_commit": HubToNode Control Command true;

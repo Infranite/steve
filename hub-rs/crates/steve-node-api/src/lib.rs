@@ -50,7 +50,8 @@ pub use steve_types::devices::{
     NODE_POLICY_MAX_PENDING_REQUESTS, NODE_POLICY_REQUEST_TTL_MS, NODE_POLICY_REQUESTS_FILE,
     NODE_POLICY_SOCKET, NodePolicyChange, NodePolicyChangeRequest, NodePolicyFile, NodePolicyKey,
     NodePolicyParseError, NodePolicyPermission, NodePolicyRequestStatus, NodePolicyRequestView,
-    NodePolicyState, NodePolicyView, ProtectedAccess, ProtectedLocation, extract_login_shell_path,
+    NodePolicyState, NodePolicyView, NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep,
+    NodeUpgradeTransferPath, ProtectedAccess, ProtectedLocation, extract_login_shell_path,
     login_shell_path_script, shell_supports_interactive_login,
 };
 pub use steve_types::gateway::{GatewayFailure, TimeoutPhase};
