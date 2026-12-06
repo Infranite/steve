@@ -20,6 +20,10 @@ use steve_harness_spec::UsageFallback;
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const SETTLE_WAIT: Duration = Duration::from_secs(3);
+/// Bounded tail window for successful single-turn `tools_off` one-shots whose native
+/// `PromptResponse` already reports non-zero `Final` `Main` usage. Exits immediately once
+/// model attribution is available (`0 ms` sleep when the transcript is already flushed).
+pub const FAST_SETTLE_WAIT: Duration = Duration::from_millis(200);
 /// Spacing between tail settlement reads inside [`Sampler::finish`].
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -300,8 +304,45 @@ impl Sampler {
     /// Success, cancellation and error all get the same full bounded tail window. A recent live
     /// tick does not establish that the producer flushed its last response.
     pub async fn finish(&mut self, native: Vec<Fact>, wait: Duration) -> Vec<Fact> {
+        self.finish_bounded(native, wait, false).await
+    }
+
+    /// Settle tail usage for a one-shot prompt. Successful `tools_off` turns that already returned
+    /// non-zero native `Final` `Main` tokens cannot spawn subagents and only need at most a brief
+    /// attribution check, avoiding a dead 3 s sleep on every lightweight router/disclosure call.
+    pub async fn finish_oneshot(
+        &mut self,
+        native: Vec<Fact>,
+        tools_off: bool,
+        succeeded: bool,
+    ) -> Vec<Fact> {
+        let (wait, early_exit_on_attribution) =
+            self.oneshot_settle_policy(&native, tools_off, succeeded);
+        self.finish_bounded(native, wait, early_exit_on_attribution)
+            .await
+    }
+
+    fn oneshot_settle_policy(
+        &self,
+        native: &[Fact],
+        tools_off: bool,
+        succeeded: bool,
+    ) -> (Duration, bool) {
+        if succeeded && tools_off && self.has_native_final_main_tokens(native) {
+            (FAST_SETTLE_WAIT, true)
+        } else {
+            (SETTLE_WAIT, false)
+        }
+    }
+
+    async fn finish_bounded(
+        &mut self,
+        native: Vec<Fact>,
+        wait: Duration,
+        early_exit_on_attribution: bool,
+    ) -> Vec<Fact> {
         let deadline = tokio::time::Instant::now() + wait;
-        self.finish_with(native, move || async move {
+        self.finish_with_mode(native, early_exit_on_attribution, move || async move {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return false;
@@ -312,7 +353,21 @@ impl Sampler {
         .await
     }
 
-    async fn finish_with<F, Fut>(&mut self, mut native: Vec<Fact>, mut next_tick: F) -> Vec<Fact>
+    #[cfg(test)]
+    async fn finish_with<F, Fut>(&mut self, native: Vec<Fact>, next_tick: F) -> Vec<Fact>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        self.finish_with_mode(native, false, next_tick).await
+    }
+
+    async fn finish_with_mode<F, Fut>(
+        &mut self,
+        mut native: Vec<Fact>,
+        early_exit_on_attribution: bool,
+        mut next_tick: F,
+    ) -> Vec<Fact>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
@@ -331,6 +386,9 @@ impl Sampler {
         if self.reader.is_some() {
             loop {
                 self.read(false).await;
+                if early_exit_on_attribution && self.has_main_model_attribution(&native) {
+                    break;
+                }
                 if !next_tick().await {
                     break;
                 }
@@ -345,12 +403,57 @@ impl Sampler {
         native
     }
 
-    fn final_readings(&self) -> FinalReadings {
-        let incomplete = self.stalled
+    fn reader_incomplete(&self) -> bool {
+        self.stalled
             || self
                 .reader
                 .as_ref()
-                .is_some_and(|r| r.try_lock().map_or(true, |r| r.incomplete()));
+                .is_some_and(|r| r.try_lock().map_or(true, |r| r.incomplete()))
+    }
+
+    fn has_native_final_main_tokens(&self, native: &[Fact]) -> bool {
+        native.iter().any(|f| {
+            matches!(
+                f,
+                Fact::Event(EventBody::Usage { report })
+                    if report.meter_epoch == self.meter
+                        && report.measurement == Measurement::Final
+                        && report.scope == UsageScope::Main
+                        && [
+                            report.tokens.input,
+                            report.tokens.output,
+                            report.tokens.cache_read,
+                            report.tokens.cache_write,
+                            report.tokens.reasoning,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| v > 0)
+            )
+        })
+    }
+
+    fn has_main_model_attribution(&self, native: &[Fact]) -> bool {
+        let native_named = native.iter().any(|f| {
+            matches!(
+                f,
+                Fact::Event(EventBody::Usage { report })
+                    if report.meter_epoch == self.meter
+                        && report.measurement == Measurement::Final
+                        && report.scope == UsageScope::Main
+                        && report.model.is_some()
+            )
+        });
+        native_named
+            || (!self.reader_incomplete()
+                && self
+                    .snapshot
+                    .iter()
+                    .any(|r| r.scope == UsageScope::Main && r.model.is_some()))
+    }
+
+    fn final_readings(&self) -> FinalReadings {
+        let incomplete = self.reader_incomplete();
         // Losing or stalling a source does not revoke consumption already emitted live.
         // Keep that observed lower bound; the diagnostic marks an unsettled final reading.
         let fallback = if incomplete && self.snapshot.is_empty() {
@@ -905,5 +1008,125 @@ mod tests {
         assert_eq!(t.output, Some(0));
         assert_eq!(t.cache_read, Some(0));
         assert_eq!(t.cache_write, Some(0));
+    }
+
+    #[tokio::test]
+    async fn oneshot_tools_off_exits_immediately_when_transcript_already_has_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("projects/test/s.jsonl");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut s =
+            Sampler::start_source(None, "s", "oneshot-fast", Epoch::new("epoch").unwrap()).await;
+        let transcript = Transcript::new(dir.path().into(), "s".into(), 20);
+        s.source_end = Some(transcript.end_fence.clone());
+        s.reader = Some(Arc::new(Mutex::new(Reader::Transcript(transcript))));
+        s.read(true).await;
+        std::fs::write(
+            &p,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "sessionId": "s",
+                    "timestamp": "1970-01-01T00:00:00.030Z",
+                    "message": {
+                        "id": "m1",
+                        "model": "claude-haiku-5-5",
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let mut n = Normalizer::new("/", "oneshot-fast", Epoch::new("epoch").unwrap());
+        let native = n.prompt_response(&json!({"usage":{"inputTokens":12,"outputTokens":4}}));
+        let mut ticks = 0usize;
+        let facts = s
+            .finish_with_mode(native, true, || {
+                ticks += 1;
+                std::future::ready(true)
+            })
+            .await;
+        assert_eq!(ticks, 0);
+        let r = report(&facts, Measurement::Final);
+        assert_eq!(r.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(r.tokens.input, Some(12));
+        assert_eq!(r.tokens.output, Some(4));
+    }
+
+    #[tokio::test]
+    async fn finish_with_mode_skips_next_tick_when_native_report_already_names_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = sampler(dir.path()).await;
+        let mut ticks = 0usize;
+        let facts = vec![Fact::Event(EventBody::Usage {
+            report: s.report(
+                Measurement::Final,
+                Reading {
+                    model: Some("claude-haiku-5-5".into()),
+                    scope: UsageScope::Main,
+                    tokens: Tokens {
+                        input: Some(10),
+                        output: Some(3),
+                        ..Tokens::default()
+                    },
+                },
+            ),
+        })];
+        assert!(s.has_native_final_main_tokens(&facts));
+        let settled = s
+            .finish_with_mode(facts, true, || {
+                ticks += 1;
+                std::future::ready(true)
+            })
+            .await;
+        assert_eq!(ticks, 0);
+        assert_eq!(
+            report(&settled, Measurement::Final).model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+    }
+
+    #[tokio::test]
+    async fn oneshot_tools_off_caps_tail_to_fast_settle_when_model_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = sampler(dir.path()).await;
+        let mut n = Normalizer::new("/", "attempt", Epoch::new("epoch").unwrap());
+        let native = n.prompt_response(&json!({"usage":{"inputTokens":12,"outputTokens":4}}));
+        let start = tokio::time::Instant::now();
+        let _facts = s.finish_oneshot(native, true, true).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= FAST_SETTLE_WAIT, "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "elapsed={elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn oneshot_settle_policy_requires_tools_off_success_and_nonzero_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sampler(dir.path()).await;
+        let mut n = Normalizer::new("/", "attempt", Epoch::new("epoch").unwrap());
+        let nonzero = n.prompt_response(&json!({"usage":{"inputTokens":12,"outputTokens":4}}));
+        let zero = n.prompt_response(&json!({"usage":{"inputTokens":0,"outputTokens":0}}));
+
+        assert_eq!(
+            s.oneshot_settle_policy(&nonzero, true, true),
+            (FAST_SETTLE_WAIT, true)
+        );
+        assert_eq!(
+            s.oneshot_settle_policy(&nonzero, false, true),
+            (SETTLE_WAIT, false)
+        );
+        assert_eq!(
+            s.oneshot_settle_policy(&nonzero, true, false),
+            (SETTLE_WAIT, false)
+        );
+        assert_eq!(
+            s.oneshot_settle_policy(&zero, true, true),
+            (SETTLE_WAIT, false)
+        );
+        assert_eq!(
+            s.oneshot_settle_policy(&[], true, true),
+            (SETTLE_WAIT, false)
+        );
     }
 }

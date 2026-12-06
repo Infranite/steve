@@ -48,12 +48,12 @@ export function SourceView({ adapter }: { adapter: string }) {
         {on && s.paused && <Notice tone="attention" data-source-paused action={<Button size="sm" variant="outline" disabled={busy} onClick={() => void patch({ paused: false }, t("auto:source.resumed"))}>{t("auto:source.resume")}</Button>}>{t("auto:source.pausedSub")}</Notice>}
         {/* no account yet: the one thing to do, and what it will bring in */}
         {!on ? <ConnectPrompt icon={<PlusIcon />} title={t("auto:source.connectTitle")} sub={t("auto:source.connectSub", { types: s.types.map((y) => y.label).join(t("auto:sep.list")) })}
-            action={<Button size="sm" onClick={() => go("#/accounts")} data-add-account>{t("auto:source.addAccount")}</Button>} data-source-connect />
+            action={<Button size="sm" onClick={() => go("#/settings/connections/accounts")} data-add-account>{t("auto:source.addAccount")}</Button>} data-source-connect />
           : <Section label={t("auto:source.accounts")}>
             <Panel>
               {s.connections.map((c) => <Row key={c.id} title={c.name} sub={c.last_sync ? t("auto:source.syncedAt", { time: tm(c.last_sync) }) : t("auto:source.notSynced")} data-source-conn={c.id}>
                 {c.status === "ok" ? <span className="inline-flex items-center gap-1.5 type-footnote text-muted-foreground"><StatusDot s="done" />{t("auto:ok")}</span> : <Pill tone="attention">{t("auto:source.reauth")}</Pill>}</Row>)}
-              <Row icon={<Tile I={PlusIcon} />} title={<span className="text-blue">{t("auto:source.addAccount")}</span>} onClick={() => go("#/accounts")} data-add-account />
+              <Row icon={<Tile I={PlusIcon} />} title={<span className="text-blue">{t("auto:source.addAccount")}</span>} onClick={() => go("#/settings/connections/accounts")} data-add-account />
             </Panel>
           </Section>}
         {on && <Section label={t("auto:source.recent")} right={<a href="#/signals" className="font-normal steve-link">{t("auto:source.allSignals")}</a>}>

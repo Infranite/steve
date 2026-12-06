@@ -210,6 +210,14 @@ impl Dialect {
         }
     }
 
+    pub(crate) fn null_safe_ne(self, a: Expr, b: Expr) -> Expr {
+        match self {
+            Dialect::Sqlite => Expr::cust_with_exprs("(? IS NOT ?)", [a, b]),
+            #[cfg(test)]
+            Dialect::Postgres => Expr::cust_with_exprs("($1 IS DISTINCT FROM $2)", [a, b]),
+        }
+    }
+
     /// Table function whose `value` column contains each element.
     pub(crate) fn json_array_elements(self, array: Expr) -> FunctionCall {
         match self {
@@ -227,6 +235,14 @@ impl Dialect {
             Dialect::Postgres => {
                 Func::lower(Expr::cust_with_expr("($1 COLLATE \"C\")", expr)).into()
             }
+        }
+    }
+
+    pub(crate) fn concat(self, lhs: Expr, rhs: Expr) -> Expr {
+        match self {
+            Dialect::Sqlite => Expr::cust_with_exprs("(? || ?)", [lhs, rhs]),
+            #[cfg(test)]
+            Dialect::Postgres => Expr::cust_with_exprs("($1 || $2)", [lhs, rhs]),
         }
     }
 

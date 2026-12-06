@@ -425,6 +425,8 @@ async fn a_channel_service_platform_is_localized_searchable_and_used_in_context_
         muted: false,
         trigger: None,
         burst_message_ids: vec![m.message_id.clone()],
+        proposal_prompt: None,
+        proposal_draft: None,
     };
     let ctx = steve_i18n::with(steve_i18n::EN, || {
         h.env

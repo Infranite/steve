@@ -411,19 +411,82 @@ pub fn clear_membership_verified_for_connection(
 }
 
 /// Updates only the display name of `space` without altering membership counts or verification.
-pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<()> {
+pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<bool> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    w.exec(
+    let updated = w.exec(
         Query::update()
             .table("spaces")
             .value("name", trimmed)
             .value("updated", now)
-            .and_where(Expr::col("id").eq(space)),
+            .and_where(Expr::col("id").eq(space))
+            .and_where(Expr::col("name").ne(trimmed)),
     )?;
-    Ok(())
+    Ok(updated > 0)
+}
+
+/// Result of attempting a compare-and-swap backfill of an empty-name space row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptySpaceFill {
+    Updated,
+    Unchanged,
+    Stale,
+}
+
+/// Snapshot and replacement fields for [`fill_empty_metadata_cas`].
+pub struct EmptySpaceMetadataCas<'a> {
+    pub ws: &'a str,
+    pub space_id: &'a str,
+    pub external_id: &'a str,
+    pub expected_name: &'a str,
+    pub expected_kind: &'a str,
+    pub expected_status: &'a str,
+    pub expected_updated: i64,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub now: i64,
+}
+
+/// Fills `name` and `kind` on an existing empty-name space row only when identity, empty name,
+/// kind, status, and `updated` timestamp still match the pre-RPC snapshot.
+///
+/// Uses a strictly monotonic `updated` timestamp (`now.max(expected_updated + 1)`) so concurrent
+/// writes in the same millisecond cannot pass the CAS. Does not alter membership counts or live
+/// membership verification state.
+pub fn fill_empty_metadata_cas(
+    w: &mut W<'_>,
+    p: &EmptySpaceMetadataCas<'_>,
+) -> Result<EmptySpaceFill> {
+    if !p.expected_name.trim().is_empty() {
+        return Ok(EmptySpaceFill::Stale);
+    }
+    let trimmed = p.name.trim();
+    if trimmed.is_empty() && p.kind == p.expected_kind {
+        return Ok(EmptySpaceFill::Unchanged);
+    }
+    let next_updated = std::cmp::max(p.now, p.expected_updated.saturating_add(1));
+    let mut update = Query::update();
+    update
+        .table("spaces")
+        .value("kind", p.kind)
+        .value("updated", next_updated)
+        .and_where(Expr::col("id").eq(p.space_id))
+        .and_where(Expr::col("workspace_id").eq(p.ws))
+        .and_where(Expr::col("external_id").eq(p.external_id))
+        .and_where(Expr::col("name").eq(p.expected_name))
+        .and_where(Expr::col("kind").eq(p.expected_kind))
+        .and_where(Expr::col("status").eq(p.expected_status))
+        .and_where(Expr::col("updated").eq(p.expected_updated));
+    if !trimmed.is_empty() {
+        update.value("name", trimmed);
+    }
+    if w.exec(&update)? == 0 {
+        return Ok(EmptySpaceFill::Stale);
+    }
+    emit(w, p.ws, p.space_id);
+    Ok(EmptySpaceFill::Updated)
 }
 
 /// Marks `conn` as having left `space` (`space_identities.left_at = now`).

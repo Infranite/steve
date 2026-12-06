@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use steve_modules::changes::{
     self, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Origin, Plan, Prepared,
 };
-use steve_modules::testkit::{ME, TestEnv, WS, WS2, caller};
+use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, caller};
 use steve_modules::{ApiError, ApiResult, Registry};
 use steve_store::base::changesets::{ChangeSets, UNDO_WINDOW_MS};
 use steve_store::base::links::{self, NewLink};
@@ -565,4 +565,182 @@ async fn unusable_model_reply_gives_an_empty_draft() {
         Some(json!({"a": 1}))
     );
     assert_eq!(steve_runtime::json::first_json_opt("none"), None);
+}
+
+#[tokio::test]
+async fn drop_draft_requires_drafter_or_workspace_owner() {
+    let t = env();
+    t.store()
+        .write(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_drafter",
+                WS,
+                "drafter",
+                "Drafter",
+                "member",
+                2,
+            )?;
+            w.members().add(WS, "usr_drafter", "member", 2)?;
+            steve_store::UserRows(w).insert(
+                "usr_admin_member",
+                WS,
+                "admin_member",
+                "AdminMember",
+                "owner",
+                3,
+            )?;
+            w.members().add(WS, "usr_admin_member", "member", 3)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let drafter = caller(WS, "usr_drafter");
+    let other = caller(WS, OTHER);
+    let admin_member = caller(WS, "usr_admin_member");
+    let ws_owner = caller(WS, ME);
+
+    let prepared = Prepared {
+        target_id: Some("ct_s".into()),
+        revision: Some(1),
+        title: "Sarah".into(),
+        href: "#/contacts/ct_s".into(),
+        subject: "Sarah".into(),
+        fields: vec![],
+        ops: vec![],
+        free_text: None,
+        context: Value::Null,
+    };
+    let plan = Plan {
+        ops: vec![json!({"op": "party.rename", "id": "ct_s", "name": "NewSarah"})],
+        changes: vec![Change::new("name", "Sarah", "NewSarah")],
+    };
+
+    let p1 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan.clone(),
+        Origin::default(),
+    )
+    .unwrap();
+    let p2 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan.clone(),
+        Origin::default(),
+    )
+    .unwrap();
+    assert_eq!(p1.created_by.as_deref(), Some(drafter.me.as_str()));
+    assert_eq!(
+        serde_json::to_value(&p1).unwrap()["created_by"],
+        json!(drafter.me)
+    );
+
+    // 1. Another member and an instance-admin-who-is-ws-member cannot drop drafter's draft.
+    for actor in [&other, &admin_member] {
+        let err = changes::drop_draft(&t.modules, actor, &p1.id).unwrap_err();
+        assert_eq!(
+            err.status(),
+            403,
+            "non-drafter non-ws-owner must get 403: {err:?}"
+        );
+        assert_eq!(
+            t.store()
+                .read(|r| ChangeSets(r).get(&p1.id))
+                .unwrap()
+                .unwrap()
+                .status,
+            "draft"
+        );
+    }
+
+    // 2. Drafter can drop own draft, and second drop is 409 conflict.
+    assert_eq!(
+        changes::drop_draft(&t.modules, &drafter, &p1.id).unwrap(),
+        json!({ "ok": true })
+    );
+    assert_eq!(
+        changes::drop_draft(&t.modules, &drafter, &p1.id)
+            .unwrap_err()
+            .status(),
+        409
+    );
+
+    // 3. Workspace owner can drop drafter's draft.
+    assert_eq!(
+        changes::drop_draft(&t.modules, &ws_owner, &p2.id).unwrap(),
+        json!({ "ok": true })
+    );
+    assert_eq!(
+        t.store()
+            .read(|r| ChangeSets(r).get(&p2.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "dropped"
+    );
+
+    // 4. Legacy/system sentinel creators fail closed and require workspace owner.
+    for sentinel in ["", "me", "steve", "Steve"] {
+        let sentinel_caller = caller(WS, sentinel);
+        let ps = changes::store_plan(
+            &t.modules,
+            &sentinel_caller,
+            "contact",
+            &prepared,
+            plan.clone(),
+            Origin::default(),
+        )
+        .unwrap();
+        if sentinel.is_empty() {
+            assert_eq!(ps.created_by, None);
+            assert!(
+                serde_json::to_value(&ps)
+                    .unwrap()
+                    .get("created_by")
+                    .is_none()
+            );
+        } else {
+            assert_eq!(ps.created_by.as_deref(), Some(sentinel));
+        }
+        for non_owner in [&other, &admin_member, &sentinel_caller] {
+            let err = changes::drop_draft(&t.modules, non_owner, &ps.id).unwrap_err();
+            assert_eq!(
+                err.status(),
+                403,
+                "sentinel creator={sentinel:?} must refuse {}: {err:?}",
+                non_owner.me
+            );
+        }
+        assert_eq!(
+            changes::drop_draft(&t.modules, &ws_owner, &ps.id).unwrap(),
+            json!({ "ok": true })
+        );
+    }
+
+    // 5. Wrong workspace or unknown id fails closed with 409.
+    let p3 = changes::store_plan(
+        &t.modules,
+        &drafter,
+        "contact",
+        &prepared,
+        plan,
+        Origin::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        changes::drop_draft(&t.modules, &caller(WS2, ME), &p3.id)
+            .unwrap_err()
+            .status(),
+        409
+    );
+    assert_eq!(
+        changes::drop_draft(&t.modules, &ws_owner, "chg_missing_a4")
+            .unwrap_err()
+            .status(),
+        409
+    );
 }

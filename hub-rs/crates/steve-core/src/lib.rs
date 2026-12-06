@@ -62,15 +62,16 @@ mod tests;
 
 pub use config::CoreConfig;
 pub use context_handoff::{
-    BotDefaultSnapshot, BotDefaultUpdated, HANDOFF_UNAVAILABLE_SUBJECT, HandoffOutcome,
-    HandoffReason, HandoffTarget,
+    BotDefaultSkippedReason, BotDefaultSnapshot, BotDefaultUpdated, HANDOFF_UNAVAILABLE_SUBJECT,
+    HandoffOutcome, HandoffReason, HandoffTarget,
 };
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
     CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
-    compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,
+    WorkspaceBotMemoryMode, WorkspaceBotRemoval, compose_fenced_goal, design_pending,
+    split_goal_trust, supports_inline_untrusted_fences,
 };
 pub use quota::has_quota_reset;
 pub use release::{

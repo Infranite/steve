@@ -22,7 +22,7 @@ export function Unconnected() {
   return (
     <div className="flex flex-col gap-8" data-calendar="unconnected">
       <ConnectPrompt icon={<CalendarIcon />} title={t("calendar:none.title")} sub={t("calendar:none.sub")}
-        action={<Button onClick={() => go("#/integrations/ics")} data-calendar-connect><PlugIcon />{t("calendar:none.connect")}</Button>} data-calendar-prompt />
+        action={<Button onClick={() => go("#/settings/connections/ics")} data-calendar-connect><PlugIcon />{t("calendar:none.connect")}</Button>} data-calendar-prompt />
       <Section label={t("calendar:none.deadlines", { count: DAYS })} right={<a href="#/todos" className="type-footnote text-muted-foreground hover:text-foreground">{t("calendar:due.all")}</a>} data-calendar-deadlines>
         {!next ? (s.error ? <Blank>{s.error}</Blank> : <Loading className="py-6" />) : next.length ? <div role="list" className="-mx-3 flex flex-col">{next.map((x) => <TodoRow key={x.id} x={x} now={now} />)}</div>
           : <Blank data-calendar-no-deadlines>{t("calendar:none.noDeadlines", { count: DAYS })}</Blank>}
@@ -30,7 +30,7 @@ export function Unconnected() {
       <section data-calendar-sources>
         <SectionLabel>{t("calendar:none.sourcesHead")}</SectionLabel>
         <Panel>{SOURCES.map((k) => <Row key={k} icon={<span className="flex size-8 items-center justify-center rounded-lg bg-muted text-muted-foreground" aria-hidden><CalendarDaysIcon className="size-4" strokeWidth={1.75} /></span>}
-          title={t(`calendar:none.source.${k}.name`)} sub={t(`calendar:none.source.${k}.how`)} onClick={READY.has(k) ? () => go("#/integrations/" + k) : undefined} data-calendar-source={k}>
+          title={t(`calendar:none.source.${k}.name`)} sub={t(`calendar:none.source.${k}.how`)} onClick={READY.has(k) ? () => go("#/settings/connections/" + k) : undefined} data-calendar-source={k}>
           <Pill tone={READY.has(k) ? "success" : "neutral"}>{t(READY.has(k) ? "calendar:none.ready" : "calendar:none.planned")}</Pill></Row>)}</Panel>
         <Note>{t("calendar:none.note")}</Note>
       </section>

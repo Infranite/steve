@@ -193,6 +193,30 @@ pub struct BackupStatus {
 pub struct CurrentVersions {
     pub hub: String,
     pub web: String,
+    pub build_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_channel: Option<String>,
+}
+
+impl CurrentVersions {
+    /// Current Hub/Web versions paired with compile-time build identity metadata.
+    pub fn current(hub: String, web: String) -> Self {
+        Self::from_build(hub, web, crate::build_commit(), crate::build_channel())
+    }
+
+    pub(crate) fn from_build(
+        hub: String,
+        web: String,
+        build_commit: Option<&str>,
+        build_channel: Option<&str>,
+    ) -> Self {
+        Self {
+            hub,
+            web,
+            build_commit: crate::normalize_build_value(build_commit).map(str::to_owned),
+            build_channel: crate::normalize_build_value(build_channel).map(str::to_owned),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -326,13 +350,22 @@ impl Operation {
     pub fn is_failure(&self) -> bool {
         matches!(self.phase.as_str(), "failed" | "rolled_back")
     }
+    /// Strip operator-only paths, runner specs, snapshots, live drain details, and raw diagnostic
+    /// errors before exposing an operation to non-owners, while keeping structured `phase`,
+    /// `error_code`, `failed_phase`, and version fields intact for non-owner titles.
     pub fn redact_paths(&mut self) {
+        self.error = None;
         self.previous = None;
         self.target = None;
         self.runner = None;
         self.backup_snapshot = None;
         self.drain = None;
     }
+}
+
+/// Determine whether an instance-user role holds instance-owner upgrade authority (matching HTTP `/api/updates`).
+pub fn is_instance_owner_role(role: Option<&str>) -> bool {
+    role == Some("owner")
 }
 #[derive(Clone)]
 pub struct Updates {
@@ -600,6 +633,8 @@ struct LocalDeployReceipt {
     #[serde(default)]
     backup_snapshot: Option<crate::backup::SnapshotId>,
     #[serde(default)]
+    drain: Option<Value>,
+    #[serde(default)]
     operation_id: Option<String>,
 }
 
@@ -672,7 +707,7 @@ fn parse_local_receipt(path: &Path) -> Option<ParsedLocalReceipt> {
         runner: None,
         backup_snapshot: receipt.backup_snapshot,
         progress: None,
-        drain: None,
+        drain: receipt.drain,
     };
     Some(ParsedLocalReceipt {
         operation_id: receipt.operation_id,
@@ -712,6 +747,9 @@ fn enrich_op_from_receipt(op: &mut Operation, receipt: &Operation) {
     }
     if op.failed_phase.is_none() {
         op.failed_phase = receipt.failed_phase.clone();
+    }
+    if op.drain.is_none() {
+        op.drain = receipt.drain.clone();
     }
 }
 
@@ -1002,10 +1040,7 @@ impl Updates {
             .then_some(CapabilityReasonCode::LegacyMacosService);
         Ok(UpdateStatus {
             repository: self.repository.clone(),
-            current: CurrentVersions {
-                hub: self.current_hub.clone(),
-                web: self.current_web.clone(),
-            },
+            current: CurrentVersions::current(self.current_hub.clone(), self.current_web.clone()),
             capability: Capability {
                 managed: self.managed,
                 can_execute: execution_reason.is_none(),
@@ -1019,6 +1054,30 @@ impl Updates {
             history,
             backup,
         })
+    }
+
+    /// Return update status scoped to `is_owner`, using one shared redaction rule across HTTP and MCP.
+    pub fn status_for(&self, is_owner: bool) -> Result<UpdateStatus> {
+        let mut v = self.status()?;
+        v.capability.can_execute = self.execution_reason().is_none() && is_owner;
+        v.capability.owner = is_owner;
+        let install = self.install(&self.repo);
+        if is_owner {
+            v.install = InstallView::owner(install);
+        } else {
+            // Paths, backup snapshots, live drain details, and raw diagnostic errors belong to the
+            // instance owner only.
+            v.install = InstallView::redacted(install.kind, install.legacy_service);
+            v.backup = None;
+            v.capability.reason = steve_i18n::t!("hub.upgrade.owner_only_reason");
+            if let Some(op) = v.operation.as_mut() {
+                op.redact_paths();
+            }
+            for op in &mut v.history {
+                op.redact_paths();
+            }
+        }
+        Ok(v)
     }
     /// `repo`: STEVE_REPO, where release scripts run from.
     pub fn install(&self, repo: &Path) -> install::Install {
@@ -1340,10 +1399,10 @@ impl Updates {
             }
         });
     }
-    pub async fn agent(&self, session: &str, args: &Value) -> Result<String> {
+    pub async fn agent(&self, session: &str, args: &Value, is_owner: bool) -> Result<String> {
         let out = match args["action"].as_str() {
             Some("check") => serde_json::to_value(self.check().await?)?,
-            Some("status") => serde_json::to_value(self.status()?)?,
+            Some("status") => serde_json::to_value(self.status_for(is_owner)?)?,
             Some("request") => serde_json::to_value(
                 self.request(
                     args["version"].as_str().context("version required")?,

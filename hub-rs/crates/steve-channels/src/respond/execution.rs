@@ -19,6 +19,12 @@ impl Channels {
                 return Ok(r);
             }
             match self.converse_web(plan, i).await {
+                Ok(Some(receipt)) if receipt.in_flight_duplicate => {
+                    let (label, reason) =
+                        crate::conversations::duplicate_in_flight_note(&receipt.message_id);
+                    r.label = label;
+                    r.composer_skip = Some(reason);
+                }
                 Ok(_) => r.label = NO_SEND_AS_YOU_COMMAND.into(),
                 Err(e) => {
                     tracing::warn!(
@@ -120,6 +126,14 @@ impl Channels {
                 return ControlFlow::Break(());
             }
             match self.converse(plan, command).await {
+                Ok(Some(receipt)) if receipt.in_flight_duplicate => {
+                    let (label, reason) =
+                        crate::conversations::duplicate_in_flight_note(&receipt.message_id);
+                    r.act = Act::Record;
+                    r.label = label;
+                    r.composer_skip = Some(reason);
+                    return ControlFlow::Break(());
+                }
                 Ok(Some(_)) => {
                     r.label = if command {
                         "你的指令，交给对话回答".into()

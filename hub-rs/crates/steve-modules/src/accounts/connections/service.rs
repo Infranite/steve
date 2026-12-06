@@ -25,8 +25,8 @@ use super::cx::{
 use super::oauth::{self, DevicePoll, TokenSet, pkce_challenge, random_token};
 use super::pending::{Device, DeviceStatus, Devices, Flow, PendingStates};
 use super::provider::{
-    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Owner, PAIR_KEY, Paired,
-    ProviderError, StewardHint, TokenKind,
+    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Minted, Owner, PAIR_KEY,
+    Paired, ProviderError, StewardHint, TokenKind,
 };
 use super::repo::{ConnRow, HealthState};
 use crate::accounts::claim::claim_self;
@@ -125,6 +125,32 @@ pub struct UsageRef {
     pub name: String,
 }
 
+/// Typed failure of [`Connections::bind_existing`], keeping setup, adapter verification,
+/// upsert rules, and the caller's commit guard structurally distinct.
+#[derive(Debug, thiserror::Error)]
+pub enum BindExistingError<E> {
+    #[error(transparent)]
+    Setup(VaultError),
+    #[error(transparent)]
+    Verify(E),
+    #[error(transparent)]
+    Upsert(VaultError),
+    #[error(transparent)]
+    Guard(VaultError),
+}
+
+#[derive(Debug)]
+enum BindTxError {
+    Upsert(VaultError),
+    Guard(VaultError),
+}
+
+impl From<steve_store::StoreError> for BindTxError {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Upsert(VaultError::from(e))
+    }
+}
+
 /// `GET /connections/:id/usage`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Usage {
@@ -160,6 +186,17 @@ pub struct HealthOut {
     pub last_ok: i64,
     pub last_error: String,
     pub error_at: i64,
+}
+
+/// Outcome of a background live-connection health report (`record_while_live`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveHealthOutcome {
+    /// Row was live (`ok` or `error`) and health was recorded.
+    Recorded,
+    /// Row was missing or no longer live (`reauth`, `paused`, or `revoked`); left untouched.
+    SkippedNotLive,
+    /// Persisting health failed due to a store error.
+    WriteFailed,
 }
 
 /// `ConnectionOut`.
@@ -1302,15 +1339,15 @@ impl Connections {
         Ok(())
     }
 
-    /// Verifies the credential item `item` (already stored by its owner) and binds a **new**
-    /// connection on it, unlike [`Self::connect`]:
+    /// Verifies the credential item `item` (already stored by its owner) with caller-supplied
+    /// `verify` and binds a **new** connection on it, unlike [`Self::connect`]:
     /// - a failed verification keeps the item (the caller may hold the only copy of the secret);
     /// - an account that already has a connection here is refused (`409`), never re-authorized;
     /// - `guard` runs in the binding transaction after the connection row, and its error rolls the
     ///   connection back: the caller checks there that it may still bind (not cancelled) and records
     ///   the result in the same commit.
     #[allow(clippy::too_many_arguments)]
-    pub async fn bind_existing<G>(
+    pub async fn bind_existing<V, Fut, E, G>(
         &self,
         who: &Caller,
         adapter: &str,
@@ -1318,13 +1355,20 @@ impl Connections {
         config: Value,
         scopes: Vec<String>,
         caps: Option<Vec<String>>,
+        verify: V,
         guard: G,
-    ) -> VaultResult<Connected>
+    ) -> Result<Connected, BindExistingError<E>>
     where
+        V: FnOnce(ConnCx) -> Fut,
+        Fut: std::future::Future<Output = Result<AccountInfo, E>>,
         G: FnOnce(&mut W<'_>, &Connected) -> VaultResult<()> + Send + 'static,
     {
-        let p = self.provider_or_404(adapter)?;
-        let config = self.clean_config(who, p.as_ref(), config, None)?;
+        let p = self
+            .provider_or_404(adapter)
+            .map_err(BindExistingError::Setup)?;
+        let config = self
+            .clean_config(who, p.as_ref(), config, None)
+            .map_err(BindExistingError::Setup)?;
         let paired = self.paired(&who.ws, adapter, &config).unwrap_or(None);
         let cx = ConnCx {
             conns: self.clone(),
@@ -1337,53 +1381,63 @@ impl Connections {
             paired,
             pending: true,
         };
-        let info = match p.verify(&cx).await {
+        let info = match verify(cx.clone()).await {
             Ok(i) => i,
             Err(e) => {
-                tracing::info!(adapter, "connection verify failed (credential kept)");
+                tracing::debug!(adapter, "connection verify failed (credential kept)");
                 self.forget_tokens(&cx.id);
-                return Err(ApiError::rule(steve_i18n::t!(
-                    "modules.connections.verify_failed",
-                    error = e
-                ))
-                .into());
+                return Err(BindExistingError::Verify(e));
             }
         };
         let (w, it, pid, cid) = (who.clone(), item.to_string(), p.clone(), cx.id.clone());
         let res = self
             .blocking(move |c| {
-                let viewer = c.viewer(&w)?;
-                c.0.m.store.write(|tx| {
-                    let (done, _) = c.upsert_tx(
-                        tx,
-                        &viewer,
-                        &w.me,
-                        pid.as_ref(),
-                        Upsert {
-                            id: cid,
-                            item: it,
-                            info,
-                            config,
-                            scopes,
-                            caps,
-                            reauth_of: None,
-                            expires_at: None,
-                            refresh_exp: None,
-                            fresh_only: true,
-                        },
-                    )?;
-                    guard(tx, &done)?;
-                    Ok::<_, VaultError>(done)
-                })
+                let viewer = match c.viewer(&w) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(BindTxError::Upsert(e))),
+                };
+                match c.0.m.store.write(|tx| {
+                    let (done, _) = c
+                        .upsert_tx(
+                            tx,
+                            &viewer,
+                            &w.me,
+                            pid.as_ref(),
+                            Upsert {
+                                id: cid,
+                                item: it,
+                                info,
+                                config,
+                                scopes,
+                                caps,
+                                reauth_of: None,
+                                expires_at: None,
+                                refresh_exp: None,
+                                fresh_only: true,
+                            },
+                        )
+                        .map_err(BindTxError::Upsert)?;
+                    guard(tx, &done).map_err(BindTxError::Guard)?;
+                    Ok::<_, BindTxError>(done)
+                }) {
+                    Ok(done) => Ok(Ok(done)),
+                    Err(e) => Ok(Err(e)),
+                }
             })
             .await;
-        if res.is_err() {
+        let out = match res {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(BindTxError::Upsert(e))) => Err(BindExistingError::Upsert(e)),
+            Ok(Err(BindTxError::Guard(e))) => Err(BindExistingError::Guard(e)),
+            Err(e) => Err(BindExistingError::Upsert(e)),
+        };
+        if out.is_err() {
             self.forget_tokens(&cx.id);
         }
-        if let Ok(d) = &res {
+        if let Ok(d) = &out {
             tracing::info!(adapter, connection = %d.connection_id, "connection bound to a registered credential");
         }
-        res
+        out
     }
 
     async fn destroy_items(&self, ws: &str, actor: &str, items: Vec<String>) {
@@ -2195,19 +2249,9 @@ impl Connections {
                 .get(id)?
                 .is_some_and(|r| r.workspace_id == ws)
             {
+                // Data-plane sync bookkeeping (`last_sync`) does not change connection config or
+                // status; keep config subscribers quiet while background syncs run.
                 ConnectionRows(tx).set_last_sync(id, now)?;
-                tx.emit(steve_types::DomainEvent::from(
-                    steve_types::ChannelsEvent::Connection {
-                        id: {
-                            let value: String = id.into();
-                            steve_types::ConnectionId::from(value)
-                        },
-                        ws: {
-                            let value: String = ws.into();
-                            steve_types::WorkspaceId::from(value)
-                        },
-                    },
-                ));
             }
             Ok::<_, VaultError>(())
         })
@@ -2217,6 +2261,10 @@ impl Connections {
 
     fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.0.locks).entry(id.into()).or_default().clone()
+    }
+
+    pub(crate) fn cache_minted(&self, id: &str, minted: &Minted) {
+        lock(&self.0.minted).insert(id.to_string(), (minted.expires_at, minted.token.clone()));
     }
 
     fn forget_tokens(&self, id: &str) {
@@ -2437,6 +2485,25 @@ impl Connections {
         }
     }
 
+    /// Records a health outcome from a background live-only task (`ok`/`error` connections only).
+    ///
+    /// Unlike [`Self::record`] (used by manual checks/refresh and explicit callers), this refuses
+    /// to overwrite a concurrent transition into non-live states such as `reauth`, `paused`, or
+    /// `revoked` with a stale `Health::Ok` or `Health::Failed`.
+    pub async fn record_while_live(&self, ws: &str, id: &str, h: Health) -> LiveHealthOutcome {
+        let (ws, id) = (ws.to_string(), id.to_string());
+        match self
+            .blocking(move |c| c.record_sync_inner(&ws, &id, &h, true))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::error!("could not record connection health");
+                LiveHealthOutcome::WriteFailed
+            }
+        }
+    }
+
     /// Changes a connection's `config` in place, for what an adapter learned while working (Feishu:
     /// a permission a call was refused for). `f` returns whether it changed anything; only then is
     /// the row written (without a revision bump) and a change published, so the 接入 page updates
@@ -2537,13 +2604,41 @@ impl Connections {
     }
 
     fn record_sync(&self, ws: &str, id: &str, h: &Health) -> VaultResult<()> {
+        self.record_sync_inner(ws, id, h, false).map(|_| ())
+    }
+
+    fn record_sync_inner(
+        &self,
+        ws: &str,
+        id: &str,
+        h: &Health,
+        require_live: bool,
+    ) -> VaultResult<LiveHealthOutcome> {
         let now = self.now();
         self.0.m.store.write(|tx| {
             let Some(mut r) = ConnectionRows(tx).get(id)?.filter(|r| r.workspace_id == ws) else {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             };
             if matches!(r.status.as_str(), "paused" | "revoked") {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
+            }
+            if require_live && !matches!(r.status.as_str(), "ok" | "error") {
+                // Bounded status label for Prometheus cardinality hygiene.
+                let status_label = match r.status.as_str() {
+                    "reauth" => "reauth",
+                    _ => "other",
+                };
+                metrics::counter!(
+                    "steve_connections_stale_live_health_skipped_total",
+                    "status" => status_label
+                )
+                .increment(1);
+                tracing::debug!(
+                    connection = %id,
+                    current_status = %r.status,
+                    "skipping stale live health report for non-live connection"
+                );
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             }
             let before = (r.status.clone(), r.health.fails);
             match h {
@@ -2583,7 +2678,7 @@ impl Connections {
                 tx.emit(steve_types::DomainEvent::from(steve_types::ChannelsEvent::Connection { id: { let value: String = id.into(); steve_types::ConnectionId::from(value) },
                 ws: { let value: String = ws.into(); steve_types::WorkspaceId::from(value) }, }));
             }
-            Ok(())
+            Ok(LiveHealthOutcome::Recorded)
         })
     }
 
@@ -2712,7 +2807,7 @@ impl Connections {
             let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.cx_of(&r)))
                 .await
                 .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-            self.record(&r.workspace_id, &r.id, h).await;
+            let _ = self.record_while_live(&r.workspace_id, &r.id, h).await;
             n += 1;
         }
         n
@@ -2826,7 +2921,7 @@ impl steve_runtime::due::DueSource for ConnectionJob {
                 let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.c.cx_of(&r)))
                     .await
                     .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-                self.c.record(&r.workspace_id, &r.id, h).await;
+                let _ = self.c.record_while_live(&r.workspace_id, &r.id, h).await;
             } else {
                 let _ = self.c.refresh(&r.workspace_id, &r.id, false).await;
             }

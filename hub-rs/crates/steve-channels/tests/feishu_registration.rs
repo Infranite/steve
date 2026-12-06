@@ -8,7 +8,8 @@
 #[path = "support/digest_env.rs"]
 mod digest_env;
 use digest_env::TestEnv;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use steve_runtime::Clock;
 use steve_runtime::testkit::{eventually, eventually_sync};
@@ -18,7 +19,7 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use fixtures::RegistrationRows;
 use serde_json::{Value, json};
-use steve_channels::adapters::feishu::app_registration::{Bases, Registrations, routes};
+use steve_channels::adapters::feishu::app_registration::{Bases, Kind, Registrations, routes};
 use steve_channels::adapters::feishu::auth::{DeviceFlows, FeishuApp, FeishuUser, device_routes};
 use steve_channels::adapters::feishu::client::is_real_host;
 use steve_channels::fake::feishu::{Endpoint, FakeFeishu, World, ids};
@@ -30,6 +31,7 @@ use steve_modules::vault::keystore::FileKeyStore;
 use steve_store::feishu_registration::{self, fixtures};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use tracing::field::{Field, Visit};
 
 const ORIGIN: &str = "http://hub.test:8440";
 const TICK: Duration = Duration::from_millis(10);
@@ -43,10 +45,110 @@ struct H {
     fake: FakeFeishu,
 }
 
+#[derive(Debug, Clone)]
+struct CapturedLog {
+    level: tracing::Level,
+    fields: BTreeMap<String, String>,
+    message: String,
+}
+
+#[derive(Default)]
+struct LogVisitor {
+    fields: BTreeMap<String, String>,
+    message: String,
+}
+
+impl Visit for LogVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        } else {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), value.to_string());
+    }
+}
+
+struct CaptureSubscriber(Arc<Mutex<Vec<CapturedLog>>>);
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = LogVisitor::default();
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CapturedLog {
+                level: *event.metadata().level(),
+                fields: visitor.fields,
+                message: visitor.message,
+            });
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn log_store() -> &'static Arc<Mutex<Vec<CapturedLog>>> {
+    static CAPTURE: OnceLock<Arc<Mutex<Vec<CapturedLog>>>> = OnceLock::new();
+    CAPTURE.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let _ = tracing::subscriber::set_global_default(CaptureSubscriber(buf.clone()));
+        buf
+    })
+}
+
+fn log_len() -> usize {
+    log_store().lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn logs_since(start: usize) -> Vec<CapturedLog> {
+    let logs = log_store().lock().unwrap_or_else(|e| e.into_inner());
+    logs[start.min(logs.len())..].to_vec()
+}
+
+fn warn_logs_for(id: &str, start: usize) -> Vec<CapturedLog> {
+    logs_since(start)
+        .into_iter()
+        .filter(|l| {
+            l.level == tracing::Level::WARN && l.fields.get("registration").is_some_and(|r| r == id)
+        })
+        .collect()
+}
+
 async fn setup() -> H {
-    let fake = FakeFeishu::start_with(World::sample())
-        .await
-        .expect("fake feishu");
+    setup_with(World::sample(), Duration::from_secs(30)).await
+}
+
+async fn setup_with(world: World, verify_timeout: Duration) -> H {
+    let _ = log_store();
+    let fake = FakeFeishu::start_with(world).await.expect("fake feishu");
     assert!(!is_real_host(fake.base_url()));
     let env = TestEnv::new(connections::register);
     let keys = tempfile::tempdir().expect("tmp");
@@ -62,7 +164,9 @@ async fn setup() -> H {
         .provider(Arc::new(FeishuApp::new()))
         .provider(user.clone())
         .build();
-    let regs = Registrations::new(conns.clone(), Bases::fake(fake.base_url())).with_tick(TICK);
+    let regs = Registrations::new(conns.clone(), Bases::fake(fake.base_url()))
+        .with_tick(TICK)
+        .with_verify_timeout(verify_timeout);
     let api = connections::routes(conns.clone())
         .merge(routes(regs.clone()))
         .merge(device_routes(DeviceFlows::new(conns.clone(), user.clone())))
@@ -469,6 +573,12 @@ async fn a_failed_check_keeps_the_credential_and_retry_binds_once() {
     let id = s(&v["id"]);
     let saved = checked(&h, &id).await;
     assert_eq!(saved["state"], "credentials_saved", "{saved}");
+    assert_eq!(
+        saved["error_kind"],
+        Kind::VerifyBotUnavailable.code(),
+        "{saved}"
+    );
+    assert_eq!(saved["feishu_code"], 99991672, "{saved}");
     assert!(
         saved["error"].is_string() && saved["error_kind"].is_string(),
         "{saved}"
@@ -976,4 +1086,853 @@ async fn a_check_that_died_is_picked_up_again() {
     let done = settle(&h, &id, ACTIVE).await;
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(fixtures::connections(h.env.store(), None).unwrap(), 1);
+}
+
+async fn assert_current_and_get(h: &H, id: &str) -> (Value, feishu_registration::Registration) {
+    let (st_cur, cur) = send(
+        &h.api,
+        &me(),
+        "GET",
+        "/channels/feishu/registrations/current",
+        None,
+    )
+    .await;
+    assert_eq!(st_cur, 200, "{cur}");
+    let (st_get, got) = send(
+        &h.api,
+        &me(),
+        "GET",
+        &format!("/channels/feishu/registrations/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, 200, "{got}");
+    assert_eq!(cur, got, "current and /{{id}} answers must match");
+    let row = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, id))
+        .expect("read row")
+        .expect("row exists");
+    (got, row)
+}
+
+async fn retry_and_check(h: &H, id: &str) -> Value {
+    let (st, retried) = send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{retried}");
+    checked(h, id).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_token_rejected_classifies_auth_and_app_codes() {
+    let h = setup().await;
+    let start = log_len();
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10014, "msg": "app secret invalid"}),
+    );
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(
+        (
+            got["state"].as_str(),
+            got["error_kind"].as_str(),
+            got["feishu_code"].as_i64(),
+            row.error_kind.as_deref(),
+        ),
+        (
+            Some("credentials_saved"),
+            Some("verify_token_rejected"),
+            Some(10014),
+            Some("verify_token_rejected"),
+        ),
+        "{got}"
+    );
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("error_kind").map(String::as_str),
+        Some("verify_token_rejected")
+    );
+    assert_eq!(
+        warns[0].fields.get("feishu_code").map(String::as_str),
+        Some("10014")
+    );
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("token")
+    );
+
+    let step2 = log_len();
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10003, "msg": "invalid app_id"}),
+    );
+    retry_and_check(&h, &id).await;
+    let (got, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_token_rejected");
+    assert_eq!(got["feishu_code"], 10003);
+    assert_eq!(
+        warn_logs_for(&id, step2)[0]
+            .fields
+            .get("feishu_code")
+            .map(String::as_str),
+        Some("10003")
+    );
+
+    let step3 = log_len();
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 21001, "msg": "access control denied"}),
+    );
+    retry_and_check(&h, &id).await;
+    let (got, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_token_rejected");
+    assert_eq!(got["feishu_code"], 21001);
+    assert_eq!(
+        warn_logs_for(&id, step3)[0]
+            .fields
+            .get("feishu_code")
+            .map(String::as_str),
+        Some("21001")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_token_network_classifies_http_5xx_and_connect_error() {
+    let h = setup().await;
+    let start = log_len();
+    h.fake
+        .fail_next(Endpoint::TenantToken, 502, json!({"msg": "bad gateway"}));
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_token_network");
+    assert!(got["feishu_code"].is_null(), "{got}");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_token_network"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("token")
+    );
+    assert_eq!(
+        warns[0].fields.get("error_kind").map(String::as_str),
+        Some("verify_token_network")
+    );
+
+    // Real closed loopback port after fake server shuts down.
+    let H {
+        env,
+        _keys: keys,
+        conns: _conns,
+        regs: _regs,
+        api,
+        fake,
+    } = h;
+    drop(fake);
+    let step2 = log_len();
+    let (st, _) = send(
+        &api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let got2 = Mutex::new(Value::Null);
+    eventually("closed port verify settles", || async {
+        let v = send(
+            &api,
+            &me(),
+            "GET",
+            &format!("/channels/feishu/registrations/{id}"),
+            None,
+        )
+        .await
+        .1;
+        let ready = v["state"] == "credentials_saved" && !v["error_kind"].is_null();
+        *got2.lock().unwrap() = v;
+        ready
+    })
+    .await;
+    let got2 = got2.into_inner().unwrap();
+    assert_eq!(got2["error_kind"], "verify_token_network");
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(
+        warns2[0].fields.get("error_kind").map(String::as_str),
+        Some("verify_token_network")
+    );
+    drop((env, keys));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_bot_unavailable_covers_error_code_and_empty_open_id() {
+    let h = setup().await;
+    let start = log_len();
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_bot_unavailable");
+    assert_eq!(got["feishu_code"], 99991672);
+    assert_eq!(row.error_kind.as_deref(), Some("verify_bot_unavailable"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("feishu_code").map(String::as_str),
+        Some("99991672")
+    );
+
+    let step2 = log_len();
+    h.fake.allow(Endpoint::BotInfo);
+    h.fake.fail_next(
+        Endpoint::BotInfo,
+        200,
+        json!({"code": 0, "msg": "ok", "bot": {"app_name": "Bot", "open_id": "", "activate_status": 2}}),
+    );
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_bot_unavailable");
+    assert!(got2["feishu_code"].is_null(), "{got2}");
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert!(
+        warns2[0]
+            .fields
+            .get("detail")
+            .is_some_and(|d| d.contains("empty open_id")),
+        "{warns2:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_not_self_built_covers_scene_type_and_ws_forbidden() {
+    let mut w = World::sample();
+    w.app.self_built = false;
+    let h = setup_with(w, Duration::from_secs(30)).await;
+    let start = log_len();
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_not_self_built");
+    assert_eq!(got["scene_type"], 1);
+    assert!(got["feishu_code"].is_null(), "{got}");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_not_self_built"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("scene_type").map(String::as_str),
+        Some("1")
+    );
+
+    let step2 = log_len();
+    h.fake.deny(Endpoint::AppInfo);
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_not_self_built");
+    assert!(got2["scene_type"].is_null(), "{got2}");
+    assert_eq!(got2["feishu_code"], 403);
+    assert!(s(&got2["error"]).contains("403"), "{got2}");
+    let en_got2 = steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("en got2");
+    assert!(s(&en_got2["error"]).contains("code 403"), "{en_got2}");
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(
+        warns2[0].fields.get("feishu_code").map(String::as_str),
+        Some("403")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_brand_mismatch_covers_token_mismatch_invalid_brand_and_contradictory_poll() {
+    let h = setup().await;
+    let start = log_len();
+    // Requested lark, poll omits tenant_brand so polled brand remains feishu.
+    h.fake.reg_polls(vec![json!({
+        "client_id": ids::APP_ID,
+        "client_secret": ids::APP_SECRET
+    })]);
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10003, "msg": "invalid app_id"}),
+    );
+    let id = s(&begin(&h, "lark").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_brand_mismatch");
+    assert_eq!(got["feishu_code"], 10003);
+    assert_eq!(row.error_kind.as_deref(), Some("verify_brand_mismatch"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("error_kind").map(String::as_str),
+        Some("verify_brand_mismatch")
+    );
+    assert_eq!(
+        warns[0].fields.get("brand_requested").map(String::as_str),
+        Some("lark")
+    );
+
+    // Invalid stored brand in DB row.
+    let step2 = log_len();
+    fixtures::set_brand(h.env.store(), &id, "other_brand").expect("set brand");
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_brand_mismatch");
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(
+        warns2[0].fields.get("stage").map(String::as_str),
+        Some("config")
+    );
+
+    // Cancel so we can start a fresh registration for contradictory tenant_brand on Poll::Issued.
+    send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/cancel"),
+        None,
+    )
+    .await;
+    let step3 = log_len();
+    h.fake.reg_polls(vec![
+        json!({"error": "authorization_pending", "user_info": {"tenant_brand": "lark"}}),
+        h.fake.reg_issued("feishu"),
+    ]);
+    let id2 = s(&begin(&h, "feishu").await["id"]);
+    let done = settle(&h, &id2, ACTIVE).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["error_kind"], "verify_brand_mismatch", "{done}");
+    assert_eq!(done["app_may_exist"], true, "{done}");
+    let row2 = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id2))
+        .expect("read")
+        .expect("row");
+    assert_eq!(row2.error_kind.as_deref(), Some("verify_brand_mismatch"));
+    assert_eq!(warn_logs_for(&id2, step3).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_network_classifies_bot_info_http_5xx() {
+    let h = setup().await;
+    let start = log_len();
+    h.fake
+        .fail_next(Endpoint::BotInfo, 502, json!({"msg": "upstream down"}));
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_network");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_network"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("bot_info")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_timeout_classifies_token_and_bot_info_timeouts() {
+    let h = setup_with(World::sample(), Duration::from_millis(80)).await;
+    let start = log_len();
+    h.fake
+        .delay_endpoint(Endpoint::TenantToken, Duration::from_millis(400));
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_timeout");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_timeout"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("token")
+    );
+
+    let step2 = log_len();
+    h.fake.delay_endpoint(Endpoint::TenantToken, Duration::ZERO);
+    h.fake
+        .delay_endpoint(Endpoint::BotInfo, Duration::from_millis(400));
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_timeout");
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(
+        warns2[0].fields.get("stage").map(String::as_str),
+        Some("bot_info")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_rate_limited_classifies_token_and_bot_info_limits() {
+    let h = setup().await;
+    let start = log_len();
+    h.fake.rate_limit_next(Endpoint::TenantToken, 1);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_rate_limited");
+    assert_eq!(got["feishu_code"], 99991400);
+    assert_eq!(row.error_kind.as_deref(), Some("verify_rate_limited"));
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("token")
+    );
+    assert_eq!(
+        warns[0].fields.get("feishu_code").map(String::as_str),
+        Some("99991400")
+    );
+
+    let step2 = log_len();
+    h.fake.rate_limit_next(Endpoint::BotInfo, 1);
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_rate_limited");
+    assert_eq!(got2["feishu_code"], 99991400);
+    let warns2 = warn_logs_for(&id, step2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(
+        warns2[0].fields.get("stage").map(String::as_str),
+        Some("bot_info")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_upsert_rejected_classifies_rule_refusal() {
+    let h = setup().await;
+    h.conns.list(&me()).expect("seed systems");
+    fixtures::set_system_handle_rule(h.env.store(), "feishu_app", r#"{"normalize":"email"}"#)
+        .expect("set handle_rule");
+    let start = log_len();
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got["error_kind"], "verify_upsert_rejected");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_upsert_rejected"));
+    assert_eq!(fixtures::connections(h.env.store(), None).unwrap(), 0);
+    let warns = warn_logs_for(&id, start);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(
+        warns[0].fields.get("stage").map(String::as_str),
+        Some("upsert")
+    );
+
+    fixtures::set_system_handle_rule(h.env.store(), "feishu_app", r#"{"normalize":"none"}"#)
+        .expect("restore handle_rule");
+    send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/retry"),
+        None,
+    )
+    .await;
+    let done = settle(&h, &id, ACTIVE).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_missing_credentials_covers_null_columns_and_destroyed_vault_item() {
+    let h = setup().await;
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id1 = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id1).await;
+    h.fake.allow(Endpoint::BotInfo);
+
+    // Subcase A: NULL vault_item.
+    let start1 = log_len();
+    fixtures::clear_vault_item(h.env.store(), &id1).expect("clear vault_item");
+    retry_and_check(&h, &id1).await;
+    let (got1, row1) = assert_current_and_get(&h, &id1).await;
+    assert_eq!(got1["error_kind"], "verify_missing_credentials");
+    assert!(s(&got1["error"]).contains("使用已有应用"), "{got1}");
+    assert!(!s(&got1["error"]).contains("关联已有应用"), "{got1}");
+    let en_got1 = steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id1)).expect("en got1");
+    assert!(
+        s(&en_got1["error"]).contains("Use an existing app"),
+        "{en_got1}"
+    );
+    assert_eq!(
+        row1.error_kind.as_deref(),
+        Some("verify_missing_credentials")
+    );
+    assert_eq!(
+        warn_logs_for(&id1, start1)[0]
+            .fields
+            .get("stage")
+            .map(String::as_str),
+        Some("credential")
+    );
+    send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id1}/cancel"),
+        None,
+    )
+    .await;
+
+    // Subcase B: NULL client_id.
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id2 = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id2).await;
+    h.fake.allow(Endpoint::BotInfo);
+    let start2 = log_len();
+    fixtures::clear_client_id(h.env.store(), &id2).expect("clear client_id");
+    retry_and_check(&h, &id2).await;
+    let (got2, _) = assert_current_and_get(&h, &id2).await;
+    assert_eq!(got2["error_kind"], "verify_missing_credentials");
+    assert_eq!(
+        warn_logs_for(&id2, start2)[0]
+            .fields
+            .get("stage")
+            .map(String::as_str),
+        Some("credential")
+    );
+    send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id2}/cancel"),
+        None,
+    )
+    .await;
+
+    // Subcase C: destroyed vault item.
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id3 = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id3).await;
+    h.fake.allow(Endpoint::BotInfo);
+    let item = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id3))
+        .unwrap()
+        .unwrap()
+        .vault_item
+        .expect("vault item");
+    let start3 = log_len();
+    h.env
+        .store()
+        .write(|tx| h.conns.destroy_item(tx, WS, ME, &item))
+        .expect("destroy item");
+    retry_and_check(&h, &id3).await;
+    let (got3, _) = assert_current_and_get(&h, &id3).await;
+    assert_eq!(got3["error_kind"], "verify_missing_credentials");
+    assert_eq!(
+        warn_logs_for(&id3, start3)[0]
+            .fields
+            .get("stage")
+            .map(String::as_str),
+        Some("credential")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_failure_scrubs_app_secret_and_tenant_token_from_logs_and_responses() {
+    const CANARY_SECRET: &str = "sec_canary_never_leak_987654321";
+    let h = setup().await;
+    h.fake.world(|w| w.app.app_secret = CANARY_SECRET.into());
+
+    let start1 = log_len();
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 21001, "msg": format!("rejected secret={CANARY_SECRET} tail")}),
+    );
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got1, row1) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got1["error_kind"], "verify_token_rejected");
+    let warns1 = warn_logs_for(&id, start1);
+    assert_eq!(warns1.len(), 1, "{warns1:?}");
+    assert!(!warns1[0].message.is_empty(), "{warns1:?}");
+    assert!(
+        warns1[0]
+            .fields
+            .get("detail")
+            .is_some_and(|d| d.contains("secret=*** tail")),
+        "{warns1:?}"
+    );
+    for entry in logs_since(start1) {
+        let rendered = format!("{entry:?}");
+        assert!(
+            !entry.message.contains(CANARY_SECRET) && !rendered.contains(CANARY_SECRET),
+            "app_secret leaked into logs: {rendered}"
+        );
+    }
+    assert!(!got1.to_string().contains(CANARY_SECRET));
+    assert!(!format!("{row1:?}").contains(CANARY_SECRET));
+
+    // Now let TenantToken succeed and echo both CANARY_SECRET and the minted bearer token in BotInfo.
+    let start2 = log_len();
+    h.fake.fail_next_echo_bearer(
+        Endpoint::BotInfo,
+        400,
+        230099,
+        &format!("bot failed secret={CANARY_SECRET} tok:"),
+    );
+    retry_and_check(&h, &id).await;
+    let (got2, row2) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_bot_unavailable");
+    assert_eq!(got2["feishu_code"], 230099);
+    let minted_token = h
+        .fake
+        .requests_to(Endpoint::BotInfo)
+        .last()
+        .and_then(|r| r.token.clone())
+        .expect("minted token sent to bot info");
+    let warns2 = warn_logs_for(&id, start2);
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    let detail2 = warns2[0].fields.get("detail").expect("detail");
+    assert!(detail2.contains("secret=***"), "{detail2}");
+    assert!(detail2.contains("tok: ***"), "{detail2}");
+    for entry in logs_since(start2) {
+        let rendered = format!("{entry:?}");
+        assert!(
+            !entry.message.contains(CANARY_SECRET)
+                && !entry.message.contains(&minted_token)
+                && !rendered.contains(CANARY_SECRET)
+                && !rendered.contains(&minted_token),
+            "secret or token leaked into logs: {rendered}"
+        );
+    }
+    for text in [got2.to_string(), format!("{row2:?}")] {
+        assert!(!text.contains(CANARY_SECRET));
+        assert!(!text.contains(&minted_token));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
+    let mut w = World::sample();
+    w.app.self_built = false;
+    let h = setup_with(w, Duration::from_secs(30)).await;
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+
+    let en_got = steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("en get");
+    assert_eq!(en_got["error_kind"], "verify_not_self_built");
+    assert_eq!(en_got["scene_type"], 1);
+    assert!(
+        s(&en_got["error"]).contains("app type 1"),
+        "expected English message with scene_type: {en_got}"
+    );
+
+    // Pre-existing legacy plain-text verify_failed row still renders brand-neutrally and
+    // is overwritten cleanly by either another failure or a subsequent retry success.
+    fixtures::set_legacy_verify_failed(h.env.store(), &id, "旧版失败提示").expect("legacy");
+    let en_legacy =
+        steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("legacy get");
+    assert_eq!(en_legacy["error_kind"], "verify_failed");
+    assert!(en_legacy["scene_type"].is_null(), "{en_legacy}");
+    assert!(
+        s(&en_legacy["error"]).contains("couldn't connect to the platform"),
+        "{en_legacy}"
+    );
+
+    // Retry while app is still non-self-built: new structured error_kind overwrites verify_failed.
+    retry_and_check(&h, &id).await;
+    let (got_fail, row_fail) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got_fail["state"], "credentials_saved", "{got_fail}");
+    assert_eq!(
+        got_fail["error_kind"], "verify_not_self_built",
+        "{got_fail}"
+    );
+    assert_eq!(
+        row_fail.error_kind.as_deref(),
+        Some("verify_not_self_built")
+    );
+    assert_ne!(row_fail.error.as_deref(), Some("旧版失败提示"));
+
+    h.fake.world(|w| w.app.self_built = true);
+    send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/retry"),
+        None,
+    )
+    .await;
+    let done = settle(&h, &id, ACTIVE).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_after_poll_brand_switch_classifies_bad_app_codes_as_token_rejected() {
+    let h = setup().await;
+    h.fake.reg_polls(vec![
+        json!({"error": "authorization_pending", "user_info": {"tenant_brand": "lark"}}),
+        h.fake.reg_issued("lark"),
+    ]);
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10003, "msg": "invalid app_id"}),
+    );
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+    let (got, row) = assert_current_and_get(&h, &id).await;
+    assert!(row.switched, "poll should have recorded brand switch");
+    assert_eq!(got["brand"], "lark", "{got}");
+    assert_eq!(got["error_kind"], "verify_token_rejected", "{got}");
+    assert_eq!(got["feishu_code"], 10003, "{got}");
+
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 10014, "msg": "app unauthorized"}),
+    );
+    retry_and_check(&h, &id).await;
+    let (got2, _) = assert_current_and_get(&h, &id).await;
+    assert_eq!(got2["error_kind"], "verify_token_rejected", "{got2}");
+    assert_eq!(got2["feishu_code"], 10014, "{got2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_and_ensure_running_skip_saved_row_with_error_kind_only() {
+    let h = setup().await;
+    h.fake.deny(Endpoint::BotInfo);
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+    checked(&h, &id).await;
+
+    h.fake.allow(Endpoint::BotInfo);
+    fixtures::set_error_kind_only(h.env.store(), &id, "verify_network").expect("kind only");
+    let before = h.fake.requests_to(Endpoint::TenantToken).len();
+
+    assert_eq!(
+        h.regs.resume().expect("resume"),
+        0,
+        "resume must skip rows that already carry error_kind"
+    );
+    let _ = send(
+        &h.api,
+        &me(),
+        "GET",
+        "/channels/feishu/registrations/current",
+        None,
+    )
+    .await;
+    let _ = send(
+        &h.api,
+        &me(),
+        "GET",
+        &format!("/channels/feishu/registrations/{id}"),
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!h.regs.has_background_task(&id));
+    let row = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id))
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, "credentials_saved");
+    assert_eq!(row.error_kind.as_deref(), Some("verify_network"));
+    assert_eq!(
+        h.fake.requests_to(Endpoint::TenantToken).len(),
+        before,
+        "ensure_running must not spawn verify for error_kind-only row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_verify_failure_suppresses_warn_when_already_cancelled() {
+    let h = setup().await;
+    h.fake
+        .delay_endpoint(Endpoint::TenantToken, Duration::from_millis(400));
+    h.fake.fail_next(
+        Endpoint::TenantToken,
+        400,
+        json!({"code": 21001, "msg": "rejected after cancel"}),
+    );
+    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
+    let id = s(&begin(&h, "feishu").await["id"]);
+
+    eventually_sync("registration reaches verifying state", || {
+        h.env
+            .store()
+            .read(|r| feishu_registration::get(r, &id))
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.state == "verifying")
+    })
+    .await;
+
+    let start = log_len();
+    let (st, cancelled) = send(
+        &h.api,
+        &me(),
+        "POST",
+        &format!("/channels/feishu/registrations/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(cancelled["state"], "cancelled");
+
+    eventually_sync("verify worker exits after cancel", || {
+        !h.regs.has_background_task(&id)
+    })
+    .await;
+    let (st_get, got) = send(
+        &h.api,
+        &me(),
+        "GET",
+        &format!("/channels/feishu/registrations/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, 200, "{got}");
+    assert_eq!(got["state"], "cancelled", "{got}");
+    let row = h
+        .env
+        .store()
+        .read(|r| feishu_registration::get(r, &id))
+        .expect("read row")
+        .expect("row exists");
+    assert_eq!(row.state, "cancelled");
+    assert!(row.error_kind.is_none(), "{row:?}");
+    let warns = warn_logs_for(&id, start);
+    assert!(
+        warns.is_empty(),
+        "cancelled verification failure must not emit warn!: {warns:?}"
+    );
 }

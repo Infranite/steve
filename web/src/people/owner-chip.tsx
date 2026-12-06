@@ -34,7 +34,12 @@ export function OwnerChip({ objectType, objectId, className, bare = false }: { o
 
 function Chip({ objectType, objectId, className, bare }: { objectType: ObjectType; objectId: string; className?: string; bare: boolean }) {
   const t = useT()
-  const L = useHubQuery(["ownership", "of", objectType, objectId], () => ownership.of(objectType, objectId), { events: ["party", "patch"] })
+  // Subscribe strictly to targeted `steward` ownership updates so random member syncs (`party`)
+  // and unrelated chat/item frames (`patch`) do not refetch `/api/stewards/*` on open settings pages.
+  const L = useHubQuery(["ownership", "of", objectType, objectId], () => ownership.of(objectType, objectId), {
+    events: ["steward"],
+    filter: (e) => e.type === "steward" && e.object_type === objectType && e.id === objectId,
+  })
   const [open, setOpen] = useState(false), [q, setQ] = useState(""), [busy, setBusy] = useState(false)
   const [found, setFound] = useState<ContactBrief[] | null>(null)
   useEffect(() => {

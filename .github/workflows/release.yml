@@ -128,7 +128,7 @@ jobs:
         run: sh scripts/ci-script-checks.sh "$GITHUB_REF_NAME"
       - name: Build native CLI, Hub, Node and keyhelper
         shell: bash
-        run: STEVE_RELEASE_VERSION="${GITHUB_REF_NAME#v}" STEVE_RELEASE_COMMIT="$GITHUB_SHA" cargo build --locked --release --manifest-path hub-rs/Cargo.toml -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
+        run: env -u STEVE_BUILD_CHANNEL STEVE_RELEASE_VERSION="${GITHUB_REF_NAME#v}" STEVE_RELEASE_COMMIT="$GITHUB_SHA" cargo build --locked --release --manifest-path hub-rs/Cargo.toml -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
       - name: Verify actual release binary identity and health
         run: python3 ops/test-release-identity.py "${CARGO_TARGET_DIR:-hub-rs/target}/release/steve-hub" --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --target "${{ matrix.target }}"
       - name: Restore cached restic archives

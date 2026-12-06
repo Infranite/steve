@@ -61,6 +61,7 @@ mod knowledge_references;
 pub mod links;
 pub mod mail;
 mod match_rules;
+pub mod member_settings;
 mod memory_index;
 mod merge_proposals;
 pub(crate) mod message_sources;
@@ -132,6 +133,7 @@ pub use knowledge_references::{
     FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
 };
 pub use match_rules::{MatchRule, MatchRules, PrefixConfig};
+pub use member_settings::MemberSettings;
 pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,
@@ -322,10 +324,39 @@ impl Drop for EndRead<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> R<'a> {
+    pub(crate) fn test_with_backend(conn: &'a Connection, db: &'a mut dyn Backend) -> Self {
+        Self {
+            db,
+            conn,
+            windows: None,
+        }
+    }
+
+    pub(crate) fn split_for_test(&mut self) -> (&Connection, &mut dyn Backend) {
+        (self.conn, self.db)
+    }
+}
+
 impl<'a> W<'a> {
     #[cfg(feature = "testkit")]
     pub(crate) fn fixture_connection(&self) -> &Connection {
         self.conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_backend(
+        store: &'a Store,
+        conn: &'a Connection,
+        db: &'a mut dyn Backend,
+    ) -> Self {
+        Self { db, store, conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self) -> (&Store, &Connection, &mut dyn Backend) {
+        (self.store, self.conn, self.db)
     }
 
     /// Published after the commit; dropped if this write, or the scope it is in, rolls back.
@@ -385,8 +416,16 @@ mod sealed {
             s: &S,
             mut visit: impl FnMut(&Row<'_>) -> Result<()>,
         ) -> Result<()> {
+            #[cfg(feature = "testkit")]
+            crate::testkit::record_read_statement();
             let db = self.db();
             let (sql, values) = db.dialect().render(s)?;
+            #[cfg(feature = "testkit")]
+            return db.query(&sql, &values, &mut |row| {
+                crate::testkit::record_read_row();
+                visit(row)
+            });
+            #[cfg(not(feature = "testkit"))]
             db.query(&sql, &values, &mut visit)
         }
 

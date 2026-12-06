@@ -164,7 +164,7 @@ impl H {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn preview_then_text_purge() {
-    let (h, con, _) = setup().await;
+    let (h, con, acc) = setup().await;
     let base = inspect::spaces::spaces_for_connection(h.env.store(), &con).unwrap();
     h.seed("", &con, "");
 
@@ -217,6 +217,7 @@ async fn preview_then_text_purge() {
         0,
         "a preview changes nothing"
     );
+    h.env.take_events();
 
     let (st, v) = h
         .call(
@@ -227,6 +228,16 @@ async fn preview_then_text_purge() {
         .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["messages"], 3);
+    let evs = h.env.take_events();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            steve_types::BusEvent::Domain(steve_types::DomainEvent::Channels(
+                steve_types::ChannelsEvent::SpaceCleanup { id, ws }
+            )) if id.as_str() == acc && ws.as_str() == WS
+        )),
+        "cleanup::run must emit ChannelsEvent::SpaceCleanup for {acc}, got {evs:?}"
+    );
     let backup = v["backup"].as_str().expect("backup");
     assert!(steve_types::backup::SnapshotId::try_from(backup.to_owned()).is_ok());
     assert_eq!(
@@ -701,4 +712,523 @@ async fn missing_or_failed_backup_capability_prevents_cleanup() {
         assert_eq!(before, after, "backup must fail before any deletion");
         assert!(!h.env.dir.path().join("backups").exists());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_space_connection_cleanup_skips_backup_and_succeeds() {
+    let (h, con, _) = setup_with_backup(None).await;
+    assert_eq!(
+        inspect::spaces::spaces_for_connection(h.env.store(), &con).unwrap(),
+        0
+    );
+
+    let (status, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["spaces"], 0, "{preview}");
+    assert_eq!(preview["messages"], 0, "{preview}");
+    assert_eq!(preview["messages_purged"], 0, "{preview}");
+    assert_eq!(preview["contacts"], 0, "{preview}");
+    assert_eq!(preview["accounts"], 0, "{preview}");
+    assert_eq!(preview["decisions"], 0, "{preview}");
+
+    let (status, result) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({"connection_id": con, "level": "all", "confirm": true})),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert!(
+        result.get("backup").is_none(),
+        "no-op skips backup: {result}"
+    );
+    assert!(!h.env.dir.path().join("backups").exists());
+
+    let audit = h.env.store().audit_page(WS, ME, None, 200).unwrap();
+    let entry = audit
+        .entries
+        .iter()
+        .find(|e| e.action == "channel.cleanup")
+        .expect("channel.cleanup audit entry");
+    assert!(entry.detail["backup"].is_null(), "{entry:?}");
+    assert_eq!(entry.detail["spaces"], 0, "{entry:?}");
+    assert_eq!(entry.detail["messages"], 0, "{entry:?}");
+    assert_eq!(entry.detail["messages_purged"], 0, "{entry:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_space_standalone_decision_protects_message_from_text_purge() {
+    let (h, con, _) = setup().await;
+    h.seed("", &con, "");
+    seed::decisions::seed_decision(h.env.store(), "d_kept_m4", 1, "m4").unwrap();
+
+    let (status, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(
+        preview["messages_purged"], 0,
+        "standalone decision on m4 must protect m4 from kept-space purge: {preview}"
+    );
+    let decs = preview["decision_ids"].as_array().expect("decision_ids");
+    assert!(
+        !decs.iter().any(|d| d == "d_kept_m4"),
+        "decision protecting kept message must stay: {preview}"
+    );
+
+    let (status, run_res) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "decision_ids": preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{run_res}");
+    assert_eq!(run_res["messages_purged"], 0, "{run_res}");
+    assert_eq!(
+        inspect::messages::message_text(h.env.store(), "m4").unwrap(),
+        vec![json!("顺便问下")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn targeted_space_ids_deletes_only_requested_duplicates_and_keeps_oc_and_dm() {
+    let (h, con, acc) = setup().await;
+    seed::spaces::seed_targeted_cleanup_prod_shape(h.env.store(), &con, &acc).unwrap();
+
+    let preview_req = json!({
+        "connection_id": con,
+        "level": "all",
+        "space_ids": ["sp_dup_1", "sp_dup_2", "sp_dup_1"],
+    });
+    let (st, preview) = h
+        .call("POST", "/channels/cleanup/preview", Some(preview_req))
+        .await;
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["spaces"], 2, "{preview}");
+    assert_eq!(preview["messages"], 3, "{preview}");
+    assert_eq!(preview["messages_purged"], 0, "{preview}");
+    assert_eq!(preview["contacts"], 1, "{preview}");
+    assert_eq!(preview["accounts"], 1, "{preview}");
+    assert!(
+        preview["kept"]
+            .as_array()
+            .expect("kept")
+            .iter()
+            .any(|k| k["kind"] == "contact"
+                && k["id"] == "p_shared"
+                && k["reason"] == "在别的群里"),
+        "{preview}"
+    );
+    assert!(!h.env.dir.path().join("backups").exists());
+
+    let (st, result) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "space_ids": ["sp_dup_1", "sp_dup_2", "sp_dup_1"],
+                "decision_ids": preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{result}");
+    assert_eq!(result["spaces"], 2, "{result}");
+    assert_eq!(result["messages"], 3, "{result}");
+    assert_eq!(result["messages_purged"], 0, "{result}");
+    assert_eq!(result["contacts"], 1, "{result}");
+
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_1").unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_2").unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect::spaces::count_digest_cursor(h.env.store(), WS, "space:sp_dup_1").unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect::people::count_party_by_id(h.env.store(), "p_dup_only").unwrap(),
+        0
+    );
+
+    // Original oc_ group, numeric DM, untouched duplicate groups, and shared contact survive.
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_oc_group").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::messages::count_chan_messages_by_space(h.env.store(), "sp_oc_group").unwrap(),
+        2
+    );
+    assert_eq!(
+        inspect::spaces::count_digest_cursor(h.env.store(), WS, "space:sp_oc_group").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dm_num").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::messages::count_chan_messages_by_space(h.env.store(), "sp_dm_num").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_thread").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_item").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::people::count_party_by_id(h.env.store(), "p_shared").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::people::count_party_by_id(h.env.store(), "p_lin").unwrap(),
+        1
+    );
+
+    let backup = result["backup"].as_str().expect("backup");
+    let detail_str =
+        inspect::audit::audit_detail_for_cleanup_backup(h.env.store(), backup).unwrap();
+    let detail: Value = serde_json::from_str(&detail_str).unwrap();
+    assert_eq!(detail["space_ids"], json!(["sp_dup_1", "sp_dup_2"]));
+    assert_eq!(
+        inspect::pragma_foreign_key_check::count_pragma_foreign_key_check(h.env.store()).unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn targeted_space_ids_protects_conversation_messages_and_never_purges_kept_space_text() {
+    let (h, con, acc) = setup().await;
+    seed::spaces::seed_targeted_cleanup_prod_shape(h.env.store(), &con, &acc).unwrap();
+
+    // Whole-connection mode still protects sp_dup_thread by `messages` and keeps existing purge_in_kept behavior.
+    let (st, whole_preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all"})),
+        )
+        .await;
+    assert_eq!(st, 200, "{whole_preview}");
+    let whole_kept = whole_preview["kept"].as_array().expect("kept");
+    assert!(
+        whole_kept.iter().any(|k| {
+            k["kind"] == "space" && k["id"] == "sp_dup_thread" && k["reason"] == "有相关的对话记录"
+        }),
+        "{whole_preview}"
+    );
+    assert!(whole_preview["messages_purged"].as_i64().unwrap_or(0) >= 2);
+
+    // All-kept targeted run deletes/purges nothing and skips taking a DB backup (#988 fast path).
+    let (st, kept_only_run) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "space_ids": ["sp_dup_thread", "sp_dup_item"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{kept_only_run}");
+    assert_eq!(kept_only_run["spaces"], 0, "{kept_only_run}");
+    assert_eq!(kept_only_run["messages_purged"], 0, "{kept_only_run}");
+    assert!(kept_only_run.get("backup").is_none(), "{kept_only_run}");
+    assert!(!h.env.dir.path().join("backups").exists());
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_thread_1").unwrap(),
+        (Some("keep my body".into()), "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_item_free").unwrap(),
+        (
+            Some("free msg in kept space".into()),
+            r#"[{"file":"fil_kept"}]"#.into()
+        )
+    );
+
+    // Mixed cleanable + kept targeted space_ids deletes sp_dup_1 while keeping sp_dup_thread & sp_dup_item untouched.
+    let target_ids = json!(["sp_dup_1", "sp_dup_thread", "sp_dup_item"]);
+    let (st, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all", "space_ids": target_ids})),
+        )
+        .await;
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["spaces"], 1, "{preview}");
+    assert_eq!(preview["messages"], 2, "{preview}");
+    assert_eq!(preview["messages_purged"], 0, "{preview}");
+    let kept = preview["kept"].as_array().expect("kept");
+    assert!(
+        kept.iter().any(|k| {
+            k["kind"] == "space" && k["id"] == "sp_dup_thread" && k["reason"] == "有相关的对话记录"
+        }),
+        "{preview}"
+    );
+    assert!(
+        kept.iter().any(|k| {
+            k["kind"] == "space" && k["id"] == "sp_dup_item" && k["reason"] == "里面有被引用的消息"
+        }),
+        "{preview}"
+    );
+    assert!(
+        kept.iter().any(|k| k["kind"] == "message"
+            && k["id"] == "m_dup_item_ref"
+            && k["reason"] == "被事项引用"),
+        "{preview}"
+    );
+
+    let (st, result) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "space_ids": target_ids,
+                "decision_ids": preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{result}");
+    assert_eq!(result["spaces"], 1, "{result}");
+    assert_eq!(result["messages_purged"], 0, "{result}");
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_1").unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_thread").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_item").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_thread_1").unwrap(),
+        (Some("keep my body".into()), "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_item_ref").unwrap(),
+        (Some("item msg".into()), "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_item_free").unwrap(),
+        (
+            Some("free msg in kept space".into()),
+            r#"[{"file":"fil_kept"}]"#.into()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn targeted_space_ids_rejects_invalid_foreign_unowned_shared_or_empty_atomically() {
+    let (h, con, acc) = setup().await;
+    seed::spaces::seed_targeted_cleanup_prod_shape(h.env.store(), &con, &acc).unwrap();
+
+    let too_many: Vec<String> = (0..=steve_channels::cleanup::MAX_CLEANUP_SPACE_IDS)
+        .map(|i| format!("sp_{i}"))
+        .collect();
+    let invalid_cases = vec![
+        json!([]),
+        json!(["sp_dup_1", ""]),
+        json!(["   "]),
+        json!(["sp_dup_1", "sp_missing"]),
+        json!(["sp_dup_1", "sp_foreign"]),
+        json!(["sp_dup_1", "sp_other_conn"]),
+        json!(["sp_dup_1", "sp_shared_conn"]),
+        json!(too_many),
+    ];
+
+    let mut missing_err = None;
+    let mut foreign_err = None;
+    for bad_ids in invalid_cases {
+        for (path, confirm) in [
+            ("/channels/cleanup/preview", false),
+            ("/channels/cleanup", true),
+        ] {
+            let mut body = json!({
+                "connection_id": con,
+                "level": "all",
+                "space_ids": bad_ids,
+            });
+            if confirm {
+                body["confirm"] = json!(true);
+            }
+            let (st, resp) = h.call("POST", path, Some(body)).await;
+            assert_eq!(st, 400, "path={path} ids={bad_ids}: {resp}");
+            let msg = resp["error"].as_str().expect("error").to_string();
+            if bad_ids == json!(["sp_dup_1", "sp_missing"]) {
+                missing_err = Some(msg);
+            } else if bad_ids == json!(["sp_dup_1", "sp_foreign"]) {
+                foreign_err = Some(msg);
+            }
+        }
+    }
+    assert_eq!(
+        missing_err.unwrap().replace("sp_missing", "ID"),
+        foreign_err.unwrap().replace("sp_foreign", "ID"),
+        "foreign workspace IDs must be indistinguishable from missing IDs"
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_1").unwrap(),
+        1
+    );
+    assert!(!h.env.dir.path().join("backups").exists());
+
+    // TOCTOU: another connection joins sp_dup_1 after preview; run rejects before backup/deletion.
+    let (st, preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({"connection_id": con, "level": "all", "space_ids": ["sp_dup_1"]})),
+        )
+        .await;
+    assert_eq!(st, 200, "{preview}");
+    seed::spaces::seed_other_live_identity(h.env.store(), WS, "sp_dup_1", "con_other", 1).unwrap();
+    let (st, run_resp) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "all",
+                "confirm": true,
+                "space_ids": ["sp_dup_1"],
+                "decision_ids": preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 400, "{run_resp}");
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "sp_dup_1").unwrap(),
+        1
+    );
+    assert!(!h.env.dir.path().join("backups").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn targeted_space_ids_text_level_and_disconnected_account() {
+    let (h, con, acc) = setup().await;
+    seed::spaces::seed_targeted_cleanup_prod_shape(h.env.store(), &con, &acc).unwrap();
+
+    // Level::Text scoped to sp_dup_1 clears only sp_dup_1 messages.
+    let (st, text_resp) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "connection_id": con,
+                "level": "text",
+                "confirm": true,
+                "space_ids": ["sp_dup_1"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{text_resp}");
+    assert_eq!(text_resp["spaces"], 1, "{text_resp}");
+    assert_eq!(text_resp["messages"], 2, "{text_resp}");
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_1a").unwrap(),
+        (None, "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_oc_1").unwrap(),
+        (Some("oc msg 1".into()), "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dm_1").unwrap(),
+        (Some("dm msg 1".into()), "[]".into())
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "m_dup_2a").unwrap(),
+        (Some("dup 2a".into()), "[]".into())
+    );
+
+    // Disconnected account with targeted space_ids cleans only xsp_a and refuses live con's sp_oc_group.
+    let (st, acc_preview) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({
+                "account_id": "acc_old_targeted",
+                "level": "all",
+                "space_ids": ["xsp_a"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{acc_preview}");
+    assert_eq!(acc_preview["spaces"], 1, "{acc_preview}");
+    let (st, acc_run) = h
+        .call(
+            "POST",
+            "/channels/cleanup",
+            Some(json!({
+                "account_id": "acc_old_targeted",
+                "level": "all",
+                "confirm": true,
+                "space_ids": ["xsp_a"],
+                "decision_ids": acc_preview["decision_ids"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{acc_run}");
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "xsp_a").unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect::spaces::count_space_by_id(h.env.store(), "xsp_keep").unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect::messages::message_text_and_attachments(h.env.store(), "xm_keep").unwrap(),
+        (Some("old keep".into()), "[]".into())
+    );
+
+    let (st, wrong_target) = h
+        .call(
+            "POST",
+            "/channels/cleanup/preview",
+            Some(json!({
+                "account_id": "acc_old_targeted",
+                "level": "all",
+                "space_ids": ["sp_oc_group"],
+            })),
+        )
+        .await;
+    assert_eq!(st, 400, "{wrong_target}");
 }

@@ -18,12 +18,12 @@ import { ago } from "@/i18n/format"
 import { useStore, toast } from "@/store"
 import { useMinute, useTodos } from "@/todos/data"
 import { dueDay, isOverdue, type Todo } from "@/todos/model"
-import { Empty, go, Loading, Page, Segmented } from "@/ui"
+import { Empty, go, Loading, Notice, Page, Pill, Segmented } from "@/ui"
 import { knownTz, loadSources, useAgenda, useSources } from "./data"
 import { ME_TIMEZONE_HREF } from "@/timezone"
 import { EventBody } from "./event"
-import { daysLabel, monthLabel } from "./format"
-import { browserTz, colorOf, dayIn, sameClock, daysOf, isDay, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
+import { daysLabel, monthLabel, syncTimeLabel } from "./format"
+import { browserTz, colorOf, countLiveFailedCalendars, dayIn, sameClock, daysOf, isDay, isSourcePaused, isSourceReadOnly, lastSyncedAtOf, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
 import { AgendaList, Legend, MiniMonth, MonthGrid, SourcesRail, TimeGrid, WeekStrip, type Colors, type Nav } from "./parts"
 import { DayCard, DueList, NextCard } from "./side"
 import { Unconnected } from "./unconnected"
@@ -61,17 +61,24 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   const sources = src.sources, connected = !!sources && sources.length > 0
   const ag = useAgenda(view, d, connected)
   const zone = ag.agenda?.range.tz ?? tz
+  const liveSources = useMemo(() => (sources ?? []).filter((s) => !isSourceReadOnly(s)), [sources])
+  const pausedSources = useMemo(() => (sources ?? []).filter(isSourcePaused), [sources])
+  const allPaused = connected && pausedSources.length === sources!.length
+  const pausedCalIds = useMemo(() => new Set(pausedSources.flatMap((s) => s.calendars.map((c) => c.id))), [pausedSources])
+  const readOnlyCalIds = useMemo(() => new Set((sources ?? []).filter(isSourceReadOnly).flatMap((s) => s.calendars.map((c) => c.id))), [sources])
+  const liveSourceIds = liveSources.map((s) => s.connection_id).join(",")
 
-  /* ask each source for what changed when the page opens */
+  /* ask each live (non-paused) source for what changed when the page opens */
   useEffect(() => {
-    if (!connected || Date.now() - lastSyncAsk < SYNC_ON_OPEN_MS) return
+    if (!liveSourceIds || Date.now() - lastSyncAsk < SYNC_ON_OPEN_MS) return
     lastSyncAsk = Date.now()
-    for (const s of sources!) void calendarApi.sync(s.connection_id).catch((e) => console.warn("calendar sync failed", { connectionId: s.connection_id, error: e }))
-  }, [connected]) // eslint-disable-line react-hooks/exhaustive-deps
+    for (const s of liveSources) void calendarApi.sync(s.connection_id).catch((e) => console.warn("calendar sync failed", { connectionId: s.connection_id, error: e }))
+  }, [liveSourceIds]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const [hidden, setHidden] = useState(readHidden)
   const toggle = (id: string) => setHidden((h) => { const n = new Set(h); if (!n.delete(id)) n.add(id); try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...n])) } catch { /* private mode */ } return n })
   const changeColor = (id: string, color: string | null) => {
+    if (readOnlyCalIds.has(id)) return
     void calendarApi.edit(id, { color }).then(
       () => void loadSources(),
       (e) => toast((e as Error).message || t("core:error.generic")),
@@ -103,13 +110,18 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   )
   const back: [string, string] = [href(view, d), t("calendar:title")]
 
-  /* how fresh the copy is: the oldest of your visible (managed + subscribed) calendars, and how many failed */
+  /* how fresh the copy is: the oldest of your visible (managed + subscribed) calendars, and live failures */
   const visibleCals = (sources ?? []).flatMap((s) => s.calendars).filter((c) => c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed"))
   const synced = visibleCals.map((c) => c.synced_at).filter((x): x is number => x != null)
-  const failed = visibleCals.filter((c) => c.sync_state === "error").length
+  const failed = countLiveFailedCalendars(sources ?? [])
   const sub = connected ? (
-    <span className="flex flex-wrap gap-x-2" data-cal-fresh>
-      <span>{synced.length ? t("calendar:fresh.asOf", { ago: ago(Math.min(...synced), { now }) }) : t("calendar:fresh.notYet")}</span>
+    <span className="flex flex-wrap items-center gap-x-2 gap-y-1" data-cal-fresh>
+      <span>{synced.length ? t("calendar:fresh.asOf", { ago: ago(Math.min(...synced), { now }) }) : t(allPaused ? "calendar:fresh.notSyncedPaused" : "calendar:fresh.notYet")}</span>
+      {pausedSources.length > 0 && (
+        <Pill tone="attention" data-cal-fresh-paused>
+          {allPaused ? t("calendar:fresh.pausedAll") : t("calendar:fresh.pausedSome", { count: pausedSources.length })}
+        </Pill>
+      )}
       {failed > 0 && <span className="text-destructive" data-cal-fresh-failed>{t("calendar:fresh.failed", { count: failed })}</span>}
       {!sameClock(now, zone, browserTz()) && <a href={ME_TIMEZONE_HREF} className="steve-link" data-cal-zone>{t("calendar:fresh.zone", { tz: zone })}</a>}
     </span>
@@ -118,7 +130,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   /* an event on a phone (or a narrow window): its own page */
   if (event && !wide) return (
     <Page key={`detail:${event}`} title={t("calendar:detail.title")} back={back} small>
-      <EventBody key={event} id={event} tz={zone} now={now} colors={colors} />
+      <EventBody key={event} id={event} tz={zone} now={now} colors={colors} pausedCalIds={pausedCalIds} />
     </Page>
   )
 
@@ -146,7 +158,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     const panel = event && (
       <aside className="min-w-0 self-start rounded-xl border bg-card p-4 lg:sticky lg:top-2" data-cal-panel>
         <div className="-mt-1 mb-2 flex justify-end"><Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("calendar:detail.close")} onClick={() => go(href(view, d))} data-cal-panel-close><XIcon /></Button></div>
-        <EventBody key={event} id={event} tz={zone} now={now} colors={colors} />
+        <EventBody key={event} id={event} tz={zone} now={now} colors={colors} pausedCalIds={pausedCalIds} />
       </aside>
     )
     const grid = (ds: string[]) => <div className="flex min-w-0 flex-col gap-3"><TimeGrid days={ds} events={events} todos={todos} tz={zone} now={now} nav={view === "day" ? nav : gridNav} colors={colors} ready={ag.ready} /><Legend /></div>
@@ -174,9 +186,36 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
       </div>
     )
   }
+  const lastPausedSync = lastSyncedAtOf(pausedSources)
+  const pausedHref = pausedSources.length === 1
+    ? `#/integrations/connections/${encodeURIComponent(pausedSources[0].connection_id)}?focus=calendar`
+    : "#/settings/connections"
+  const pausedBanner = connected && pausedSources.length > 0 && (
+    <Notice
+      tone="attention"
+      role="status"
+      className="mb-4 flex-wrap items-center gap-y-2 sm:flex-nowrap"
+      data-cal-paused-banner
+      data-cal-paused-scope={allPaused ? "all" : "partial"}
+      action={
+        <Button size="xs" variant="outline" nativeButton={false} render={<a href={pausedHref} />} data-cal-paused-action>
+          {t(pausedSources.length === 1 ? "calendar:paused.resumeAction" : "calendar:paused.manageAction")}
+        </Button>
+      }
+    >
+      {allPaused
+        ? (lastPausedSync != null ? t("calendar:paused.allBanner", { when: syncTimeLabel(lastPausedSync, zone, now) }) : t("calendar:paused.allNeverSynced"))
+        : (lastPausedSync != null
+            ? t("calendar:paused.someBanner", { count: pausedSources.length, when: syncTimeLabel(lastPausedSync, zone, now) })
+            : t("calendar:paused.someNeverSynced", { count: pausedSources.length }))}
+    </Notice>
+  )
   return (
     <Page key="calendar" title={t("calendar:title")} sub={sub} max={1280} toolbar={toolbar || undefined}>
-      <div data-calendar={connected ? "connected" : undefined}>{body}</div>
+      <div data-calendar={connected ? "connected" : undefined}>
+        {pausedBanner}
+        {body}
+      </div>
     </Page>
   )
 }

@@ -2425,6 +2425,7 @@ async fn open_issue_public_repo_boundary_flags_public_visibility_and_outbound_di
                         reason: "internal codename".into(),
                     }],
                     check_model: Some("test-check".into()),
+                    skipped: None,
                 }
             } else {
                 CheckResult {
@@ -2432,6 +2433,7 @@ async fn open_issue_public_repo_boundary_flags_public_visibility_and_outbound_di
                     entries: Vec::new(),
                     spans: Vec::new(),
                     check_model: Some("test-check".into()),
+                    skipped: None,
                 }
             }
         }

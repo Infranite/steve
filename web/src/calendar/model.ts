@@ -581,5 +581,56 @@ export function groupCalendars<T extends { c: { id: string; scope: CalendarScope
   return { managed, subscribed, others, unassigned }
 }
 
+export type CalSourceStateLike = {
+  status: string
+  read_only?: boolean
+  last_synced_at?: number | null
+  calendars?: ReadonlyArray<{ synced_at: number | null; gone?: boolean }>
+}
+
+/** Structured check: whether a calendar source's connection is paused (never guesses from prose). */
+export function isSourcePaused(source: Pick<CalSourceStateLike, "status">): boolean {
+  return source.status === "paused"
+}
+
+/** Structured check: whether a calendar source is read-only (paused or explicitly marked read_only). */
+export function isSourceReadOnly(source: Pick<CalSourceStateLike, "status" | "read_only">): boolean {
+  return source.read_only === true || source.status === "paused"
+}
+
+export type CalSourceErrorCountLike = {
+  status: string
+  calendars?: ReadonlyArray<{ enabled: boolean; gone?: boolean; scope: string; sync_state: string }>
+}
+
+/** Counts visible managed/subscribed calendars in error state across live (non-paused) sources only. */
+export function countLiveFailedCalendars(sources: ReadonlyArray<CalSourceErrorCountLike>): number {
+  let n = 0
+  for (const s of sources) {
+    if (isSourcePaused(s)) continue
+    for (const c of s.calendars ?? []) {
+      if (c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed") && c.sync_state === "error") n++
+    }
+  }
+  return n
+}
+
+/** Latest known sync timestamp (Unix ms) across the given sources, or null if none have synced. */
+export function lastSyncedAtOf(sources: ReadonlyArray<CalSourceStateLike>): number | null {
+  let latest: number | null = null
+  for (const s of sources) {
+    if (typeof s.last_synced_at === "number" && (latest === null || s.last_synced_at > latest)) {
+      latest = s.last_synced_at
+    }
+    for (const c of s.calendars ?? []) {
+      if (c.gone) continue
+      if (typeof c.synced_at === "number" && (latest === null || c.synced_at > latest)) {
+        latest = c.synced_at
+      }
+    }
+  }
+  return latest
+}
+
 /** a meeting link the page may open: http(s) only, never a script or a file */
 export const safeUrl = (u: string | null | undefined) => (u && /^https?:\/\/[^\s]+$/i.test(u.trim()) ? u.trim() : null)

@@ -11,7 +11,7 @@ import { ConversationAvatar } from "@/channels/space-bits"
 import { sameOriginPartyAvatar } from "@/channels/space-avatar"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState, type RecordAroundFallback } from "@/api/conversations"
 import { partyActor } from "@/actor"
-import { ChannelMessageBody } from "@/channels/message-body"
+import { ChannelMessageBody, isStandaloneCardMessage } from "@/channels/message-body"
 import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
 import { ChatRail, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
@@ -29,8 +29,8 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
-import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation } from "@/thread/conversations"
+import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, shouldAutoLoadOlder, shouldStayPinnedBottom, type ImItem } from "@/thread/channel-record"
+import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation, useUndoCountdown } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
 import { Select } from "@/view-shared"
@@ -129,7 +129,8 @@ export default function ImPage({ connection, space, focusMessage }: { connection
   const t = useT()
   const { channels, error: channelsError, retry } = useChannels()
   useShellSelector(() => st.bots.steve)
-  const conversation = useConversation(space, focusMessage)
+  const readingOlderRef = useRef(() => false)
+  const conversation = useConversation(space, focusMessage, { readingOlder: () => readingOlderRef.current() })
   const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
   /* remember whether `space` was opened from the visible list so opening a shared group keeps the user's chosen account */
   const openedFromList = useRef<{ space: string; fromList: boolean } | null>(null)
@@ -182,7 +183,7 @@ export default function ImPage({ connection, space, focusMessage }: { connection
             onOpened={(openedSpace) => { openedFromList.current = { space: openedSpace, fromList: true } }}
             className={desktop ? "w-80 shrink-0 border-r border-border/60" : space ? "hidden" : "min-w-0 flex-1"} />
           {(desktop || space) && (space
-            ? <ImConversation key={space} space={space} focusMessage={focusMessage} conversation={conversation} back={desktop ? undefined : backHref} cameFromList={cameFromList} closeTo={backHref}
+            ? <ImConversation key={space} space={space} focusMessage={focusMessage} conversation={conversation} readingOlderRef={readingOlderRef} back={desktop ? undefined : backHref} cameFromList={cameFromList} closeTo={backHref}
                 onClosed={(closedSpace) => setListChange((prev) => ({ space: closedSpace, closed: true, seq: (prev?.seq ?? 0) + 1 }))} />
             : <div className="flex min-w-0 flex-1 items-center justify-center" data-im-empty><Empty icon={<MessagesSquareIcon />} title={t("thread:conv.pickOne")} /></div>)}
         </div>
@@ -361,11 +362,11 @@ const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onC
 /** how far from the end still counts as reading the latest: new messages keep it in view */
 const STICK_PX = 80
 
-function ImConversation({ space, focusMessage, conversation, back, cameFromList, closeTo, onClosed }: {
-  space: string; focusMessage?: string; conversation: ReturnType<typeof useConversation>; back?: string; cameFromList?: boolean; closeTo: string; onClosed?: (space: string) => void
+function ImConversation({ space, focusMessage, conversation, readingOlderRef, back, cameFromList, closeTo, onClosed }: {
+  space: string; focusMessage?: string; conversation: ReturnType<typeof useConversation>; readingOlderRef: { current: () => boolean }; back?: string; cameFromList?: boolean; closeTo: string; onClosed?: (space: string) => void
 }) {
   const t = useT()
-  const { data, error, loading, reload, older, loadingOlder, loadNewer, loadingNewer } = conversation
+  const { data, error, loading, reload, older, loadingOlder, olderError, emptyAutoAttempts, loadNewer, jumpToLatest, loadingNewer } = conversation
   const focus = focusMessage?.trim() || undefined
   const focusKey = focus ? `${space}\0${focus}` : null
   const me = useMe()?.party_id ?? null
@@ -408,15 +409,48 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
   const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
   const [stoppingTurn, setStoppingTurn] = useState(false)
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
-  const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0), prepending = useRef(false)
+  const scroller = useRef<HTMLDivElement>(null), stuck = useRef(!focusKey), fromEnd = useRef(0)
+  readingOlderRef.current = () => !stuck.current
+  const prependAnchor = useRef<{ oldestId: string | null; oldestTop: number | null; scrollHeight: number; scrollTop: number } | null>(null)
+  const programmaticTop = useRef<number | null>(null)
   const scrolledFocus = useRef<string | null>(null)
   const [unresolvedFallback, setUnresolvedFallback] = useState<{ focus: string; reason: RecordAroundFallback } | null>(null)
   const lastTop = useRef(0), lastHeight = useRef(0)
-  const pinBottom = useCallback((el: HTMLDivElement) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-    lastTop.current = el.scrollTop
+  const setProgrammaticScrollTop = useCallback((el: HTMLDivElement, target: number) => {
+    const prev = el.scrollTop
+    const max = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = Math.max(0, Math.min(target, max))
+    const applied = el.scrollTop
+    if (Math.abs(applied - prev) > 0.5) {
+      programmaticTop.current = applied
+    }
+    lastTop.current = applied
     lastHeight.current = el.scrollHeight
-    fromEnd.current = el.scrollHeight - el.scrollTop
+    fromEnd.current = el.scrollHeight - applied
+  }, [])
+  const relativeTopOf = (el: HTMLDivElement, id: string | null): number | null => {
+    if (!id) return null
+    const node = el.querySelector(`[data-msg="${CSS.escape(id)}"]`) as HTMLElement | null
+    return node ? node.getBoundingClientRect().top - el.getBoundingClientRect().top : null
+  }
+  const pinBottom = useCallback((el: HTMLDivElement) => {
+    setProgrammaticScrollTop(el, Math.max(0, el.scrollHeight - el.clientHeight))
+  }, [setProgrammaticScrollTop])
+  const shouldStayPinned = useCallback((el: HTMLDivElement): boolean => {
+    if (shouldStayPinnedBottom({
+      stuck: stuck.current,
+      scrollTop: el.scrollTop,
+      lastTop: lastTop.current,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      stickPx: STICK_PX,
+    })) {
+      return true
+    }
+    // Preserve `lastTop.current` here so the deferred async `scroll` event still sees
+    // `top < prevTop - 1` (`scrolledUp = true`) and triggers `shouldAutoLoadOlder`.
+    stuck.current = false
+    return false
   }, [])
   const hold = useCallback(() => {
     stuck.current = false
@@ -447,10 +481,7 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
           const targetRect = target.getBoundingClientRect()
           const targetTopInScroller = targetRect.top - elRect.top + el.scrollTop
           const centered = targetTopInScroller - Math.max(0, (el.clientHeight - targetRect.height) / 2)
-          el.scrollTop = Math.max(0, Math.min(centered, el.scrollHeight - el.clientHeight))
-          lastTop.current = el.scrollTop
-          lastHeight.current = el.scrollHeight
-          fromEnd.current = el.scrollHeight - el.scrollTop
+          setProgrammaticScrollTop(el, centered)
           scrolledFocus.current = focusKey
           setUnresolvedFallback(null)
           return
@@ -470,36 +501,84 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
       }
       return
     }
-    if (prepending.current) {
-      el.scrollTop = Math.max(0, el.scrollHeight - fromEnd.current)
-      lastTop.current = el.scrollTop
-      lastHeight.current = el.scrollHeight
-      prepending.current = false
-    } else if (stuck.current) pinBottom(el)
-  }, [items, ownedDrafts, hasSpaceLive, pinBottom, focusKey, focus, data])
+    const anchor = prependAnchor.current
+    if (anchor) {
+      const curOldest = visibleRecords[0]?.id ?? null
+      const stillHasAnchor = anchor.oldestId !== null && visibleRecords.some((r) => r.id === anchor.oldestId)
+      const prepended = stillHasAnchor && curOldest !== null && curOldest !== anchor.oldestId
+      if (prepended) {
+        const curRel = anchor.oldestTop !== null ? relativeTopOf(el, anchor.oldestId) : null
+        if (curRel !== null && anchor.oldestTop !== null) {
+          setProgrammaticScrollTop(el, el.scrollTop + (curRel - anchor.oldestTop))
+        } else {
+          const delta = Math.max(0, el.scrollHeight - anchor.scrollHeight)
+          setProgrammaticScrollTop(el, anchor.scrollTop + delta)
+        }
+        prependAnchor.current = null
+      } else if (!stillHasAnchor && anchor.oldestId !== null) {
+        prependAnchor.current = null
+        if (shouldStayPinned(el)) pinBottom(el)
+      } else if (!loadingOlder) {
+        prependAnchor.current = null
+      } else {
+        anchor.scrollHeight = el.scrollHeight
+        anchor.oldestTop = relativeTopOf(el, anchor.oldestId)
+      }
+    } else if (shouldStayPinned(el)) pinBottom(el)
+  }, [items, ownedDrafts, hasSpaceLive, pinBottom, shouldStayPinned, setProgrammaticScrollTop, focusKey, focus, data, visibleRecords, loadingOlder])
   useEffect(() => {
     scrolledFocus.current = null
     setUnresolvedFallback(null)
-    stuck.current = !focusKey; prepending.current = false; lastTop.current = 0; lastHeight.current = 0
     const el = scroller.current, inner = el?.firstElementChild
+    stuck.current = !focusKey
+    prependAnchor.current = null
+    programmaticTop.current = null
+    lastTop.current = el?.scrollTop ?? 0
+    lastHeight.current = el?.scrollHeight ?? 0
     if (!el || !inner) return
     const syncBottom = () => {
-      if (!prepending.current && stuck.current && el.scrollHeight !== lastHeight.current) pinBottom(el)
+      if (!prependAnchor.current && el.scrollHeight !== lastHeight.current && shouldStayPinned(el)) pinBottom(el)
       else if (!stuck.current) lastHeight.current = el.scrollHeight
     }
     const ro = new ResizeObserver(() => {
-      if (!prepending.current && stuck.current) pinBottom(el)
+      if (!prependAnchor.current && shouldStayPinned(el)) pinBottom(el)
       else lastHeight.current = el.scrollHeight
     })
     const mo = new MutationObserver(syncBottom)
     ro.observe(inner); ro.observe(el)
     mo.observe(inner, { childList: true, subtree: true, characterData: true })
     return () => { ro.disconnect(); mo.disconnect() }
-  }, [space, focusKey, pinBottom])
+  }, [space, focusKey, pinBottom, shouldStayPinned])
+  const triggerOlder = useCallback((manual: boolean) => {
+    const el = scroller.current
+    if (!el || loadingOlder) return
+    if (!prependAnchor.current) {
+      const oldestId = visibleRecords[0]?.id ?? null
+      prependAnchor.current = {
+        oldestId,
+        oldestTop: relativeTopOf(el, oldestId),
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      }
+    }
+    stuck.current = false
+    older({ manual })
+  }, [loadingOlder, visibleRecords, older])
   const onScroll = () => {
     const el = scroller.current
     if (!el) return
     const top = el.scrollTop
+    const prevTop = lastTop.current
+    const wasProgrammatic =
+      programmaticTop.current !== null && Math.abs(top - programmaticTop.current) <= 1.5
+    if (programmaticTop.current !== null) programmaticTop.current = null
+    if (wasProgrammatic) {
+      lastTop.current = top
+      lastHeight.current = el.scrollHeight
+      fromEnd.current = el.scrollHeight - top
+      return
+    }
+    const scrolledUp = top < prevTop - 1
     const dist = el.scrollHeight - top - el.clientHeight
     if (dist < STICK_PX) {
       stuck.current = true
@@ -511,8 +590,27 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
       lastHeight.current = el.scrollHeight
     }
     fromEnd.current = el.scrollHeight - top
+    if (prependAnchor.current) {
+      prependAnchor.current.scrollTop = top
+      prependAnchor.current.oldestTop = relativeTopOf(el, prependAnchor.current.oldestId)
+    }
+    const focusSettled = !focusKey || scrolledFocus.current === focusKey
+    if (focusSettled && data && shouldAutoLoadOlder({
+      scrollTop: top,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      stuckAtBottom: stuck.current,
+      scrolledUp,
+      hasNext: !!data.next,
+      hasRemote: data.remoteMore,
+      loadingOlder,
+      olderError,
+      emptyAutoAttempts,
+    })) {
+      triggerOlder(false)
+    }
   }
-  const earlier = () => { prepending.current = true; older() }
+  const earlier = () => { triggerOlder(true) }
   /* closing folds the chat out of your list (the chat and its record stay); its account's list is where you land */
   const [closing, setClosing] = useState(false), [closeError, setCloseError] = useState("")
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -611,7 +709,17 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
             const toggle = (e.target as Element | null)?.closest?.("[data-steps-toggle]")
             if (toggle && toggle.getAttribute("aria-expanded") !== "true") hold()
           }}>
-          {data && <OlderRecords more={!!data.next} loading={loadingOlder} onMore={earlier} />}
+          {data && (
+            <OlderRecords
+              more={!!data.next || data.remoteMore}
+              remote={!data.next && data.remoteMore}
+              loading={loadingOlder}
+              historyEnd={data.historyEnd}
+              error={olderError}
+              hasRecords={visibleRecords.length > 0}
+              onMore={earlier}
+            />
+          )}
           {loading && !data && <p role="status" className="flex items-center justify-center gap-2 py-6 type-callout text-muted-foreground" data-conv-loading><Spinner className="size-3.5" />{t("common:state.loading")}</p>}
           {error && <div role="alert" className="flex flex-wrap items-center justify-center gap-2 py-3 type-callout text-destructive" data-conv-error><span>{t("pages:chat.loadFailed")}</span><Button size="sm" variant="outline" onClick={reload} data-conv-retry>{t("common:action.retry")}</Button></div>}
           {!loading && !error && data === null && <div className="py-16 text-center type-body text-muted-foreground" data-conv-missing>{t("pages:chat.missing")}</div>}
@@ -626,7 +734,17 @@ function ImConversation({ space, focusMessage, conversation, back, cameFromList,
             const focused = x.k === "msg" && !!focus && x.r.id === focus
             return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
-          {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => go("#/c/" + encodeURIComponent(space))} />}
+          {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => {
+            prependAnchor.current = null
+            stuck.current = true
+            const el = scroller.current
+            if (el) {
+              lastTop.current = el.scrollTop
+              lastHeight.current = el.scrollHeight
+            }
+            if (focus) go("#/c/" + encodeURIComponent(space))
+            else jumpToLatest()
+          }} />}
           {data && !data.newer && <SpaceLiveSteps space={space} memory={memory} onStop={() => void stopLiveTurn()} stopping={stoppingTurn} />}
           {data && !data.newer && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
@@ -656,6 +774,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
   const { r, mine, head, asYou } = item
   const name = r.sender.name || t("thread:who.someone")
   const href = openable(r.open_url)
+  const cardFrame = isStandaloneCardMessage(r)
   return (
     <div className={cn("flex min-w-0 flex-col gap-1", head ? "mt-4" : "mt-1", focused && "-mx-2.5 rounded-2xl bg-blue/[0.06] px-2.5 py-2 ring-1 ring-blue/35 transition-colors dark:bg-blue/[0.12] dark:ring-blue/45")}
       data-msg={r.id} data-record={r.direction} data-im-side={mine ? "me" : "them"} data-im-focused={focused ? "true" : undefined}>
@@ -663,15 +782,20 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
         {!mine && <div className="w-8 shrink-0">{head && (r.direction === "out" && !r.sender.party_id
           ? <ActorAvatar actorId="steve" name={name} size={32} />
           : <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: sameOriginPartyAvatar(r.sender.avatar) })} size={32} />)}</div>}
-        <div className={cn("flex min-w-0 max-w-[min(640px,82%)] flex-col gap-1", mine ? "items-end" : "items-start")}>
+        <div className={cn("flex min-w-0 flex-col gap-1", cardFrame ? "w-full max-w-[min(520px,82%)]" : "max-w-[min(640px,82%)]", mine ? "items-end" : "items-start")}>
           {(head || focused) && <div className={cn("flex flex-wrap items-baseline gap-2 px-1 type-footnote", mine && "flex-row-reverse")} data-im-sender>
             {head && !mine && <span className="font-medium text-foreground/80">{name}</span>}
             <time className="tabular-nums text-tertiary" dateTime={new Date(r.created).toISOString()}>{clock(r.created)}</time>
             {r.history && <span className="text-tertiary">{t("thread:record.history")}</span>}
             {focused && <span className="inline-flex items-center rounded-full bg-blue/15 px-1.5 py-0.5 text-[11px] font-medium text-blue" data-im-focus-badge>{t("thread:record.locatedMessage")}</span>}
           </div>}
-          <div className={cn("min-w-0 max-w-full rounded-2xl px-3.5 py-2", mine ? "rounded-tr-md bg-primary/10" : "rounded-tl-md bg-card shadow-[var(--lift)]", !head && (mine ? "rounded-tr-2xl" : "rounded-tl-2xl"))}
-            title={head ? undefined : clock(r.created)} data-im-bubble>
+          <div className={cn(
+            "min-w-0 max-w-full",
+            cardFrame
+              ? "w-full max-w-[520px]"
+              : cn("rounded-2xl px-3.5 py-2", mine ? "rounded-tr-md bg-primary/10" : "rounded-tl-md bg-card shadow-[var(--lift)]", !head && (mine ? "rounded-tr-2xl" : "rounded-tl-2xl")),
+          )}
+            title={head ? undefined : clock(r.created)} data-im-bubble data-im-card-frame={cardFrame ? "" : undefined}>
             <LongFold onExpand={onExpand}><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
           </div>
         </div>
@@ -701,10 +825,12 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
   useEffect(() => setClosed(false), [out.status, decision])
   /* only a draft can be assumed closed: whatever the Hub says past it wins over a late click */
   const shown = closed && out.status === "draft" ? "discarded" : out.status
+  const now = useUndoCountdown(shown === "pending", out.send_at)
   if (shown === "sent") return null
+  const label = shown === "pending" ? pendingStatusLabel(out.send_at, now) : outStatusLabel(shown)
   const note = (
-    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown}>
-      {outStatusText(outStatusLabel(shown), out.error)}
+    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown} data-chan-out-send-at={shown === "pending" && out.send_at != null ? String(out.send_at) : undefined}>
+      {outStatusText(label, out.error)}
     </span>
   )
   if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>

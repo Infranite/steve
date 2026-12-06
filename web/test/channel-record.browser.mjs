@@ -5,6 +5,7 @@
  * the identity switch. No request reaches a Hub. */
 import assert from "node:assert/strict"
 import { mkdirSync } from "node:fs"
+import { settle } from "./settle.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5193"
@@ -46,6 +47,7 @@ const page1 = [
   chan("cm_late", now - 2 * min, "out", "值班小运", "收到，稍后回复。", { out: { status: "failed", decision: "dec_2", error: "发到「运维群」的消息没有发出去：飞书暂时不可用" } }),
 ]
 const page0 = [chan("cm_old", now - 26 * 60 * min, "in", "李雷", "上周的值班表发一下", { handling: h("skipped", { label: "不需要回复", reason: "起草器：已经有人回答了" }) })]
+const olderRemote = chan("cm_remote_old", now - 9 * 24 * 60 * min, "in", "韩梅梅", "九天前的归档消息", { handling: h("recorded") })
 const stepOf = (why, toolDesc) => ({ ms: 1000, route: { kind: "answer", title: "", bot: "steve", project: null, tags: [], newTags: [], why, model: null, fallback: false, ms: 100 }, tools: [{ name: "Read", kind: "read", description: toolDesc, status: "ok", ms: 40 }] })
 const messages = [
   { id: "t_short", author: "me", text: "在吗？", created: now - 45 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_short", sender: "李雷", space: "sp_ops" } } },
@@ -64,6 +66,10 @@ const longRecords = [
   chan("cm_long_big", now - 2 * min, "in", "韩梅梅", longText, { space_id: "sp_long" }),
 ]
 const offBadge = { ...badge, space: "chan:sp_off", space_id: "sp_off", name: "已断开群", connection: null, open_url: null }
+const pinRaceBadge = { ...badge, space: "chan:sp_pin_race", space_id: "sp_pin_race", name: "置底竞态群" }
+const pinRaceRecords = Array.from({ length: 16 }, (_, i) => chan(`cm_pr_${i}`, now - (30 - i) * min, "in", "李雷", `第 ${i} 行消息\n第二行撑开高度用于测试向上滚动`, { space_id: "sp_pin_race" }))
+const pinRaceOld = chan("cm_pr_old", now - 100 * min, "in", "韩梅梅", "早期旧消息", { space_id: "sp_pin_race" })
+const jumpRaceBadge = { ...badge, space: "chan:sp_jump_race", space_id: "sp_jump_race", name: "跳回最新群" }
 const channels = [
   { connection: "con_bot", name: "值班小运", provider: "飞书", mode: "bot", status: "ok", conversations: 3, unread: 2 },
   { connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 12, unread: 1 },
@@ -75,7 +81,14 @@ try {
   for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", reducedMotion: "reduce" })
     page.setDefaultTimeout(12000)
-    const errors = [], reads = [], lists = [], promoted = []
+    const errors = [], reads = [], lists = [], promoted = [], recordQueries = []
+    let jumpRecordCalls = 0
+    let staleOlderRequested = false
+    let releaseStaleOlder
+    const staleOlderGate = new Promise((resolve) => { releaseStaleOlder = resolve })
+    let markStaleOlderFulfilled
+    const staleOlderFulfilled = new Promise((resolve) => { markStaleOlderFulfilled = resolve })
+    let postResetOlderQueries = 0
     page.on("pageerror", (e) => errors.push(e.message))
     await page.route("**/*", async (route) => {
       const req = route.request(), u = new URL(req.url())
@@ -89,13 +102,117 @@ try {
       if (p === "/api/conversations/channels") return route.fulfill({ json: { channels } })
       if (p === "/api/conversations/chan:sp_ops/messages") return route.fulfill({ json: { conversation: badge, messages } })
       if (p === "/api/conversations/chan:sp_ops/record") {
+        recordQueries.push(u.searchParams.toString())
+        if (u.searchParams.get("include_remote") === "true") {
+          return route.fulfill({ json: { records: [olderRemote], has_more: false, next: null, remote_more: false, remote_next: null, history_end: true, remote_status: "exhausted" } })
+        }
         const older = u.searchParams.get("before_id") === "cm_lunch"
-        return route.fulfill({ json: older ? { records: page0, has_more: false, next: null } : { records: page1, has_more: true, next: { before: page1[0].created, before_id: "cm_lunch" } } })
+        return route.fulfill({
+          json: older
+            ? { records: page0, has_more: false, next: null, remote_more: true, remote_next: { before_ms: page0[0].created }, history_end: false, remote_status: "idle" }
+            : { records: page1, has_more: true, next: { before: page1[0].created, before_id: "cm_lunch" } },
+        })
       }
       if (p === "/api/conversations/chan:sp_long/messages") return route.fulfill({ json: { conversation: longBadge, messages: [] } })
       if (p === "/api/conversations/chan:sp_long/record") return route.fulfill({ json: { records: longRecords, has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_pin_race/messages") return route.fulfill({ json: { conversation: pinRaceBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_pin_race/record") {
+        const isOlder = u.searchParams.get("before_id") === "cm_pr_0"
+        return route.fulfill({
+          json: isOlder
+            ? { records: [pinRaceOld], has_more: false, next: null, history_end: true }
+            : { records: pinRaceRecords, has_more: true, next: { before: pinRaceRecords[0].created, before_id: "cm_pr_0" } },
+        })
+      }
+      if (p === "/api/conversations/chan:sp_jump_race/messages") return route.fulfill({ json: { conversation: jumpRaceBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_jump_race/record") {
+        const beforeId = u.searchParams.get("before_id")
+        if (beforeId === "cm_jr_2") {
+          staleOlderRequested = true
+          await staleOlderGate
+          await route.fulfill({
+            json: {
+              records: [chan("cm_jr_old_stale", now - 200 * min, "in", "韩梅梅", "不应该出现的中途断层消息", { space_id: "sp_jump_race" })],
+              has_more: false,
+              next: null,
+              remote_more: false,
+              remote_next: null,
+              history_end: true,
+              remote_status: "exhausted",
+            },
+          })
+          markStaleOlderFulfilled()
+          return
+        }
+        if (beforeId === "cm_jr_501") {
+          postResetOlderQueries++
+          return route.fulfill({
+            json: {
+              records: [chan("cm_jr_500", now - 3 * min, "in", "李雷", "重置后的正常上一页", { space_id: "sp_jump_race" })],
+              has_more: false,
+              next: null,
+              history_end: true,
+            },
+          })
+        }
+        jumpRecordCalls++
+        if (jumpRecordCalls === 1) {
+          return route.fulfill({
+            json: {
+              records: [
+                chan("cm_jr_2", now - 20 * min, "in", "李雷", "旧锚点窗口 1", { space_id: "sp_jump_race" }),
+                chan("cm_jr_3", now - 19 * min, "in", "韩梅梅", "旧锚点窗口 2", { space_id: "sp_jump_race" }),
+              ],
+              has_more: true,
+              next: { before: now - 20 * min, before_id: "cm_jr_2" },
+              has_newer: true,
+              newer: { after: now - 19 * min, after_id: "cm_jr_3" },
+            },
+          })
+        }
+        return route.fulfill({
+          json: {
+            records: [
+              chan("cm_jr_501", now - 2 * min, "in", "李雷", "最新窗口 1", { space_id: "sp_jump_race" }),
+              chan("cm_jr_502", now - min, "in", "韩梅梅", "最新窗口 2", { space_id: "sp_jump_race" }),
+            ],
+            has_more: true,
+            next: { before: now - 2 * min, before_id: "cm_jr_501" },
+            has_newer: false,
+            newer: null,
+          },
+        })
+      }
       if (p === "/api/conversations/chan:sp_off/messages") return route.fulfill({ json: { conversation: offBadge, messages: [] } })
-      if (p === "/api/conversations/chan:sp_off/record") return route.fulfill({ json: { records: [chan("cm_off1", now - min, "in", "李雷", "断开前留存的消息", { space_id: "sp_off" })], has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_off/record") {
+        return route.fulfill({
+          json: {
+            records: [
+              chan("cm_off_sys", now - 2 * min, "in", "系统消息", "[system] Feishu system message", {
+                space_id: "sp_off",
+                kind: "message",
+                content_v2: {
+                  blocks: [
+                    {
+                      type: "unsupported",
+                      unsupported: {
+                        platform_type: "system",
+                        category: "system",
+                        summary: "Feishu system message",
+                      },
+                    },
+                  ],
+                  plain_fallback: "[system] Feishu system message",
+                  provenance: { fidelity: { kind: "summary_only" } },
+                },
+              }),
+              chan("cm_off1", now - min, "in", "李雷", "断开前留存的消息", { space_id: "sp_off" }),
+            ],
+            has_more: false,
+            next: null,
+          },
+        })
+      }
       if (p.endsWith("/read") && req.method() === "POST") { reads.push(req.postDataJSON().at); return route.fulfill({ json: { ok: true } }) }
       if (p === "/api/conversations") {
         const conn = u.searchParams.get("connection") ?? ""
@@ -163,9 +280,12 @@ try {
       assert.match(await skipPanel.locator("[data-skip-spans]").innerText(), /内部配置细节/)
       assert.match(await skipPanel.locator("[data-skip-draft]").innerText(), /这是仅在 Steve 可见的原草稿/)
       await fits()
+      const beforeDraftQueries = recordQueries.length
       await skipPanel.locator('[data-skip-action="draft_for_approval"]').click()
-      for (let i = 0; i < 40 && !promoted.length; i++) await page.waitForTimeout(25)
+      for (let i = 0; i < 40 && (!promoted.length || recordQueries.length === beforeDraftQueries); i++) await page.waitForTimeout(25)
       assert.deepEqual(promoted, ["cm_skip_disc"])
+      assert.ok(recordQueries.length > beforeDraftQueries, "draft_for_approval must trigger its post-promote reload")
+      await skipPanel.locator('[data-skip-action="draft_for_approval"]').waitFor({ state: "detached" })
       // what Steve did, only where it changes something: the failed trigger word says why and leads to your conversation,
       // a handoff links its item, a card waits; recording a message and an answer given in the chat say nothing
       const ai = page.locator('[data-msg="cm_ai"] [data-handling="failed"]')
@@ -183,12 +303,42 @@ try {
       // read up to the newest message shown
       for (let i = 0; i < 50 && !reads.length; i++) await page.waitForTimeout(20)
       assert.deepEqual(reads, [page1.at(-1).created])
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("fixture-space-live", {
+          detail: {
+            space: "chan:sp_ops",
+            event: { type: "steve.thinking", on: true, ws: "default", space: "chan:sp_ops", mid: "cm_late", phase: "route", started_at: Date.now() - 2000, at: Date.now() },
+          },
+        }))
+      })
+      const imLive = page.locator('[data-im-live-steps="chan:sp_ops"] [data-live-steps="route"]')
+      await imLive.waitFor()
+      assert.match(await imLive.innerText(), /正在理解/)
+      await page.locator('[data-im-live-steps="chan:sp_ops"] [data-im-live-stop]').waitFor()
+      await fits(); if (shots) { await settle(page); await shot("live-route") }
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("fixture-space-live", {
+          detail: {
+            space: "chan:sp_ops",
+            event: { type: "steve.thinking", on: false, ws: "default", space: "chan:sp_ops", mid: "cm_late", at: Date.now() },
+          },
+        }))
+      })
+      await imLive.waitFor({ state: "detached" })
       await fits(); await shot("record")
-      // earlier messages, a page at a time
-      await page.locator("[data-record-older] button").click()
+      // earlier messages, a page at a time: scroll-to-top auto-loads local page, then manual click loads remote >7d page to history end
+      await page.locator("[data-record-older] button").waitFor()
+      await page.evaluate(() => { const s = document.querySelector("[data-chat-scroll]"); if (s) s.scrollTop = 0 })
       await page.locator('[data-msg="cm_old"]').waitFor()
       assert.equal(await page.locator('[data-msg="cm_old"] [data-handling]').count(), 0, "a skip says nothing")
+      await page.locator('[data-record-older="more"] button').waitFor()
+      assert.equal(await page.locator('[data-msg="cm_remote_old"]').count(), 0, "programmatic scrollTop restore after local prepend must not cascade into remote fetch")
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      await page.locator('[data-msg="cm_remote_old"]').waitFor()
+      await page.locator("[data-record-history-end]").waitFor()
       assert.equal(await page.locator("[data-record-older]").count(), 0)
+      assert.ok(recordQueries.some((q) => q.includes("before_id=cm_lunch") && !q.includes("include_remote")), `expected local before page query: ${JSON.stringify(recordQueries)}`)
+      assert.ok(recordQueries.some((q) => q.includes("include_remote=true") && q.includes(`remote_before=${page0[0].created}`)), `expected remote cursor query: ${JSON.stringify(recordQueries)}`)
       await page.locator('[data-msg="cm_item"] [data-handling-item="ST-12"]').click()
       await page.waitForFunction(() => location.hash === "#/items/ST-12")
       // the platform tab leads to its account's chats, every time; the identity switch to the other account's
@@ -238,6 +388,12 @@ try {
       await page.locator('[data-conversation-row="chan:sp_off"] button').first().click()
       await page.waitForFunction(() => location.hash === "#/c/chan:sp_off")
       await page.locator('[data-msg="cm_off1"]').waitFor()
+      const offSys = page.locator('[data-msg="cm_off_sys"][data-im-system-notice]')
+      await offSys.waitFor()
+      assert.equal(await page.locator('[data-msg="cm_off_sys"] [data-im-sender]').count(), 0)
+      assert.match(await offSys.innerText(), /系统消息/)
+      assert.doesNotMatch(await offSys.innerText(), /Feishu system message/)
+      assert.match(await page.locator('[data-msg="cm_off1"] [data-im-sender]').innerText(), /李雷/)
       assert.equal(await tabs.locator('[data-channel="all"]').getAttribute("aria-current"), "page")
       // #6: expanding a folded long message at the bottom keeps the bubble top in view instead of scrolling to the end
       await page.evaluate(() => { location.hash = "#/c/chan:sp_long" })
@@ -257,6 +413,53 @@ try {
       })
       assert.ok(afterExpand.bubbleTop >= afterExpand.scrollerTop - 4, `expanding long fold yanked top out of view: ${afterExpand.bubbleTop} < ${afterExpand.scrollerTop}`)
       await fits(); await shot("list")
+      // #OP-R1: setting scrollTop = 0 right before a DOM/layout mutation must not let syncBottom snap back to bottom before scroll fires
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_pin_race" })
+      await page.locator('[data-msg="cm_pr_15"]').waitFor()
+      await page.waitForFunction(() => {
+        const s = document.querySelector("[data-chat-scroll]")
+        return !!s && s.scrollHeight > s.clientHeight + 200 && s.scrollTop > 100
+      })
+      const pinRace = await page.evaluate(() => {
+        const s = document.querySelector("[data-chat-scroll]")
+        const timeline = document.querySelector("[data-im-timeline]")
+        if (!s || !timeline) return null
+        const before = s.scrollTop
+        const maxBottom = s.scrollHeight - s.clientHeight
+        s.scrollTop = 0
+        const probe = document.createElement("div")
+        probe.style.height = "80px"
+        probe.textContent = "race probe"
+        timeline.appendChild(probe)
+        return { before, maxBottom }
+      })
+      assert.ok(pinRace && pinRace.before > 100)
+      await page.locator('[data-msg="cm_pr_old"]').waitFor()
+      const pinRaceAfterTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")?.scrollTop ?? -1)
+      assert.ok(pinRaceAfterTop < pinRace.maxBottom - 80, `OP-R1: MutationObserver snapped scrollTop back to bottom: after=${pinRaceAfterTop}, before=${pinRace.before}`)
+      // #OP-R2: an in-flight older() response resolving after jumpToLatest() must be discarded cleanly (no silent gap, no fake history_end)
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_jump_race" })
+      await page.locator('[data-msg="cm_jr_2"]').waitFor()
+      await page.locator('[data-record-older="more"] button').waitFor()
+      await page.locator("[data-jump-latest]").waitFor()
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      for (let i = 0; i < 40 && !staleOlderRequested; i++) await page.waitForTimeout(25)
+      assert.equal(staleOlderRequested, true, "stale older() request must be in flight")
+      await page.locator("[data-jump-latest]").click()
+      await page.locator('[data-msg="cm_jr_501"]').waitFor()
+      await page.locator('[data-msg="cm_jr_502"]').waitFor()
+      await page.locator('[data-record-older="more"] button').waitFor()
+      releaseStaleOlder()
+      await staleOlderFulfilled
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const idsAfterJump = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
+      assert.deepEqual(idsAfterJump, ["cm_jr_501", "cm_jr_502"], "OP-R2: stale older() must not prepend onto reset latest window")
+      assert.equal(await page.locator("[data-record-history-end]").count(), 0, "OP-R2: stale history_end must not overwrite reset window")
+      assert.equal(await page.locator('[data-record-older="more"] button').count(), 1)
+      await page.locator('[data-record-older="more"] button').evaluate((el) => el.click())
+      await page.locator('[data-msg="cm_jr_500"]').waitFor()
+      await page.locator("[data-record-history-end]").waitFor()
+      assert.equal(postResetOlderQueries, 1)
       assert.deepEqual(errors, [])
       checks++
     } catch (e) { if (shots) await page.screenshot({ path: `${shots}/channel-record-failure-${width}.png`, fullPage: true }); console.error(errors); throw e } finally { await page.close() }

@@ -121,6 +121,18 @@ impl Members<'_, W<'_>> {
                 .columns(["workspace_id", "user_id", "role", "created"])
                 .values_panic([ws.into(), user.into(), role.into(), created.into()]),
         )?;
+        crate::MemberSettings(self.0).init_notify_seen(ws, user, created)?;
+        Ok(())
+    }
+
+    pub fn set_role(&mut self, ws: &str, user: &str, role: &str) -> Result<()> {
+        self.0.exec(
+            Query::update()
+                .table("workspace_members")
+                .value("role", role)
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("user_id").eq(user)),
+        )?;
         Ok(())
     }
 }

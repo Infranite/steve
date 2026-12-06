@@ -81,7 +81,7 @@ fn dispatch(args: &[String]) -> Result<(i32, Value)> {
     let mut home = None;
     let mut label: Option<String> = None;
     let (mut version, mut commit, mut operation) = (None, None, None);
-    let mut timeout = 600_u64;
+    let mut timeout = steve_install::release::DEFAULT_DRAIN_TIMEOUT.as_secs();
     let (mut password_stdin, mut dry, mut confirm_data_loss) = (false, false, false);
     let mut keep = vec![];
     while index < args.len() {
@@ -250,6 +250,10 @@ mod tests {
             assert!(dispatch(&input.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
         }
         assert_eq!(dispatch(&[]).unwrap().0, 0);
+        assert_eq!(
+            steve_install::release::DEFAULT_DRAIN_TIMEOUT,
+            Duration::from_secs(120)
+        );
     }
 
     #[test]

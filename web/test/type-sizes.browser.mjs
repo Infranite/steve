@@ -45,7 +45,7 @@ try {
   for (const profile of PROFILES) {
     for (const dark of [false, true]) {
       const { ctx, page } = await openPage("/test/fixtures/sidebar-versions.html", { width: 1440, dark, appearance: profile.appearance })
-      await page.locator("[data-sidebar-versions]").waitFor()
+      await page.locator("[data-sidebar-nav]").waitFor()
       assert.equal(await cssVar(page, "--type-scale-body"), profile.scales.body, `sidebar ${profile.name} body scale`)
       assert.equal(await cssVar(page, "--type-scale-meta"), profile.scales.meta, `sidebar ${profile.name} meta scale`)
       const check = await page.evaluate(() => {

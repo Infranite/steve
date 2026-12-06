@@ -593,7 +593,7 @@ export default {
     signIn: "登录方式",
     signInSub: "客户端怎样登录这个 Hub",
     tokens: "用户名 + 访问令牌",
-    tokensSub: "始终可用；令牌在「客户端」里管理",
+    tokensSub: "始终可用；令牌在「我的设备」里管理",
     manage: "管理",
     oidc: "单点登录（OIDC）",
     oidcNone: "没有配置",
@@ -1006,10 +1006,7 @@ export default {
   },
   cmd: { hub: "设备 · Hub", clients: "设备 · 客户端与令牌", monitor: "设备 · 监控" },
   switcher: {
-    devices: "设备与连接",
-    devicesSub: "Hub、替你跑会话的 Node 和登录的客户端",
-    add: "添加设备…",
-    hubs: "添加或管理 Hub 列表…",
-    hubsRow: "切换或添加 Hub",
+    add: "给这台 Hub 加设备…",
+    hubs: "切换或管理 Hub…",
   },
 }

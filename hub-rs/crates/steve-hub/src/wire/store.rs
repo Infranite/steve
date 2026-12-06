@@ -259,9 +259,8 @@ impl StoreBackend {
         ws: &str,
         user: &str,
         tz: Option<&str>,
-    ) -> BResult<(steve_types::UserTimezone, Vec<String>)> {
-        let owned = self
-            .0
+    ) -> BResult<steve_types::UserTimezone> {
+        self.0
             .write(|w| {
                 steve_store::TimezoneSettings(w).set_user(user, tz)?;
                 w.audit(
@@ -271,14 +270,10 @@ impl StoreBackend {
                     user,
                     &serde_json::json!({ "timezone": tz }),
                 )?;
-                let owned = steve_store::TimezoneSettings(w).owned_workspaces(user)?;
                 let member_ws = steve_store::TimezoneSettings(w).member_workspaces(user)?;
                 let mut touched = std::collections::BTreeSet::new();
                 touched.insert(ws.to_string());
                 for id in &member_ws {
-                    touched.insert(id.clone());
-                }
-                for id in &owned {
                     touched.insert(id.clone());
                 }
                 for wid in &touched {
@@ -295,13 +290,10 @@ impl StoreBackend {
                         },
                     ));
                 }
-                for wid in &owned {
-                    w.emit(steve_store::stats_changed(wid, None));
-                }
-                Ok(owned)
+                Ok(())
             })
             .map_err(err)?;
-        Ok((resolve_user_timezone(tz), owned))
+        Ok(resolve_user_timezone(tz))
     }
     pub fn audit(
         &self,
@@ -329,6 +321,118 @@ impl StoreBackend {
     }
     pub fn settings_set(&self, ws: &str, values: &Obj, author: &str) -> BResult<()> {
         self.0.settings().set(ws, values, author).map_err(err)
+    }
+    pub fn member_away_hours(&self, ws: &str, user: &str) -> BResult<Option<String>> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).away_hours(ws, user))
+            .map_err(err)
+    }
+    /// Applies per-member `away_hours` and workspace `settings` in a single database transaction,
+    /// checking workspace membership/ownership inside that write lock and emitting `Settings` once.
+    pub fn patch_settings(
+        &self,
+        ws: &str,
+        actor: &str,
+        away_hours: Option<&str>,
+        workspace_values: &Obj,
+        require_workspace_owner: Option<&str>,
+    ) -> BResult<()> {
+        if away_hours.is_none() && workspace_values.is_empty() {
+            return Ok(());
+        }
+        enum SettingsWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for SettingsWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
+        self.0
+            .write(|w| -> Result<(), SettingsWriteError> {
+                let role = steve_store::Members::new(w).role(ws, actor)?;
+                if let Some(owner_msg) = require_workspace_owner
+                    && role.as_deref() != Some("owner")
+                {
+                    return Err(SettingsWriteError::Forbidden(owner_msg.to_string()));
+                }
+                if away_hours.is_some() && role.is_none() {
+                    return Err(SettingsWriteError::Forbidden(steve_i18n::t!(
+                        "hub.settings.member_only_self"
+                    )));
+                }
+                let now = steve_store::now();
+                if let Some(hours) = away_hours {
+                    steve_store::MemberSettings(w).set_away_hours(ws, actor, hours, now)?;
+                    w.audit(
+                        ws,
+                        actor,
+                        "member.settings.updated",
+                        actor,
+                        &serde_json::json!({ steve_types::settings::AWAY_HOURS_KEY: hours }),
+                    )?;
+                }
+                if !workspace_values.is_empty() {
+                    steve_store::settings::Settings::new(w).set_in_tx(
+                        ws,
+                        workspace_values,
+                        actor,
+                        now,
+                    )?;
+                }
+                w.emit(steve_types::DomainEvent::from(
+                    steve_types::ConfigEvent::Settings {
+                        ws: ws.into(),
+                        id: ws.into(),
+                    },
+                ));
+                Ok(())
+            })
+            .map_err(|e| match e {
+                SettingsWriteError::Store(s) => err(s),
+                SettingsWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
+    }
+    pub fn member_notify_seen_at(&self, ws: &str, user: &str) -> BResult<i64> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(ws, user))
+            .map_err(err)
+    }
+    pub fn mark_member_notify_seen(&self, ws: &str, user: &str, at: i64) -> BResult<(i64, bool)> {
+        enum NotifyWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for NotifyWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
+        self.0
+            .write(|w| -> Result<(i64, bool), NotifyWriteError> {
+                if steve_store::Members::new(w).role(ws, user)?.is_none() {
+                    return Err(NotifyWriteError::Forbidden(steve_i18n::t!(
+                        "hub.settings.member_only_self"
+                    )));
+                }
+                Ok(steve_store::MemberSettings(w).mark_notify_seen(
+                    ws,
+                    user,
+                    at,
+                    steve_store::now(),
+                )?)
+            })
+            .map_err(|e| match e {
+                NotifyWriteError::Store(s) => err(s),
+                NotifyWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
     }
 
     pub fn projects_list(&self, ws: &str) -> BResult<Vec<Obj>> {
@@ -829,11 +933,6 @@ impl StoreBackend {
             .add(ws, author, text, item, meta, space)
             .map_err(err)
     }
-    pub fn setting_raw(&self, ws: &str, key: &str) -> BResult<Option<String>> {
-        self.0
-            .read(|r| steve_store::WorkspaceSettings(r).get(ws, key))
-            .map_err(err)
-    }
     pub fn node_env_list(&self, me: &str, ws: &str, node: &str, principal: &str) -> BResult<Value> {
         use super::node_env as ne;
         use steve_store::node_environment as env;
@@ -900,11 +999,6 @@ impl StoreBackend {
                 status: 403,
                 message: why,
             })
-    }
-    pub fn setting_put_raw(&self, ws: &str, key: &str, value: &str) -> BResult<()> {
-        self.0
-            .write(|w| steve_store::WorkspaceSettings(w).set(ws, key, value, steve_store::now()))
-            .map_err(err)
     }
     pub fn notices_post(
         &self,
@@ -1093,12 +1187,10 @@ mod timezone_event_tests {
         while rx.try_recv().is_ok() {}
 
         let backend = StoreBackend(store);
-        let (tz, owned) = backend
+        let tz = backend
             .set_user_timezone(&ws_owned.id, &owner_a, Some("Asia/Tokyo"))
             .unwrap();
         assert_eq!(tz.effective, "Asia/Tokyo");
-        assert!(owned.contains(&ws_owned.id));
-        assert!(!owned.contains(&ws_member.id));
 
         let mut settings_ws = std::collections::BTreeSet::new();
         let mut calendar_ws = std::collections::BTreeSet::new();
@@ -1132,8 +1224,8 @@ mod timezone_event_tests {
             "Calendar event must reach both owned and non-owner member workspaces: {calendar_ws:?}"
         );
         assert!(
-            stats_ws.contains(&ws_owned.id) && !stats_ws.contains(&ws_member.id),
-            "Stats invalidation must fire only for owned workspaces: {stats_ws:?}"
+            stats_ws.is_empty(),
+            "Updating a user's personal timezone must not emit stats invalidation: {stats_ws:?}"
         );
     }
 }

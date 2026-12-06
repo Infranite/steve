@@ -223,7 +223,7 @@ impl ActAsUser for FeishuUser {
         content: &OutContent,
         key: &SendKey,
     ) -> Result<Sent, AdapterError> {
-        let mut m = UserMessage::text(content.text.clone());
+        let mut m = UserMessage::text(super::send::text_body(&content.text, &content.at));
         m.uuid = Some(key.0.clone());
         let s = match to {
             ActTarget::Space { ext_id } => self.send_as_user(cx, ext_id, &m).await,

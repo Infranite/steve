@@ -271,6 +271,17 @@ impl Default for Storage {
 /// Past the limit, what stops or answers work may still be written (bytes).
 const CONTROL_MARGIN: u64 = 8 << 20;
 
+/// Single command body ceiling (bytes). Requests above this always fail journal admission.
+const MAX_COMMAND_BODY_BYTES: u64 = 1 << 20;
+
+/// Specific exhaustion reason when unacknowledged event backlog itself exceeds `storage.quota`.
+pub(crate) const UNACKED_EVENT_QUOTA_DETAIL: &str =
+    "the hub has not taken this node's events: no new work until it does";
+
+pub(crate) fn unacked_event_quota_error() -> Error {
+    Error::later(Code::Exhausted, UNACKED_EVENT_QUOTA_DETAIL)
+}
+
 /// High-water with hysteresis. `used`: live journal bytes; `need`: what the command adds. Once full,
 /// new work waits until usage is back under `low_water` percent of the limit. Returns whether it is
 /// taken and whether the journal counts as full afterwards.
@@ -2081,7 +2092,17 @@ impl LocalNode {
                 self.0.j.set_full(full);
                 taken
             };
-            if bytes > 1 << 20 || !taken {
+            if bytes > MAX_COMMAND_BODY_BYTES || !taken {
+                // Prefer the specific unacked-backlog reason over generic journal budget when a
+                // work command fits within the single-body cap and unacked events alone exceed quota,
+                // so the refusal does not depend on whether cached live page counts were refreshed.
+                if !control
+                    && bytes <= MAX_COMMAND_BODY_BYTES
+                    && matches!(method, "start_turn" | "start_job")
+                    && t.unacked_bytes()? > self.0.cfg.storage.quota
+                {
+                    return Err(unacked_event_quota_error());
+                }
                 return Err(Error::later(
                     Code::Exhausted,
                     "journal admission budget reached",
@@ -2850,10 +2871,7 @@ impl SessionExecutor for LocalNode {
             Self::check_limits(&tu.run.limits)?;
             Self::idle(t, &tu.session)?;
             if t.unacked_bytes()? > self.0.cfg.storage.quota {
-                return Err(Error::new(
-                    Code::Exhausted,
-                    "the hub has not taken this node's events: no new work until it does",
-                ));
+                return Err(unacked_event_quota_error());
             }
             let running = t
                 .ops()?
@@ -2993,10 +3011,7 @@ impl JobExecutor for LocalNode {
             self.check_harness_policy(&j.run.choice.harness, &j.run.policy)?;
             Self::check_limits(&j.run.limits)?;
             if t.unacked_bytes()? > self.0.cfg.storage.quota {
-                return Err(Error::new(
-                    Code::Exhausted,
-                    "the hub has not taken this node's events: no new work until it does",
-                ));
+                return Err(unacked_event_quota_error());
             }
             let running = t
                 .ops()?
@@ -5570,7 +5585,8 @@ mod fit_tests {
                 .disk_inspect(DiskInspectRequest {
                     worktrees_root: dir.path().to_string_lossy().into_owned(),
                     entries: vec![],
-                    scratch: vec![]
+                    scratch: vec![],
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()

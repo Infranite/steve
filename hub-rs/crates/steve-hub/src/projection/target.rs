@@ -61,12 +61,15 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             ChannelsEvent::Connection { ws, .. }
             | ChannelsEvent::Space { ws, .. }
             | ChannelsEvent::Channel { ws, .. } => Dirty::Chats(ws.as_str()),
-            ChannelsEvent::Persona { .. } | ChannelsEvent::Digest { .. } => Dirty::None,
+            ChannelsEvent::SpaceCleanup { .. }
+            | ChannelsEvent::Persona { .. }
+            | ChannelsEvent::Digest { .. } => Dirty::None,
         },
         DomainEvent::People(e) => match e {
             PeopleEvent::Party { ws, .. } | PeopleEvent::Account { ws, .. } => {
                 Dirty::Chats(ws.as_str())
             }
+            PeopleEvent::AccountConfig { .. } | PeopleEvent::Steward { .. } => Dirty::None,
         },
         DomainEvent::Vault(e) => match e {
             VaultEvent::Vault { .. } => Dirty::None,

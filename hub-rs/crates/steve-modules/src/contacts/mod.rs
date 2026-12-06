@@ -43,12 +43,22 @@ use steve_store::W;
 use crate::ApiResult;
 
 pub use api::routes;
-pub use cards::{ContactCard, contact_cards, item_contact_cards};
+pub use cards::{CardAttr, CardMem, CardMemSource, ContactCard, contact_cards, item_contact_cards};
 pub use item_people::{
     Mention, TimelineEntry, TimelineSource, check_mentions, infer_item_people, link_mentions,
     mention_note,
 };
 pub use teams::{Seen, SeenMessage, SeenSpace, SpacePort, TeamSync};
+
+/// Distinguishes background enrichment merges from explicit human-confirmed or
+/// OAuth-verified merges so settings/config SSE subscribers stay quiet during sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeOrigin {
+    /// Automatic data-plane enrichment (`merge_tx`, e.g. `accounts::enrich`).
+    Background,
+    /// Explicit manual merge, approved `party_merge` decision, or OAuth `claim_self` (`merge_tx_confirmed`).
+    Confirmed,
+}
 
 /// Callbacks into other modules when a contact goes away or is merged. Every method runs
 /// inside the contacts transaction; an error rolls the whole operation back.
@@ -63,8 +73,15 @@ pub trait PartyHooks: Send + Sync {
     }
 
     /// `from` is being merged into `into`; returns what was moved, for the split.
-    fn on_merge(&self, tx: &mut W<'_>, ws: &str, from: &str, into: &str) -> ApiResult<Value> {
-        let _ = (tx, ws, from, into);
+    fn on_merge(
+        &self,
+        tx: &mut W<'_>,
+        ws: &str,
+        from: &str,
+        into: &str,
+        origin: MergeOrigin,
+    ) -> ApiResult<Value> {
+        let _ = (tx, ws, from, into, origin);
         Ok(Value::Null)
     }
 

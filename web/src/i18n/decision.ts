@@ -142,5 +142,11 @@ export function decisionText(said: Said): string {
           return t("views:decision.healthAlert.title.pluginCredential", { name: d.name })
       }
     }
+    case "bot_notice_proposal": {
+      const space = prompt.space_name || prompt.space_id
+      return prompt.total_count <= 1
+        ? t("views:decision.botNoticeProposalSingle", { space })
+        : t("views:decision.botNoticeProposalFolded", { space, count: prompt.total_count })
+    }
   }
 }

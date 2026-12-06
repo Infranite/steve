@@ -300,7 +300,7 @@ pub fn events(store: &Store, ws: &str, args: &Args) -> Result<Value, String> {
         .as_i64()
         .ok_or("Diagnostic snapshot has no cursor.")?;
     page["item_id"] = json!(args.item_id);
-    page["access"] = json!("full");
+    page["access"] = json!(ACCESS_FULL);
     page["next_cursor"] = match page["next_cursor"].as_i64() {
         Some(after) if page["has_more"] == true => json!(
             URL_SAFE_NO_PAD.encode(
@@ -327,7 +327,7 @@ pub fn explain(
     let mut view = store.diagnostics().explain(ws, item).map_err(unavailable)?;
     view["state"] = state;
     view["can_capture"] = json!(can_capture);
-    view["access"] = json!("full");
+    view["access"] = json!(ACCESS_FULL);
     Ok(view)
 }
 
@@ -351,7 +351,7 @@ fn limited(
         return Err("This conversation may read the item's summary, not diagnostic events.".into());
     }
     Ok(Some(json!({
-        "observed_at":steve_store::now(),"access":"summary","can_capture":false,
+        "observed_at":steve_store::now(),"access":ACCESS_SUMMARY,"can_capture":false,
         "item":{"id":item.id,"title":item.title,"phase":item.phase,
             "goal":store.items().goal(&item.id).map_err(unavailable)?},
         "coverage":{"restricted":true,"reason":"conversation_summary_only"}
@@ -425,6 +425,48 @@ fn research_scope(store: &Store, run: &ThreadTask) -> Result<(ThreadTask, ItemSc
     Ok((current, scope))
 }
 
+const ACCESS_FULL: &str = "full";
+const ACCESS_SUMMARY: &str = "summary";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReceiptAccess {
+    Full,
+    Summary,
+}
+
+#[derive(Deserialize)]
+struct ReceiptItem {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct CachedReceiptHeader {
+    access: ReceiptAccess,
+    item_id: Option<String>,
+    item: Option<ReceiptItem>,
+    snapshot_cursor: Option<i64>,
+    can_capture: Option<bool>,
+}
+
+/// Identifies ledger receipts produced by [`TOOL`], including legacy indirect `steve_tool_call` rows.
+pub(super) fn is_cached_receipt(result: &steve_node_api::ToolResult) -> bool {
+    let steve_node_api::ToolResult::Completed { parts, .. } = result else {
+        return false;
+    };
+    let Some(steve_node_api::Part::Text { text }) = parts.first() else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<CachedReceiptHeader>(text) else {
+        return false;
+    };
+    let has_access = matches!(header.access, ReceiptAccess::Full | ReceiptAccess::Summary);
+    let has_target = header.item_id.as_deref().is_some_and(|id| !id.is_empty())
+        || header.item.as_ref().is_some_and(|item| !item.id.is_empty());
+    let has_diag_shape = header.can_capture.is_some() || header.snapshot_cursor.is_some();
+    has_access && has_target && has_diag_shape
+}
+
 /// Node idempotent results are still disclosures. Recheck their audience on every replay.
 pub(super) fn authorize_cached(
     store: &Store,
@@ -458,7 +500,7 @@ pub(super) fn authorize_cached(
         }
     };
     if !scope.sees(item)
-        || (value["access"] != "summary" && !matches!(scope, ItemScope::All))
+        || (value["access"] != ACCESS_SUMMARY && !matches!(scope, ItemScope::All))
         || store
             .items()
             .get(item)
@@ -564,5 +606,90 @@ mod tests {
         assert!(expired["events"].as_array().unwrap().is_empty());
         assert_eq!(expired["truncated"], true);
         assert!(!expired["gaps"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_receipt_detection_matches_diagnostics_payloads_only() {
+        use steve_node_api::{Part, ToolResult};
+
+        let events_receipt = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "events": [],
+                    "gaps": [],
+                    "has_more": false,
+                    "next_cursor": null,
+                    "snapshot_cursor": 42,
+                    "item_id": "i1",
+                    "access": ACCESS_FULL
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        assert!(is_cached_receipt(&events_receipt));
+
+        let explain_receipt = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "item": {"id": "i1", "phase": "active"},
+                    "can_capture": true,
+                    "access": ACCESS_FULL
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        assert!(is_cached_receipt(&explain_receipt));
+
+        let limited_receipt = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "observed_at": 1000,
+                    "access": ACCESS_SUMMARY,
+                    "can_capture": false,
+                    "item": {"id": "i1", "title": "T", "phase": "active", "goal": "G"},
+                    "coverage": {"restricted": true, "reason": "conversation_summary_only"}
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        assert!(is_cached_receipt(&limited_receipt));
+
+        let non_diag = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "item": {"id": "i1", "title": "Item"},
+                    "access": "other"
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        assert!(!is_cached_receipt(&non_diag));
+
+        let empty_item = ToolResult::Completed {
+            end_turn: false,
+            parts: vec![Part::Text {
+                text: json!({
+                    "item_id": "",
+                    "snapshot_cursor": 1,
+                    "access": ACCESS_FULL
+                })
+                .to_string(),
+            }],
+            structured: None,
+        };
+        assert!(!is_cached_receipt(&empty_item));
+
+        let failed = ToolResult::Failed {
+            error: steve_types::Error::new(steve_types::Code::Invalid, "nope"),
+        };
+        assert!(!is_cached_receipt(&failed));
     }
 }

@@ -1006,6 +1006,10 @@ async fn research_tools_answer_only_a_running_research_job() {
         "mcp__steve__steve_knowledge_search",
         "mcp__steve__steve_bots_list",
         "mcp__steve__steve_nodes_list",
+        "mcp__steve__steve_calendar_agenda",
+        "mcp__steve__steve_calendar_search",
+        "mcp__steve__steve_calendar_get",
+        "mcp__steve__steve_calendar_find_time",
     ] {
         assert!(
             allow.contains(&expected),

@@ -13,9 +13,11 @@
 //!    audience, each piece of knowledge with its effective level →
 //!    `{"verdict":"pass|leak","spans":[…]}`. It also catches combinations and “根据之前和 Acme 的讨论”.
 //!
-//! Step 3 is skipped for a fixed receipt ([`CheckCx::skip_model`]) and, for a bot's own message whose
-//! knowledge was all tracked ([`CheckCx::internal_skip`]), for an audience made only of the workspace's
-//! own people when every piece of that knowledge (at least one) is public for them.
+//! Step 3 is skipped for a fixed receipt ([`CheckCx::skip_model`]) and, for a tracked reply whose
+//! caller opted into [`CheckCx::internal_skip`] (bot, owner-identity, or owner-account trigger
+//! replies — never bot proxy-on-behalf or untracked text), for an audience made only of the
+//! workspace's own people when every piece of that knowledge (at least one) is effectively
+//! `Public` for them. Step 2 (the local rule check) always runs.
 //!
 //! What the audience already knows does not count: the conversation they can read
 //! ([`CheckCx::audience_seen`], the message answered included) is shown to the check model as what
@@ -48,7 +50,8 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
 use steve_modules::outbound::{
-    Audience, BasisEntry, CheckCx, CheckResult, KnowledgeUse, OutboundCheck, Span, Verdict,
+    Audience, BasisEntry, CheckCx, CheckResult, KnowledgeUse, ModelSkipReason, OutboundCheck, Span,
+    Verdict,
 };
 use steve_modules::{Gateway, Tier};
 use steve_store::Store;
@@ -744,7 +747,7 @@ fn tokens(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-fn is_cjk_punct(c: char) -> bool {
+pub(crate) fn is_cjk_punct(c: char) -> bool {
     matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65 | 0x2010..=0x2027 | 0x2030..=0x205E)
 }
 
@@ -848,12 +851,14 @@ fn result(
     entries: Vec<BasisEntry>,
     spans: Vec<Span>,
     model: Option<String>,
+    skipped: Option<ModelSkipReason>,
 ) -> CheckResult {
     CheckResult {
         verdict,
         entries,
         spans,
         check_model: model,
+        skipped,
     }
 }
 
@@ -884,6 +889,7 @@ fn check_private(
         entries(text, audience, knowledge, names, &flagged),
         spans,
         None,
+        Some(ModelSkipReason::Private),
     )
 }
 
@@ -973,6 +979,7 @@ impl OutboundCheck for Disclosure {
                     reason: R_UNBOUND.into(),
                 }],
                 None,
+                None,
             );
         };
         // never-level knowledge does not reach the check model either
@@ -1011,21 +1018,39 @@ impl OutboundCheck for Disclosure {
         // already know is the check model's to weigh, with the conversation in front of it
         let (spans, flagged) = run_local_checks(cx, audience, text, knowledge, &names, &known);
 
-        // 3. the model check, except where it cannot find more than the rules did: a fixed receipt no model
-        // wrote (the caller says so), or a bot's message whose knowledge was all tracked, to an audience made
-        // only of the workspace's own people for whom every piece of it counts as public (decided by the
-        // user on 2026-11-06). Knowledge nobody tracked (none given) is not public knowledge: the model looks.
-        if cx.skip_model || (cx.internal_skip && internal_public(audience, knowledge)) {
+        // 3. the model check, except where it cannot find more than the rules did: a fixed receipt
+        // or caller-requested local-only pass (`skip_model`), or a tracked reply whose caller
+        // allows `internal_skip` (bot, owner-identity, or owner-account trigger reply; never bot
+        // proxy-on-behalf) to a verified workspace-only audience where every piece of knowledge
+        // (at least one) is effectively `Public`. Knowledge nobody tracked (none given) is not
+        // public knowledge: the model looks.
+        let skip_reason = if cx.skip_model {
+            Some(ModelSkipReason::LocalOnly)
+        } else if cx.internal_skip && internal_public(audience, knowledge) {
+            Some(ModelSkipReason::AllPublic)
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
             let verdict = if spans.is_empty() {
                 Verdict::Pass
             } else {
                 Verdict::Leak
             };
+            tracing::info!(
+                actor = %cx.actor,
+                reason = reason.code(),
+                entries = knowledge.len(),
+                spans = spans.len(),
+                verdict = ?verdict,
+                "disclosure: skipped model check"
+            );
             return result(
                 verdict,
                 entries(text, audience, knowledge, &names, &flagged),
                 spans,
                 None,
+                Some(reason),
             );
         }
         let prompt = check_prompt_full(
@@ -1052,21 +1077,21 @@ impl OutboundCheck for Disclosure {
             } else {
                 Verdict::Unchecked
             };
-            return result(verdict, entries, spans, model);
+            return result(verdict, entries, spans, model, None);
         };
         let verdict = if leak || !spans.is_empty() {
             Verdict::Leak
         } else {
             Verdict::Pass
         };
-        result(verdict, entries, spans, model)
+        result(verdict, entries, spans, model, None)
     }
 }
 
 /// Everyone who reads it is a recorded user of the workspace (`workspace` among the scopes, nobody outside)
 /// and there is knowledge, every piece of it public for them: nothing the check model could flag that the
 /// rules would not. No knowledge at all says nothing was tracked, not that it was public.
-fn internal_public(a: &Audience, knowledge: &[KnowledgeUse]) -> bool {
+pub fn internal_public(a: &Audience, knowledge: &[KnowledgeUse]) -> bool {
     !a.external
         && a.scopes.iter().any(|s| s == "workspace")
         && !knowledge.is_empty()
@@ -1083,11 +1108,8 @@ fn private(a: &Audience) -> bool {
 /// Maximum member names rendered in [`Audience::description`].
 const AUDIENCE_SHOWN_MAX: usize = 8;
 
-/// Maximum age of a non-DM space's live membership verification snapshot (`member_count` +
-/// `bot_count`). Because providers like Feishu do not push third-party bot join/leave events and
-/// transient disconnects can drop membership webhooks, non-DM spaces must re-verify within this
-/// window or fail closed to [`AudienceReason::MembershipUnverified`].
-pub const MEMBERSHIP_VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+// Verification TTL constant lives in steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS.
+use steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS;
 
 /// Effective visibility scope derived deterministically for a space's audience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1767,6 +1789,7 @@ mod tests {
             entries: vec![],
             spans: vec![span],
             check_model: Some("tier:fast".into()),
+            skipped: None,
         };
         assert!(not_run(&r));
         assert!(!not_run(&CheckResult {
@@ -1777,7 +1800,71 @@ mod tests {
                 reason: "y".into()
             }],
             check_model: None,
+            skipped: None,
         }));
+    }
+
+    #[test]
+    fn measure_29_entry_prompt_and_local_rule_check() {
+        let audience = Audience {
+            external: false,
+            accounts: vec!["acc_owner".into(), "acc_peer".into()],
+            parties: vec!["p_owner".into(), "p_peer".into()],
+            description: "同事 A（工作区成员）".into(),
+            scopes: vec!["space:spc_dm".into(), "workspace".into()],
+        };
+        let reply = "在，这次也很快接上了。有什么需要我帮忙处理或整理的可以直接说。";
+        let said = Some("/a");
+        let seen_unit = "- 同事 A：好的，我们按昨天同步的发布节奏推进，周四上午确认最终清单。\n";
+        let seen_raw = seen_unit.repeat(140);
+        let seen = audience_seen(Some(&seen_raw)).unwrap();
+        let samples: Vec<String> = (0..8)
+            .map(|i| format!("风格样本{i}：收到，我看完后给你结论，有问题群里直接说。"))
+            .collect();
+
+        for per_entry_chars in [400usize, 600usize] {
+            let chunk: String =
+                "项目进度同步记录：当前版本核心接口与回归用例均已通过，待合并后发布。"
+                    .chars()
+                    .cycle()
+                    .take(per_entry_chars)
+                    .collect();
+            let knowledge: Vec<KnowledgeUse> = (0..29)
+                .map(|i| KnowledgeUse {
+                    source_type: "memory_entry".into(),
+                    source_id: format!("me_{i:02}"),
+                    source_label: format!("工作区公开记录 #{i:02}"),
+                    level: Level::Public,
+                    visibility: "workspace".into(),
+                    text: chunk.clone(),
+                    seq: Some(0),
+                })
+                .collect();
+            assert!(internal_public(&audience, &knowledge));
+            let prompt =
+                check_prompt_full(&audience, reply, &knowledge, said, Some(&seen), &samples);
+            let cx = CheckCx {
+                ws: "ws_1".into(),
+                actor: "me".into(),
+                style_samples: samples.clone(),
+                internal_skip: true,
+                ..Default::default()
+            };
+            let known = format!("/a\n{seen}");
+            let names = Names::default();
+            let t0 = std::time::Instant::now();
+            let (spans, _) = run_local_checks(&cx, &audience, reply, &knowledge, &names, &known);
+            let local_us = t0.elapsed().as_micros();
+            assert!(spans.is_empty());
+            eprintln!(
+                "MEASURE per_entry_chars={per_entry_chars} entries=29 seen_chars={} prompt_chars={} prompt_bytes={} local_rule_us={local_us}",
+                seen.chars().count(),
+                prompt.chars().count(),
+                prompt.len(),
+            );
+            assert_eq!(seen.chars().count(), SEEN_MAX);
+            assert!(prompt.chars().count() > 29 * per_entry_chars + SEEN_MAX);
+        }
     }
 
     #[tokio::test]

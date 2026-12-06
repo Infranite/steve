@@ -10,6 +10,7 @@ import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import type { ChanMessage, ChanReaction } from "@/api/channels"
 import type { AttachmentRef } from "@/gen/channel-v2/AttachmentRef"
 import { useT } from "@/i18n"
+import { isSystemNoticeRecord, unsupportedCategoryLabel } from "@/thread/channel-record"
 
 const CardMarkdown = lazy(() => import("@/channels/card-markdown"))
 import type { CardAttachment, CardBlock } from "@/api/channel-content"
@@ -67,17 +68,26 @@ function Blocks({ blocks, app, depth = 0 }: { blocks: CardBlock[]; app: string; 
 }
 
 /* the card's template colour, mapped onto the system's few: the accent or a status, never the provider's palette */
-const HEADER_TONE: Record<string, string> = { blue: "before:bg-blue", green: "before:bg-success", red: "before:bg-destructive", orange: "before:bg-attention", yellow: "before:bg-attention", purple: "before:bg-tertiary", grey: "before:bg-tertiary" }
+const HEADER_TONE: Record<string, { bar: string; title: string }> = {
+  blue: { bar: "border-t-blue bg-blue/8", title: "text-blue" },
+  green: { bar: "border-t-success bg-success/8", title: "text-success" },
+  red: { bar: "border-t-destructive bg-destructive/8", title: "text-destructive" },
+  orange: { bar: "border-t-attention bg-attention/10", title: "text-attention" },
+  yellow: { bar: "border-t-attention bg-attention/10", title: "text-attention" },
+  purple: { bar: "border-t-tertiary/50 bg-muted/40", title: "text-foreground" },
+  grey: { bar: "border-t-tertiary/50 bg-muted/40", title: "text-foreground" },
+}
 function Card({ card, text, app }: { card: CardAttachment; text: string | null; app: string }) {
   const t = useT()
-  const tone = HEADER_TONE[card.template ?? ""]
-  return <section aria-label={t("channels:card.label", { app })} className={`relative flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl bg-card p-4 shadow-[var(--lift)] ${tone ? `before:absolute before:inset-x-0 before:top-0 before:h-[3px] ${tone}` : ""}`} data-message-card={card.schema ?? "flattened"}>
-    {(card.title || card.subtitle || card.tags?.length) && <header className="flex min-w-0 flex-col gap-1">
-      {card.title && <div className="break-words type-headline">{card.title}</div>}
+  const tone = HEADER_TONE[card.template ?? ""] ?? { bar: "border-t-tertiary/50 bg-muted/40", title: "text-foreground" }
+  const hasHeader = !!(card.title || card.subtitle || card.tags?.length)
+  return <section aria-label={t("channels:card.label", { app })} className="relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card shadow-[var(--lift)]" data-message-card={card.schema ?? "flattened"}>
+    {hasHeader && <header className={`flex min-w-0 flex-col gap-1 border-t-[3px] border-b border-border/60 px-3.5 py-2.5 ${tone.bar}`}>
+      {card.title && <div className={`break-words type-headline font-semibold ${tone.title}`}>{card.title}</div>}
       {card.subtitle && <div className="break-words type-footnote text-muted-foreground">{card.subtitle}</div>}
       {!!card.tags?.length && <div className="flex flex-wrap gap-1">{card.tags.slice(0, 20).map((tag, i) => <span key={i} className="rounded-md bg-muted px-1.5 type-footnote text-muted-foreground">{tag}</span>)}</div>}
     </header>}
-    <div className="min-w-0 type-body">
+    <div className="min-w-0 px-3.5 py-3 type-body">
       {card.blocks?.length ? <Blocks blocks={card.blocks} app={app} /> : <Md text={text || t("channels:card.noContent", { app })} />}
       {card.truncated && <p className="mt-3 type-footnote text-muted-foreground" data-card-truncated>{t("channels:card.truncated", { app })}</p>}
     </div>
@@ -104,26 +114,56 @@ function reactionGroupKey(r: Pick<ChanReaction, "emoji" | "emoji_ref">, label: s
   return `s:${label}`
 }
 
+function reactionActorDedupKey(r: ChanReaction, index: number): string {
+  const acc = r.actor?.account_id?.trim()
+  if (acc) return `a:${acc}`
+  const party = r.actor?.party_id?.trim()
+  if (party) return `p:${party}`
+  const name = r.actor?.name?.trim()
+  if (name) return `n:${name}`
+  return `i:${index}`
+}
+
+const MAX_VISIBLE_REACTION_NAMES = 3
+
 function ReactionPills({ reactions }: { reactions?: ChanReaction[] }) {
+  const t = useT()
   if (!reactions?.length) return null
-  const grouped = new Map<string, { label: string; names: string[] }>()
-  for (const r of reactions) {
+  const grouped = new Map<string, { label: string; names: string[]; actors: Set<string> }>()
+  for (let i = 0; i < reactions.length; i += 1) {
+    const r = reactions[i]
     const label = formatReactionLabel(r)
     if (!label) continue
     const key = reactionGroupKey(r, label)
-    const entry = grouped.get(key) ?? { label, names: [] }
-    if (r.actor?.name && !entry.names.includes(r.actor.name)) entry.names.push(r.actor.name)
+    const entry = grouped.get(key) ?? { label, names: [], actors: new Set<string>() }
+    const actorKey = reactionActorDedupKey(r, i)
+    if (!entry.actors.has(actorKey)) {
+      entry.actors.add(actorKey)
+      const name = r.actor?.name?.trim()
+      if (name && !entry.names.includes(name)) entry.names.push(name)
+    }
     grouped.set(key, entry)
   }
   if (!grouped.size) return null
   return (
     <div className="flex flex-wrap gap-1 pt-0.5" data-message-reactions>
-      {[...grouped.entries()].map(([key, { label, names }]) => (
-        <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
-          <span>{label}</span>
-          {names.length > 1 && <span className="tabular-nums">{names.length}</span>}
-        </span>
-      ))}
+      {[...grouped.entries()].map(([key, { label, names, actors }]) => {
+        const visible = names.slice(0, MAX_VISIBLE_REACTION_NAMES)
+        const hiddenCount = Math.max(0, actors.size - visible.length)
+        const sep = t("channels:reactions.nameSeparator")
+        const actorSummary = visible.length
+          ? (hiddenCount > 0
+            ? t("channels:reactions.andMore", { names: visible.join(sep), count: hiddenCount })
+            : visible.join(sep))
+          : ""
+        return (
+          <span key={key} title={names.join(", ")} data-reaction-label={label} className="inline-flex max-w-full items-center gap-1 rounded-full bg-muted/80 px-2 py-0.5 type-footnote text-muted-foreground">
+            <span>{label}</span>
+            {actorSummary && <span data-reaction-actors className="max-w-[20rem] truncate">{actorSummary}</span>}
+            {actors.size > 1 && <span className="tabular-nums">{actors.size}</span>}
+          </span>
+        )
+      })}
     </div>
   )
 }
@@ -136,6 +176,27 @@ const UNAVAILABLE = {
 const unavailableKey = (code?: string) => (code && Object.hasOwn(UNAVAILABLE, code) ? UNAVAILABLE[code as keyof typeof UNAVAILABLE] : undefined)
 
 /** Shared by the space's recent messages and the read-only IM conversation. */
+/** True when `m` renders a single standalone card whose own frame replaces the outer message bubble. */
+export function isStandaloneCardMessage(
+  m: Pick<ChanMessage, "text" | "status" | "purged" | "attachments" | "content_v2" | "kind" | "deleted_at">,
+): boolean {
+  if (m.purged || m.text === null || m.status === "recalled" || m.deleted_at != null || isSystemNoticeRecord(m)) {
+    return false
+  }
+  const validAttachments = Array.isArray(m.attachments)
+    ? m.attachments.filter((a) => !!a && typeof a === "object")
+    : []
+  const renderedMediaCount = validAttachments.filter(isRenderedMedia).length
+  if (m.content_v2?.blocks?.length) {
+    return (
+      m.content_v2.blocks.length === 1
+      && m.content_v2.blocks[0]?.type === "card"
+      && renderedMediaCount <= collectContentAttachments(m.content_v2).length
+    )
+  }
+  return validAttachments.some((a) => a.type === "card") && renderedMediaCount === 0
+}
+
 export function ChannelMessageBody({ message: m, provider }: {
   message: Pick<ChanMessage, "id" | "text" | "status" | "purged" | "attachments" | "open_url" | "open_provider" | "reactions" | "content_v2" | "kind" | "edited_at" | "deleted_at">
   provider?: string | null
@@ -198,7 +259,16 @@ export function ChannelMessageBody({ message: m, provider }: {
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
   if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.sourceApp")
-  if (m.kind === "system_notice") {
+  if (isSystemNoticeRecord(m)) {
+    const single = hasV2Blocks && m.content_v2!.blocks.length === 1 ? m.content_v2!.blocks[0] : null
+    if (single?.type === "unsupported") {
+      const label = single.unsupported.title?.trim() || unsupportedCategoryLabel(single.unsupported.category)
+      const href = single.unsupported.native_url ? cardLink(single.unsupported.native_url) : null
+      return <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 type-footnote text-muted-foreground" data-message-system-notice>
+        <span className="whitespace-pre-wrap break-words">{label}</span>
+        {href && <a href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="inline-flex items-center gap-1 text-blue hover:underline">{t("channels:card.openLink")}<ExternalLinkIcon className="size-3 shrink-0" /></a>}
+      </div>
+    }
     return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground [&_p]:!text-[inherit] [&_p]:!leading-[inherit] [&_p]:!font-[inherit]" data-message-system-notice>
       {hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
     </div>

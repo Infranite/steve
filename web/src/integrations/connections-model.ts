@@ -31,7 +31,28 @@ const AREA_TO_DOMAIN: Record<string, DomainId> = {
 export const domainOfArea = (area: AreaId): DomainId => AREA_TO_DOMAIN[area] ?? "im"
 
 export const connectionHref = (id: string, focus?: DomainId): string =>
-  `#/integrations/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`
+  connectionHrefWithBase("#/integrations", id, focus)
+
+/** Builds a connection detail hash under a specific base (`#/settings/myconn`, `#/settings/connections`, or `#/integrations`). */
+export const connectionHrefWithBase = (base: string, id: string, focus?: DomainId): string => {
+  const clean = base.replace(/\/+$/, "")
+  return `${clean}/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`
+}
+
+/** Scope filter splitting personal (`我的连接`) and workspace-shared (`连接与账号`) connections. */
+export type ConnectionScope = "all" | "mine" | "shared"
+
+/** Classifies a connection into personal (`true`, acting as you -> 我的连接) vs shared/company (`false`, -> 连接与账号).
+ *  Matches `steve-modules/src/accounts/connections/integration.rs::identity_kind` (`"bot" | "app" => "steve"`) while
+ *  respecting `owner.is_me` so org/team-owned mailboxes and calendars stay in shared `连接与账号`.
+ *  Strictly partitions every connection so none is duplicated or dropped across the two pages. */
+export function isPersonalConnection(c: IConnection, installationKind?: "steve" | "you"): boolean {
+  if (c.identity === "bot" || c.identity === "app") return false
+  if (c.identity === "self") return true
+  if (c.owner !== undefined) return Boolean(c.owner.is_me)
+  if (installationKind !== undefined) return installationKind === "you"
+  return true
+}
 
 export type ConnectionAttention =
   | { kind: "not_installed" }
@@ -195,10 +216,14 @@ export function linkedForDomain(c: IConnection, domain: DomainId): ILinkedSummar
 }
 
 /** Builds the ordered domain projection and flat connection list from `GET /connections/integrations`. */
-export function buildConnectionsModel(x: Integrations): ConnectionsViewModel {
+export function buildConnectionsModel(x: Integrations, scope: ConnectionScope = "all"): ConnectionsViewModel {
   const instByConn = new Map<string, IInstallation>()
+  const kindByConn = new Map<string, "steve" | "you">()
   for (const inst of x.installations) {
-    for (const id of inst.identities) instByConn.set(id.connection.id, inst)
+    for (const id of inst.identities) {
+      instByConn.set(id.connection.id, inst)
+      kindByConn.set(id.connection.id, id.kind)
+    }
   }
 
   const seen = new Set<string>()
@@ -207,6 +232,9 @@ export function buildConnectionsModel(x: Integrations): ConnectionsViewModel {
     for (const c of p.connections) {
       if (seen.has(c.id)) continue
       seen.add(c.id)
+      const personal = isPersonalConnection(c, kindByConn.get(c.id))
+      if (scope === "mine" && !personal) continue
+      if (scope === "shared" && personal) continue
       const providerId = c.provider || p.id
       const providerName = c.provider_name || p.name
       all.push({
@@ -256,6 +284,17 @@ export type ConnectionsFilter = {
   domainLabels?: Partial<Record<DomainId, string>>
 }
 
+/** Build the connection subtitle from the provider, plugin, and the connection's own tenant target.
+ * Never inherits `owner.name` (the linked workspace/contact party), avoiding cross-platform org leaks. */
+export function connectionSubline(r: ResolvedConnection): string {
+  const c = r.connection
+  const parts: string[] = [r.providerName]
+  if (c.plugin_id && c.plugin_id !== r.providerId) parts.push(c.plugin_id)
+  const tenant = c.tenant_name?.trim()
+  if (tenant && tenant !== c.name.trim() && tenant !== r.providerName) parts.push(tenant)
+  return parts.join(" · ")
+}
+
 function matchesQuery(r: ResolvedConnection, q: string, domainLabels?: Partial<Record<DomainId, string>>): boolean {
   if (!q) return true
   const c = r.connection
@@ -267,7 +306,7 @@ function matchesQuery(r: ResolvedConnection, q: string, domainLabels?: Partial<R
     c.adapter,
     c.adapter_name,
     c.plugin_id ?? "",
-    c.owner?.name ?? "",
+    c.tenant_name ?? "",
     ...r.domains.map((d) => domainLabels?.[d] ?? d),
   ]
   return parts.some((s) => s.toLowerCase().includes(q))
@@ -371,4 +410,82 @@ export function displayableHandle(c: IConnection): string | null {
   if (!h || h === c.name.trim()) return null
   if (/^[a-z0-9._-]+:(id|stable):/i.test(h)) return null
   return h
+}
+
+/** Whether `c` is a live, installed bot-identity connection. */
+export function isActiveBotConnection(
+  c: Pick<IConnection, "identity" | "installed" | "status">,
+): boolean {
+  return c.identity === "bot" && c.installed && c.status !== "revoked"
+}
+
+/**
+ * Concrete IM providers that declare a built-in bot adapter (`identity: "bot"`) yet have no
+ * active bot connection in the workspace, so the IM section can offer a visible add-bot action.
+ */
+export function providersMissingBot(
+  providers: readonly IProvider[],
+  domain: DomainId,
+): IProvider[] {
+  if (domain !== "im") return []
+  return providers.filter(
+    (p) =>
+      p.id !== GENERIC_TRANSPORT_PROVIDER &&
+      p.adapters.some((a) => a.identity === "bot") &&
+      !p.connections.some((c) => isActiveBotConnection(c)),
+  )
+}
+
+export type ProviderIdentityLayout<P> = {
+  split: boolean
+  hasBuiltInBotAdapter: boolean
+  hasActiveBot: boolean
+  expandBuiltInBotGuide: boolean
+  botInstallations: IInstallation[]
+  selfInstallations: IInstallation[]
+  botPlugins: P[]
+  selfPlugins: P[]
+}
+
+/**
+ * Splits a provider page cleanly into Bot (built-in app / bot plugin) and As-you (service-hosted
+ * plugin / self identity) sections strictly from declared adapter and connection identities.
+ */
+export function buildProviderIdentityLayout<P>(
+  provider: IProvider,
+  installations: readonly IInstallation[],
+  plugins: readonly P[],
+  getIdentities: (plugin: P) => readonly ("self" | "bot")[] | undefined,
+): ProviderIdentityLayout<P> {
+  const providerAdapters = new Set(provider.adapters.map((a) => a.id))
+  const hasBuiltInBotAdapter = provider.adapters.some((a) => a.identity === "bot")
+  const hasActiveBot = provider.connections.some((c) => isActiveBotConnection(c))
+  const botInstallations: IInstallation[] = []
+  const selfInstallations: IInstallation[] = []
+
+  for (const inst of installations) {
+    const isService = inst.identities.some((i) => !providerAdapters.has(i.connection.adapter))
+    const hasBot = inst.identities.some((i) => i.connection.identity === "bot")
+    if (isService && !hasBot) selfInstallations.push(inst)
+    else botInstallations.push(inst)
+  }
+
+  const botPlugins: P[] = []
+  const selfPlugins: P[] = []
+  for (const entry of plugins) {
+    const ids = getIdentities(entry) ?? []
+    if (ids.length > 0 && ids.every((id) => id === "bot")) botPlugins.push(entry)
+    else selfPlugins.push(entry)
+  }
+
+  return {
+    split: hasBuiltInBotAdapter && (selfPlugins.length > 0 || selfInstallations.length > 0),
+    hasBuiltInBotAdapter,
+    hasActiveBot,
+    expandBuiltInBotGuide: hasBuiltInBotAdapter && !hasActiveBot,
+    botInstallations,
+    selfInstallations,
+    botPlugins,
+    selfPlugins,
+  }
 }

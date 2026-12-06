@@ -26,6 +26,7 @@ export default {
     rules: "流程",
     schedules: "定时任务",
     sources: "事件源",
+    signals: "信号",
   },
   /* today's signals, the line under the title */
   pulse: {

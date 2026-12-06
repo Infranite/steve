@@ -1,4 +1,5 @@
 import type { ChanMessage } from "@/api/channels"
+import type { UnsupportedCategory } from "@/gen/channel-v2"
 /** Steve conversations in channel spaces and their message history. */
 import { modReq, type ConversationMessage } from "@/api"
 
@@ -18,8 +19,12 @@ export type ConvBadge = { space: string; space_id: string; name: string; kind: s
   connection?: string | null }
 /** platform-agnostic authorship of a conversation's latest visible preview message */
 export type LastAuthor = "me" | "steve" | "other"
+/** structured metadata for system notices or single unsupported blocks, localized per viewer locale */
+export type LastPreview =
+  | { kind: "system_notice"; text?: string | null }
+  | { kind: "unsupported"; category: UnsupportedCategory; platform_type: string; title?: string | null }
 /** `unread`: new messages since you last opened it here, counted up to 100 (newer Hubs) */
-export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_author: LastAuthor; last_sender_name?: string | null; closed: boolean; unread?: number }
+export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_preview?: LastPreview | null; last_author: LastAuthor; last_sender_name?: string | null; closed: boolean; unread?: number }
 export type ConvMessage = ConversationMessage & { channel_message?: ChanMessage | null }
 
 /** what Steve did with a received message of the record (#243) */
@@ -51,12 +56,14 @@ export type SkipDetail = {
   source_message_id?: string | null
 }
 /** `main_turn`: your `/bot` command answered in your own conversation (no account of yours may answer in the chat): its turn there */
-export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null; skip?: SkipDetail | null }
+export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null; out_send_at?: number | null; skip?: SkipDetail | null }
 /** one message of a channel conversation's record: received ones say what Steve did with them, sent ones their send state;
  *  `turn`: the conversation message that already shows it */
-export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null } }
+export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null; send_at?: number | null } }
 export type RecordBeforeCursor = { before: number; before_id: string }
 export type RecordAfterCursor = { after: number; after_id: string }
+export type RecordRemoteCursor = { before_ms: number; page_token?: string | null }
+export type RecordRemoteStatus = "idle" | "fetched" | "exhausted" | "unsupported" | "unavailable" | "error"
 export type RecordAroundFallback = "missing" | "purged"
 export type RecordPage = {
   records: ConvRecord[]
@@ -66,6 +73,10 @@ export type RecordPage = {
   newer?: RecordAfterCursor | null
   around_found?: boolean
   around_reason?: RecordAroundFallback | null
+  remote_more?: boolean
+  remote_next?: RecordRemoteCursor | null
+  history_end?: boolean
+  remote_status?: RecordRemoteStatus
 }
 /** an entry of the channel switcher: a channel account you see and how many of its conversations have new messages */
 export type ChannelEntry = { connection: string; name: string; provider: string; mode: "bot" | "self"; status: string; conversations: number; unread: number }
@@ -81,7 +92,24 @@ export const conversationsApi = {
   /** the channel switcher */
   channels: () => modReq<{ channels: ChannelEntry[] }>("GET", "/conversations/channels").then((r) => r.channels),
   /** a page of the record, oldest first */
-  record: (space: string, before?: RecordBeforeCursor | null, limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}${before ? `&before=${before.before}&before_id=${e(before.before_id)}` : ""}`),
+  record: (
+    space: string,
+    before?: RecordBeforeCursor | null,
+    limit = 100,
+    remote?: { includeRemote: true; before?: number; pageToken?: string | null },
+  ) => {
+    const q = new URLSearchParams({ limit: String(limit) })
+    if (before) {
+      q.set("before", String(before.before))
+      q.set("before_id", before.before_id)
+    }
+    if (remote?.includeRemote) {
+      q.set("include_remote", "true")
+      if (remote.before != null) q.set("remote_before", String(remote.before))
+      if (remote.pageToken?.trim()) q.set("remote_page_token", remote.pageToken.trim())
+    }
+    return modReq<RecordPage>("GET", `/conversations/${e(space)}/record?${q.toString()}`)
+  },
   /** a context window of the record centered on a specific message, oldest first */
   recordAround: (space: string, messageId: string, limit?: number) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?around=${e(messageId)}${limit ? `&limit=${limit}` : ""}`),
   /** a newer page of the record strictly after the given cursor, oldest first */

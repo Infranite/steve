@@ -1,9 +1,9 @@
-import { PermissionPolicyPanel, SessionPermission } from "@/approval"
+import { SessionPermission } from "@/approval"
 import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
 import { useItemState, useViewKinds } from "@/data/sync"
 import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
-import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
+import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
 import { VirtualList } from "@/components/virtual-list"
 import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
@@ -28,8 +28,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { draftKey, newClientId } from "@/composer-draft"
 import { copyText } from "@/lib/clipboard"
-import { GitHubMoreRow } from "@/github/index"
-import { HubMore } from "@/hub-ui"
+import { PlaceMenuItems, usePlaceHub } from "@/workspace-switcher"
 import { lazyView } from "@/lazy"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker } from "@/effort-picker"
@@ -59,16 +58,17 @@ import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
 import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
-import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
+import { BotName, closeSheet, Empty, getTheme, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, Chevron, Panel, Section, Tile } from "@/ui"
+import { disambiguateActors, formatActorName, memberActor, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { useMe } from "@/mine"
 import { Composer, type ComposerHandle } from "@/composer"
 import { ReplyBlock, SessionBlock } from "@/thread/transcript"
 import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, ChevronsUpDownIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlusIcon, RotateCcwIcon, SettingsIcon, ShieldCheckIcon, SquareTerminalIcon, StarIcon, SunMoonIcon, TrashIcon, XIcon, ZapIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
@@ -102,6 +102,7 @@ function Modal({ open, title, desc, children, footer, wide }: { open: boolean; t
 }
 export function HandoffDialog({ item, session }: { item: string; session?: string }) {
   const t = useT()
+  useShellStore()
   const i = getItem(item)
   const prev = (session ? getSession(session) : undefined) ?? (i ? active(i) ?? getSession(i.ss[i.ss.length - 1] ?? "") : undefined)
   const curBot = prev?.b ?? i?.b ?? "steve"
@@ -117,6 +118,8 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
   const [placementError, setPlacementError] = useState<BotPlacementError>()
   useEffect(() => setPlacementError(undefined), [mode, bot, harness, model, effort, makeDefault])
   if (!i) return null
+  const nextBotId = mode === "bot" ? bot : curBot
+  const mainBotDefaultLocked = !st.owner && isMainBotId(nextBotId)
   const activeHarness = mode === "bot" ? (st.bots[bot]?.harness ?? curHarness) : mode === "harness" ? harness : curHarness
   const canSubmit = !busy && (mode === "same" || (mode === "harness" ? !!harness : !!st.bots[bot]))
   const showDefaultCheck = mode === "harness" || (mode === "same" && (!!model || effort !== "default"))
@@ -124,10 +127,11 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
     setPlacementError(undefined)
     setBusy(true)
     const eff = effort !== "default" ? { effort } : {}
+    const allowDefault = showDefaultCheck && makeDefault && !mainBotDefaultLocked
     const choice = mode === "same"
-      ? { ...(model ? { model } : {}), ...eff, ...(showDefaultCheck && makeDefault ? { make_bot_default: true } : {}) }
+      ? { ...(model ? { model } : {}), ...eff, ...(allowDefault ? { make_bot_default: true } : {}) }
       : mode === "harness"
-        ? { harness, ...(model ? { model } : {}), ...eff, ...(makeDefault ? { make_bot_default: true } : {}) }
+        ? { harness, ...(model ? { model } : {}), ...eff, ...(allowDefault ? { make_bot_default: true } : {}) }
         : { bot, ...(model ? { model } : {}), ...eff }
     const next = await handoff({ item, session }, choice, setPlacementError)
     setBusy(false)
@@ -159,10 +163,28 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
           <ModelPicker field testId="handoff-model" harness={activeHarness} value={model} onChange={setModel} allowDefault defaultLabel={t("views:handoff.modelDefault")} /></Field>}
         {activeHarness && <Field><FieldLabel>{t("views:handoff.chooseEffort")}</FieldLabel>
           <EffortPicker wide testId="handoff-effort" label={t("views:handoff.chooseEffort")} harness={activeHarness} model={model || null} value={effort} defaultLabel={t("views:handoff.effortInherit")} onChange={setEffort} /></Field>}
-        {showDefaultCheck && <label className="flex cursor-pointer items-start gap-2.5 type-callout" data-handoff-make-default>
-          <Checkbox checked={makeDefault} onCheckedChange={(v) => setMakeDefault(!!v)} className="mt-0.5" />
-          <span className="min-w-0 flex-1"><span className="block">{t("views:handoff.makeBotDefault", { bot: st.bots[curBot]?.n ?? curBot })}</span>
-            <span className="block type-footnote text-muted-foreground">{t("views:handoff.makeBotDefaultDesc")}</span></span>
+        {showDefaultCheck && <label
+          className={cn("flex items-start gap-2.5 type-callout", mainBotDefaultLocked ? "cursor-not-allowed opacity-80" : "cursor-pointer")}
+          data-handoff-make-default
+          data-locked={mainBotDefaultLocked ? "true" : undefined}
+        >
+          <Checkbox
+            checked={makeDefault && !mainBotDefaultLocked}
+            disabled={mainBotDefaultLocked}
+            onCheckedChange={(v) => { if (!mainBotDefaultLocked) setMakeDefault(!!v) }}
+            className="mt-0.5"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="block">{t("views:handoff.makeBotDefault", { bot: st.bots[nextBotId]?.n ?? nextBotId })}</span>
+            <span
+              className="block type-footnote text-muted-foreground"
+              data-handoff-make-default-note={mainBotDefaultLocked ? "owner-only" : undefined}
+            >
+              {mainBotDefaultLocked
+                ? t("views:handoff.makeBotDefaultOwnerOnly", { bot: st.bots[nextBotId]?.n ?? nextBotId })
+                : t("views:handoff.makeBotDefaultDesc")}
+            </span>
+          </span>
         </label>}
         {placementError && <BlockedPlacement blocked={placementError.blocked} />}
       </FieldGroup>
@@ -1243,33 +1265,111 @@ export function ItemView({ id }: { id: string }) {
 
 /* ═════════ 设置 / Bot ═════════ */
 export const PLUGIN_ICON: Record<string, any> = { mail: MailIcon, calendar: CalendarIcon, message: MessageSquareIcon, git: GitPullRequestIcon, shield: LockIcon, list: ListIcon, zap: ZapIcon }
-/** 我: the user's own contact (称呼、时区、语言) */
-function MeRow() {
-  const t = useT()
-  return <Panel><Row icon={<ActorAvatar actorId="me" size={32} tooltip={false} />} title={st.me?.name || t("views:more.me")} sub={t("views:more.meSub")} onClick={() => go("#/contacts/me")} data-more-me><Chevron /></Row></Panel>
-}
+/** Mobile 我的 page (compare-mobile.png): profile + publications, combined Workspace/Hub switch,
+ *  the desktop sidebar's remaining groups (Work, Messages & people, Bots & automation), and quick rows
+ *  for Appearance, Permissions, and Settings pointing at the current settings routes. */
 export function MoreView() {
   useShellStore()
   const t = useT()
+  const me = useMe()
+  const { hubs, hubName, macApp, switchHub } = usePlaceHub()
+  const themePref = getTheme()
+  const hasHubUpdate = Boolean(st.update?.owner)
+  const ws = st.workspace
+  const meName = st.me?.name || me?.name || t("views:more.me")
+  const meAvatar = st.me ? <ActorAvatar actorId="me" size={32} tooltip={false} /> : <ActorAvatar actor={me ? memberActor(me, true) : { kind: "person", name: "" }} size={32} tooltip={false} />
   const groups = [
-    { key: "primary", name: "", rows: [["projects", t("views:more.projects"), t("views:more.projectsSub", { name: st.workspace?.name }), FolderIcon], ["publications", t("views:more.publications"), t("views:more.publicationsSub"), UploadIcon]] },
-    { key: "messages", name: t("core:navGroup.messages"), rows: [["feed", t("views:more.feed"), t("views:more.feedSub"), NewspaperIcon], ["channels", t("views:more.channels"), t("views:more.channelsSub"), MessagesSquareIcon], ["mail", t("views:more.mail"), t("views:more.mailSub"), MailIcon], ["contacts", t("views:more.contacts"), t("views:more.contactsSub"), ContactRoundIcon]] },
-    { key: "library", name: t("core:navGroup.library"), rows: [["knowledge", t("views:more.knowledge"), t("views:more.knowledgeSub"), BookOpenIcon], ["integrations", t("views:more.integrations"), t("views:more.integrationsSub"), PlugIcon]] },
-    { key: "automate", name: t("core:navGroup.automate"), rows: [["bots", t("views:more.bots"), t("views:more.botsSub"), BotIcon], ["sessions", t("views:more.sessions"), t("views:more.sessionsSub"), SquareTerminalIcon], ["auto", t("views:more.auto"), t("views:more.autoSub"), WorkflowIcon], ["capabilities", t("views:more.capabilities"), t("views:more.capabilitiesSub"), BlocksIcon], ["signals", t("views:more.signals"), t("views:more.signalsSub"), RadioIcon]] },
-    { key: "more", name: t("core:navGroup.more"), rows: [/* the devices page is the first row of the Hub section below */["stats", t("views:more.stats"), t("views:more.statsSub"), ChartNoAxesColumnIcon], ["accounts", t("views:more.accounts"), t("views:more.accountsSub"), KeyRoundIcon], ["vault", t("views:more.vault"), t("views:more.vaultSub"), LockIcon], ["settings", t("views:more.settings"), t("views:more.settingsSub"), SettingsIcon]] },
+    {
+      key: "work",
+      name: t("core:navGroup.work"),
+      rows: [
+        ["projects", t("views:more.projects"), t("views:more.projectsSub", { name: ws?.name }), FolderIcon],
+        ["knowledge", t("views:more.knowledge"), t("views:more.knowledgeSub"), BookOpenIcon],
+      ],
+    },
+    {
+      key: "messages",
+      name: t("core:navGroup.messages"),
+      rows: [
+        ["feed", t("views:more.feed"), t("views:more.feedSub"), NewspaperIcon],
+        ["channels", t("views:more.channels"), t("views:more.channelsSub"), MessagesSquareIcon],
+        ["mail", t("views:more.mail"), t("views:more.mailSub"), MailIcon],
+        ["contacts", t("views:more.contacts"), t("views:more.contactsSub"), ContactRoundIcon],
+      ],
+    },
+    {
+      key: "automate",
+      name: t("core:navGroup.automate"),
+      rows: [
+        ["bots", t("views:more.bots"), t("views:more.botsSub"), BotIcon],
+        ["sessions", t("views:more.sessions"), t("views:more.sessionsSub"), SquareTerminalIcon],
+        ["auto", t("views:more.auto"), t("views:more.autoSub"), WorkflowIcon],
+        ["stats", t("views:more.stats"), t("views:more.statsSub"), ChartNoAxesColumnIcon],
+      ],
+    },
   ] as const
   return (
     <Page title={t("views:more.title")} max={640}>
       <div className="flex flex-col gap-8">
-        <MeRow />
-        <Panel><Row icon={<ActorAvatar actorId="steve" size={44} />} className="py-3" title={<span className="type-headline">{st.bots.steve?.n ?? "Steve"}</span>} sub={t("views:more.steveSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel>
-        {groups.map((group) => <Section key={group.key} label={group.name} data-more-group={group.key}><Panel>{group.rows.map(([h, title, s, I]) => (
-          <Row key={h} icon={<Tile I={I} />} title={title} sub={s} onClick={() => go("#/" + h)} data-more-nav={h}><Chevron /></Row>
-        ))}</Panel></Section>)}
-        <HubMore />
-        <Panel><GitHubMoreRow /></Panel>
-        <Section label={t("core:approval.title")}><PermissionPolicyPanel /></Section>
-        <Panel><Row title={t("views:more.appearance")}><ThemeSwitch labels /></Row></Panel>
+        <div className="flex flex-col gap-3">
+          <Panel>
+            <Row icon={meAvatar} title={meName} sub={t("views:more.meSub")} onClick={() => go("#/settings/profile")} data-more-me><Chevron /></Row>
+            <Row icon={<Tile I={UploadIcon} />} title={t("views:more.publications")} sub={t("views:more.publicationsSub")} onClick={() => go("#/publications")} data-more-nav="publications"><Chevron /></Row>
+          </Panel>
+          {ws && (
+            <Panel>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      className="flex w-full min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-accent"
+                      data-more-place
+                      data-ws-switch
+                    />
+                  }
+                >
+                  <span className="flex size-8 shrink-0 items-center justify-center"><ActorAvatar actorId="steve" size={26} tooltip={false} /></span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate type-body font-medium text-foreground">{ws.name}</span>
+                    <span className="block truncate type-footnote text-muted-foreground">{macApp ? t("shell:space.label") : `${t("shell:space.label")} · ${hubName}`}</span>
+                  </span>
+                  <ChevronsUpDownIcon className="size-4 shrink-0 text-tertiary" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="min-w-64" data-place-menu>
+                  <PlaceMenuItems hubs={hubs} onSwitchHub={switchHub} macApp={macApp} />
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </Panel>
+          )}
+        </div>
+        {groups.map((group) => (
+          <Section key={group.key} label={group.name} data-more-group={group.key}>
+            <Panel>
+              {group.rows.map(([h, title, s, I]) => (
+                <Row key={h} icon={<Tile I={I} />} title={title} sub={s} onClick={() => go("#/" + h)} data-more-nav={h}><Chevron /></Row>
+              ))}
+            </Panel>
+          </Section>
+        ))}
+        <Panel data-more-settings-block>
+          <Row icon={<Tile I={SunMoonIcon} />} title={t("views:more.appearance")} sub={t(`core:theme.${themePref}`)} onClick={() => go("#/settings/look")} data-more-nav="settings/look"><Chevron /></Row>
+          <Row icon={<Tile I={ShieldCheckIcon} />} title={t("views:more.permissions")} sub={t("views:more.permissionsSub")} onClick={() => go("#/settings/permissions")} data-more-nav="settings/permissions"><Chevron /></Row>
+          <Row
+            icon={<Tile I={SettingsIcon} />}
+            title={
+              <span className="flex items-center gap-1.5">
+                <span>{t("views:more.settings")}</span>
+                {hasHubUpdate && <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-label={t("core:sidebar.updateDotAria")} data-more-settings-dot />}
+              </span>
+            }
+            sub={t(st.owner ? "views:more.settingsSubAdmin" : "views:more.settingsSub")}
+            onClick={() => go("#/settings")}
+            data-more-nav="settings"
+          >
+            <Chevron />
+          </Row>
+        </Panel>
       </div>
     </Page>
   )

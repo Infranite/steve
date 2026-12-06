@@ -4,9 +4,10 @@ name: PR description
 # description is edited, so fixing a description re-runs seconds of linting instead of the whole
 # CI workflow. Branch rules on main require the `PR description` check, by that name, next to
 # `CI gate`. A merge queue run has no description to check and passes.
+# pre-online has no branch rule; the coordinator merges into it only after a PR's CI passes.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, pre-online]
     types: [opened, synchronize, reopened, edited]
   merge_group:
 permissions:

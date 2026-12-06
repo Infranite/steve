@@ -566,7 +566,7 @@ pub fn knowledge_again(
     let mut complete = true;
     for e in entries {
         let kind = e["source_type"].as_str().unwrap_or("");
-        if kind == "span" {
+        if matches!(kind, "span" | "skip") {
             continue;
         }
         let id = e["source_id"].as_str().unwrap_or("");
@@ -641,4 +641,70 @@ pub fn knowledge_again(
         }
     }
     Ok((out, complete))
+}
+
+#[cfg(test)]
+mod knowledge_again_tests {
+    use super::knowledge_again;
+    use serde_json::json;
+    use steve_store::base::{Level, Visibility, mems::NewMem};
+    use steve_store::knowledge::Memories;
+
+    #[test]
+    fn knowledge_again_ignores_span_and_skip_sentinels_and_keeps_complete() {
+        use steve_modules::testkit::{ME, TestEnv, WS};
+
+        let env = TestEnv::new(|_| {});
+        let mem_id = env
+            .store()
+            .write(|w| -> steve_store::Result<String> {
+                let m = Memories(w).create(
+                    WS,
+                    &NewMem {
+                        kind: "fact".into(),
+                        text: "公开进度记录".into(),
+                        source_type: "manual".into(),
+                        source_id: None,
+                        source_label: "test".into(),
+                        visibility: Visibility::Workspace,
+                        level: Level::Public,
+                        status: "confirmed".into(),
+                        valid_until: None,
+                        writer: "manual".into(),
+                        decision_id: None,
+                        created_by: ME.into(),
+                        pinned: false,
+                        about: Vec::new(),
+                    },
+                )?;
+                Ok(m.id)
+            })
+            .expect("seed mem");
+
+        let entries = vec![
+            json!({"source_type": "mem", "source_id": mem_id, "source_label": "test"}),
+            json!({"source_type": "span", "text": "quoted", "reason": "r"}),
+            json!({"source_type": "skip", "reason": "all_public"}),
+        ];
+        let (loaded, complete) = env
+            .store()
+            .read(|r| knowledge_again(r, WS, &entries))
+            .expect("knowledge_again");
+        assert!(complete, "span and skip sentinels must keep complete=true");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].source_id, mem_id);
+
+        let with_unknown = vec![
+            json!({"source_type": "skip", "reason": "all_public"}),
+            json!({"source_type": "unknown_kind", "source_id": "x"}),
+        ];
+        let (_, complete_unknown) = env
+            .store()
+            .read(|r| knowledge_again(r, WS, &with_unknown))
+            .expect("knowledge_again unknown");
+        assert!(
+            !complete_unknown,
+            "unknown source_type must still fail closed (complete=false)"
+        );
+    }
 }

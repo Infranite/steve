@@ -2,20 +2,16 @@
  * 任务/会议与审批) rather than vendor. Each account connection projects into the domains it actually serves and opens
  * the same single-connection detail page (#/integrations/connections/:id?focus=<domain>).
  * Routes: #/integrations, #/integrations/connections/:id, #/integrations/:provider. */
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import {
   ArrowUpRightIcon,
-  CalendarIcon,
+  BotIcon,
   ChevronRightIcon,
   CpuIcon,
-  GitPullRequestIcon,
-  HashIcon,
-  MailIcon,
-  MessagesSquareIcon,
   PlugIcon,
   PlusIcon,
   SearchIcon,
-  WebhookIcon,
+  UserRoundIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -24,6 +20,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
 import { lang, t as tr, useT } from "@/i18n"
 import { hubQueryKey, useHubQuery } from "@/data/use-hub-query"
 import { qc } from "@/data/sync"
@@ -59,11 +56,15 @@ import {
 } from "@/api/integrations"
 import {
   buildConnectionsModel,
+  buildProviderIdentityLayout,
+  connectionHrefWithBase,
+  connectionSubline,
   filterAccountConnections,
   filterDomainSections,
+  providersMissingBot,
   shouldShowBrowseControls,
+  type ConnectionScope,
   type DomainSection,
-  type ResolvedConnection,
 } from "@/integrations/connections-model"
 import {
   AttentionBadge,
@@ -77,27 +78,15 @@ import { cleanupApi, type Leftover } from "@/api/cleanup"
 import { FeishuGuide } from "@/integrations/feishu"
 import { InstallationCard } from "@/integrations/installation"
 import { CleanupDialog, DisconnectDialog, type DisconnectRequest } from "@/integrations/disconnect"
+import { ProviderGlyph } from "@/integrations/provider-glyph"
 
-const ICON: Record<string, typeof PlugIcon> = {
-  ext_ws: WebhookIcon,
-  feishu: MessagesSquareIcon,
-  github: GitPullRequestIcon,
-  mail: MailIcon,
-  slack: HashIcon,
-  gcal: CalendarIcon,
-  ics: CalendarIcon,
-  cal_demo: CalendarIcon,
-}
-
-/** Provider mark used on provider setup pages and installation cards. */
-export const ProviderGlyph = ({ id }: { id: string }) => {
-  const I = ICON[id] ?? PlugIcon
-  return <I className="size-4 text-muted-foreground" strokeWidth={1.5} aria-hidden />
-}
+export { ProviderGlyph }
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
-const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+// Subscribe strictly to config-plane events so Connections overview does not refetch during
+// background member sync, space metadata updates, messages, calendar/mail sync, or contact edits.
+const INTEGRATIONS_EVENTS = ["connection", "account_config", "channel", "persona"] as const
 const PLUGIN_EVENTS = ["connection"] as const
 const PLUGINS_QUERY_KEY = ["integrations", "plugins"] as const
 
@@ -106,12 +95,37 @@ type PluginModal =
   | { kind: "connect"; storeId: string; pluginId: string }
   | { kind: "companion"; storeId: string; pluginId: string; thenConnect: boolean }
 
-/** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
-export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
+/** #/integrations, #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
+export function IntegrationsRoute({
+  id,
+  sub,
+  scope = "all",
+  baseHref = "#/integrations",
+  embedded = false,
+  title: titleProp,
+  subtitle: subtitleProp,
+  wsScope,
+  paneId = "connections",
+  repoExtra,
+  footerSlot,
+}: {
+  id?: string
+  sub?: string
+  scope?: ConnectionScope
+  baseHref?: string
+  embedded?: boolean
+  title?: string
+  subtitle?: ReactNode
+  wsScope?: string | null
+  paneId?: string
+  repoExtra?: ReactNode
+  footerSlot?: ReactNode
+}) {
   const t = useT()
+  const pageTitle = titleProp ?? t("integrations:page.title")
   const isConnectionDetail = id === "connections" && Boolean(sub)
   const needsPlugins = !isConnectionDetail
-  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS, refetchOnVisible: true })
   const P = useHubQuery(PLUGINS_QUERY_KEY, () => pluginsApi.list(), {
     events: PLUGIN_EVENTS,
     enabled: needsPlugins,
@@ -119,10 +133,20 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   })
   const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
   const [pluginModal, setPluginModal] = useState<PluginModal | null>(null)
-  const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
+  const back: [string, string] | undefined = id ? [baseHref, pageTitle] : undefined
   const pluginsView = P.data ?? null
   const pluginOwner = Boolean(pluginsView?.owner)
   const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
+  const wrap = (children: ReactNode, titleOverride = pageTitle, wideOverride = true) =>
+    embedded ? (
+      <SettingsFrame title={titleOverride} sub={id ? undefined : subtitleProp} wsScope={id ? undefined : wsScope} back={back} wide={wideOverride} paneId={paneId}>
+        {children}
+      </SettingsFrame>
+    ) : (
+      <Page title={titleOverride} back={back} max={wideOverride ? 760 : 720}>
+        {children}
+      </Page>
+    )
 
   const openPluginConnect = (entry: PluginEntry) =>
     setPluginModal({ kind: "connect", storeId: entry.store.id, pluginId: entry.plugin.id })
@@ -154,7 +178,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
         onConnected={async (connectionId) => {
           setPluginModal(null)
           await Promise.all([L.reload(), P.reload()])
-          go(connectionDetailHref(connectionId))
+          go(embedded ? connectionHrefWithBase(baseHref, connectionId) : connectionDetailHref(connectionId))
         }}
       />
     ) : pluginModal?.kind === "companion" && modalEntry?.plugin.installed?.companion ? (
@@ -186,9 +210,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   if (L.loading) {
     return (
       <>
-        <Page title={t("integrations:page.title")} back={back}>
-          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-        </Page>
+        {wrap(<div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>)}
         {disconnectModal}
         {pluginModalNode}
       </>
@@ -197,7 +219,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   if (L.error || !L.data) {
     return (
       <>
-        <Page title={t("integrations:page.title")} back={back}><Empty title={L.error?.message ?? ""} /></Page>
+        {wrap(<Empty title={L.error?.message ?? ""} />)}
         {disconnectModal}
         {pluginModalNode}
       </>
@@ -209,6 +231,15 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
         <ConnectionsOverview
           x={L.data}
           plugins={pluginsView}
+          scope={scope}
+          baseHref={baseHref}
+          embedded={embedded}
+          title={pageTitle}
+          sub={subtitleProp}
+          wsScope={wsScope}
+          paneId={paneId}
+          repoExtra={repoExtra}
+          footerSlot={footerSlot}
           onConnectPlugin={openPluginConnect}
           onConfigureCompanion={(e) => openPluginCompanion(e, true)}
         />
@@ -229,14 +260,23 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           focus={focus}
           x={L.data}
           reload={() => void L.reload()}
-          onDisconnect={(req) => setLeave({ req, afterDone: () => go("#/integrations") })}
+          embedded={embedded}
+          back={[baseHref, pageTitle]}
+          paneId={paneId}
+          onDisconnect={(req) => setLeave({ req, afterDone: () => go(baseHref) })}
         />
         {disconnectModal}
         {pluginModalNode}
       </>
     )
   }
-  const providerId = id.split("?")[0]
+  const rawProviderId = id.split("?")[0]
+  let providerId = rawProviderId
+  try {
+    providerId = decodeURIComponent(rawProviderId)
+  } catch {
+    providerId = rawProviderId
+  }
   const p = L.data.providers.find((x) => x.id === providerId)
   const platformPlugins = providerPluginsForPlatform(pluginsView, providerId)
   return (
@@ -248,20 +288,18 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           x={L.data}
           plugins={platformPlugins}
           pluginOwner={pluginOwner}
+          baseHref={baseHref}
+          backLabel={pageTitle}
+          embedded={embedded}
+          paneId={paneId}
           onConnectPlugin={openPluginConnect}
           onConfigureCompanion={(e) => openPluginCompanion(e, true)}
           onDisconnect={(req) => setLeave({ req })}
         />
       ) : P.loading ? (
-        <Page title={t("integrations:page.title")} back={back} max={720}>
-          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-        </Page>
+        wrap(<div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>, pageTitle, false)
       ) : platformPlugins.length > 0 ? (
-        <Page
-          title={resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId}
-          back={back}
-          max={720}
-        >
+        wrap(
           <div className="flex flex-col gap-6" data-provider-page={providerId}>
             <InstalledPluginsSection
               entries={platformPlugins}
@@ -272,16 +310,14 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
               onConnect={openPluginConnect}
               onConfigureCompanion={(e) => openPluginCompanion(e, true)}
             />
-          </div>
-        </Page>
+          </div>,
+          resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId,
+          false,
+        )
       ) : P.error ? (
-        <Page title={t("integrations:page.title")} back={back}>
-          <Empty title={P.error.message} />
-        </Page>
+        wrap(<Empty title={P.error.message} />)
       ) : (
-        <Page title={t("integrations:page.title")} back={back}>
-          <Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} />
-        </Page>
+        wrap(<Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} />)
       )}
       {disconnectModal}
       {pluginModalNode}
@@ -291,28 +327,40 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
 
 /* ═════════ overview (by capability domain / by account) ═════════ */
 
-function rowSubline(r: ResolvedConnection): string {
-  const c = r.connection
-  const parts: string[] = [r.providerName]
-  if (c.plugin_id && c.plugin_id !== r.providerId) parts.push(c.plugin_id)
-  if (c.owner && !c.owner.is_me && c.owner.name && c.owner.name !== c.name) parts.push(c.owner.name)
-  return parts.join(" · ")
-}
-
 function ConnectionsOverview({
   x,
   plugins,
+  scope,
+  baseHref,
+  embedded,
+  title,
+  sub,
+  wsScope,
+  paneId,
+  repoExtra,
+  footerSlot,
   onConnectPlugin,
   onConfigureCompanion,
 }: {
   x: Integrations
   plugins: PluginsView | null
+  scope: ConnectionScope
+  baseHref: string
+  embedded: boolean
+  title: string
+  sub?: ReactNode
+  wsScope?: string | null
+  paneId: string
+  repoExtra?: ReactNode
+  footerSlot?: ReactNode
   onConnectPlugin: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
 }) {
   const t = useT()
-  const model = useMemo(() => buildConnectionsModel(x), [x])
-  const installedProviders = useMemo(() => installedProviderPlugins(plugins), [plugins])
+  const model = useMemo(() => buildConnectionsModel(x, scope), [x, scope])
+  const installedProviders = useMemo(() => (scope === "mine" ? [] : installedProviderPlugins(plugins)), [plugins, scope])
+  const detailHref = (cid: string, focus?: DomainId) =>
+    baseHref === "#/integrations" ? connectionHref(cid, focus) : connectionHrefWithBase(baseHref, cid, focus)
   const [view, setView] = useState<"domain" | "account">("domain")
   const [query, setQuery] = useState("")
   const [domainFilter, setDomainFilter] = useState<DomainId | "all">("all")
@@ -351,36 +399,34 @@ function ConnectionsOverview({
 
   const openConnect = (sec: DomainSection) => {
     if (sec.connectableProviders.length === 1) {
-      go("#/integrations/" + sec.connectableProviders[0].id)
+      go(`${baseHref}/${encodeURIComponent(sec.connectableProviders[0].id)}`)
       return
     }
     if (sec.connectableProviders.length > 1) setPicker(sec)
   }
 
-  return (
-    <Page
-      title={t("integrations:page.title")}
-      sub={model.all.length === 0 ? <span data-none-connected>{t("integrations:page.noneSub")}</span> : undefined}
-      toolbar={
-        model.all.length > 0 ? (
-          <SegmentedControl
-            variant="tray"
-            size="sm"
-            value={view}
-            onChange={(v) => setView(v as "domain" | "account")}
-            aria-label={t("integrations:page.title")}
-            data={{ "data-connections-view-toggle": "" }}
-            options={[
-              { value: "domain", label: t("integrations:view.byDomain"), data: { "data-view-opt": "domain" } },
-              { value: "account", label: t("integrations:view.byAccount"), data: { "data-view-opt": "account" } },
-            ]}
-          />
-        ) : undefined
-      }
-    >
-      {picker && <ConnectPickerDialog section={picker} onClose={() => setPicker(null)} />}
+  const subNode = sub ?? (model.all.length === 0 ? <span data-none-connected>{t("integrations:page.noneSub")}</span> : undefined)
+  const toolbarNode = model.all.length > 0 ? (
+    <SegmentedControl
+      variant="tray"
+      size="sm"
+      value={view}
+      onChange={(v) => setView(v as "domain" | "account")}
+      aria-label={title}
+      data={{ "data-connections-view-toggle": "" }}
+      options={[
+        { value: "domain", label: t("integrations:view.byDomain"), data: { "data-view-opt": "domain" } },
+        { value: "account", label: t("integrations:view.byAccount"), data: { "data-view-opt": "account" } },
+      ]}
+    />
+  ) : undefined
+  const repoInActive = filteredDomains.active.some((s) => s.id === "repo")
 
-      <div className="flex flex-col gap-6" data-integrations data-connections={model.all.length} data-connections-view={view}>
+  const overviewBody = (
+    <>
+      {picker && <ConnectPickerDialog section={picker} baseHref={baseHref} onClose={() => setPicker(null)} />}
+
+      <div className="flex flex-col gap-8" data-integrations data-connections-scope={scope} data-connections={model.all.length} data-connections-view={view}>
         {model.attention.length > 0 && (
           <Notice tone="attention" data-integrations-attention>
             <ul className="flex flex-col gap-1">
@@ -390,7 +436,7 @@ function ConnectionsOverview({
                 return (
                   <li key={r.connection.id}>
                     <a
-                      href={connectionHref(r.connection.id)}
+                      href={detailHref(r.connection.id)}
                       className="hover:underline"
                       data-attention-connection={r.connection.id}
                     >
@@ -467,64 +513,98 @@ function ConnectionsOverview({
 
         {view === "domain" ? (
           <>
-            {filteredDomains.active.map((sec) => (
-              <section key={sec.id} data-domain-section={sec.id}>
-                <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-                  <SectionLabel className="mb-0">
-                    <span className="inline-flex items-center gap-1.5">
-                      <DomainGlyph domain={sec.id} className="size-3.5" />
-                      <span>{domainLabel(sec.id)}</span>
-                      <span className="tabular-nums text-tertiary">{sec.entries.length}</span>
-                    </span>
-                  </SectionLabel>
-                  {sec.connectableProviders.length > 0 && (
-                    <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => openConnect(sec)} data-domain-add={sec.id}>
-                      <PlusIcon className="size-3.5" />
-                      {t("integrations:view.add")}
-                    </Button>
-                  )}
-                </div>
-                <Group>
-                  {sec.entries.map(({ resolved, linked, attention }) => {
-                    const c = resolved.connection
-                    const name = c.name || c.handle
-                    return (
-                      <Row
-                        key={c.id}
-                        controls
-                        icon={<DomainGlyph domain={sec.id} />}
-                        title={
-                          <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="truncate font-medium">{name}</span>
-                            {c.identity === "bot" && <Badge tone="neutral">{t("integrations:view.botTag")}</Badge>}
-                            <AttentionBadge attention={attention} />
-                          </span>
-                        }
-                        sub={rowSubline(resolved)}
-                        onClick={() => go(connectionHref(c.id, sec.id))}
-                        data-connection-row={c.id}
-                        data-connection-domain={sec.id}
-                      >
-                        <div className="flex items-center gap-2">
-                          {linked && linked.count > 0 && (
-                            <a
-                              href={linked.href}
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 type-footnote text-blue hover:bg-accent"
-                              data-row-linked={sec.id}
-                            >
-                              <span>{formatLinkedCount(linked, t)}</span>
-                              <ArrowUpRightIcon className="size-3" aria-hidden />
-                            </a>
-                          )}
-                          <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
-                        </div>
-                      </Row>
-                    )
-                  })}
-                </Group>
-              </section>
-            ))}
+            {filteredDomains.active.map((sec) => {
+              const missingBots = scope !== "mine" && !onlyAttention && !query.trim()
+                ? providersMissingBot(sec.connectableProviders, sec.id)
+                : []
+              return (
+                <section key={sec.id} data-domain-section={sec.id}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                    <SectionLabel className="mb-0">
+                      <span className="inline-flex items-center gap-1.5">
+                        <DomainGlyph domain={sec.id} className="size-3.5" />
+                        <span>{domainLabel(sec.id)}</span>
+                        <span className="tabular-nums text-tertiary">{sec.entries.length}</span>
+                      </span>
+                    </SectionLabel>
+                    {sec.connectableProviders.length > 0 && (
+                      <Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" onClick={() => openConnect(sec)} data-domain-add={sec.id}>
+                        <PlusIcon className="size-3.5" />
+                        {t("integrations:view.add")}
+                      </Button>
+                    )}
+                  </div>
+                  <Group>
+                    {sec.entries.map(({ resolved, linked, attention }) => {
+                      const c = resolved.connection
+                      const name = c.name || c.handle
+                      return (
+                        <Row
+                          key={c.id}
+                          controls
+                          icon={<DomainGlyph domain={sec.id} />}
+                          title={
+                            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span className="truncate font-medium">{name}</span>
+                              {c.identity === "bot" && <Badge tone="neutral">{t("integrations:view.botTag")}</Badge>}
+                              <AttentionBadge attention={attention} />
+                            </span>
+                          }
+                          sub={connectionSubline(resolved)}
+                          onClick={() => go(detailHref(c.id, sec.id))}
+                          data-connection-row={c.id}
+                          data-connection-domain={sec.id}
+                        >
+                          <div className="flex items-center gap-2">
+                            {linked && linked.count > 0 && (
+                              <a
+                                href={linked.href}
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 type-footnote text-blue hover:bg-accent"
+                                data-row-linked={sec.id}
+                              >
+                                <span>{formatLinkedCount(linked, t)}</span>
+                                <ArrowUpRightIcon className="size-3" aria-hidden />
+                              </a>
+                            )}
+                            <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
+                          </div>
+                        </Row>
+                      )
+                    })}
+                    {missingBots.map((provider) => {
+                      const href = `${baseHref}/${encodeURIComponent(provider.id)}`
+                      return (
+                        <Row
+                          key={`add-bot-${provider.id}`}
+                          controls
+                          icon={<BotIcon className="size-4" aria-hidden />}
+                          title={<span className="truncate font-medium">{t("integrations:view.addBotTitle", { provider: provider.name })}</span>}
+                          sub={t("integrations:view.addBotSub")}
+                          onClick={() => go(href)}
+                          data-add-bot-provider={provider.id}
+                        >
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              go(href)
+                            }}
+                            data-add-bot-go={provider.id}
+                          >
+                            <PlusIcon className="size-3.5" aria-hidden />
+                            {t("integrations:view.addBotAction")}
+                          </Button>
+                        </Row>
+                      )
+                    })}
+                  </Group>
+                  {sec.id === "repo" && repoExtra}
+                </section>
+              )
+            })}
+            {!repoInActive && !hasFilter && repoExtra}
 
             {visiblePlugins.length > 0 && (
               <InstalledPluginsSection
@@ -585,7 +665,7 @@ function ConnectionsOverview({
                     .filter((l) => l.count > 0)
                     .map((l) => formatLinkedCount(l, t))
                   const meta = [
-                    rowSubline(resolved),
+                    connectionSubline(resolved),
                     resolved.domains.map((d) => domainLabel(d)).join(" · "),
                   ].filter(Boolean).join(" · ")
                   return (
@@ -600,7 +680,7 @@ function ConnectionsOverview({
                         </span>
                       }
                       sub={meta}
-                      onClick={() => go(connectionHref(c.id))}
+                      onClick={() => go(detailHref(c.id))}
                       data-account-row={c.id}
                     >
                       <div className="flex items-center gap-2">
@@ -634,12 +714,22 @@ function ConnectionsOverview({
             )}
           </section>
         )}
+        {footerSlot}
       </div>
+    </>
+  )
+  return embedded ? (
+    <SettingsFrame title={title} sub={subNode} wsScope={wsScope} toolbar={toolbarNode} wide paneId={paneId}>
+      {overviewBody}
+    </SettingsFrame>
+  ) : (
+    <Page title={title} sub={subNode} toolbar={toolbarNode}>
+      {overviewBody}
     </Page>
   )
 }
 
-function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onClose: () => void }) {
+function ConnectPickerDialog({ section, baseHref = "#/integrations", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
   const t = useT()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -654,7 +744,7 @@ function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onC
                 key={p.id}
                 icon={<ProviderGlyph id={p.id} />}
                 title={p.name}
-                onClick={() => { onClose(); go("#/integrations/" + p.id) }}
+                onClick={() => { onClose(); go(`${baseHref}/${encodeURIComponent(p.id)}`) }}
                 data-pick-provider={p.id}
               >
                 <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
@@ -672,14 +762,16 @@ function InstalledPluginsSection({
   owner,
   title,
   showManageLink,
+  embedded = false,
   dataAttr,
   onConnect,
   onConfigureCompanion,
 }: {
   entries: PluginEntry[]
   owner: boolean
-  title: string
+  title?: string
   showManageLink?: boolean
+  embedded?: boolean
   dataAttr: "overview" | "provider"
   onConnect: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
@@ -689,27 +781,29 @@ function InstalledPluginsSection({
   const sectionAttr = dataAttr === "overview" ? { "data-integrations-plugins": "" } : { "data-provider-plugins": "" }
   return (
     <section {...sectionAttr}>
-      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-        <SectionLabel className="mb-0">
-          <span className="inline-flex items-center gap-1.5">
-            <PlugIcon className="size-3.5" aria-hidden />
-            <span>{title}</span>
-            <span className="tabular-nums text-tertiary">{entries.length}</span>
-          </span>
-        </SectionLabel>
-        {showManageLink && (
-          <Button
-            size="xs"
-            variant="ghost"
-            className="text-muted-foreground hover:text-foreground"
-            onClick={() => go("#/settings/plugins")}
-            data-integrations-manage-plugins
-          >
-            {t("integrations:plugins.managePlugins")}
-            <ArrowUpRightIcon className="size-3.5" aria-hidden />
-          </Button>
-        )}
-      </div>
+      {!embedded && (
+        <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+          <SectionLabel className="mb-0">
+            <span className="inline-flex items-center gap-1.5">
+              <PlugIcon className="size-3.5" aria-hidden />
+              <span>{title}</span>
+              <span className="tabular-nums text-tertiary">{entries.length}</span>
+            </span>
+          </SectionLabel>
+          {showManageLink && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => go("#/settings/plugins")}
+              data-integrations-manage-plugins
+            >
+              {t("integrations:plugins.managePlugins")}
+              <ArrowUpRightIcon className="size-3.5" aria-hidden />
+            </Button>
+          )}
+        </div>
+      )}
       <Group>
         {entries.map((entry) => {
           const { store, plugin } = entry
@@ -803,6 +897,10 @@ function ProviderView({
   x,
   plugins,
   pluginOwner,
+  baseHref = "#/integrations",
+  backLabel,
+  embedded = false,
+  paneId = "connections",
   onConnectPlugin,
   onConfigureCompanion,
   onDisconnect,
@@ -811,6 +909,10 @@ function ProviderView({
   x: Integrations
   plugins: PluginEntry[]
   pluginOwner: boolean
+  baseHref?: string
+  backLabel?: string
+  embedded?: boolean
+  paneId?: string
   onConnectPlugin: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
   onDisconnect: (req: DisconnectRequest) => void
@@ -821,7 +923,7 @@ function ProviderView({
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
     () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const botIds = botAdapterIds(p.adapters)
@@ -831,53 +933,132 @@ function ProviderView({
     const domain: "feishu" | "lark" | undefined = raw === "lark" ? "lark" : raw === "feishu" ? "feishu" : undefined
     return { id: c.id, name: c.name || c.handle, domain }
   })
+  const layout = buildProviderIdentityLayout(p, insts, plugins, (entry) => entry.plugin.identities)
   const guide = p.id === "feishu"
-    ? <FeishuGuide adapters={p.adapters} bots={bots} selfDone={p.connections.some((c) => selfIds.includes(c.adapter))} callbackUrls={x.callback_urls} bare={insts.length > 0} />
-    : <WaysIn p={p} onConnect={setDlg} bare={insts.length > 0} />
-  return (
-    <Page
-      title={p.name}
-      back={["#/integrations", t("integrations:page.title")]}
-      max={720}
-      sub={
-        insts.length > 0 ? (
-          <Meta>
-            <span>{t(p.id === "feishu" ? "integrations:page.connectedApps" : "integrations:page.connectedN", { count: insts.length })}</span>
-          </Meta>
-        ) : undefined
-      }
-    >
-      {dlg && <ConnectDialog adapter={asAdapter(dlg, p.id)} onClose={() => setDlg(null)} done={() => go("#/integrations/" + p.id)} />}
+    ? <FeishuGuide adapters={p.adapters} bots={bots} selfDone={p.connections.some((c) => selfIds.includes(c.adapter))} callbackUrls={x.callback_urls} bare={layout.split || insts.length > 0} />
+    : <WaysIn p={p} onConnect={setDlg} bare={layout.split || insts.length > 0} />
+  const back: [string, string] = [baseHref, backLabel ?? t("integrations:page.title")]
+  const subNode = insts.length > 0 ? (
+    <Meta>
+      <span>{t(p.id === "feishu" ? "integrations:page.connectedApps" : "integrations:page.connectedN", { count: insts.length })}</span>
+    </Meta>
+  ) : undefined
+  const body = (
+    <>
+      {dlg && <ConnectDialog adapter={asAdapter(dlg, p.id)} onClose={() => setDlg(null)} done={() => go(`${baseHref}/${encodeURIComponent(p.id)}`)} />}
       <div className="flex flex-col gap-8" data-provider-page={p.id}>
         {C.error && <p role="alert" className="type-callout text-destructive">{C.error.message}</p>}
-        {insts.length > 0 && (
-          <section>
-            <SectionLabel>{t("integrations:page.connectedSection", { n: insts.length })}</SectionLabel>
-            <div className="flex flex-col gap-6">
-              {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
-            </div>
-          </section>
+        {layout.split ? (
+          <>
+            <section
+              className="flex flex-col gap-4"
+              data-provider-section="bot"
+              data-bot-expanded={layout.expandBuiltInBotGuide ? "true" : "false"}
+            >
+              <SectionLabel className="mb-0">
+                <span className="inline-flex items-center gap-1.5">
+                  <BotIcon className="size-3.5" aria-hidden />
+                  <span>{t("integrations:page.botSection", { provider: p.name })}</span>
+                </span>
+              </SectionLabel>
+              {layout.botInstallations.length > 0 && (
+                <div className="flex flex-col gap-6">
+                  {layout.botInstallations.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              )}
+              {layout.botPlugins.length > 0 && (
+                <InstalledPluginsSection
+                  entries={layout.botPlugins}
+                  owner={pluginOwner}
+                  embedded
+                  dataAttr="provider"
+                  onConnect={onConnectPlugin}
+                  onConfigureCompanion={onConfigureCompanion}
+                />
+              )}
+              {layout.expandBuiltInBotGuide ? guide : (
+                <Disclosure label={t("integrations:page.addAnotherBot")} data-add-another>
+                  <div className="pt-3">{guide}</div>
+                </Disclosure>
+              )}
+            </section>
+            <section className="flex flex-col gap-4" data-provider-section="self">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <SectionLabel className="mb-0">
+                  <span className="inline-flex items-center gap-1.5">
+                    <UserRoundIcon className="size-3.5" aria-hidden />
+                    <span>{t(layout.selfPlugins.length > 0 ? "integrations:page.selfPluginSection" : "integrations:page.selfSection")}</span>
+                  </span>
+                </SectionLabel>
+                {layout.selfPlugins.length > 0 && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => go("#/settings/plugins")}
+                    data-integrations-manage-plugins
+                  >
+                    {t("integrations:plugins.managePlugins")}
+                    <ArrowUpRightIcon className="size-3.5" aria-hidden />
+                  </Button>
+                )}
+              </div>
+              {layout.selfInstallations.length > 0 && (
+                <div className="flex flex-col gap-6">
+                  {layout.selfInstallations.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              )}
+              {layout.selfPlugins.length > 0 && (
+                <InstalledPluginsSection
+                  entries={layout.selfPlugins}
+                  owner={pluginOwner}
+                  embedded
+                  dataAttr="provider"
+                  onConnect={onConnectPlugin}
+                  onConfigureCompanion={onConfigureCompanion}
+                />
+              )}
+            </section>
+            <Leftovers p={p} />
+            {!insts.length && <WhatItDoes p={p} />}
+          </>
+        ) : (
+          <>
+            {insts.length > 0 && (
+              <section>
+                <SectionLabel>{t("integrations:page.connectedSection", { n: insts.length })}</SectionLabel>
+                <div className="flex flex-col gap-6">
+                  {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
+                </div>
+              </section>
+            )}
+            <Leftovers p={p} />
+            {plugins.length > 0 && (
+              <InstalledPluginsSection
+                entries={plugins}
+                owner={pluginOwner}
+                title={t("integrations:plugins.providerSection")}
+                showManageLink
+                dataAttr="provider"
+                onConnect={onConnectPlugin}
+                onConfigureCompanion={onConfigureCompanion}
+              />
+            )}
+            {insts.length ? (
+              <Disclosure label={t(p.id === "feishu" ? "integrations:page.addAnotherApp" : "integrations:page.addAnother")} data-add-another>
+                <div className="pt-3">{guide}</div>
+              </Disclosure>
+            ) : guide}
+            {!insts.length && <WhatItDoes p={p} />}
+          </>
         )}
-        <Leftovers p={p} />
-        {plugins.length > 0 && (
-          <InstalledPluginsSection
-            entries={plugins}
-            owner={pluginOwner}
-            title={t("integrations:plugins.providerSection")}
-            showManageLink
-            dataAttr="provider"
-            onConnect={onConnectPlugin}
-            onConfigureCompanion={onConfigureCompanion}
-          />
-        )}
-        {insts.length ? (
-          <Disclosure label={t(p.id === "feishu" ? "integrations:page.addAnotherApp" : "integrations:page.addAnother")} data-add-another>
-            <div className="pt-3">{guide}</div>
-          </Disclosure>
-        ) : guide}
-        {!insts.length && <WhatItDoes p={p} />}
       </div>
-    </Page>
+    </>
+  )
+  return embedded ? (
+    <SettingsFrame title={p.name} back={back} sub={subNode} paneId={paneId}>{body}</SettingsFrame>
+  ) : (
+    <Page title={p.name} back={back} max={720} sub={subNode}>{body}</Page>
   )
 }
 
@@ -936,7 +1117,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
 
 function Leftovers({ p }: { p: IProvider }) {
   const t = useT()
-  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space"] })
+  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space_cleanup"] })
   const [pick, setPick] = useState<Leftover | null>(null)
   if (L.error) {
     return (

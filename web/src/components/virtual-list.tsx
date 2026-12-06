@@ -1,8 +1,8 @@
 import { useT } from "@/i18n"
-import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual"
+import { elementScroll, useVirtualizer, type Virtualizer } from "@tanstack/react-virtual"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 
-export function VirtualList<T extends { id: string }>({ rows, scroll, render, estimate = 52, gap = 0, startAtEnd = false, handle, end = false, earlier }: {
+export function VirtualList<T extends { id: string }>({ rows, scroll, render, estimate = 52, gap = 0, startAtEnd = false, handle, end = false, earlier, onScrollWrite }: {
   rows: T[]
   scroll: RefObject<HTMLDivElement | null>
   render: (row: T) => ReactNode
@@ -12,6 +12,7 @@ export function VirtualList<T extends { id: string }>({ rows, scroll, render, es
   handle?: RefObject<Virtualizer<HTMLDivElement, HTMLDivElement> | null>
   end?: boolean
   earlier?: { load: () => Promise<void> }
+  onScrollWrite?: () => void
 }) {
   const list = useRef<HTMLDivElement>(null)
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null)
@@ -22,6 +23,15 @@ export function VirtualList<T extends { id: string }>({ rows, scroll, render, es
   const [older, setOlder] = useState({ loading: false, failed: false })
   const positioned = useRef(false)
   const loadingOlder = useRef(false)
+  const onScrollWriteRef = useRef(onScrollWrite)
+  onScrollWriteRef.current = onScrollWrite
+  const scrollToFn = useCallback(
+    (offset: number, options: { adjustments?: number; behavior?: ScrollBehavior }, instance: Virtualizer<HTMLDivElement, HTMLDivElement>) => {
+      elementScroll(offset, options, instance)
+      onScrollWriteRef.current?.()
+    },
+    [],
+  )
   const keyOf = useCallback((index: number) => rows[index].id, [rows])
   const sizeOf = useCallback((index: number) => typeof estimate === "number" ? estimate : estimate(rows[index]), [estimate, rows])
   const virtual = useVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -46,6 +56,7 @@ export function VirtualList<T extends { id: string }>({ rows, scroll, render, es
     directDomUpdatesMode: handle ? "position" : "transform",
     useAnimationFrameWithResizeObserver: !!handle,
     useFlushSync: !handle,
+    scrollToFn,
   })
   const setList = useCallback((el: HTMLDivElement | null) => {
     list.current = el

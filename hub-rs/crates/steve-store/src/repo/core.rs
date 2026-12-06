@@ -158,7 +158,6 @@ impl Store {
             }
             super::kinds::ensure(w, WS)?;
             if created {
-                initialize_notice_cursor(c, WS)?;
                 super::kinds::seed_deliveries(w, WS)?;
             }
             Ok(())
@@ -196,13 +195,16 @@ pub struct WorkspacePatch {
     pub item_prefix: Option<String>,
 }
 
-pub const NOTIFY_SEEN: &str = "notifySeen";
-
-fn initialize_notice_cursor(c: &rusqlite::Connection, ws: &str) -> Result<()> {
-    let at = now();
+fn init_member_notice_cursor(
+    c: &rusqlite::Connection,
+    ws: &str,
+    user: &str,
+    at: i64,
+) -> Result<()> {
+    let clamped = at.max(0);
     c.execute(
-        "INSERT INTO settings (workspace_id, key, value, updated) VALUES (?, ?, ?, ?)",
-        params![ws, NOTIFY_SEEN, at.to_string(), at],
+        "INSERT OR IGNORE INTO member_settings (workspace_id, user_id, notify_seen_at, updated) VALUES (?, ?, ?, ?)",
+        params![ws, user, clamped, clamped],
     )?;
     Ok(())
 }
@@ -262,8 +264,29 @@ impl Workspaces<'_> {
                 "INSERT INTO workspace_members (workspace_id, user_id, role, created) VALUES (?, ?, 'owner', ?)",
                 params![id, owner_id, t],
             )?;
+            let creator_tz: Option<Option<String>> = one(
+                w.c,
+                "SELECT timezone FROM users WHERE id = ?",
+                [owner_id],
+                |r| r.get(0),
+            )?;
+            if let Some(tz) = creator_tz
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                w.c.run(
+                    "INSERT INTO settings (workspace_id, key, value, updated) VALUES (?, ?, ?, ?) ON CONFLICT(workspace_id, key) DO UPDATE SET value = excluded.value, updated = excluded.updated",
+                    params![
+                        id,
+                        crate::statistics::STATS_TIMEZONE_KEY,
+                        to_json(&Value::String(tz))?,
+                        t
+                    ],
+                )?;
+            }
             ensure_member_party(w.c, &id, owner_id, None, t)?;
-            initialize_notice_cursor(w.c, &id)?;
+            init_member_notice_cursor(w.c, &id, owner_id, t)?;
             super::kinds::ensure(w, &id)?;
             super::kinds::seed_deliveries(w, &id)?;
             w.publish(steve_types::DomainEvent::from(
@@ -415,6 +438,7 @@ impl Users<'_> {
                 params![WS, id, role, t],
             )?;
             ensure_member_party(w.c, WS, &id, Some(name), t)?;
+            init_member_notice_cursor(w.c, WS, &id, t)?;
             if role == "owner" {
                 w.publish(steve_types::DomainEvent::from(steve_types::ConfigEvent::Workspace {
                     id: WS.into(),

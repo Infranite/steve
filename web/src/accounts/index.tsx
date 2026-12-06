@@ -9,8 +9,11 @@ import { Spinner } from "@/components/ui/spinner"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { go, Page, Row, Meta, Empty, StatusDot, Panel, Section, Note, Blank, Notice, Pill, Tile, Chevron, Loading as Spin } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
+import { ActorAvatar } from "@/components/actor-avatar"
+import { partyActor, resolveActor, type Actor } from "@/actor"
 import { Select } from "@/view-shared"
-import { tm, toast } from "@/store"
+import { st, tm, toast } from "@/store"
 import { accountsApi, capLabel, kindLabel, KIND_LABEL, CONN_STATUS, connStatusOf, type RAccount, type RAdapter, type RConnection, type RMatchRule, type RUsage } from "@/api/accounts"
 import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -28,8 +31,128 @@ import { toggleSingleCap } from "@/integrations/connections-model"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
-const Loading = ({ title, back }: { title: string; back?: [string, string] }) => <Page title={title} back={back}><Spin /></Page>
-const Failed = ({ title, err, back }: { title: string; err: string; back?: [string, string] }) => <Page title={title} back={back}><Empty title={err} /></Page>
+const Loading = ({ title, back, embedded }: { title: string; back?: [string, string]; embedded?: boolean }) =>
+  embedded ? <SettingsFrame title={title} back={back} wide paneId="connections"><Spin /></SettingsFrame> : <Page title={title} back={back}><Spin /></Page>
+const Failed = ({ title, err, back, embedded }: { title: string; err: string; back?: [string, string]; embedded?: boolean }) =>
+  embedded ? <SettingsFrame title={title} back={back} wide paneId="connections"><Empty title={err} /></SettingsFrame> : <Page title={title} back={back}><Empty title={err} /></Page>
+
+const ACCOUNTS_PREVIEW_LIMIT = 5
+
+function accountPartyActor(p: { id: string; name: string; type: string; isMe: boolean }): Actor {
+  if (p.isMe) {
+    return resolveActor("me", { me: st.me, members: st.members, bots: st.bots, fallbackName: p.name })
+  }
+  const resolved = resolveActor(p.id, { me: st.me, members: st.members, bots: st.bots, fallbackName: p.name })
+  if (resolved.kind !== "system") return resolved
+  const type = p.type === "org" || p.type === "team" ? p.type : "contact"
+  return partyActor({ id: p.id, name: p.name, type, isMe: false })
+}
+
+/** Accounts overview + recognition rules embedded at the bottom of 设置 · 工作空间 · 连接与账号 (settings-conn-1512-full.png). */
+export function AccountsSummarySection() {
+  const t = useT()
+  const L = useHubQuery(["accounts", "list"], async () => {
+    const [mine, company, rules, systems] = await Promise.all([
+      accountsApi.accounts({ scope: "mine" }),
+      accountsApi.accounts({ scope: "company" }),
+      accountsApi.rules(),
+      accountsApi.systems(),
+    ])
+    const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[])
+    return { mine, company, rules, systems, adapters }
+  }, { events: ["account_config", "connection"], refetchOnVisible: true })
+  const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
+  if (L.loading && !L.data) return null
+  if (L.error || !L.data || !Array.isArray(L.data.mine) || !Array.isArray(L.data.company)) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3 py-2 type-footnote text-muted-foreground" role="status" data-accounts-embed-error>
+        <span>{L.error?.message || t("manage:connections.embedLoadFailed")}</span>
+        <Button size="xs" variant="ghost" onClick={() => void L.reload()}>{t("common:action.retry")}</Button>
+      </div>
+    )
+  }
+  const { mine, company, rules, systems, adapters } = L.data
+  const seen = new Set<string>()
+  const combined: RAccount[] = []
+  for (const a of [...mine, ...company]) {
+    if (seen.has(a.id)) continue
+    seen.add(a.id)
+    combined.push(a)
+  }
+  const byParty = new Map<string, { id: string; name: string; type: string; isMe: boolean; accounts: RAccount[] }>()
+  for (const a of combined) {
+    const entry = byParty.get(a.party.id) ?? { id: a.party.id, name: a.party.name, type: a.party.type, isMe: a.party.is_me, accounts: [] }
+    entry.accounts.push(a)
+    byParty.set(a.party.id, entry)
+  }
+  const peopleRows = [...byParty.values()].sort((a, b) => Number(b.isMe) - Number(a.isMe))
+  const plainCount = combined.filter((a) => !a.connection).length
+  const offer = adapters.filter((a) => a.auth === "oauth" || a.auth === "credential")
+  return (
+    <div className="flex flex-col gap-8" data-accounts-embed>
+      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go("#/settings/connections/accounts/" + id) }} />}
+      {dlg?.k === "connect" && <ConnectDialog adapter={dlg.a} onClose={() => setDlg(null)} />}
+      <Section
+        label={t("manage:connections.accountsSection", { n: num(combined.length) })}
+        note={t("manage:connections.accountsNote")}
+        right={
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button size="xs" variant="ghost" className="text-muted-foreground hover:text-foreground" data-add-account-menu />}><PlusIcon className="size-3.5" />{t("accounts:page.addAccount")}</DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-56">
+              {offer.map((a) => <DropdownMenuItem key={a.id} onClick={() => setDlg({ k: "connect", a })} data-add-adapter={a.id}>{a.name}</DropdownMenuItem>)}
+              {offer.length > 0 && <DropdownMenuSeparator />}
+              <DropdownMenuItem onClick={() => setDlg({ k: "new" })} data-add-plain>{t("accounts:page.addPlain")}</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        }
+      >
+        {peopleRows.length > 0 ? (
+          <Panel>
+            {peopleRows.slice(0, ACCOUNTS_PREVIEW_LIMIT).map((p) => {
+              const items = p.accounts.map((a) => {
+                const { title } = accountRowDisplay(a, p.name)
+                return `${a.system.name} ${title || a.handle}`
+              })
+              return (
+                <Row
+                  key={p.id}
+                  icon={<ActorAvatar actor={accountPartyActor(p)} size={32} tooltip={false} />}
+                  title={
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{p.name}</span>
+                      {p.isMe && <span className="type-footnote text-muted-foreground">{t("manage:connections.youTag")}</span>}
+                    </span>
+                  }
+                  sub={<Meta inline>{items.slice(0, 4).map((x, idx) => <span key={idx}>{x}</span>)}</Meta>}
+                  onClick={() => go(p.accounts.length === 1 ? `#/settings/connections/accounts/${p.accounts[0].id}` : "#/settings/connections/accounts")}
+                  data-accounts-person={p.id}
+                >
+                  <Chevron />
+                </Row>
+              )
+            })}
+            <Row
+              title={
+                <span className="text-muted-foreground">
+                  {plainCount > 0
+                    ? t("manage:connections.allAccountsWithPlain", { n: num(combined.length), plain: num(plainCount) })
+                    : t("manage:connections.allAccounts", { n: num(combined.length) })}
+                </span>
+              }
+              onClick={() => go("#/settings/connections/accounts")}
+              data-accounts-view-all
+            >
+              <Chevron />
+            </Row>
+          </Panel>
+        ) : (
+          <Blank>{t("accounts:page.allEmpty")}</Blank>
+        )}
+      </Section>
+      {Array.isArray(rules) && <MatchRules rules={rules} onChange={L.reload} />}
+    </div>
+  )
+}
 
 export function AcctRow({ a, showOwner }: { a: RAccount; showOwner?: boolean }) {
   const t = useT()
@@ -41,7 +164,7 @@ export function AcctRow({ a, showOwner }: { a: RAccount; showOwner?: boolean }) 
     ? (matchesRawHandle(a.party.name, rawHandles) ? t("api:person.unknown") : a.party.name)
     : null
   return (
-    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/accounts/" + a.id)} data-acct-row={a.id}
+    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/settings/connections/accounts/" + a.id)} data-acct-row={a.id}
       title={<span className="inline-flex flex-wrap items-center gap-1.5">{titleText}<span className="type-footnote text-muted-foreground">{a.system.name} · {kindLabel(a.kind)}</span>{!a.verified && <Pill tone="attention">{t("accounts:row.unverified")}</Pill>}</span>}
       sub={<Meta inline>{subtitleHandle && <span className="font-mono">{subtitleHandle}</span>}{ownerName && <span>{ownerName}</span>}
         {c ? <span>{c.caps.length ? t("accounts:row.connectedCaps", { caps: c.caps.map(capLabel).join(t("accounts:listSep")) }) : t("accounts:row.connected")}</span> : <span>{t("accounts:row.source", { source: a.source_label || a.source })}</span>}
@@ -58,53 +181,61 @@ function BySystem({ xs, empty, showOwner }: { xs: RAccount[]; empty: string; sho
   return <div className="flex flex-col gap-3">{groups.map(([n, g]) => <div key={n} data-system-group={n}><div className="mb-1.5 px-1 type-footnote text-muted-foreground">{n}</div><Panel>{g.map((a) => <AcctRow key={a.id} a={a} showOwner={showOwner} />)}</Panel></div>)}</div>
 }
 
-/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth`; `#/accounts?error=…` is the OAuth callback's failure */
-export function AccountsRoute({ route, id, sub }: { route: string; id?: string; sub?: string }) {
+/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth` (and redirected `#/settings/connections/accounts*`); `?error=…` is the OAuth callback's failure */
+export function AccountsRoute({ route, id, sub, embedded = false }: { route: string; id?: string; sub?: string; embedded?: boolean }) {
   useEffect(() => {
     const m = /\?(.*)$/.exec(location.hash); if (!m || !route.includes("?")) return
     const err = new URLSearchParams(m[1]).get("error"); if (err) toast(err)
-    history.replaceState(null, "", location.pathname + "#/accounts")
+    const base = location.hash.split("?")[0] || (embedded ? "#/settings/connections/accounts" : "#/accounts")
+    history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
-  }, [route])
-  /* `/reauth` (from the 待处理 card) is consumed once: the page is re-entered without it, then the connection starts it */
-  useEffect(() => { if (id && sub === "reauth") { reauthFor = id; history.replaceState(null, "", location.pathname + "#/accounts/" + id); window.dispatchEvent(new HashChangeEvent("hashchange")) } }, [id, sub])
+  }, [route, embedded])
+  /* `/reauth` (from the 待我决定 card) is consumed once: the page is re-entered without it, then the connection starts it */
+  useEffect(() => {
+    if (!id || sub !== "reauth") return
+    reauthFor = id
+    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || ((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id)
+    history.replaceState(null, "", location.pathname + location.search + base)
+    window.dispatchEvent(new HashChangeEvent("hashchange"))
+  }, [id, sub, embedded])
   if (id && sub === "reauth") return null
-  return id ? <AccountDetail key={id} id={id} /> : <AccountsView />
+  return id ? <AccountDetail key={id} id={id} embedded={embedded} /> : <AccountsView embedded={embedded} />
 }
 let reauthFor: string | null = null
 
-function AccountsView() {
+function AccountsView({ embedded = false }: { embedded?: boolean }) {
   const t = useT()
+  const back: [string, string] | undefined = embedded ? ["#/settings/connections", t("manage:settings.catConnections")] : undefined
   const L = useHubQuery(["accounts", "list"], async () => {
     const [mine, company, rules, systems] = await Promise.all([accountsApi.accounts({ scope: "mine" }), accountsApi.accounts({ scope: "company" }), accountsApi.rules(), accountsApi.systems()])
     const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[]) // no adapters: only "record an account"
     return { mine, company, rules, systems, adapters }
-  }, { events: ["account", "connection"] })
+  }, { events: ["account", "connection"], refetchOnVisible: true })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
-  if (L.loading) return <Loading title={t("accounts:page.title")} />
-  if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.error?.message ?? ""} />
+  if (L.loading) return <Loading title={t("accounts:page.title")} back={back} embedded={embedded} />
+  if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.error?.message ?? ""} back={back} embedded={embedded} />
   const { mine, company, rules, systems, adapters } = L.data
   const conn = mine.filter((a) => a.connection), rest = mine.filter((a) => !a.connection)
   const offer = adapters.filter((a) => a.auth === "oauth" || a.auth === "credential")
-  return (
-    <Page title={t("accounts:page.title")} sub={t("accounts:page.sub")} max={760}
-      actions={<><Button size="sm" variant="outline" onClick={() => go("#/vault")} data-open-vault><LockIcon />{t("accounts:page.vault")}</Button>
-        <DropdownMenu><DropdownMenuTrigger render={<Button size="sm" data-add-account-menu />}><PlusIcon />{t("accounts:page.addAccount")}</DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-56">
-            {offer.map((a) => <DropdownMenuItem key={a.id} onClick={() => setDlg({ k: "connect", a })} data-add-adapter={a.id}>{a.name}</DropdownMenuItem>)}
-            {offer.length > 0 && <DropdownMenuSeparator />}
-            <DropdownMenuItem onClick={() => setDlg({ k: "new" })} data-add-plain>{t("accounts:page.addPlain")}</DropdownMenuItem>
-          </DropdownMenuContent></DropdownMenu></>}>
-      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go("#/accounts/" + id) }} />}
+  const actionsNode = <><Button size="sm" variant="outline" onClick={() => go("#/settings/vault")} data-open-vault><LockIcon />{t("accounts:page.vault")}</Button>
+    <DropdownMenu><DropdownMenuTrigger render={<Button size="sm" data-add-account-menu />}><PlusIcon />{t("accounts:page.addAccount")}</DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-56">
+        {offer.map((a) => <DropdownMenuItem key={a.id} onClick={() => setDlg({ k: "connect", a })} data-add-adapter={a.id}>{a.name}</DropdownMenuItem>)}
+        {offer.length > 0 && <DropdownMenuSeparator />}
+        <DropdownMenuItem onClick={() => setDlg({ k: "new" })} data-add-plain>{t("accounts:page.addPlain")}</DropdownMenuItem>
+      </DropdownMenuContent></DropdownMenu></>
+  const content = (
+    <>
+      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id) }} />}
       {dlg?.k === "connect" && <ConnectDialog adapter={dlg.a} onClose={() => setDlg(null)} />}
       <div className="flex flex-col gap-8">
         {/* no accounts at all: one line on where they come from, not three empty boxes with a note each */}
         {!mine.length && !company.length ? <div className="flex flex-col gap-3" data-accounts-empty>
           <Blank>{t("accounts:page.allEmpty")}</Blank>
-          <Panel><Row icon={<Tile I={PlugIcon} />} title={t("accounts:page.integrations")} sub={t("accounts:page.integrationsSub")} onClick={() => go("#/integrations")} data-goto-integrations><Chevron /></Row></Panel>
+          <Panel><Row icon={<Tile I={PlugIcon} />} title={t("accounts:page.integrations")} sub={t("accounts:page.integrationsSub")} onClick={() => go("#/settings/connections")} data-goto-integrations><Chevron /></Row></Panel>
         </div> : <>
           <Section label={t("accounts:page.connectedSection", { n: num(conn.length) })}><BySystem xs={conn} empty={t("accounts:page.connectedEmpty")} /></Section>
-          <Panel><Row icon={<Tile I={PlugIcon} />} title={t("accounts:page.integrations")} sub={t("accounts:page.integrationsSub")} onClick={() => go("#/integrations")} data-goto-integrations><Chevron /></Row></Panel>
+          <Panel><Row icon={<Tile I={PlugIcon} />} title={t("accounts:page.integrations")} sub={t("accounts:page.integrationsSub")} onClick={() => go("#/settings/connections")} data-goto-integrations><Chevron /></Row></Panel>
           {company.length > 0 && <Section label={t("accounts:page.companySection", { n: num(company.length) })}><BySystem xs={company} empty={t("accounts:page.companyEmpty")} />
             <Note>{t("accounts:page.companyNote")}</Note></Section>}
           {rest.length > 0 && <Section label={t("accounts:page.otherSection", { n: num(rest.length) })}><BySystem xs={rest} empty={t("accounts:page.otherEmpty")} />
@@ -112,8 +243,11 @@ function AccountsView() {
         </>}
         <MatchRules rules={rules} onChange={L.reload} />
       </div>
-    </Page>
+    </>
   )
+  return embedded
+    ? <SettingsFrame title={t("accounts:page.title")} sub={t("accounts:page.sub")} back={back} actions={actionsNode} wide paneId="connections">{content}</SettingsFrame>
+    : <Page title={t("accounts:page.title")} sub={t("accounts:page.sub")} max={760} actions={actionsNode}>{content}</Page>
 }
 
 function MatchRules({ rules, onChange }: { rules: RMatchRule[]; onChange: () => void }) {
@@ -140,13 +274,14 @@ function MatchRules({ rules, onChange }: { rules: RMatchRule[]; onChange: () => 
 }
 
 /* ═════════ 账号详情 ═════════ */
-function AccountDetail({ id }: { id: string }) {
+function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolean }) {
   const t = useT()
+  const accountsListHref = embedded ? "#/settings/connections/accounts" : "#/accounts"
   const L = useHubQuery(["accounts", "detail", id], async () => {
     const a = await accountsApi.account(id)
     const [c, adapters] = await Promise.all([a.connection ? accountsApi.connection(a.connection.id) : Promise.resolve(null), a.connection ? accountsApi.adapters().catch(() => [] as RAdapter[]) : Promise.resolve([] as RAdapter[])])
     return { a, c, adapter: c ? adapters.find((x) => x.id === c.adapter) ?? null : null }
-  }, { events: ["account", "connection", "vault"] })
+  }, { events: ["account", "connection", "vault"], refetchOnVisible: true })
   const [rm, setRm] = useState(false), [edit, setEdit] = useState(false), [newItem, setNewItem] = useState(false), [busy, act] = useBusy()
   const [disconnectReq, setDisconnectReq] = useState<{ connectionId: string; label: string; usage: RUsage } | null>(null)
   const disconnectModal = disconnectReq ? (
@@ -158,15 +293,20 @@ function AccountDetail({ id }: { id: string }) {
       onDone={() => { setDisconnectReq(null); void L.reload() }}
     />
   ) : null
-  if (L.loading) return <><Loading title={t("accounts:page.title")} back={["#/accounts", t("accounts:page.title")]} />{disconnectModal}</>
-  if (L.error || !L.data) return <><Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={["#/accounts", t("accounts:page.title")]} />{disconnectModal}</>
+  if (L.loading) return <><Loading title={t("accounts:page.title")} back={[accountsListHref, t("accounts:page.title")]} embedded={embedded} />{disconnectModal}</>
+  if (L.error || !L.data) return <><Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={[accountsListHref, t("accounts:page.title")]} embedded={embedded} />{disconnectModal}</>
   const { a, c, adapter } = L.data
   const mine = a.party.is_me || a.party.type === "org" || a.party.type === "team"
-  const back: [string, string] = mine ? ["#/accounts", t("accounts:page.title")] : ["#/contacts/" + a.party.id, a.party.name]
-  return (
+  const back: [string, string] = mine ? [accountsListHref, t("accounts:page.title")] : ["#/contacts/" + a.party.id, a.party.name]
+  const canonicalConnHref = c
+    ? (a.party.is_me && a.kind !== "service"
+      ? `#/settings/myconn/connections/${encodeURIComponent(c.id)}`
+      : `#/settings/connections/connections/${encodeURIComponent(c.id)}`)
+    : null
+  const subNode = <Meta><span>{a.system.name}</span><span>{kindLabel(a.kind)}</span><span className="font-mono">{a.handle}</span></Meta>
+  const actionsNode = <><Button size="sm" variant="ghost" onClick={() => setEdit(true)} data-edit-account>{t("common:action.edit")}</Button><Button size="sm" variant="ghost" className="text-destructive" onClick={() => setRm(true)} data-rm-plain>{t("common:action.remove")}</Button></>
+  const content = (
     <>
-    <Page title={a.display_name || a.handle} back={back} max={680} sub={<Meta><span>{a.system.name}</span><span>{kindLabel(a.kind)}</span><span className="font-mono">{a.handle}</span></Meta>}
-      actions={<><Button size="sm" variant="ghost" onClick={() => setEdit(true)} data-edit-account>{t("common:action.edit")}</Button><Button size="sm" variant="ghost" className="text-destructive" onClick={() => setRm(true)} data-rm-plain>{t("common:action.remove")}</Button></>}>
       <AlertDialog open={rm} onOpenChange={setRm}><AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t("accounts:detail.rmTitle")}</AlertDialogTitle><AlertDialogDescription>{c ? t("accounts:detail.rmConnected") : a.vault_items.length ? t("accounts:detail.rmRecordVault", { count: a.vault_items.length }) : t("accounts:detail.rmRecord")}</AlertDialogDescription></AlertDialogHeader>
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel>{!c && <AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => accountsApi.deleteAccount(a.id), t("accounts:detail.removed"))) go(back[0]) }} data-rm-confirm>{t("common:action.remove")}</AlertDialogAction>}</AlertDialogFooter>
@@ -177,14 +317,32 @@ function AccountDetail({ id }: { id: string }) {
         <Section label={t("accounts:detail.owner")}><Panel><Row title={a.party.name} sub={t(a.verified ? "accounts:detail.verifiedSource" : "accounts:detail.unverifiedSource", { source: a.source_label || a.source })} onClick={() => go("#/contacts/" + a.party.id)} controls={!a.verified}>
           {!a.verified && <Button size="xs" variant="outline" disabled={busy} onClick={(e) => { e.stopPropagation(); void act(() => accountsApi.patchAccount(a.id, { verified: true }), t("accounts:detail.verified")).then((r) => r && L.reload()) }} data-verify-account>{t("common:action.confirm")}</Button>}
           <Chevron /></Row></Panel></Section>
-        {mine && <Section label={t("accounts:detail.connection")}>{c ? <Connection c={c} adapter={adapter} mine={mine} onChange={L.reload} onDisconnect={(usage) => setDisconnectReq({ connectionId: c.id, label: a.display_name || a.handle, usage })} />
-          : <Blank>{a.system.kind === "finance" ? t("accounts:detail.notConnectedFinance") : t("accounts:detail.notConnected")}</Blank>}</Section>}
+        {mine && (
+          <Section
+            label={t("accounts:detail.connection")}
+            right={canonicalConnHref ? (
+              <a href={canonicalConnHref} className="inline-flex items-center gap-0.5 type-footnote steve-link" data-account-conn-link>
+                {t("manage:settings.goSettings")}
+                <Chevron />
+              </a>
+            ) : undefined}
+          >
+            {c ? <Connection c={c} adapter={adapter} mine={mine} onChange={L.reload} onDisconnect={(usage) => setDisconnectReq({ connectionId: c.id, label: a.display_name || a.handle, usage })} />
+              : <Blank>{a.system.kind === "finance" ? t("accounts:detail.notConnectedFinance") : t("accounts:detail.notConnected")}</Blank>}
+          </Section>
+        )}
         {mine && <Section label={t("accounts:detail.vaultSection", { n: num(a.vault_items.length) })} right={<Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setNewItem(true)} data-new-vault-for-account><PlusIcon />{t("accounts:detail.newVaultItem")}</Button>}>
-          {a.vault_items.length ? <Panel>{a.vault_items.map((v) => <Row key={v.id} icon={<Tile I={KeyRoundIcon} />} title={v.title} onClick={() => go("#/vault/" + v.id)} data-vault-row={v.title}><Chevron /></Row>)}</Panel>
+          {a.vault_items.length ? <Panel>{a.vault_items.map((v) => <Row key={v.id} icon={<Tile I={KeyRoundIcon} />} title={v.title} onClick={() => go("#/settings/vault/" + v.id)} data-vault-row={v.title}><Chevron /></Row>)}</Panel>
             : <Empty title={t("accounts:detail.vaultEmpty")} sub={t("accounts:detail.vaultEmptySub")} />}</Section>}
       </div>
-    </Page>
-    {disconnectModal}
+    </>
+  )
+  return (
+    <>
+      {embedded
+        ? <SettingsFrame title={a.display_name || a.handle} back={back} sub={subNode} actions={actionsNode} paneId="connections">{content}</SettingsFrame>
+        : <Page title={a.display_name || a.handle} back={back} max={680} sub={subNode} actions={actionsNode}>{content}</Page>}
+      {disconnectModal}
     </>
   )
 }
