@@ -428,28 +428,19 @@ pub fn upgrade_phase(
 }
 
 /// Whether an observed or recorded build `(version, commit)` matches a target build
-/// `(target_version, target_commit)`. When `target_commit` is blank (a development or legacy
-/// record without a commit), falls back to version-only matching so commit-less builds behave as
-/// before.
+/// `(target_version, target_commit)`: same version and same commit. Upgrade records always carry the
+/// release commit of the Hub that started them (a development Hub starts none).
 pub fn upgrade_build_matches(
     version: &str,
     commit: &str,
     target_version: &str,
     target_commit: &str,
 ) -> bool {
-    if version != target_version {
-        return false;
-    }
-    let target_commit = target_commit.trim();
-    if target_commit.is_empty() {
-        return true;
-    }
-    commit.trim() == target_commit
+    version == target_version && commit.trim() == target_commit.trim()
 }
 
 /// Reconciles the latest settled non-succeeded upgrade record for `node_id` when the Node actually
-/// reports running that target build (version and commit; version-only when the recorded target
-/// commit is blank), for example after a switch succeeded despite a prior Hub timeout or restart,
+/// reports running that target build (version and commit), for example after a switch succeeded despite a prior Hub timeout or restart,
 /// or after an operator completed the switch to that exact build.
 /// Returns the prior row when a stale record was corrected to `succeeded`.
 pub fn upgrade_reconcile_observed(

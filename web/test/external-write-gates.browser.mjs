@@ -90,9 +90,9 @@ try {
     const localized = fixture + "?lang=" + lang
     for (const value of ["allowed", "restricted", "forbidden"]) {
       policyValue = value
-      // Include a stale unavailable cap on the first scenario to prove #/accounts/:id filters via toggleSingleCap.
+      // Include a stale unavailable cap on the first scenario to prove #/settings/connections/accounts/:id filters via toggleSingleCap.
       caps = value === "allowed" ? ["msg.receive", "cal.write"] : ["msg.receive"]
-      await page.goto(localized + "#/accounts/" + account)
+      await page.goto(localized + "#/settings/connections/accounts/" + account)
       await page.waitForFunction((l) => document.documentElement.lang === l, lang)
       await page.locator(`[data-service-write-policy="${value}"]`).waitFor()
       assert.match(await page.locator(`[data-service-write-policy="${value}"]`).innerText(), lang === "en" ? /Service write policy/ : /服务端写策略/)
@@ -112,7 +112,7 @@ try {
         await fits()
         if (process.env.STEVE_TEST_SCREENSHOTS) await page.screenshot({ path: `${process.env.STEVE_TEST_SCREENSHOTS}/account-${lang}-${value}-${width}.png`, animations: "disabled" })
       }
-      await page.goto(localized + "#/integrations/ext_ws")
+      await page.goto(localized + "#/settings/connections/ext_ws")
       await page.locator('[data-hub-write-policy="on"]').waitFor()
       await page.locator(`[data-service-write-policy="${value}"]`).waitFor()
       await fits()
@@ -123,7 +123,7 @@ try {
         const el = document.querySelector('[data-cap-toggle="msg.send_as_user"]')
         return el?.checked === false || el?.getAttribute("aria-checked") === "false"
       })
-      await page.goto(localized + "#/integrations/ext_ws")
+      await page.goto(localized + "#/settings/connections/ext_ws")
       await page.locator('[data-hub-write-policy="off"]').waitFor()
       await page.locator(`[data-service-write-policy="${value}"]`).waitFor()
       if (process.env.STEVE_TEST_SCREENSHOTS) await page.screenshot({ path: `${process.env.STEVE_TEST_SCREENSHOTS}/integration-${lang}-${value}-390.png`, animations: "disabled" })

@@ -437,8 +437,8 @@ async function runTheme(theme) {
 
   if (shots) await page.screenshot({ path: `${shots}/inbox-done-${theme}.png` })
 
-  // 4. Account login handle appears only in account/client settings (#/devices/clients)
-  await page.goto(`${base}/#/devices/clients`)
+  // 4. Account login handle appears only in account/client settings (#/settings/mydevices)
+  await page.goto(`${base}/#/settings/mydevices`)
   await page.locator('[data-client-current="cli_now"]').waitFor()
   assert.match(await page.locator('[data-client-current="cli_now"]').innerText(), /登录账号\s+lin\.zx/)
   assert.equal(await page.locator('[data-client="cli_other"] [data-actor-id="ct_zhou_alpha"]').count(), 1)

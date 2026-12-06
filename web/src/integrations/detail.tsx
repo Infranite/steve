@@ -1,4 +1,4 @@
-/* Single-connection detail view (#/integrations/connections/:id?focus=<domain>):
+/* Single-connection detail view (#/settings/connections/connections/:id?focus=<domain>):
  * one account = one card, showing only the capabilities this connection actually has, direct jumps to its linked data,
  * live capability toggles, and abnormal-only status badges. */
 import { useEffect, useState } from "react"
@@ -147,7 +147,7 @@ export function formatLinkedSub(link: ILinkedSummary, t: ReturnType<typeof useT>
 const DOMAIN_LINK_HREF: Partial<Record<DomainId, string>> = {
   calendar: "#/calendar",
   mail: "#/mail",
-  repo: "#/github",
+  repo: "#/settings/connections/github",
   directory: "#/orgs",
   docs: "#/knowledge",
 }
@@ -322,7 +322,7 @@ export function ConnectionDetailView({
 }) {
   const t = useT()
   const resolved = findResolvedConnection(x, connId)
-  const back: [string, string] = backProp ?? ["#/integrations", t("integrations:page.title")]
+  const back: [string, string] = backProp ?? ["#/settings/connections", t("integrations:page.title")]
   if (!resolved) {
     const empty = <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
     return embedded ? (

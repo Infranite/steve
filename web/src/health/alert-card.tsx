@@ -55,7 +55,7 @@ export function healthAlertHref(prompt: HealthAlertPrompt): { href: string; labe
         return { href: "#/settings/vault", labelKey: "views:decision.healthAlert.goVault" }
       }
       if (d.scope === "connection") {
-        return { href: "#/integrations", labelKey: "views:decision.healthAlert.goConnections" }
+        return { href: "#/settings/connections", labelKey: "views:decision.healthAlert.goConnections" }
       }
       return { href: "#/settings/plugins", labelKey: "views:decision.healthAlert.goPlugins" }
   }

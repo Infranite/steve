@@ -30,7 +30,7 @@ export type PerfReport = {
 const EXTRA_PAGE_ROUTES: Record<string, Page> = {
   more: "settings",
   design: "settings",
-  hub: "devices",
+  hub: "settings",
   d: "publications",
 }
 

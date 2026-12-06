@@ -689,7 +689,7 @@ fn build_linked(conn_id: &str, caps: &[CapState], facts: &ConnFacts) -> Vec<Link
             count: facts.repo_total,
             active: Some(facts.repo_enabled),
             errors: None,
-            href: "#/github".into(),
+            href: "#/settings/connections/github".into(),
         });
     }
     if has_live_area(caps, "mail") || facts.mail_folders > 0 {

@@ -1,4 +1,4 @@
-/* Devices · Monitor (#/devices/monitor) and Settings · About summary: data model, severity ranking,
+/* Settings · Health (#/settings/health) and Settings · About summary: data model, severity ranking,
  * subsystem grouping, Node/plugin health matrices, and golden-signal series formatting over `/api/system/health`. */
 /* relative .ts imports so node --test loads this file without a bundler */
 import { t } from "./i18n/index.ts"
