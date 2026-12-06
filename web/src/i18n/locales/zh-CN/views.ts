@@ -364,6 +364,7 @@ export default {
     groupBlock: "等前置",
     groupPause: "已暂停",
     groupDone: "最近完成",
+    groupReports: "自动生成的报告",
     groupDrop: "已放弃",
     groupFail: "已失败",
     restore: "恢复",

@@ -476,9 +476,17 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
   })
 })
 
-test("applyProjectFilterAndCap counts doneToday items separately from analysis reports", () => {
+test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+  const tzLA = "America/Los_Angeles"
+  const tzSH = "Asia/Shanghai"
+  // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
+  const crossDayNow = Date.UTC(2026, 11, 6, 20, 0, 0)
+  // 2026-12-06T15:00:00Z = 2026-12-06 23:00 in Asia/Shanghai, 2026-12-06 07:00 in America/Los_Angeles.
+  const dec6Utc15 = Date.UTC(2026, 11, 6, 15, 0, 0)
+
   const items = [
     item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
+    item({ id: "ST-MEETING-NOTE", t: "PR 评审会议纪要", st: "done", updated: NOW - 15 * MIN }),
     item({
       id: "ST-RPT-1",
       t: "PR 评审 #1",
@@ -496,6 +504,7 @@ test("applyProjectFilterAndCap counts doneToday items separately from analysis r
   ]
   const built = buildChatTodoRows({
     now: NOW,
+    tz: tzSH,
     projects: [],
     bots: {},
     decisions: [],
@@ -504,7 +513,43 @@ test("applyProjectFilterAndCap counts doneToday items separately from analysis r
     todos: [],
   })
   const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
-  assert.equal(snap.doneToday.length, 3)
-  assert.equal(snap.doneTodayCount, 1, "doneTodayCount must exclude analysis reports")
-  assert.equal(snap.doneTodayReportCount, 2, "doneTodayReportCount must count analysis reports")
+  assert.deepEqual(
+    built.doneToday.map((r) => r.entityId),
+    ["ST-MEETING-NOTE", "ST-DONE-1"],
+    "ordinary closed items including title-only meeting note must stay in doneToday",
+  )
+  assert.deepEqual(
+    built.reportsToday?.map((r) => r.entityId),
+    ["ST-RPT-2", "ST-RPT-1"],
+    "analysis reports must be separated into reportsToday reverse-chronologically",
+  )
+  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
+  assert.equal(snap.reportsToday?.length, 2, "snap.reportsToday must contain structured reports")
+  assert.equal(snap.doneTodayCount, 2)
+  assert.equal(snap.doneTodayReportCount, 2)
+
+  // Timezone parity check across UTC midnight:
+  const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
+  const builtLA = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzLA,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  const builtSH = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  assert.deepEqual(builtLA.doneToday.map((r) => r.entityId), ["ST-TZ"])
+  assert.deepEqual(builtSH.doneToday.map((r) => r.entityId), [])
 })

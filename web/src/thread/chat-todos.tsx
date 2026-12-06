@@ -21,16 +21,17 @@ import {
   XIcon,
 } from "lucide-react"
 import { analysisReportLabelKey } from "@/analysis-report"
+import { hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { openDecisions, sessionViews } from "@/data/sync"
 import { useT } from "@/i18n"
 import { decisionText } from "@/i18n/decision"
-import { hm, monthDayShort, span } from "@/i18n/format"
+import { monthDayShort, span } from "@/i18n/format"
 import { permissionQuestion } from "@/permission-question"
 import { useWorkSummary } from "@/running-pill"
-import { getItems, itemRunning, st, useShellSelector } from "@/store"
+import { getItems, itemRunning, st, useShellSelector, useUserTimezone } from "@/store"
 import { loadTodos, useMinute, useTodos } from "@/todos/data"
 import { dueWhen, type Todo } from "@/todos/model"
 import { QuickAdd, complete, useDueText } from "@/todos/parts"
@@ -96,7 +97,7 @@ function WorkspaceTodosReader({ onTodos }: { onTodos: (todos: Todo[] | null) => 
   return null
 }
 
-function useRowTimeFormatter() {
+function useRowTimeFormatter(tz: string) {
   const t = useT()
   const dueText = useDueText()
   return (time: ChatTodoTime, now: number): string => {
@@ -106,7 +107,7 @@ function useRowTimeFormatter() {
       case "minutes":
         return t("common:dur.minutes", { count: time.count })
       case "hm":
-        return hm(time.at)
+        return hmIn(time.at, tz)
       case "date":
         return monthDayShort(time.at)
       case "span":
@@ -131,7 +132,6 @@ export function safeSessionStorage(): Storage | null {
 }
 
 export type ChatTodosSummary = {
-  doneToday: ChatTodoRow[]
   todoIds: string[]
   todosReady: boolean
 }
@@ -140,14 +140,18 @@ export function ChatTodosPane({
   selectedKey: controlledSelected,
   onSelectRow,
   onSummary,
+  tz,
 }: {
   selectedKey?: string | null
   onSelectRow?: (row: ChatTodoRow) => void
   onSummary?: (summary: ChatTodosSummary) => void
+  tz?: string
 } = {}) {
   const t = useT()
   const now = useMinute()
-  const formatTime = useRowTimeFormatter()
+  const userTz = useUserTimezone()?.effective || ""
+  const resolvedTz = resolveTodayTz(tz || userTz)
+  const formatTime = useRowTimeFormatter(resolvedTz)
   const workVer = useWorkSummary()
 
   const wsId = useShellSelector(() => st.workspace?.id ?? null)
@@ -175,6 +179,7 @@ export function ChatTodosPane({
   const [menuOpen, setMenuOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
   const [doneOpen, setDoneOpen] = useState(false)
+  const [reportsOpen, setReportsOpen] = useState(false)
   const [internalSelected, setInternalSelected] = useState<string | null>(null)
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
@@ -206,6 +211,10 @@ export function ChatTodosPane({
     document.addEventListener("visibilitychange", onVis)
     return () => document.removeEventListener("visibilitychange", onVis)
   }, [now, filter.kind, storage, wsId])
+
+  useEffect(() => {
+    if (!doneOpen) setReportsOpen(false)
+  }, [doneOpen, wsId])
 
   const activeSelected = controlledSelected !== undefined ? controlledSelected : internalSelected
 
@@ -278,6 +287,7 @@ export function ChatTodosPane({
         projects,
         bots,
         now,
+        tz: resolvedTz,
         isItemRunning: itemRunning,
         labels: {
           formatDecisionQuestion: (d) => decisionText(d.question),
@@ -291,7 +301,7 @@ export function ChatTodosPane({
           noProject: t("common:state.none"),
         },
       }),
-    [workVer, decisions, items, sessions, todos, projects, bots, now, t],
+    [workVer, decisions, items, sessions, todos, projects, bots, now, resolvedTz, t],
   )
 
   useEffect(() => {
@@ -318,11 +328,10 @@ export function ChatTodosPane({
   useEffect(() => {
     if (!onSummary) return
     onSummary({
-      doneToday: built.doneToday,
       todoIds: (todos ?? []).map((td) => td.id),
       todosReady: !wsId || wsTodos !== null,
     })
-  }, [onSummary, built.doneToday, todos, wsId, wsTodos])
+  }, [onSummary, todos, wsId, wsTodos])
 
   const toggleCollapseGroup = (id: ChatTodoGroupId) => {
     setCollapsedGroups((prev) => {
@@ -879,16 +888,42 @@ export function ChatTodosPane({
         )}
       </div>
 
-      {/* Expandable Today's Done drawer (matches done today count regardless of project filter) */}
+      {/* Expandable Today's Done drawer (shows completed work, with analysis reports folded at the end) */}
       {doneOpen && (
         <div
-          className="max-h-52 shrink-0 overflow-y-auto border-t border-sidebar-border/70 px-1.5 py-2"
+          className="max-h-72 shrink-0 overflow-y-auto border-t border-sidebar-border/70 px-1.5 py-2"
           data-chat-todos-done-list
         >
           {snapshot.doneToday.length ? (
             snapshot.doneToday.map((row) => renderRow(row, "done"))
           ) : (
             <div className="px-2.5 py-2 type-footnote text-tertiary">{t("pages:chatTodos.doneEmpty")}</div>
+          )}
+
+          {snapshot.reportsToday.length > 0 && (
+            <div className="mt-1 border-t border-sidebar-border/60 pt-1">
+              <button
+                type="button"
+                onClick={() => setReportsOpen((o) => !o)}
+                aria-expanded={reportsOpen}
+                data-chat-todos-reports-toggle
+                data-chat-todos-report-count={snapshot.doneTodayReportCount}
+                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
+              >
+                <FileTextIcon className="size-3.5 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
+                <span className="min-w-0 flex-1 truncate">
+                  {t("pages:chatTodos.autoReports", { count: snapshot.doneTodayReportCount })}
+                </span>
+                <ChevronRightIcon
+                  className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", reportsOpen && "rotate-90")}
+                />
+              </button>
+              {reportsOpen && (
+                <div className="mt-0.5 flex flex-col" data-chat-todos-reports-list>
+                  {snapshot.reportsToday.map((row) => renderRow(row, "done"))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -907,14 +942,6 @@ export function ChatTodosPane({
           <span className="shrink-0 tabular-nums text-tertiary" data-chat-todos-done-count>
             {snapshot.doneTodayCount}
           </span>
-          {snapshot.doneTodayReportCount > 0 && (
-            <span
-              className="truncate whitespace-nowrap tabular-nums text-tertiary"
-              data-chat-todos-report-count
-            >
-              {`· ${t("pages:chatRight.today.reportCount", { count: snapshot.doneTodayReportCount })}`}
-            </span>
-          )}
           <ChevronRightIcon
             className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", doneOpen && "-rotate-90")}
           />

@@ -29,6 +29,7 @@ pub const PR_TARGET_OBJECT_KIND: &str = "gh_pr_review";
 pub const ISSUE_TARGET_OBJECT_KIND: &str = "gh_issue_triage";
 pub const REPO_TARGET_OBJECT_KIND: &str = "gh_repo";
 pub const ANALYSIS_APPROVAL_ACTOR: &str = "github_analysis";
+/// `subject_type` of “may this bot post this comment” (subject = the `ghp_…` or `ghi_…`).
 pub const COMMENT_SUBJECT_TYPE: &str = "gh_comment";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

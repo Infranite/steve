@@ -676,7 +676,7 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
 }
 
 #[test]
-fn expire_gh_effects_delete_repo_and_new_pr_after_delete_emit_item_events() {
+fn expire_gh_effects_delete_repo_and_late_target_upsert_emit_item_events() {
     let t = fresh();
     t.store
         .bots()
@@ -1242,12 +1242,6 @@ fn emit_analysis_queries_use_links_object_index() {
 
 #[test]
 fn batch_hydration_query_count_is_o1_and_matches_single_view() {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
     let t = fresh();
     seed_steve_bot(&t.store);
     seed_repo(&t.store, "ghr_batch", true);
@@ -1344,39 +1338,24 @@ fn batch_hydration_query_count_is_o1_and_matches_single_view() {
 
     let measure = |subset: &[String]| -> usize {
         let refs: Vec<(&str, &str)> = subset.iter().map(|id| (WS, id.as_str())).collect();
-        t.store
-            .write(|tx| {
-                let conn = sqlite_writer(tx);
-                conn.flush_prepared_statement_cache();
-                let count = Arc::new(AtomicUsize::new(0));
-                let count_cb = Arc::clone(&count);
-                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-                    if matches!(ctx.action, AuthAction::Select) {
-                        count_cb.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-                let batch = github::analysis_report_views_batch(tx, &refs);
-                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-                    .unwrap();
-                assert_eq!(batch?.len(), subset.len());
-                Ok::<_, StoreError>(count.load(Ordering::Relaxed))
-            })
-            .unwrap()
+        let (batch, queries) = steve_store::count_queries(|| {
+            t.store
+                .read(|c| github::analysis_report_views_batch(c, &refs))
+                .unwrap()
+        });
+        assert_eq!(batch.len(), subset.len());
+        queries
     };
 
     let q_one = measure(&report_ids[..1]);
     let q_six = measure(&report_ids[..6]);
     let q_twelve = measure(&report_ids);
-    // The 6 SQL statements generate <= 8 SQLite `AuthAction::Select` callbacks (3 for the S1
-    // windowed `links` statement + up to 5 for `decisions`, `gh_effects`, `gh_repos`, `gh_prs`, `gh_issues`).
     assert!(
-        q_one <= 8 && q_six <= 8 && q_twelve <= 8,
-        "expected <= 8 AuthAction::Select callbacks across <= 6 statements, got 1={q_one} 6={q_six} 12={q_twelve}"
+        (1..=6).contains(&q_one) && q_six <= 6 && q_twelve <= 6,
+        "expected 1..=6 executed queries per batch hydration, got 1={q_one} 6={q_six} 12={q_twelve}"
     );
     assert_eq!(
         q_six, q_twelve,
-        "SELECT query count must remain constant when scaling from 6 ({q_six}) to 12 ({q_twelve}) items"
+        "executed query count must remain constant when scaling from 6 ({q_six}) to 12 ({q_twelve}) items"
     );
 }

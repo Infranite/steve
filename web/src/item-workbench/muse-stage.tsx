@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon, CircleAlertIcon, CircleSlashIcon } from "lucide-react"
-import { analysisReportDotStatus, analysisReportLabelKey, analysisReportTone } from "@/analysis-report"
+import { analysisReportDotStatus, analysisReportLabelKey, analysisReportTone, closedAnalysisReport } from "@/analysis-report"
 import { AnalysisReportActions } from "@/github/analysis-report-actions"
 import type { HeroCue } from "@/bus"
 import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
@@ -170,6 +170,7 @@ export function MuseItemStage({
   const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
   const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
   const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
+  const closedReport = closedAnalysisReport(state.kind, item.analysisReport)
 
   const liveSlot = (() => {
     if (state.kind === "waitingSubtasks") {
@@ -302,15 +303,15 @@ export function MuseItemStage({
 
         <div className={cn("min-w-0 flex-1", !detail && !speechText && state.kind !== "done" && "self-center")}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-            {item.analysisReport && state.kind === "done" ? (
+            {closedReport ? (
               <>
-                <StatusDot s={analysisReportDotStatus(item.analysisReport.state)} />
+                <StatusDot s={analysisReportDotStatus(closedReport.state)} />
                 <h2
-                  className={cn("type-headline", STATE_INK[analysisReportTone(item.analysisReport.state)])}
+                  className={cn("type-headline", STATE_INK[analysisReportTone(closedReport.state)])}
                   data-state-title
-                  data-analysis-report-status={item.analysisReport.state}
+                  data-analysis-report-status={closedReport.state}
                 >
-                  {t(analysisReportLabelKey(item.analysisReport))}
+                  {t(analysisReportLabelKey(closedReport))}
                 </h2>
               </>
             ) : (
@@ -356,8 +357,8 @@ export function MuseItemStage({
             <p className="mt-0.5 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
           )}
 
-          {item.analysisReport && state.kind === "done" && (
-            <AnalysisReportActions itemId={item.id} report={item.analysisReport} />
+          {closedReport && (
+            <AnalysisReportActions itemId={item.id} report={closedReport} />
           )}
 
           {item.placement?.reason === "coordinator_deferred" && (

@@ -369,6 +369,7 @@ export default {
     groupBlock: "Blocked",
     groupPause: "Paused",
     groupDone: "Recently done",
+    groupReports: "Auto-generated reports",
     groupDrop: "Dropped",
     groupFail: "Failed",
     restore: "Restore",

@@ -43,7 +43,16 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM item_dispatch_jobs d WHERE d.item_id=items.id)"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM wf_runs r WHERE r.parent_item_id=items.id AND r.parent_cycle=items.cycle AND r.status='running' AND r.single_session_override=0)"))
         .column(Alias::new("title_fallback"))
-        .expr(Expr::cust("EXISTS (SELECT 1 FROM links l WHERE l.workspace_id=items.workspace_id AND l.subject_type='item' AND l.subject_id=items.id AND l.predicate='github_analysis')"))
+        .expr(Expr::exists(
+            Query::select()
+                .expr(Expr::val(1i64))
+                .from_as(Alias::new("links"), Alias::new("l"))
+                .and_where(Expr::col(("l", "workspace_id")).equals(("items", "workspace_id")))
+                .and_where(Expr::col(("l", "subject_type")).eq("item"))
+                .and_where(Expr::col(("l", "subject_id")).equals(("items", "id")))
+                .and_where(Expr::col(("l", "predicate")).eq(crate::github::ANALYSIS_RESULT_PREDICATE))
+                .take(),
+        ))
         .and_where(Expr::col(Alias::new("kind")).eq("task"));
     q
 }

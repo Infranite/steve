@@ -1,7 +1,6 @@
 import {
   ArrowUpRightIcon,
   ChevronDownIcon,
-  CircleCheckIcon,
   ExternalLinkIcon,
   FileCodeIcon,
   FileTextIcon,
@@ -22,17 +21,15 @@ import {
 } from "react"
 import { cn } from "cn"
 import {
-  analysisReportLabelKey,
-  analysisReportShortKey,
   closedAnalysisReport,
 } from "@/analysis-report"
 import { calendarApi } from "@/api/calendar"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
-import { Popover } from "@/components/affect/popover-clean"
 import { HarnessMark } from "@/components/harness-mark"
 import { AnalysisReportActions, AnalysisReportBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { SubSteps } from "@/components/work-trail"
@@ -78,21 +75,22 @@ import {
   go,
   useScrollMore,
 } from "@/ui"
-import { ChatRailSheet, toggleRail, useRail } from "@/chat2"
-import type { ChatTodoRow } from "./chat-todos-model"
+import {
+  CHAT_RIGHT_RAIL_TRIGGER,
+  NoticesSection,
+  setRailSheetOpen,
+  toggleRail,
+  useRail,
+} from "@/chat2"
 import {
   ACTION_ROW_GAP_PX,
   ACTION_ROW_HEIGHT_PX,
-  DONE_MARKER_HEIGHT_PX,
   INITIAL_EAGER_DIFF_FILES,
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
   NOW_LABEL_COLLISION_MIN,
-  TIMELINE_COMPACT_MARKER_WIDTH_PX,
   TIMELINE_EVENT_COMPACT_HEIGHT_PX,
-  TIMELINE_EVENT_SHARE_WITH_MARKER_PCT,
   TIMELINE_HOUR_HEIGHT_PX,
-  TIMELINE_MARKER_BESIDE_EVENT_GAP_PX,
   buildTodayTimelineModel,
   computeVisibleActionCount,
   extractItemOrigin,
@@ -1306,39 +1304,42 @@ function ItemChangesView({
 
 function TodayRightView({
   open,
-  onSelectRow,
-  doneRows,
+  tz,
+  onAgendaTz,
 }: {
   open: boolean
-  onSelectRow: (row: ChatTodoRow) => void
-  doneRows: readonly ChatTodoRow[]
+  tz: string
+  onAgendaTz?: (tz: string) => void
 }) {
   const t = useT()
   const currentLang = lang()
   const now = useMinute()
   const wsId = useShellSelector(() => st.workspace?.id ?? null)
+  const { noticesRequested } = useRail()
   const userTz = useUserTimezone()?.effective || ""
 
   const [agenda, setAgenda] = useState<Agenda | null>(null)
   const [calError, setCalError] = useState<string | null>(null)
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
-  const [openClusterKey, setOpenClusterKey] = useState<string | null>(null)
-  const nowTz = agenda?.range?.tz || userTz || browserTz()
 
   useEffect(() => {
-    if (!open) setOpenClusterKey(null)
-  }, [open, wsId])
+    setAgenda(null)
+    setCalError(null)
+  }, [wsId])
+
+  useEffect(() => {
+    onAgendaTz?.(agenda?.range?.tz || "")
+  }, [agenda?.range?.tz, onAgendaTz])
 
   const preModel = useMemo(
     () =>
       buildTodayTimelineModel({
         events: agenda?.events ?? [],
         todos: wsTodos ?? [],
-        doneRows,
         nowMs: now,
-        tz: nowTz,
+        tz,
       }),
-    [agenda, wsTodos, doneRows, now, nowTz],
+    [agenda, wsTodos, now, tz],
   )
 
   const tomorrowWeekday = useMemo(() => {
@@ -1387,8 +1388,8 @@ function TodayRightView({
         </>
       )}
       <PanelHead
-        title={t("pages:chatRight.today.title")}
-        closeLabel={t("pages:chatRight.hideRail")}
+        title={t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+        closeLabel={t(CHAT_RIGHT_RAIL_TRIGGER.hideKey)}
         onClose={toggleRail}
         closeTest="data-rail-close"
         data-rail-head
@@ -1398,15 +1399,6 @@ function TodayRightView({
             {todayDateLabel}
           </span>
         )}
-        <span className="ml-auto truncate type-footnote text-tertiary tabular-nums">
-          {t("pages:chatRight.today.meetingCount", {
-            count: preModel.timedEvents.length + preModel.allDayEvents.length,
-          })}
-          {preModel.totalDoneCount > 0 &&
-            ` · ${t("pages:chatRight.today.doneCount", { count: preModel.totalDoneCount })}`}
-          {preModel.totalReportCount > 0 &&
-            ` · ${t("pages:chatRight.today.reportCount", { count: preModel.totalReportCount })}`}
-        </span>
       </PanelHead>
 
       <ScrollPane testAttr={{ "data-chat-right-panel": "today" }}>
@@ -1436,436 +1428,190 @@ function TodayRightView({
             </div>
           )}
 
-          {/* Day Timeline */}
+          {/* Day Schedule (collapse empty 10-hour grid when no timed meetings exist today) */}
           <section className="min-w-0" data-chat-right-today-timeline>
-            <div
-              className="relative mt-1.5 mb-2 select-none"
-              style={{ height: `${totalHeightPx}px` }}
-            >
-              {/* Hourly hairlines + time gutter */}
-              {preModel.hours.map((hour, idx) => {
-                const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
-                const hideLabel =
-                  preModel.showNowLine &&
-                  Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
-                return (
-                  <div
-                    key={hour}
-                    className="pointer-events-none absolute inset-x-0 flex items-start"
-                    style={{
-                      top: `${topPx}px`,
-                      height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
-                    }}
-                  >
-                    <span
-                      className={cn(
-                        "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
-                        hideLabel && "opacity-0",
-                      )}
-                    >
-                      {`${String(hour).padStart(2, "0")}:00`}
-                    </span>
-                    <div className="flex-1 border-t border-border/50" />
-                  </div>
-                )
-              })}
-              {/* Closing hour tick at end of timeline */}
+            {preModel.timedEvents.length > 0 ? (
               <div
-                className="pointer-events-none absolute inset-x-0 flex items-start"
-                style={{ top: `${totalHeightPx}px` }}
+                className="relative mt-1.5 mb-2 select-none"
+                style={{ height: `${totalHeightPx}px` }}
               >
-                <span
-                  className={cn(
-                    "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                {/* Hourly hairlines + time gutter */}
+                {preModel.hours.map((hour, idx) => {
+                  const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
+                  const hideLabel =
                     preModel.showNowLine &&
-                      Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
-                        NOW_LABEL_COLLISION_MIN &&
-                      "opacity-0",
-                  )}
-                >
-                  {`${String(preModel.endHour).padStart(2, "0")}:00`}
-                </span>
-                <div className="flex-1 border-t border-border/50" />
-              </div>
-
-              {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
-              {preModel.showNowLine && (
-                <div
-                  className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
-                  style={{
-                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                  }}
-                  aria-hidden
-                  data-chat-right-now-bar
-                />
-              )}
-
-              {/* Event + marker column (z-10 cards occlude horizontal now bar cleanly) */}
-              <div className="absolute inset-y-0 left-11 right-0">
-                {/* Meetings */}
-                {preModel.timedEvents.map((ev) => {
-                  const compactInline = ev.heightPx < TIMELINE_EVENT_COMPACT_HEIGHT_PX
-                  const reservePx = TIMELINE_COMPACT_MARKER_WIDTH_PX + TIMELINE_MARKER_BESIDE_EVENT_GAP_PX
-                  const trackPct =
-                    ev.markerReserve === "half" ? TIMELINE_EVENT_SHARE_WITH_MARKER_PCT : 100
-                  const leftStyle =
-                    ev.markerReserve === "compact"
-                      ? `calc((100% - ${reservePx}px) * ${ev.col} / ${ev.cols})`
-                      : `${(ev.col / ev.cols) * trackPct}%`
-                  const widthStyle =
-                    ev.markerReserve === "compact"
-                      ? `calc((100% - ${reservePx}px) * ${ev.span} / ${ev.cols} - 2px)`
-                      : ev.markerReserve === "none" && ev.col + ev.span === ev.cols
-                        ? `${(ev.span / ev.cols) * trackPct}%`
-                        : `calc(${(ev.span / ev.cols) * trackPct}% - 2px)`
-                  const fullRange = `${ev.startHm}–${ev.endHm}`
-                  const showStartOnly = ev.cols >= 2 || (compactInline && ev.besideMarker)
-                  const timeText = showStartOnly ? ev.startHm : fullRange
-                  const eventTitleTip = ev.location
-                    ? `${ev.title} · ${fullRange} · ${ev.location}`
-                    : `${ev.title} · ${fullRange}`
+                    Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
                   return (
                     <div
-                      key={ev.id}
-                      data-chat-right-today-event={ev.id}
-                      data-status={ev.status}
-                      title={eventTitleTip}
-                      className={cn(
-                        "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border py-0.5",
-                        ev.cols >= 2 ? "px-1.5" : "px-2",
-                        ev.status === "past" && "border-border/55 bg-sidebar",
-                        ev.status === "upcoming" && "border-border/70 bg-card",
-                        ev.status === "current" &&
-                          "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
-                      )}
+                      key={hour}
+                      className="pointer-events-none absolute inset-x-0 flex items-start"
                       style={{
-                        top: `${ev.topPx}px`,
-                        height: `${ev.heightPx}px`,
-                        left: leftStyle,
-                        width: widthStyle,
+                        top: `${topPx}px`,
+                        height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
                       }}
                     >
-                      {compactInline ? (
-                        <div
-                          className={cn(
-                            "flex min-w-0 items-center truncate type-footnote",
-                            ev.cols >= 2 ? "gap-1" : "gap-1.5",
-                          )}
-                        >
-                          <span
-                            data-chat-right-event-title
-                            className={cn(
-                              "min-w-[1.5rem] flex-1 truncate font-medium",
-                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                            )}
-                          >
-                            {ev.title}
-                          </span>
-                          <span
-                            data-chat-right-event-time
-                            className="shrink-0 font-mono type-label tabular-nums text-tertiary"
-                          >
-                            {timeText}
-                          </span>
-                        </div>
-                      ) : (
-                        <>
-                          <div
-                            data-chat-right-event-title
-                            className={cn(
-                              "truncate type-footnote font-medium",
-                              ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                            )}
-                          >
-                            {ev.title}
-                          </div>
-                          <div className="flex min-w-0 items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
-                            <span data-chat-right-event-time className="shrink-0 font-mono">
-                              {timeText}
-                            </span>
-                            {ev.location && ev.cols === 1 && (
-                              <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
-                                <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
-                                <span className="truncate">{ev.location}</span>
-                              </span>
-                            )}
-                          </div>
-                        </>
-                      )}
+                      <span
+                        className={cn(
+                          "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                          hideLabel && "opacity-0",
+                        )}
+                      >
+                        {`${String(hour).padStart(2, "0")}:00`}
+                      </span>
+                      <div className="flex-1 border-t border-border/50" />
                     </div>
                   )
                 })}
+                {/* Closing hour tick at end of timeline */}
+                <div
+                  className="pointer-events-none absolute inset-x-0 flex items-start"
+                  style={{ top: `${totalHeightPx}px` }}
+                >
+                  <span
+                    className={cn(
+                      "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
+                      preModel.showNowLine &&
+                        Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
+                          NOW_LABEL_COLLISION_MIN &&
+                        "opacity-0",
+                    )}
+                  >
+                    {`${String(preModel.endHour).padStart(2, "0")}:00`}
+                  </span>
+                  <div className="flex-1 border-t border-border/50" />
+                </div>
 
-                {/* Steve completed & report markers without vertical or horizontal overlap */}
-                {preModel.doneMarkers.map((m) => {
-                  const isCompactMarker = m.layout === "compact"
-                  const markerBoxStyle: CSSProperties = isCompactMarker
-                    ? {
-                        top: `${m.topPx}px`,
-                        height: `${DONE_MARKER_HEIGHT_PX}px`,
-                        width: `${TIMELINE_COMPACT_MARKER_WIDTH_PX}px`,
-                        right: "0px",
-                      }
-                    : {
-                        top: `${m.topPx}px`,
-                        height: `${DONE_MARKER_HEIGHT_PX}px`,
-                        left:
-                          m.layout === "half"
-                            ? `calc(${TIMELINE_EVENT_SHARE_WITH_MARKER_PCT}% + ${TIMELINE_MARKER_BESIDE_EVENT_GAP_PX}px)`
-                            : "0px",
-                        right: "0px",
-                      }
+                {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
+                {preModel.showNowLine && (
+                  <div
+                    className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
+                    style={{
+                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                    }}
+                    aria-hidden
+                    data-chat-right-now-bar
+                  />
+                )}
 
-                  if (m.entries.length === 1) {
-                    const entry = m.entries[0]
-                    const report = entry.row.analysisReport
-                    const isPostedReport = report?.state === "done"
-                    const fullStatusShort = report
-                      ? `${entry.hm} ${t(analysisReportShortKey(report.state))}`
-                      : t("pages:chatRight.today.doneAt", { time: entry.hm })
-                    const statusText = m.layout === "full" ? fullStatusShort : entry.hm
-                    const hoverTitle = report
-                      ? `${entry.hm} ${entry.title} · ${t(analysisReportLabelKey(report))}`
-                      : `${entry.hm} ${entry.title}`
+                {/* Event column (z-10 cards occlude horizontal now bar cleanly) */}
+                <div className="absolute inset-y-0 left-11 right-0">
+                  {preModel.timedEvents.map((ev) => {
+                    const compactInline = ev.heightPx < TIMELINE_EVENT_COMPACT_HEIGHT_PX
+                    const leftStyle = `${(ev.col / ev.cols) * 100}%`
+                    const widthStyle =
+                      ev.col + ev.span === ev.cols
+                        ? `${(ev.span / ev.cols) * 100}%`
+                        : `calc(${(ev.span / ev.cols) * 100}% - 2px)`
+                    const fullRange = `${ev.startHm}–${ev.endHm}`
+                    const timeText = ev.cols >= 2 ? ev.startHm : fullRange
+                    const eventTitleTip = ev.location
+                      ? `${ev.title} · ${fullRange} · ${ev.location}`
+                      : `${ev.title} · ${fullRange}`
                     return (
                       <div
-                        key={m.key}
-                        className="absolute z-10"
-                        style={markerBoxStyle}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onSelectRow(entry.row)}
-                          data-chat-right-done-marker={entry.key}
-                          data-marker-layout={m.layout}
-                          data-analysis-report-state={report?.state}
-                          className={cn(
-                            "flex h-full w-full items-center overflow-hidden rounded-md border border-border/55 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            isCompactMarker
-                              ? "justify-center gap-1 px-1.5"
-                              : m.layout === "half"
-                                ? "justify-between gap-1 px-1.5"
-                                : "justify-between gap-1.5 px-2",
-                            !report || isPostedReport ? "hover:border-success/50" : "hover:border-border",
-                          )}
-                          title={hoverTitle}
-                          aria-label={hoverTitle}
-                        >
-                          {isCompactMarker ? (
-                            <>
-                              {report && !isPostedReport ? (
-                                <FileTextIcon
-                                  className="size-3 shrink-0 text-muted-foreground"
-                                  strokeWidth={2}
-                                  aria-hidden
-                                />
-                              ) : (
-                                <CircleCheckIcon
-                                  className="size-3 shrink-0 text-success"
-                                  strokeWidth={2}
-                                  aria-hidden
-                                />
-                              )}
-                              <span
-                                className={cn(
-                                  "shrink-0 font-mono tabular-nums",
-                                  !report || isPostedReport ? "text-success" : "text-muted-foreground",
-                                )}
-                              >
-                                {entry.hm}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="flex min-w-0 flex-1 items-center gap-1">
-                                {report && !isPostedReport ? (
-                                  <FileTextIcon
-                                    className="size-3 shrink-0 text-muted-foreground"
-                                    strokeWidth={2}
-                                    aria-hidden
-                                  />
-                                ) : (
-                                  <CircleCheckIcon
-                                    className="size-3 shrink-0 text-success"
-                                    strokeWidth={2}
-                                    aria-hidden
-                                  />
-                                )}
-                                <span className="min-w-[2.5rem] flex-1 truncate text-foreground">
-                                  {entry.title}
-                                </span>
-                              </span>
-                              <span
-                                className={cn(
-                                  "font-mono tabular-nums",
-                                  m.layout === "half" ? "shrink-0" : "min-w-0 shrink truncate",
-                                  !report || isPostedReport ? "text-success" : "text-muted-foreground",
-                                )}
-                              >
-                                {statusText}
-                              </span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )
-                  }
-
-                  const isOpen = openClusterKey === m.key
-                  const reportCount = m.entries.filter((e) => Boolean(e.row.analysisReport)).length
-                  const allReports = reportCount === m.entries.length
-                  const timeRange = m.firstHm === m.lastHm ? m.firstHm : `${m.firstHm}–${m.lastHm}`
-                  const reportLabel = t("pages:chatRight.today.clusterReports", { count: reportCount })
-                  const clusterLabel = allReports
-                    ? t("pages:chatRight.today.clusterReports", { count: m.entries.length })
-                    : reportCount === 0
-                      ? t("pages:chatRight.today.clusterDone", { count: m.entries.length })
-                      : t("pages:chatRight.today.clusterMixed", { count: m.entries.length, reportLabel })
-                  const clusterTime = m.layout === "full" ? timeRange : m.firstHm
-                  return (
-                    <div
-                      key={m.key}
-                      className="absolute z-10"
-                      style={markerBoxStyle}
-                    >
-                      <button
-                        type="button"
-                        aria-haspopup="dialog"
-                        aria-expanded={isOpen}
-                        data-chat-right-done-cluster={m.key}
-                        data-marker-layout={m.layout}
-                        onClick={() => setOpenClusterKey((cur) => (cur === m.key ? null : m.key))}
+                        key={ev.id}
+                        data-chat-right-today-event={ev.id}
+                        data-status={ev.status}
+                        title={eventTitleTip}
                         className={cn(
-                          "flex h-full w-full items-center overflow-hidden rounded-md border border-border/65 bg-sidebar/95 type-label leading-none whitespace-nowrap text-foreground transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          isCompactMarker
-                            ? "justify-center gap-0.5 px-1"
-                            : m.layout === "half"
-                              ? "justify-between gap-1 px-1.5"
-                              : "justify-between gap-1.5 px-2",
+                          "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border py-0.5",
+                          ev.cols >= 2 ? "px-1.5" : "px-2",
+                          ev.status === "past" && "border-border/55 bg-sidebar",
+                          ev.status === "upcoming" && "border-border/70 bg-card",
+                          ev.status === "current" &&
+                            "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
                         )}
-                        title={`${timeRange} · ${clusterLabel}`}
-                        aria-label={`${timeRange} · ${clusterLabel}`}
+                        style={{
+                          top: `${ev.topPx}px`,
+                          height: `${ev.heightPx}px`,
+                          left: leftStyle,
+                          width: widthStyle,
+                        }}
                       >
-                        {isCompactMarker ? (
-                          <>
-                            {reportCount > 0 ? (
-                              <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
-                            ) : (
-                              <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                        {compactInline ? (
+                          <div
+                            data-chat-right-event-row
+                            className={cn(
+                              "flex min-w-0 items-center truncate type-footnote",
+                              ev.cols >= 2 ? "gap-1" : "gap-1.5",
                             )}
-                            <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                              {clusterTime}
+                          >
+                            <span
+                              data-chat-right-event-title
+                              className={cn(
+                                "min-w-[1.5rem] flex-1 truncate font-medium",
+                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
+                              )}
+                            >
+                              {ev.title}
                             </span>
-                            <ChevronDownIcon className={cn("size-2.5 shrink-0 transition-transform", isOpen && "rotate-180")} aria-hidden />
-                          </>
+                            <span
+                              data-chat-right-event-time
+                              className="shrink-0 font-mono type-label tabular-nums text-tertiary"
+                            >
+                              {timeText}
+                            </span>
+                          </div>
                         ) : (
                           <>
-                            <span className="flex min-w-0 flex-1 items-center gap-1">
-                              {reportCount > 0 ? (
-                                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
-                              ) : (
-                                <CircleCheckIcon className="size-3 shrink-0 text-success" strokeWidth={2} aria-hidden />
+                            <div
+                              data-chat-right-event-title
+                              className={cn(
+                                "truncate type-footnote font-medium",
+                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
                               )}
-                              <span className="min-w-[2.5rem] flex-1 truncate font-medium text-foreground">{clusterLabel}</span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-1 font-mono tabular-nums text-muted-foreground">
-                              <span>{clusterTime}</span>
-                              <ChevronDownIcon className={cn("size-3 transition-transform", isOpen && "rotate-180")} aria-hidden />
-                            </span>
+                            >
+                              {ev.title}
+                            </div>
+                            <div className="flex min-w-0 items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
+                              <span data-chat-right-event-time className="shrink-0 font-mono">
+                                {timeText}
+                              </span>
+                              {ev.location && ev.cols === 1 && (
+                                <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
+                                  <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
+                                  <span className="truncate">{ev.location}</span>
+                                </span>
+                              )}
+                            </div>
                           </>
                         )}
-                      </button>
-                      <Popover
-                        open={isOpen}
-                        onClose={() => setOpenClusterKey(null)}
-                        side="bottom"
-                        align="end"
-                        width="min(320px, calc(100vw - 24px))"
-                        title={t("pages:chatRight.today.clusterTitle", { range: timeRange, count: m.entries.length })}
-                        description={t("pages:chatRight.today.clusterHint")}
-                      >
-                        <div className="flex max-h-72 flex-col gap-1 overflow-y-auto pr-0.5">
-                          {m.entries.map((entry) => {
-                            const report = entry.row.analysisReport
-                            const isPostedReport = report?.state === "done"
-                            const statusLabel = report
-                              ? t(analysisReportLabelKey(report))
-                              : t("pages:chatRight.today.doneShort")
-                            return (
-                              <button
-                                key={entry.key}
-                                type="button"
-                                data-chat-right-cluster-item={entry.key}
-                                onClick={() => {
-                                  setOpenClusterKey(null)
-                                  onSelectRow(entry.row)
-                                }}
-                                className="flex w-full cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              >
-                                {report && !isPostedReport ? (
-                                  <FileTextIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" strokeWidth={2} aria-hidden />
-                                ) : (
-                                  <CircleCheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" strokeWidth={2} aria-hidden />
-                                )}
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-baseline justify-between gap-2">
-                                    <span className="line-clamp-2 min-w-0 flex-1 break-words type-callout font-medium text-foreground">
-                                      {entry.title}
-                                    </span>
-                                    <span className="shrink-0 font-mono type-label tabular-nums text-tertiary">
-                                      {entry.hm}
-                                    </span>
-                                  </div>
-                                  <div
-                                    className={cn(
-                                      "mt-0.5 type-footnote",
-                                      !report || isPostedReport ? "text-success" : "text-muted-foreground",
-                                    )}
-                                    data-analysis-report-state={report?.state}
-                                  >
-                                    {statusLabel}
-                                  </div>
-                                </div>
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </Popover>
-                    </div>
-                  )
-                })}
-
-              </div>
-
-              {/* Red Now gutter clock & dot above cards */}
-              {preModel.showNowLine && (
-                <div
-                  className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
-                  style={{
-                    top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                  }}
-                  aria-label={t("pages:chatRight.today.now")}
-                  data-chat-right-now-line
-                >
-                  <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
-                    {hmIn(now, nowTz)}
-                  </span>
-                  <span
-                    className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
-                    aria-hidden
-                  />
+                      </div>
+                    )
+                  })}
                 </div>
-              )}
-            </div>
 
-            {preModel.timedEvents.length === 0 &&
+                {/* Red Now gutter clock & dot above cards */}
+                {preModel.showNowLine && (
+                  <div
+                    className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
+                    style={{
+                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
+                    }}
+                    aria-label={t("pages:chatRight.today.now")}
+                    data-chat-right-now-line
+                  >
+                    <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
+                      {hmIn(now, tz)}
+                    </span>
+                    <span
+                      className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
+                      aria-hidden
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
               preModel.allDayEvents.length === 0 &&
-              preModel.doneMarkers.length === 0 &&
               !calError && (
-                <Blank className="mt-2 px-3 py-2.5 type-footnote">
+                <div
+                  data-chat-right-today-empty
+                  className="py-1 type-footnote text-muted-foreground"
+                >
                   {t("pages:chatRight.today.noEvents")}
-                </Blank>
-              )}
+                </div>
+              )
+            )}
           </section>
 
           {/* 明天 · 周X */}
@@ -1934,6 +1680,8 @@ function TodayRightView({
               </div>
             )}
           </section>
+
+          <NoticesSection onlyWhenActive={!noticesRequested} active={open} />
         </div>
       </ScrollPane>
     </>
@@ -2011,17 +1759,17 @@ export function ChatRightRail({
   selectedTarget,
   onSelectTab,
   onClearTarget,
-  onSelectRow,
-  doneTodayRows,
+  tz,
+  onAgendaTz,
 }: {
   selectedTarget: SelectedChatTarget | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
-  onSelectRow: (row: ChatTodoRow) => void
-  doneTodayRows: readonly ChatTodoRow[]
+  tz: string
+  onAgendaTz?: (tz: string) => void
 }) {
   const t = useT()
-  const { railOpen } = useRail()
+  const { railOpen, sheetOpen } = useRail()
   const isWide = useMedia("(min-width: 1024px)")
   const isXl = useMedia("(min-width: 1280px)")
   const isOverlayOpen = !isXl && isWide && railOpen
@@ -2036,7 +1784,8 @@ export function ChatRightRail({
   const handleClearTarget = useCallback(() => {
     const active = document.activeElement
     const asideEl = document.querySelector('[data-rail="aside"]')
-    if (active instanceof HTMLElement && asideEl?.contains(active)) {
+    const sheetEl = document.querySelector('[data-rail="sheet"]')
+    if (active instanceof HTMLElement && (asideEl?.contains(active) || sheetEl?.contains(active))) {
       restoreTodayFocusRef.current = true
     }
     onClearTarget()
@@ -2048,13 +1797,15 @@ export function ChatRightRail({
     prevTargetKeyRef.current = nextKey
     if (prevKey && !nextKey && restoreTodayFocusRef.current) {
       restoreTodayFocusRef.current = false
-      if (railOpen && isWide) {
-        const closeBtn = document.querySelector<HTMLElement>('[data-rail="aside"] [data-rail-close]')
+      const containerSelector = isWide ? '[data-rail="aside"]' : '[data-rail="sheet"]'
+      const openNow = isWide ? railOpen : sheetOpen
+      if (openNow) {
+        const closeBtn = document.querySelector<HTMLElement>(`${containerSelector} [data-rail-close]`)
         const fallback = document.querySelector<HTMLElement>("[data-rail-toggle]")
         ;(closeBtn ?? fallback)?.focus({ preventScroll: true })
       }
     }
-  }, [selectedTarget?.key, railOpen, isWide])
+  }, [selectedTarget?.key, railOpen, sheetOpen, isWide])
 
   useLayoutEffect(() => {
     if (isOverlayOpen && !wasOverlayOpenRef.current) {
@@ -2101,9 +1852,9 @@ export function ChatRightRail({
     />
   ) : (
     <TodayRightView
-      open={railOpen && isWide}
-      onSelectRow={onSelectRow}
-      doneRows={doneTodayRows}
+      open={isWide ? railOpen : sheetOpen}
+      tz={tz}
+      onAgendaTz={onAgendaTz}
     />
   )
 
@@ -2134,7 +1885,21 @@ export function ChatRightRail({
           {content}
         </aside>
       )}
-      <ChatRailSheet />
+      {!isWide && (
+        <Sheet open={sheetOpen} onOpenChange={setRailSheetOpen}>
+          <SheetContent
+            side="right"
+            showCloseButton={false}
+            className="w-[88vw] max-w-[380px]! gap-0 overflow-hidden bg-sidebar p-0"
+            data-rail="sheet"
+          >
+            <SheetTitle className="sr-only">
+              {selectedTarget ? panelLabel : t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+            </SheetTitle>
+            {content}
+          </SheetContent>
+        </Sheet>
+      )}
     </>
   )
 }

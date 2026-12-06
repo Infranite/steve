@@ -1,4 +1,5 @@
 import { VirtualList } from "@/components/virtual-list"
+import { closedAnalysisReport, partitionDoneAndReports } from "@/analysis-report"
 import { useArchived, useViewKinds } from "@/data/sync"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
@@ -133,14 +134,41 @@ export function ItemsView() {
       {itemsView === "list" && (xs.length ? (arch || sortBy !== "updated"
         ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
         : <div className="flex flex-col gap-8">{groups.map(([s, l]) => {
-            const g = xs.filter((i) => itemDisplayStatus(i) === s), fold = closedSt(s) && !openGroups.has(s) && g.length > CLOSED_SHOWN + 2
-            return g.length ? (
-              <section key={s} data-items-group={s}>
-                <SectionLabel className="mb-1 text-tertiary" right={fold || openGroups.has(s) ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has(s) ? openGroups.delete(s) : openGroups.add(s); r() }} data-group-more={s}>{fold ? t("views:items.showAll", { count: g.length }) : t("views:items.collapse")}</Button> : undefined}>
-                  <span className="inline-flex items-center gap-2"><StatusDot s={s} />{l}</span><Count n={g.length} />
-                </SectionLabel>
-                <Group><VirtualList rows={buildItemHierarchy(fold ? g.slice(0, CLOSED_SHOWN) : g, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
-              </section>) : null })}</div>)
+            const raw = xs.filter((i) => itemDisplayStatus(i) === s)
+            if (s !== "done") {
+              const fold = closedSt(s) && !openGroups.has(s) && raw.length > CLOSED_SHOWN + 2
+              return raw.length ? (
+                <section key={s} data-items-group={s}>
+                  <SectionLabel className="mb-1 text-tertiary" right={fold || openGroups.has(s) ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has(s) ? openGroups.delete(s) : openGroups.add(s); r() }} data-group-more={s}>{fold ? t("views:items.showAll", { count: raw.length }) : t("views:items.collapse")}</Button> : undefined}>
+                    <span className="inline-flex items-center gap-2"><StatusDot s={s} />{l}</span><Count n={raw.length} />
+                  </SectionLabel>
+                  <Group><VirtualList rows={buildItemHierarchy(fold ? raw.slice(0, CLOSED_SHOWN) : raw, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
+                </section>) : null
+            }
+            const { done, reports } = partitionDoneAndReports(raw, (i) => Boolean(closedAnalysisReport(itemDisplayState(i).kind, i.analysisReport)))
+            const foldDone = !openGroups.has("done") && done.length > CLOSED_SHOWN + 2
+            const foldReports = !openGroups.has("reports") && reports.length > CLOSED_SHOWN + 2
+            return (
+              <div key={s} className="contents">
+                {done.length > 0 && (
+                  <section key="done" data-items-group="done">
+                    <SectionLabel className="mb-1 text-tertiary" right={foldDone || openGroups.has("done") ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has("done") ? openGroups.delete("done") : openGroups.add("done"); r() }} data-group-more="done">{foldDone ? t("views:items.showAll", { count: done.length }) : t("views:items.collapse")}</Button> : undefined}>
+                      <span className="inline-flex items-center gap-2"><StatusDot s="done" />{l}</span><Count n={done.length} />
+                    </SectionLabel>
+                    <Group><VirtualList rows={buildItemHierarchy(foldDone ? done.slice(0, CLOSED_SHOWN) : done, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
+                  </section>
+                )}
+                {reports.length > 0 && (
+                  <section key="reports" data-items-group="reports">
+                    <SectionLabel className="mb-1 text-tertiary" right={foldReports || openGroups.has("reports") ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has("reports") ? openGroups.delete("reports") : openGroups.add("reports"); r() }} data-group-more="reports">{foldReports ? t("views:items.showAll", { count: reports.length }) : t("views:items.collapse")}</Button> : undefined}>
+                      <span className="inline-flex items-center gap-2"><StatusDot s="idle" />{t("views:items.groupReports")}</span><Count n={reports.length} />
+                    </SectionLabel>
+                    <Group><VirtualList rows={buildItemHierarchy(foldReports ? reports.slice(0, CLOSED_SHOWN) : reports, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
+                  </section>
+                )}
+              </div>
+            )
+          })}</div>)
         : <Empty title={arch ? t("views:items.emptyArch") : getItems().length ? t("views:items.emptyFiltered") : t("views:items.emptyNone")} sub={arch ? (st.cfg.archDays === "0" ? t("views:items.archManual") : t("views:items.archAuto", { count: Number(st.cfg.archDays) })) : getItems().length ? undefined : t("views:items.emptyNoneSub")} />)}
       {arch && history.more && <Button size="sm" variant="ghost" onClick={() => void history.load()}>{t("common:action.more")}</Button>}
       {itemsView === "board" && <Suspense><ItemsBoard xs={xs} cap={CLOSED_SHOWN} /></Suspense>}

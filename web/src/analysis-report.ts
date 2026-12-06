@@ -1,6 +1,7 @@
 /* Pure presentation helpers for structured GitHub analysis report items.
  * Kept free of React and DOM imports so Node unit tests exercise the exact production mapping. */
 import type { AnalysisPublishState, AnalysisReportKind, ItemAnalysisReport } from "./gen/index.ts"
+import type { StateKind } from "./item-state.ts"
 
 export type AnalysisReportTone = "done" | "fail" | "wait" | "run" | "neutral"
 export type AnalysisReportLabelKey = `views:analysisReport.full.${AnalysisReportKind}.${AnalysisPublishState}`
@@ -69,8 +70,22 @@ export function formatAnalysisReportShort(
  * Open / reopened items keep their live active lifecycle status so restarting a cycle stays honest.
  */
 export function closedAnalysisReport<T extends Pick<ItemAnalysisReport, "kind" | "state">>(
-  stateKind: string,
+  stateKind: StateKind,
   report?: T,
 ): T | undefined {
   return stateKind === "done" ? report : undefined
+}
+
+/** Partition closed rows into real completed work vs structured GitHub analysis reports. */
+export function partitionDoneAndReports<T>(
+  rows: readonly T[],
+  isReport: (row: T) => boolean,
+): { done: T[]; reports: T[] } {
+  const done: T[] = []
+  const reports: T[] = []
+  for (const row of rows) {
+    if (isReport(row)) reports.push(row)
+    else done.push(row)
+  }
+  return { done, reports }
 }
