@@ -7,6 +7,11 @@ import { ContactView } from "../../src/people/contact"
 import { ProposalCard } from "../../src/config-ui"
 import { hubSubs, st } from "../../src/store"
 
+const params = new URLSearchParams(location.search)
+const mePartyId = params.get("mePartyId")
+if (mePartyId) {
+  st.me = { user_id: "usr_me", party_id: mePartyId, name: "Morgan", login: "morgan", role: "owner" }
+}
 window.addEventListener("fixture-hub-event", (e) => {
   const ev = (e as CustomEvent<Record<string, unknown>>).detail
   hubSubs.forEach((f) => f({ rev: 1, ws: st.workspace?.id ?? "default", ...ev } as never))

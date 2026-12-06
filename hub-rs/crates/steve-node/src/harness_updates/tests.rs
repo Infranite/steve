@@ -154,6 +154,7 @@ impl crate::Upgrader for PendingUpgrader {
             version: "fixture".into(),
             previous: None,
             error: None,
+            failure: None,
             updated: Timestamp(now()),
         })
     }

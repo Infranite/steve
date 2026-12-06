@@ -1,7 +1,7 @@
 /* Pure view model for a single Node's tabbed page (#/devices/nodes/<id>[/<tab>]).
  * Keeps URL parsing, prioritized "needs your attention" items, per-tab badge counts,
  * and sanitized diagnostic snapshots in one testable module (node --test loads .ts directly). */
-import type { RNodeHarnessReport, RVitals } from "./api.ts"
+import type { NodeUpgradeStep, RNodeHarnessReport, RVitals } from "./api.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
 import { hostOf, isUpgradeOnlyLink, linkRoute, localDrainLongWait, nodeStatus, offlineReason, upgradeCard, type NodeView } from "./device-model.ts"
 import { availableUpgradableHarnesses, type HarnessUpdates } from "./harness-update-status.ts"
@@ -53,6 +53,8 @@ export type NodeActionItem = {
   /** Optional version / count / names used when rendering localized copy. */
   version?: string
   from?: string | null
+  rolledBack?: boolean
+  failureStep?: NodeUpgradeStep
   phase?: string
   running?: number
   drainingSince?: number | null
@@ -110,7 +112,7 @@ export function nodeActionItems(v: NodeView, ctx: NodeActionContext = {}): NodeA
     })
   }
 
-  // Upgrade states: failed rollback (bad) > upgrading (info) > protocol upgrade-only (bad) > outdated/manual behind (warn)
+  // Upgrade states: failed/rollback (bad) > upgrading (info) > protocol upgrade-only (bad) > outdated/manual behind (warn)
   if (up.kind === "failed") {
     out.push({
       kind: "upgradeFailed",
@@ -119,6 +121,9 @@ export function nodeActionItems(v: NodeView, ctx: NodeActionContext = {}): NodeA
       command: ctx.canUpgrade && v.node?.upgrade?.can ? "startUpgrade" : "openTab",
       version: up.run.version,
       from: up.run.from_version ?? v.version ?? null,
+      rolledBack: up.rolledBack,
+      failureStep: up.run.failure?.step,
+      phase: up.run.phase,
     })
   } else if (up.kind === "running") {
     const running = v.node?.running ?? v.running ?? 0

@@ -16,6 +16,7 @@ use steve_node_api::*;
 use steve_node_wire::{Conn, RemoteNode};
 use steve_store::Store;
 
+use super::transfer::TransferBoard;
 use crate::wire::node_files::NodeFiles;
 use crate::wire::node_runtime::{NodeDomain, NodeRuntime, Sink};
 use crate::wire::node_tools::{NodeTools, Service};
@@ -72,6 +73,7 @@ pub struct NodeFleet {
     /// [`NodeRuntime::set_principal_state`] for every coordinator.
     principal_state: std::sync::atomic::AtomicBool,
     cost_caps: Mutex<crate::wire::node_runtime::CostCaps>,
+    upgrade_transfers: Arc<TransferBoard>,
 }
 
 /// Events of a Node no coordinator runs for yet: refused `unavailable`, so they stay in its journal.
@@ -130,6 +132,7 @@ impl NodeFleet {
             idle_release: AtomicI64::new(-1),
             principal_state: std::sync::atomic::AtomicBool::new(false),
             cost_caps: Mutex::new(Default::default()),
+            upgrade_transfers: Arc::new(TransferBoard::default()),
         });
         if let Some(s) = service {
             fleet.set_service(s);
@@ -250,6 +253,10 @@ impl NodeFleet {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    pub fn upgrade_transfers(&self) -> Arc<TransferBoard> {
+        self.upgrade_transfers.clone()
     }
 
     pub fn protocol(&self, node: &str) -> Option<u32> {
@@ -437,7 +444,8 @@ impl NodeFleet {
                 .files
                 .get_or_insert_with(|| {
                     let files =
-                        NodeFiles::new(self.store.clone(), node.clone(), self.data_dir.clone());
+                        NodeFiles::new(self.store.clone(), node.clone(), self.data_dir.clone())
+                            .with_upgrade_transfers(self.upgrade_transfers.clone());
                     Arc::new(match self.deliveries.get() {
                         Some(svc) => files.with_reply_source(svc.clone(), entry.remote.clone()),
                         None => files,
