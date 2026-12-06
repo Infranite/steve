@@ -365,6 +365,11 @@ impl FakeNode {
         self.st().upgrade_outcome = Some((phase.into(), error.map(Into::into)));
     }
 
+    /// Inserts or replaces a recorded [`NodeUpgradeState`] returned by [`Discovery::upgrade_status`].
+    pub fn set_upgrade_state(&self, state: NodeUpgradeState) {
+        self.st().upgrades.insert(state.operation.clone(), state);
+    }
+
     /// The upgrades staged so far, in order.
     pub fn staged_upgrades(&self) -> Vec<NodeUpgrade> {
         self.st().staged.clone()

@@ -588,7 +588,6 @@ try {
     return route.continue()
   })
   await enPage.goto(`${base}/test/fixtures/handoff-card.html?en`)
-  await enPage.waitForFunction(() => document.documentElement.lang === "en")
   await enPage.locator("[data-original-toggle]").waitFor()
   assert.ok((await enPage.locator("[data-original-toggle]").innerText()).includes("Show full message"))
   assert.ok((await enPage.locator("a[data-open-in-steve]").innerText()).includes("View conversation in Steve"))

@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api } from "../../src/api"
@@ -64,4 +64,4 @@ function App() {
   )
 }
 
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)

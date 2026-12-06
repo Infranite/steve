@@ -29,7 +29,7 @@ use axum::Router;
 use axum::routing::{delete, get, post};
 use steve_store::{Store, StoreError};
 
-pub use fleet::NodeFleet;
+pub use fleet::{LinkAttempt, LinkFailureDiscardReason, NodeFleet};
 pub use registry::NodeRegistry;
 
 pub fn now() -> i64 {
@@ -251,6 +251,10 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
         .route("/node/pair", post(pairing::claim))
         .route("/node/rotate", post(pairing::rotate))
         .route("/node/upgrades/{operation}", get(upgrade::serve_archive))
+        .route(
+            "/node/upgrades/{operation}/progress",
+            post(upgrade::report_progress),
+        )
         .route("/node/ws", get(listener::upgrade))
         .layer(axum::Extension(door))
         .with_state(svc)

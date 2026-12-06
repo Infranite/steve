@@ -40,8 +40,8 @@ pub struct Limiter {
 }
 const PER_CODE: RateLimit = RateLimit::Gcra {
     units: std::num::NonZeroU32::MIN,
-    per: Duration::from_secs(10),
-    burst: 5,
+    per: identity::UPGRADE_HTTP_RATE_LIMIT_PER,
+    burst: identity::UPGRADE_HTTP_RATE_LIMIT_BURST,
 };
 const GLOBAL: RateLimit = RateLimit::Gcra {
     units: std::num::NonZeroU32::MIN,
@@ -58,8 +58,12 @@ impl Default for Limiter {
 }
 impl Limiter {
     /// Global admission is consumed first, even when this particular code is exhausted.
+    pub fn check_wait(&self, code_hash: &str) -> Result<(), Duration> {
+        self.global.check(&()).map_err(|w| w.0)?;
+        self.buckets.check(&code_hash.to_owned()).map_err(|w| w.0)
+    }
     pub fn take(&self, code_hash: &str) -> bool {
-        self.global.check(&()).is_ok() && self.buckets.check(&code_hash.to_owned()).is_ok()
+        self.check_wait(code_hash).is_ok()
     }
     #[cfg(test)]
     fn with_clock(clock: Arc<dyn steve_runtime::Clock>) -> Self {

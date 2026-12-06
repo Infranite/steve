@@ -243,12 +243,67 @@ test("structured upgrade failures format into localized prose in zh-CN and en", 
     [
       { step: "staging", code: "download_stall", switched: false, path: "http", offset: 12 * MB, total: 93 * MB, duration_ms: 90_000 },
       /^节点下载在 12\.0 MB \/ 93\.0 MB 偏移处停滞（经 HTTP），超过 1 分 30 秒无新进展。$/,
-      /via HTTP stalled at offset 12\.0 MB of 93\.0 MB for 1 min 30 sec\./,
+      /via HTTP stalled at offset 12\.0 MB of 93\.0 MB for 1 min 30 sec\.$/,
+    ],
+    [
+      { step: "staging", code: "download_stall", switched: false, path: "http", offset: 0, total: 93 * MB, duration_ms: 600_000, transient_error: "tunnel_failed" },
+      /无法建立 tailcat 隧道/,
+      /last error: could not open the tailcat tunnel/,
+    ],
+    [
+      { step: "staging", code: "download_stall", switched: false, offset: 0, total: 93 * MB, duration_ms: 600_000, transient_error: "tls_error" },
+      /TLS 校验失败/,
+      /last error: TLS verification failed/,
+    ],
+    [
+      { step: "staging", code: "download_stall", switched: false, path: "http", offset: 4 * MB, total: 93 * MB, duration_ms: 600_000, transient_error: "server_error" },
+      /Hub 返回服务端错误/,
+      /last error: Hub returned a server error/,
+    ],
+    [
+      { step: "staging", code: "download_stall", switched: false, path: "http", offset: 4 * MB, total: 93 * MB, duration_ms: 90_000, transient_error: "unknown" },
+      /^节点下载在 4\.0 MB \/ 93\.0 MB 偏移处停滞（经 HTTP），超过 1 分 30 秒无新进展。$/,
+      /via HTTP stalled at offset 4\.0 MB of 93\.0 MB for 1 min 30 sec\.$/,
     ],
     [
       { step: "staging", code: "download_failed", switched: false, offset: 4 * MB, total: 93 * MB },
       /4\.0 MB.*93\.0 MB/,
       /4\.0 MB.*93\.0 MB/,
+    ],
+    [
+      { step: "staging", code: "clock_skew", switched: false, path: "http", offset: 0, total: 93 * MB, skew_ms: 420_000 },
+      /^节点时钟与 Hub 相差 7 分钟，下载请求被拒绝。$/,
+      /^The Node's clock differs from the Hub's by 7 min, so the download request was rejected\.$/,
+    ],
+    [
+      { step: "staging", code: "clock_skew", switched: false, path: "http", offset: 1024, total: 93 * MB, skew_ms: -420_000 },
+      /^节点时钟与 Hub 相差 7 分钟，下载请求被拒绝。$/,
+      /^The Node's clock differs from the Hub's by 7 min, so the download request was rejected\.$/,
+    ],
+    [
+      { step: "staging", code: "clock_skew", switched: false, offset: 0, total: 93 * MB },
+      /^节点时钟与 Hub 偏差过大，下载请求被拒绝。$/,
+      /clock differs too much/i,
+    ],
+    [
+      { step: "staging", code: "auth_refused", switched: false, path: "http", offset: 0, total: 93 * MB },
+      /^Hub 拒绝了节点的升级下载认证请求。$/,
+      /rejected the Node's authentication/i,
+    ],
+    [
+      { step: "staging", code: "stage_conflict", switched: false, path: "http", offset: 12 * MB, total: 93 * MB },
+      /^此次升级在 Hub 上已离开下载阶段（可能已取消或被新升级替代）。$/,
+      /no longer in the download stage on the Hub/i,
+    ],
+    [
+      { step: "staging", code: "redirect_refused", switched: false, path: "http", offset: 0, total: 93 * MB },
+      /^配对的 Hub 返回了意外的 HTTP 重定向，节点已拒绝跳转。$/,
+      /unexpected HTTP redirect/i,
+    ],
+    [
+      { step: "staging", code: "local_storage", switched: false, path: "http", offset: 12 * MB, total: 93 * MB },
+      /^节点无法读写本地存储中的升级临时文件（请检查磁盘空间和权限）。$/,
+      /local storage/i,
     ],
     [
       { step: "staging", code: "checksum_mismatch", switched: false, expected_sha256: "0123456789abcdef0000", actual_sha256: "fedcba98765432100000" },
@@ -331,6 +386,14 @@ test("structured upgrade failures format into localized prose in zh-CN and en", 
     assert.match(upgradeFailureReason(failure), zhPat, `zh mismatch for ${failure.code}`)
     await inLang("en", () => {
       assert.match(upgradeFailureReason(failure), enPat, `en mismatch for ${failure.code}`)
+    })
+  }
+
+  for (const code of ["clock_skew", "auth_refused", "stage_conflict", "redirect_refused", "local_storage"]) {
+    const failure = { step: "staging", code, switched: false, path: "http", offset: 12 * MB, total: 93 * MB, skew_ms: 420_000 }
+    assert.doesNotMatch(upgradeFailureReason(failure), /偏移|offset/i, `zh leaked offset for ${code}`)
+    await inLang("en", () => {
+      assert.doesNotMatch(upgradeFailureReason(failure), /偏移|offset/i, `en leaked offset for ${code}`)
     })
   }
 })

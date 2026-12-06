@@ -154,6 +154,7 @@ fn bindings_match() {
         devices::NodeUpgradeTransferPath,
         devices::NodeUpgradeStep,
         devices::NodeUpgradeFailureCode,
+        devices::NodeUpgradeTransientError,
         devices::NodeUpgradeFailure,
         devices::NodeOffline,
         devices::NodeOfflineReason,

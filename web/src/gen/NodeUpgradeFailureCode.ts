@@ -4,4 +4,4 @@
 /**
  * Typed failure reason emitted by either the Hub or the paired Node.
  */
-export type NodeUpgradeFailureCode = "prepare_failed" | "stage_refused" | "stage_stall" | "unpack_timeout" | "download_stall" | "download_failed" | "checksum_mismatch" | "size_mismatch" | "unpack_failed" | "drain_timeout" | "switch_refused" | "switch_unknown" | "rolled_back" | "rollback_failed_health" | "hub_restarted" | "hub_restarted_unknown" | "node_failed" | "unknown";
+export type NodeUpgradeFailureCode = "prepare_failed" | "stage_refused" | "stage_stall" | "unpack_timeout" | "download_stall" | "download_failed" | "clock_skew" | "auth_refused" | "stage_conflict" | "redirect_refused" | "local_storage" | "checksum_mismatch" | "size_mismatch" | "unpack_failed" | "drain_timeout" | "switch_refused" | "switch_unknown" | "rolled_back" | "rollback_failed_health" | "hub_restarted" | "hub_restarted_unknown" | "node_failed" | "unknown";
