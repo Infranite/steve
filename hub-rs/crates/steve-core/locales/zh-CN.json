@@ -318,6 +318,7 @@
   "core.release.schema_unknown": "它说不清自己认识哪个 schema（release.json 里没有），不能打开 schema v%{schema} 的数据库",
   "core.release.schema_unreadable": "读不到数据库的 schema（%{error}）",
   "core.release.timed_out": "发布步骤超过 %{limit} 时间上限，已终止整个进程组",
+  "core.settings.member_only_self": "个人设置只能由本人修改或撤销",
   "core.settings.no_category": "没有这类设置",
   "core.settings.not_found": "没有这项设置",
   "core.settings.owner_only": "只有工作空间主人可以修改这项工作空间设置",

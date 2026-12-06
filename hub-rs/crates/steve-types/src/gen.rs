@@ -404,8 +404,9 @@ fn settings_schema_binding() -> String {
             let vals = serde_json::to_string(&spec.values).unwrap();
             let def = serde_json::to_string(&spec.def).unwrap();
             let live = spec.live;
+            let scope = serde_json::to_string(&spec.scope).unwrap();
             categories.push_str(&format!(
-                "    {{ key: {key}, values: {vals}, def: {def}, live: {live} }},\n"
+                "    {{ key: {key}, values: {vals}, def: {def}, live: {live}, scope: {scope} }},\n"
             ));
         }
         categories.push_str("  ],\n");

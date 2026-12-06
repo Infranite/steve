@@ -59,6 +59,20 @@ impl<'de> Deserialize<'de> for SettingLabels {
     }
 }
 
+/// Storage and authorization scope of a setting in `workspace_settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingScope {
+    #[default]
+    Workspace,
+    Member,
+}
+
+/// Key for per-member away summary threshold in [`WorkspaceSettingsSchema`].
+pub const AWAY_HOURS_KEY: &str = "awayH";
+/// Default value for [`AWAY_HOURS_KEY`] when a member has not configured an override.
+pub const AWAY_HOURS_DEFAULT: &str = "4";
+
 /// One workspace setting's contract: key, allowed values, default, and optional value labels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingSpec {
@@ -67,6 +81,8 @@ pub struct SettingSpec {
     pub values: Vec<String>,
     pub def: String,
     pub live: bool,
+    #[serde(default)]
+    pub scope: SettingScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<SettingLabels>,
 }
@@ -164,6 +180,11 @@ pub fn allowed(key: &str, value: &str) -> bool {
     find(key).is_some_and(|spec| spec.allows(value))
 }
 
+/// Whether `key` is stored per `(workspace_id, user_id)` member instead of workspace-wide.
+pub fn is_member_scoped(key: &str) -> bool {
+    find(key).is_some_and(|spec| spec.scope == SettingScope::Member)
+}
+
 /// `(key, def)` pairs in schema order.
 pub fn defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
     ALL_SPECS
@@ -218,6 +239,13 @@ mod tests {
         assert!(!allowed("handoff", "70"));
         assert!(!allowed("handoff", "80"));
         assert!(!allowed("nope", "x"));
+        assert!(is_member_scoped(AWAY_HOURS_KEY));
+        assert!(!is_member_scoped("archDays"));
+        assert!(!is_member_scoped("nope"));
+        assert_eq!(
+            find(AWAY_HOURS_KEY).map(|spec| spec.def.as_str()),
+            Some(AWAY_HOURS_DEFAULT)
+        );
 
         assert!(category("notify").is_none());
         let myconn = category("myconn").expect("myconn category");

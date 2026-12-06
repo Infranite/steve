@@ -624,6 +624,7 @@ export default {
     mainBotModelOwnerOnly: "Only the instance admin can apply or undo main Bot model changes",
     modelsOwnerOnly: "Only this workspace's owner can apply or undo model setting changes",
     settingsOwnerOnly: "Only this workspace's owner can apply or undo this workspace setting change",
+    memberSettingSelfOnly: "This setting applies only to the person who changed it, so only the drafter can apply or undo it",
     dropOwnerOnly: "Only the person who drafted this change or this workspace's owner can drop it",
     noChange: "Couldn't tell what to change in “{{title}}”. Try putting it another way?",
     askDraft: "Ask Steve to draft",

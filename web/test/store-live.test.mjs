@@ -16,6 +16,7 @@ import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
 
@@ -89,6 +90,7 @@ function fakeSync(snapshot) {
 const compile = (file) => ts.transpileModule(readFileSync(new URL("../src/" + file, import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
 const code = compile("store.ts")
+const notifyCursorCode = compile("notify-cursor.ts")
 const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
@@ -124,8 +126,10 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
+      if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
+      if (id === "./gen/settings-schema" || id === "@/gen/settings-schema") return settingsSchema
       if (id === "@tanstack/react-query") return { isCancelledError }
       if (id === "react") return { useSyncExternalStore: (subscribe, read) => ({ subscribe, read }), useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
       throw new Error(id)
@@ -135,7 +139,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
-  const model = load(transcriptModelCode), transcript = load(transcriptCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
+  const model = load(transcriptModelCode), transcript = load(transcriptCode), notifyCursor = load(notifyCursorCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []
   return { patch: (kind, view) => views.applyPatch({ rev: ++snapshot.rev, ops: [{ type: kind, op: "upsert", id: view.id, view }] }), store: exports, chat, transcript, open, tuples, api, state, snapshot, cues, notices, pageWs, looks, event: (e) => onEvent(e), reconnect: (resumed) => onOpen(resumed), streamCursor: () => cursorFn?.(), opens: () => opens, closes: () => closes, cursorFn: () => cursorFn, tick: async (ms) => {
@@ -1043,4 +1047,39 @@ test("chatSend surfaces duplicateInFlight toast and focuses live steps only when
   await h3.tick(10)
   assert.deepEqual(h3.notices, [])
   assert.equal(scrolled.length, 1)
+})
+
+test("member-scoped settings proposals lock apply/undo to the drafter and derive keys from schema", () => {
+  const h = harness()
+  const s = h.store
+  const schemaMemberKeys = new Set(
+    Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA)
+      .flat()
+      .filter((spec) => spec.scope === "member")
+      .map((spec) => spec.key),
+  )
+  assert.deepEqual([...s.MEMBER_SCOPED_SETTINGS], [...schemaMemberKeys])
+
+  s.st.me = { user_id: "usr_owner", name: "Owner", login: "owner", role: "member" }
+  s.st.workspace = { id: "ws_1", name: "Default", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+  s.st.workspaces = [s.st.workspace]
+  s.st.owner = false
+
+  const bobAwayDraft = { target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, created_by: "usr_bob" }
+  const ownerAwayDraft = { targetRef: { kind: "settings", id: "general" }, patch: { awayH: "8" }, createdBy: "usr_owner" }
+  const quietDraft = { target: { kind: "settings", id: "notify" }, patch: { quiet: "22:00 – 09:00" }, created_by: "usr_bob" }
+  const depsAfterDraft = { target: { kind: "settings", id: "items" }, patch: { depsAfter: "提醒我开始" }, created_by: "usr_bob" }
+
+  assert.equal(s.proposalMemberSettingLocked(bobAwayDraft), true)
+  assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+
+  for (const creator of ["", "  ", "me", "steve", "Steve"]) {
+    assert.equal(
+      s.proposalMemberSettingLocked({ target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, createdBy: creator }),
+      true,
+      `creator ${JSON.stringify(creator)} must stay locked`,
+    )
+  }
 })

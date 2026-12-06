@@ -2319,7 +2319,12 @@ impl CoreDomain {
                     .map_err(cerr)?,
             );
         }
-        to_obj(self.core.draft(ws, actor, t, text).await.map_err(cerr)?)
+        to_obj(
+            self.core
+                .draft(ws, t, text, Some(actor))
+                .await
+                .map_err(cerr)?,
+        )
     }
     pub async fn config_mark(&self, ws: &str, id: &str, state: Option<&str>) -> BResult<()> {
         let (c, id, ws, state) = (
