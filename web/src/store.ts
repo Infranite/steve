@@ -20,9 +20,11 @@ import i18n, { t } from "./i18n"
 import { decisionText } from "./i18n/decision"
 import type { StateUpdate, RFile, PlanStep, RHold, RLocalNodeUpdating, RQueued, A2uiRecord, A2uiSubmit, RAnnotation } from "./api"
 import type { Cite } from "./api/knowledge"
+import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
+import { WORKSPACE_SETTINGS_SCHEMA } from "./gen/settings-schema"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -698,29 +700,53 @@ export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_eff
 export const isMainBotId = (id: string | null | undefined) => !!id && (st.bots[id]?.main ?? id === "steve")
 export const touchesMainBotModel = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MAIN_BOT_MODEL_FIELDS.has(k))
-export const WORKSPACE_OWNER_SETTINGS = new Set(["awayH", "quiet", "noExecutor"])
-export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
-  !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
-export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
-
-export function proposalRequiresInstanceAdmin(p: {
+type ProposalTargetCarrier = {
   targetRef?: { kind?: string; id?: string } | null
   target?: { kind?: string; id?: string } | string | null
   patch?: Record<string, unknown> | null
-} | null | undefined): boolean {
-  if (!p) return false
-  const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
-  return target?.kind === "bot" && isMainBotId(target.id) && touchesMainBotModel(p.patch)
+}
+function proposalTarget(p: ProposalTargetCarrier | null | undefined) {
+  if (!p) return undefined
+  return p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
 }
 
-export function proposalRequiresWorkspaceOwner(p: {
-  targetRef?: { kind?: string; id?: string } | null
-  target?: { kind?: string; id?: string } | string | null
-  patch?: Record<string, unknown> | null
-} | null | undefined): boolean {
-  if (!p) return false
-  const target = p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
-  return target?.kind === "models" || (target?.kind === "settings" && touchesWorkspaceOwnerSetting(p.patch))
+export const WORKSPACE_OWNER_SETTINGS = new Set(["quiet", "noExecutor"])
+export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
+  !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
+type WorkspaceSettingSchemaEntry = { readonly key: string; readonly scope: string }
+export const MEMBER_SCOPED_SETTINGS: ReadonlySet<string> = new Set(
+  (Object.values(WORKSPACE_SETTINGS_SCHEMA) as ReadonlyArray<ReadonlyArray<WorkspaceSettingSchemaEntry>>)
+    .flat()
+    .filter((spec) => spec.scope === "member")
+    .map((spec) => spec.key),
+)
+export const touchesMemberScopedSetting = (patch: Record<string, unknown> | null | undefined) =>
+  !!patch && Object.keys(patch).some((k) => MEMBER_SCOPED_SETTINGS.has(k))
+export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
+
+export function proposalRequiresInstanceAdmin(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "bot" && isMainBotId(target.id) && touchesMainBotModel(p?.patch)
+}
+
+export function proposalRequiresWorkspaceOwner(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "models" || (target?.kind === "settings" && touchesWorkspaceOwnerSetting(p?.patch))
+}
+
+export function proposalTouchesMemberSetting(p: ProposalTargetCarrier | null | undefined): boolean {
+  const target = proposalTarget(p)
+  return target?.kind === "settings" && touchesMemberScopedSetting(p?.patch)
+}
+
+export function proposalMemberSettingLocked(p: (ProposalTargetCarrier & {
+  createdBy?: string | null
+  created_by?: string | null
+}) | null | undefined): boolean {
+  if (!proposalTouchesMemberSetting(p)) return false
+  const creator = (p?.createdBy ?? p?.created_by ?? "").trim()
+  if (!creator || UNATTRIBUTED_DRAFT_CREATORS.has(creator)) return true
+  return !st.me?.user_id || creator !== st.me.user_id
 }
 
 export function canDropProposal(p: {
@@ -756,7 +782,10 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
     const r = await call(api.apply(p.id))
     if (r) {
       set("applied")
-      const canUndo = (!proposalRequiresInstanceAdmin(x) || st.owner) && (!proposalRequiresWorkspaceOwner(x) || isWorkspaceOwner())
+      const canUndo =
+        (!proposalRequiresInstanceAdmin(x) || st.owner)
+        && (!proposalRequiresWorkspaceOwner(x) || isWorkspaceOwner())
+        && !proposalMemberSettingLocked(x)
       toast(t("core:toast.applied"), canUndo ? { action: { label: t("core:toast.undo"), onClick: () => void x.undo() } } : undefined)
     }
   }
@@ -765,6 +794,8 @@ export function proposalOf(p: Proposal, state: "draft" | "applied" | "dropped" =
 }
 
 function applyShell(s: Shell) {
+  const prevScope = scopeOfShell(st.me, st.workspace)
+  const nextScope = scopeOfShell(s.me ?? null, s.workspace)
   st.version = s.version; st.webVersion = s.web_version ?? ""; st.buildCommit = s.build_commit ?? null; st.buildChannel = s.build_channel ?? null; st.update = s.update ?? null; announceUpdate(st.update); st.workspace = s.workspace; st.workspaces = s.workspaces; st.prefix = s.workspace.item_prefix; st.projects = s.projects
   st.me = s.me ?? null
   st.members = s.members ?? []
@@ -772,7 +803,9 @@ function applyShell(s: Shell) {
   waitsByView = new WeakMap(); orphansByView = new WeakMap()
   st.bots = Object.fromEntries(s.bots.map((b) => [b.id, botOf(b)])); st.allBots = s.allBots
   st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "Steve" ? "Steve" : "user", created: tm(t.created) }))
-  st.noticeSeen = Math.max(st.noticeSeen, s.notifySeen ?? 0)
+  const incomingSeen = s.notifySeen ?? 0
+  confirmedNoticeSeen = nextNoticeSeen(confirmedNoticeSeen, prevScope, incomingSeen, nextScope)
+  st.noticeSeen = nextNoticeSeen(st.noticeSeen, prevScope, confirmedNoticeSeen, nextScope)
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
   st.modules = s.modules
@@ -1329,7 +1362,21 @@ export async function chatSend(v: string, files: string[] = [], refs: RFile[] = 
   updateChat({ sending: [...chatLive().sending, sending] })
   emit()
   try {
-    await api.say(v, files, mentions, to)
+    const res = await api.say(v, files, mentions, to)
+    if (res?.in_flight) {
+      toast(t("core:toast.duplicateInFlight"))
+      if (typeof document !== "undefined") {
+        const scrollLive = () => {
+          const reduce = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+          document.querySelector<HTMLElement>("[data-live-steps]")?.scrollIntoView({
+            behavior: reduce ? "auto" : "smooth",
+            block: "nearest",
+          })
+        }
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollLive)
+        else scrollLive()
+      }
+    }
     return true
   } catch (e) {
     fail(e); cue("failure"); return false
@@ -1407,9 +1454,33 @@ export function decisionDraft(id: string): string | undefined {
 /** notifications newer than the read cursor */
 export const notices = () => noticeList().map((n) => n.level === "fail" && !n.closed && n.item_id && itemView(n.item_id)?.state.kind === "closed" ? { ...n, closed: true } : n)
 export const unreadNotices = () => notices().filter((n) => n.created > st.noticeSeen)
+let confirmedNoticeSeen = 0
+const pendingNoticeReads = new Set<{ scope: NoticeCursorScope; at: number }>()
+function maxPendingNoticeSeen(scope: NoticeCursorScope): number {
+  let max = 0
+  for (const entry of pendingNoticeReads) if (sameNoticeScope(entry.scope, scope) && entry.at > max) max = entry.at
+  return max
+}
 export function readNotices() {
   const at = noticeList()[0]?.created ?? 0; if (at <= st.noticeSeen) return
-  st.noticeSeen = at; emit(); void api.readNotifications(at).catch(fail)
+  const reqScope = scopeOfShell(st.me, st.workspace)
+  const entry = { scope: reqScope, at }
+  pendingNoticeReads.add(entry)
+  st.noticeSeen = at; emit()
+  const rollback = () => {
+    pendingNoticeReads.delete(entry)
+    const curScope = scopeOfShell(st.me, st.workspace)
+    const next = reconcileReadNotificationsError(st.noticeSeen, confirmedNoticeSeen, curScope, reqScope, maxPendingNoticeSeen(curScope))
+    if (next !== st.noticeSeen) { st.noticeSeen = next; emit() }
+  }
+  void api.readNotifications(at).then((res) => {
+    pendingNoticeReads.delete(entry)
+    if (!res) { rollback(); return }
+    const curScope = scopeOfShell(st.me, st.workspace)
+    confirmedNoticeSeen = reconcileReadNotificationsAck(confirmedNoticeSeen, curScope, reqScope, res.seen)
+    const next = reconcileReadNotificationsAck(st.noticeSeen, curScope, reqScope, confirmedNoticeSeen)
+    if (next !== st.noticeSeen) { st.noticeSeen = next; emit() }
+  }).catch((err) => { rollback(); fail(err) })
 }
 /** close a failure notice: its line leaves the conversation and it is no longer pinned; the Hub remembers it */
 export function dismissNotice(id: string) { closeAlerts([id]) }
@@ -1776,7 +1847,7 @@ export function setBotWorkspaces(k: string, ids: string[]) { void shellCall(api.
 
 /* ───────── actions: workspaces and projects ───────── */
 export async function switchWorkspace(id: string) {
-  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
+  try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); pendingNoticeReads.clear(); confirmedNoticeSeen = 0; st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
 export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }

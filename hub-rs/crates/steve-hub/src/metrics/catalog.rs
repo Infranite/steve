@@ -1088,6 +1088,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
     ),
+    MetricSpec::counter(
+        "steve_member_settings_updates_total",
+        Count,
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
+    ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
         Count,
@@ -2005,6 +2010,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
+    ),
+    MetricSpec::counter(
+        "steve_thread_submit_inflight_dedup_total",
+        Count,
+        "Thread message submissions deduplicated against an identical in-flight (queued or claimed) task.",
     ),
     MetricSpec::counter(
         "steve_thread_tag_guards_total",

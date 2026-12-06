@@ -442,6 +442,7 @@
   "hub.session_open.model_mismatch": "Model did not take effect: requested %{requested}, actual %{actual}",
   "hub.session_open.unknown": "unknown",
   "hub.settings.bad_key": "Invalid setting: %{key}",
+  "hub.settings.member_only_self": "Personal settings can only be changed or undone by that member",
   "hub.settings.owner_only": "Only this workspace's owner can change this workspace setting",
   "hub.stats.owner_only": "Only the space's owner can rebuild statistics",
   "hub.stats.prices_owner_only": "Only this workspace's owner can update custom pricing",

@@ -93,9 +93,16 @@ impl Registrations {
             } => {
                 // the issuing host is authoritative: a contradicting final report is a violation
                 if tenant_brand.is_some_and(|t| t != r.brand()) {
-                    tracing::warn!(registration = %id, "feishu app registration: contradictory tenant brand");
+                    let tenant = tenant_brand.map_or("unknown", |b| b.code());
+                    tracing::warn!(
+                        registration = %id,
+                        error_kind = Kind::VerifyBrandMismatch.code(),
+                        polled_brand = r.brand().code(),
+                        tenant_brand = tenant,
+                        "feishu app registration: contradictory tenant brand"
+                    );
                     return self
-                        .end(id, state::FAILED, Kind::Provider, true)
+                        .end(id, state::FAILED, Kind::VerifyBrandMismatch, true)
                         .map(|()| PollControl::Finished);
                 }
                 self.save(&r, &client_id, client_secret).await?;

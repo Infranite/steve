@@ -1,4 +1,5 @@
-import { updateChat } from "../../src/data/live"
+import { setSpaceLive, spaceLive, updateChat } from "../../src/data/live"
+import { reduceSpaceLiveState, type ChannelWorkLiveEvent } from "../../src/channels/live-state"
 import { fixtureItem, fixtureWorkspace, seedDecisions, seedItems, seedMessages } from "./view-data"
 import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -128,4 +129,9 @@ window.addEventListener("fixture-thinking-stage", (event) => {
         tools:[{name:"Read",kind:"read",description:"读取主入口文件",args:{brief:"src/app.ts"},excerpt:"export function App() {}",status:"ok",ms:20},{name:"Read",kind:"read",args:{brief:"src/config.ts"},status:"ok",ms:20},{name:"Bash",kind:"exec",args:{brief:"npm run check"},result:{records:Array.from({length:1200}, (_, i) => `output record ${i}`),end:"fixture output end"},status:"failed",error:"transport",ms:500}]}}) }])
   }
   emit()
+})
+
+window.addEventListener("fixture-space-live", (event) => {
+  const { space, event: liveEv } = (event as CustomEvent<{ space: string; event: ChannelWorkLiveEvent }>).detail
+  setSpaceLive(space, reduceSpaceLiveState(spaceLive(space), liveEv, Date.now()))
 })

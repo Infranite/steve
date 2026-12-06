@@ -164,6 +164,7 @@ async fn a1_a_question_is_researched_in_the_conversation() {
                 on: true,
                 ws,
                 space: None,
+                mid: Some(_),
                 phase: Some(phase),
                 started_at: Some(_),
                 at: Some(_),

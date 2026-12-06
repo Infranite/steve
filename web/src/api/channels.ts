@@ -117,11 +117,26 @@ export type ChannelAccount = {
   aiMark: boolean
 }
 
+export type FeishuRegistrationVerifyKind =
+  | "verify_token_rejected"
+  | "verify_token_network"
+  | "verify_bot_unavailable"
+  | "verify_not_self_built"
+  | "verify_brand_mismatch"
+  | "verify_network"
+  | "verify_timeout"
+  | "verify_rate_limited"
+  | "verify_upsert_rejected"
+  | "verify_missing_credentials"
+  | "verify_vault_unavailable"
+  | "verify_failed"
+
 export type FeishuRegistration = {
   id: string; brand: "feishu" | "lark"
   state: "pending" | "credentials_saved" | "verifying" | "succeeded" | "denied" | "expired" | "failed" | "cancelled"
   verification_uri_complete?: string; user_code?: string; expires_at: number; interval: number
-  connection_id?: string; account_id?: string; error?: string; error_kind?: string; app_may_exist?: boolean
+  connection_id?: string; account_id?: string; error?: string; error_kind?: string
+  feishu_code?: number; scene_type?: number; app_may_exist?: boolean
 }
 
 export const FEISHU_APP = "feishu_app"

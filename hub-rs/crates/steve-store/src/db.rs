@@ -356,6 +356,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/170.sql"),
     // 171: retire `settings.reduceMotion` and initialize `stats.timezone` from primary owner `users.timezone`.
     include_str!("../migrations/171.sql"),
+    // 172: per-member away summary threshold (`awayH`) and notification read cursor (`notifySeen`).
+    include_str!("../migrations/172.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

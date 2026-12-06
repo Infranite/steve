@@ -79,9 +79,15 @@ impl RecordingThread {
 }
 
 impl Thread for RecordingThread {
-    fn say(&self, _ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.said.lock().unwrap().push(turn.space);
-        Ok("m_unexpected".to_owned())
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            "m_unexpected",
+        ))
     }
 }
 

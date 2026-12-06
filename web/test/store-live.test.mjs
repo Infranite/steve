@@ -16,6 +16,7 @@ import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
 
@@ -89,6 +90,7 @@ function fakeSync(snapshot) {
 const compile = (file) => ts.transpileModule(readFileSync(new URL("../src/" + file, import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
 const code = compile("store.ts")
+const notifyCursorCode = compile("notify-cursor.ts")
 const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
@@ -98,7 +100,7 @@ const chunk = (seq, text = "ABC"[seq - 1]) => ({ seq, ts: seq, kind: "text", dat
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve() }
 const defer = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
 const session = (id) => ({ id, no: 1, item_id: null, status: "running", created: 1, updated: 2, queued: 0, harness: "codex" })
-function harness(local = { getItem: () => "1" }) {
+function harness(local = { getItem: () => "1" }, doc = { querySelector: () => null }) {
   const state = { workspace: { id: "ws", item_prefix: "ST" }, workspaces: [], bots: [], allBots: [], projects: [], tags: [], settings: {}, devices: [], runtimes: [] }
   let onEvent, onOpen, cursorFn, opens = 0, closes = 0
   const timers = [], cues = [], notices = [], pageWs = [], looks = []
@@ -124,18 +126,20 @@ function harness(local = { getItem: () => "1" }) {
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
+      if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
+      if (id === "./gen/settings-schema" || id === "@/gen/settings-schema") return settingsSchema
       if (id === "@tanstack/react-query") return { isCancelledError }
       if (id === "react") return { useSyncExternalStore: (subscribe, read) => ({ subscribe, read }), useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
       throw new Error(id)
-    }, window: {}, document: { querySelector: () => null }, localStorage: local, location: {},
+    }, window: {}, document: doc, localStorage: local, location: {},
     setTimeout: (f, ms) => { const timer = { f, ms }; timers.push(timer); return timer }, clearTimeout: (timer) => { if (timer) timer.cancelled = true },
     requestAnimationFrame: (f) => { timers.push({ f, ms: 0 }); return 1 }, crypto: { randomUUID: () => "client-1" },
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
-  const model = load(transcriptModelCode), transcript = load(transcriptCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
+  const model = load(transcriptModelCode), transcript = load(transcriptCode), notifyCursor = load(notifyCursorCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []
   return { patch: (kind, view) => views.applyPatch({ rev: ++snapshot.rev, ops: [{ type: kind, op: "upsert", id: view.id, view }] }), store: exports, chat, transcript, open, tuples, api, state, snapshot, cues, notices, pageWs, looks, event: (e) => onEvent(e), reconnect: (resumed) => onOpen(resumed), streamCursor: () => cursorFn?.(), opens: () => opens, closes: () => closes, cursorFn: () => cursorFn, tick: async (ms) => {
@@ -1016,4 +1020,66 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     { id: "ST-77", text: "只重跑 rust-test", preserveUntrusted: true },
     { id: "ST-78", text: "改成 Python 脚本", preserveUntrusted: undefined },
   ])
+})
+
+test("chatSend surfaces duplicateInFlight toast and focuses live steps only when api.say reports in_flight: true", async () => {
+  const scrolled = []
+  const doc = {
+    querySelector: (sel) => (sel === "[data-live-steps]" ? { scrollIntoView: (opts) => scrolled.push(opts) } : null),
+  }
+  const h = harness(undefined, doc), s = h.store
+  h.api.say = async () => ({ ok: true, message_id: "m_1", duplicate: true, in_flight: true })
+  assert.equal(await s.chatSend("在途重发测试"), true)
+  await h.tick(10)
+  assert.deepEqual(h.notices, ["上一条相同消息仍在处理中"])
+  assert.equal(scrolled.length, 1, "in_flight duplicate should scroll live steps into view")
+
+  const h2 = harness(undefined, doc), s2 = h2.store
+  h2.api.say = async () => ({ ok: true, message_id: "m_2", duplicate: true, in_flight: false })
+  assert.equal(await s2.chatSend("同 key 重试"), true)
+  await h2.tick(10)
+  assert.deepEqual(h2.notices, [])
+  assert.equal(scrolled.length, 1, "same-client_id replay must not show in-flight duplicate toast or scroll")
+
+  const h3 = harness(undefined, doc), s3 = h3.store
+  h3.api.say = async () => ({ ok: true })
+  assert.equal(await s3.chatSend("正常发送"), true)
+  await h3.tick(10)
+  assert.deepEqual(h3.notices, [])
+  assert.equal(scrolled.length, 1)
+})
+
+test("member-scoped settings proposals lock apply/undo to the drafter and derive keys from schema", () => {
+  const h = harness()
+  const s = h.store
+  const schemaMemberKeys = new Set(
+    Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA)
+      .flat()
+      .filter((spec) => spec.scope === "member")
+      .map((spec) => spec.key),
+  )
+  assert.deepEqual([...s.MEMBER_SCOPED_SETTINGS], [...schemaMemberKeys])
+
+  s.st.me = { user_id: "usr_owner", name: "Owner", login: "owner", role: "member" }
+  s.st.workspace = { id: "ws_1", name: "Default", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+  s.st.workspaces = [s.st.workspace]
+  s.st.owner = false
+
+  const bobAwayDraft = { target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, created_by: "usr_bob" }
+  const ownerAwayDraft = { targetRef: { kind: "settings", id: "general" }, patch: { awayH: "8" }, createdBy: "usr_owner" }
+  const quietDraft = { target: { kind: "settings", id: "notify" }, patch: { quiet: "22:00 – 09:00" }, created_by: "usr_bob" }
+  const depsAfterDraft = { target: { kind: "settings", id: "items" }, patch: { depsAfter: "提醒我开始" }, created_by: "usr_bob" }
+
+  assert.equal(s.proposalMemberSettingLocked(bobAwayDraft), true)
+  assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+
+  for (const creator of ["", "  ", "me", "steve", "Steve"]) {
+    assert.equal(
+      s.proposalMemberSettingLocked({ target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, createdBy: creator }),
+      true,
+      `creator ${JSON.stringify(creator)} must stay locked`,
+    )
+  }
 })

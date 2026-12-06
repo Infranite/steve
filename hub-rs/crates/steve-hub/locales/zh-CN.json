@@ -442,6 +442,7 @@
   "hub.session_open.model_mismatch": "模型没能生效：请求 %{requested}，实际 %{actual}",
   "hub.session_open.unknown": "未知",
   "hub.settings.bad_key": "设置项不对：%{key}",
+  "hub.settings.member_only_self": "个人设置只能由本人修改或撤销",
   "hub.settings.owner_only": "只有工作空间主人可以修改这项工作空间设置",
   "hub.stats.owner_only": "只有工作空间的所有者能重建统计",
   "hub.stats.prices_owner_only": "只有工作空间主人可以修改自定义价格表",

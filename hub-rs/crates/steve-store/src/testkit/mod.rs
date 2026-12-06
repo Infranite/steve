@@ -43,6 +43,48 @@ impl SqliteFixtures for crate::Store {
     }
 }
 
+/// Installs SQLite triggers that abort writes to `settings` for `key`, so cross-table write
+/// atomicity tests can verify rollback when a workspace setting write fails mid-request.
+pub fn install_settings_write_failure_trigger(
+    store: &crate::Store,
+    key: &str,
+) -> crate::Result<()> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(crate::StoreError::Rejected(format!(
+            "invalid trigger key: {key}"
+        )));
+    }
+    let sql = format!(
+        "DROP TRIGGER IF EXISTS fail_settings_insert;
+         DROP TRIGGER IF EXISTS fail_settings_update;
+         CREATE TRIGGER fail_settings_insert BEFORE INSERT ON settings
+         WHEN NEW.key = '{key}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected settings write failure');
+         END;
+         CREATE TRIGGER fail_settings_update BEFORE UPDATE ON settings
+         WHEN NEW.key = '{key}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected settings write failure');
+         END;"
+    );
+    store.fixture_write(|c| {
+        c.execute_batch(&sql)?;
+        Ok(())
+    })
+}
+
+/// Removes SQLite triggers installed by [`install_settings_write_failure_trigger`].
+pub fn clear_settings_write_failure_trigger(store: &crate::Store) -> crate::Result<()> {
+    store.fixture_write(|c| {
+        c.execute_batch(
+            "DROP TRIGGER IF EXISTS fail_settings_insert;
+             DROP TRIGGER IF EXISTS fail_settings_update;",
+        )?;
+        Ok(())
+    })
+}
+
 /// Counts SQL read statements and rows visited through [`crate::Read`] inside a closure.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadQueryCount {

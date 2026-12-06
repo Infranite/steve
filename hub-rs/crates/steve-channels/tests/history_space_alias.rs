@@ -48,8 +48,14 @@ use tokio_util::sync::CancellationToken;
 struct NoopThread;
 
 impl Thread for NoopThread {
-    fn say(&self, _ws: &str, _turn: steve_channels::conversations::Turn) -> Result<String, String> {
-        Ok("m_unused".to_owned())
+    fn say(
+        &self,
+        _ws: &str,
+        _turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            "m_unused",
+        ))
     }
 }
 

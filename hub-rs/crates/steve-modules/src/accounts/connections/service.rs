@@ -25,8 +25,8 @@ use super::cx::{
 use super::oauth::{self, DevicePoll, TokenSet, pkce_challenge, random_token};
 use super::pending::{Device, DeviceStatus, Devices, Flow, PendingStates};
 use super::provider::{
-    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Owner, PAIR_KEY, Paired,
-    ProviderError, StewardHint, TokenKind,
+    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Minted, Owner, PAIR_KEY,
+    Paired, ProviderError, StewardHint, TokenKind,
 };
 use super::repo::{ConnRow, HealthState};
 use crate::accounts::claim::claim_self;
@@ -123,6 +123,32 @@ impl ConnectionsConfig {
 pub struct UsageRef {
     pub id: String,
     pub name: String,
+}
+
+/// Typed failure of [`Connections::bind_existing`], keeping setup, adapter verification,
+/// upsert rules, and the caller's commit guard structurally distinct.
+#[derive(Debug, thiserror::Error)]
+pub enum BindExistingError<E> {
+    #[error(transparent)]
+    Setup(VaultError),
+    #[error(transparent)]
+    Verify(E),
+    #[error(transparent)]
+    Upsert(VaultError),
+    #[error(transparent)]
+    Guard(VaultError),
+}
+
+#[derive(Debug)]
+enum BindTxError {
+    Upsert(VaultError),
+    Guard(VaultError),
+}
+
+impl From<steve_store::StoreError> for BindTxError {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Upsert(VaultError::from(e))
+    }
 }
 
 /// `GET /connections/:id/usage`.
@@ -1313,15 +1339,15 @@ impl Connections {
         Ok(())
     }
 
-    /// Verifies the credential item `item` (already stored by its owner) and binds a **new**
-    /// connection on it, unlike [`Self::connect`]:
+    /// Verifies the credential item `item` (already stored by its owner) with caller-supplied
+    /// `verify` and binds a **new** connection on it, unlike [`Self::connect`]:
     /// - a failed verification keeps the item (the caller may hold the only copy of the secret);
     /// - an account that already has a connection here is refused (`409`), never re-authorized;
     /// - `guard` runs in the binding transaction after the connection row, and its error rolls the
     ///   connection back: the caller checks there that it may still bind (not cancelled) and records
     ///   the result in the same commit.
     #[allow(clippy::too_many_arguments)]
-    pub async fn bind_existing<G>(
+    pub async fn bind_existing<V, Fut, E, G>(
         &self,
         who: &Caller,
         adapter: &str,
@@ -1329,13 +1355,20 @@ impl Connections {
         config: Value,
         scopes: Vec<String>,
         caps: Option<Vec<String>>,
+        verify: V,
         guard: G,
-    ) -> VaultResult<Connected>
+    ) -> Result<Connected, BindExistingError<E>>
     where
+        V: FnOnce(ConnCx) -> Fut,
+        Fut: std::future::Future<Output = Result<AccountInfo, E>>,
         G: FnOnce(&mut W<'_>, &Connected) -> VaultResult<()> + Send + 'static,
     {
-        let p = self.provider_or_404(adapter)?;
-        let config = self.clean_config(who, p.as_ref(), config, None)?;
+        let p = self
+            .provider_or_404(adapter)
+            .map_err(BindExistingError::Setup)?;
+        let config = self
+            .clean_config(who, p.as_ref(), config, None)
+            .map_err(BindExistingError::Setup)?;
         let paired = self.paired(&who.ws, adapter, &config).unwrap_or(None);
         let cx = ConnCx {
             conns: self.clone(),
@@ -1348,53 +1381,63 @@ impl Connections {
             paired,
             pending: true,
         };
-        let info = match p.verify(&cx).await {
+        let info = match verify(cx.clone()).await {
             Ok(i) => i,
             Err(e) => {
-                tracing::info!(adapter, "connection verify failed (credential kept)");
+                tracing::debug!(adapter, "connection verify failed (credential kept)");
                 self.forget_tokens(&cx.id);
-                return Err(ApiError::rule(steve_i18n::t!(
-                    "modules.connections.verify_failed",
-                    error = e
-                ))
-                .into());
+                return Err(BindExistingError::Verify(e));
             }
         };
         let (w, it, pid, cid) = (who.clone(), item.to_string(), p.clone(), cx.id.clone());
         let res = self
             .blocking(move |c| {
-                let viewer = c.viewer(&w)?;
-                c.0.m.store.write(|tx| {
-                    let (done, _) = c.upsert_tx(
-                        tx,
-                        &viewer,
-                        &w.me,
-                        pid.as_ref(),
-                        Upsert {
-                            id: cid,
-                            item: it,
-                            info,
-                            config,
-                            scopes,
-                            caps,
-                            reauth_of: None,
-                            expires_at: None,
-                            refresh_exp: None,
-                            fresh_only: true,
-                        },
-                    )?;
-                    guard(tx, &done)?;
-                    Ok::<_, VaultError>(done)
-                })
+                let viewer = match c.viewer(&w) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(BindTxError::Upsert(e))),
+                };
+                match c.0.m.store.write(|tx| {
+                    let (done, _) = c
+                        .upsert_tx(
+                            tx,
+                            &viewer,
+                            &w.me,
+                            pid.as_ref(),
+                            Upsert {
+                                id: cid,
+                                item: it,
+                                info,
+                                config,
+                                scopes,
+                                caps,
+                                reauth_of: None,
+                                expires_at: None,
+                                refresh_exp: None,
+                                fresh_only: true,
+                            },
+                        )
+                        .map_err(BindTxError::Upsert)?;
+                    guard(tx, &done).map_err(BindTxError::Guard)?;
+                    Ok::<_, BindTxError>(done)
+                }) {
+                    Ok(done) => Ok(Ok(done)),
+                    Err(e) => Ok(Err(e)),
+                }
             })
             .await;
-        if res.is_err() {
+        let out = match res {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(BindTxError::Upsert(e))) => Err(BindExistingError::Upsert(e)),
+            Ok(Err(BindTxError::Guard(e))) => Err(BindExistingError::Guard(e)),
+            Err(e) => Err(BindExistingError::Upsert(e)),
+        };
+        if out.is_err() {
             self.forget_tokens(&cx.id);
         }
-        if let Ok(d) = &res {
+        if let Ok(d) = &out {
             tracing::info!(adapter, connection = %d.connection_id, "connection bound to a registered credential");
         }
-        res
+        out
     }
 
     async fn destroy_items(&self, ws: &str, actor: &str, items: Vec<String>) {
@@ -2218,6 +2261,10 @@ impl Connections {
 
     fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.0.locks).entry(id.into()).or_default().clone()
+    }
+
+    pub(crate) fn cache_minted(&self, id: &str, minted: &Minted) {
+        lock(&self.0.minted).insert(id.to_string(), (minted.expires_at, minted.token.clone()));
     }
 
     fn forget_tokens(&self, id: &str) {
