@@ -1209,12 +1209,27 @@ impl GitHub {
                 &d.id,
                 &json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),
             )
-            .map_err(ApiError::from)
-        });
-        if let Some(flow) = self.flow() {
+            .map_err(ApiError::from)?;
             let msg = steve_i18n::t!("github.ci.rerun_done", repo = repo.full_name, n = done);
-            let _ = flow.core.post_steve_message(&ws, &msg, json!({})).await;
-        }
+            let notice_params = json!({
+                "repo": repo.full_name,
+                "n": done,
+                "decision_id": d.id,
+                "runs": done_list,
+            });
+            steve_store::notify::notify_in_with_code(
+                tx,
+                &ws,
+                "system",
+                "success",
+                &msg,
+                "github.ci.rerun_done",
+                &notice_params,
+                d.item_id.as_deref(),
+            )
+            .map_err(ApiError::from)?;
+            Ok::<_, ApiError>(())
+        });
         Ran::Done(
             json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),
         )

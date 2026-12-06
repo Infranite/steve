@@ -99,9 +99,6 @@ pub(crate) struct Effects {
     /// What people with a say in the repository wrote on a PR linked to an item, for that item
     /// (2026-11-09: a linked PR's comments and reviews reach its item).
     pub(crate) supplements: Vec<crate::after::PrSupplement>,
-    /// Deduplicated workspace notices (owned-PR CI failure summaries and consecutive default-branch
-    /// infrastructure failure alerts).
-    pub(crate) notices: Vec<crate::after::OwnerNotice>,
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
@@ -2124,9 +2121,6 @@ impl GitHub {
                         &mut st, &row.id, is_open, assignees,
                     );
                 }
-                if !is_open {
-                    dirty |= crate::ci_triage::clear_pr_ci_notice(&mut st, &row.id);
-                }
                 if dirty {
                     repos.set_poll_state(&repo.id, &st)?;
                 }
@@ -2580,14 +2574,13 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, ci_failure_external_id_for_branch,
+            CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiFailureOwner, SignalCheckOutcome,
+            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
             ci_failure_external_id_for_pr, classify_ci_failure,
-            classify_owned_pr_ci_notice_suppression, effective_required_checks,
-            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
-            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
-            prune_closed_pr_ci_notices, reconcile_pr_ci_notice_passes,
+            classify_owned_pr_ci_notice_suppression, default_branch_infra_streak_causal_key,
+            effective_required_checks, evaluate_checks_for_signal,
+            evaluate_checks_for_signal_with_context, filter_gate_checks, has_emitted_ci_failure,
+            is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
             record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
             store_required_checks, update_default_branch_head,
         };
@@ -2693,9 +2686,6 @@ impl GitHub {
             .into_iter()
             .filter(|p| p.state == "open")
             .collect();
-        if !prs.is_empty() {
-            poll_state_dirty |= prune_closed_pr_ci_notices(tx, &repo.id, &mut poll_state)?;
-        }
         for mut pr in prs.clone() {
             let pr_state = heads.pr_state(pr.number, sha);
             let pr_req =
@@ -2740,16 +2730,6 @@ impl GitHub {
                 }
             }
             fx.gh.insert(pr.id.clone());
-
-            let all_settled_passed = matches!(after_eval, SignalCheckOutcome::Passed);
-            poll_state_dirty |= reconcile_pr_ci_notice_passes(
-                &mut poll_state,
-                &pr.id,
-                &after,
-                &pr_req,
-                all_settled_passed,
-                now,
-            );
 
             match after_eval {
                 SignalCheckOutcome::Passed => {
@@ -2939,6 +2919,14 @@ impl GitHub {
                         true,
                     );
                     poll_state_dirty |= dirty;
+                    let causal_key = default_branch_infra_streak_causal_key(&repo.id, b);
+                    steve_store::thread::close_open_notices_by_causal_key(
+                        tx,
+                        &repo.workspace_id,
+                        &causal_key,
+                        "recovered",
+                        now,
+                    )?;
                     fx.check_metrics.push(("branch", "passed"));
                     fx.signals.push(SignalEvent {
                         type_key: "github.check_passed".into(),
@@ -3043,19 +3031,34 @@ impl GitHub {
                                             } else {
                                                 infra_reasons.join(", ")
                                             };
-                                            fx.notices.push(crate::after::OwnerNotice {
-                                                external_id: format!(
-                                                    "ci_infra_streak:{}:{b}:{attempt_key}",
-                                                    repo.id
-                                                ),
-                                                text: steve_i18n::t!(
-                                                    "github.ci.consecutive_infra_alert",
-                                                    repo = repo.full_name,
-                                                    branch = b,
-                                                    count = count,
-                                                    reasons = reasons_text
-                                                ),
+                                            let text = steve_i18n::t!(
+                                                "github.ci.consecutive_infra_alert",
+                                                repo = repo.full_name,
+                                                branch = b,
+                                                count = count,
+                                                reasons = reasons_text
+                                            );
+                                            let params = json!({
+                                                "repo": repo.full_name,
+                                                "branch": b,
+                                                "count": count,
+                                                "reasons": reasons_text,
                                             });
+                                            let causal_key =
+                                                default_branch_infra_streak_causal_key(&repo.id, b);
+                                            steve_store::thread::post_notice_with_causal_key(
+                                                tx,
+                                                &repo.workspace_id,
+                                                "system",
+                                                "warn",
+                                                &text,
+                                                Some(CI_INFRA_STREAK_NOTICE_CODE),
+                                                Some(&params),
+                                                None,
+                                                Some(&causal_key),
+                                                false,
+                                                now,
+                                            )?;
                                         }
                                         open_or_merge_ci_rerun_decision(
                                             tx, repo, &prompt, &payload, &fail_key,
@@ -3070,6 +3073,15 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
+                                        let causal_key =
+                                            default_branch_infra_streak_causal_key(&repo.id, b);
+                                        steve_store::thread::close_open_notices_by_causal_key(
+                                            tx,
+                                            &repo.workspace_id,
+                                            &causal_key,
+                                            "recovered",
+                                            now,
+                                        )?;
                                         if merge_open_ci_item_proposal(
                                             tx,
                                             &repo.workspace_id,

@@ -1215,3 +1215,316 @@ fn submit_message_skips_inflight_dedup_when_actor_key_empty() {
         SubmitOutcome::Duplicate { message_id, in_flight: false, .. } if message_id == &r1
     ));
 }
+
+#[test]
+fn main_thread_steve_messages_require_non_empty_meta_or_item_and_commit_reply_populates_meta() {
+    let t = with_steve();
+    let s = &t.store;
+    let it = item(s, "linked item");
+
+    // All three write entrypoints must reject untyped Steve main-thread rows with StoreError::UntypedSteveMessage.
+    let untyped_values = [
+        serde_json::Value::Null,
+        json!({}),
+        json!(""),
+        json!("bad"),
+        json!(true),
+        json!(1),
+        json!([]),
+    ];
+    for bad_meta in &untyped_values {
+        let err_add = s
+            .messages()
+            .add(
+                WS,
+                "steve",
+                "untyped via add",
+                None,
+                bad_meta,
+                thread::MAIN_SPACE,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_add, StoreError::UntypedSteveMessage),
+            "messages().add with {bad_meta:?} should fail with UntypedSteveMessage, got {err_add:?}"
+        );
+
+        let err_append = s
+            .write(|w| {
+                steve_store::append_message(
+                    w,
+                    WS,
+                    "steve",
+                    "untyped via append",
+                    None,
+                    bad_meta,
+                    thread::MAIN_SPACE,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_append, StoreError::UntypedSteveMessage),
+            "append_message with {bad_meta:?} should fail with UntypedSteveMessage, got {err_append:?}"
+        );
+
+        let err_ev = s
+            .write(|w| {
+                MessageEvidence(w).add(
+                    WS,
+                    "steve",
+                    "untyped via evidence",
+                    None,
+                    bad_meta,
+                    thread::MAIN_SPACE,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_ev, StoreError::UntypedSteveMessage),
+            "MessageEvidence::add with {bad_meta:?} should fail with UntypedSteveMessage, got {err_ev:?}"
+        );
+    }
+    assert!(
+        s.messages()
+            .list(WS, thread::MAIN_SPACE, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Item-linked Steve messages, user messages, non-main space messages, and typed main-thread
+    // Steve messages are all allowed.
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "steve",
+                "item update",
+                Some(&it),
+                &json!({}),
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "me",
+                "hello",
+                None,
+                &serde_json::Value::Null,
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(WS, "steve", "channel msg", None, &json!({}), "chan:sp_1")
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "steve",
+                "welcome",
+                None,
+                &json!({"onboard": true}),
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+
+    // `commit_reply` with `reply_meta = Null` or non-object still writes `origin`, `run`, `receipt`,
+    // and passes the guard instead of being rejected or persisted with NULL meta.
+    let sub_null = s
+        .write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: thread::MAIN_SPACE,
+                    actor_key: "u1",
+                    submit_key: "k_null_reply",
+                    payload_digest: "d_null",
+                    text: "question 1",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: Some("u1"),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight: true,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap();
+    let SubmitOutcome::Accepted {
+        message_id: q1_id,
+        task_id: Some(t1_id),
+        ..
+    } = sub_null
+    else {
+        panic!("expected accepted");
+    };
+    let claimed = s
+        .write(|w| thread::claim_head(w, WS, thread::MAIN_SPACE, "lease_null", 10))
+        .unwrap()
+        .expect("claimed");
+    assert_eq!(claimed.id, t1_id);
+    let CommitOutcome::Committed {
+        reply_message_id: Some(r1_id),
+        receipt: rcpt1_id,
+        ..
+    } = s
+        .write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &claimed.id,
+                    lease_token: "lease_null",
+                    expected_generation: claimed.generation,
+                    allow_cancelled_stop: false,
+                    outcome: "answered",
+                    reply_text: Some("normal answer with null meta"),
+                    existing_reply_id: None,
+                    reply_item_id: None,
+                    reply_meta: &serde_json::Value::Null,
+                    error_code: None,
+                    route_kind: "answer",
+                    model_kind: "answer",
+                    route_guard: None,
+                    route_model: None,
+                    route_confidence: None,
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: None,
+                    item_id: None,
+                    dispatch: ReceiptDispatch::NoDispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: Some("u1"),
+                    project_id: None,
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: true,
+                },
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected committed reply");
+    };
+    let r1 = s.messages().get(&r1_id).unwrap().expect("stored reply");
+    assert_eq!(r1.meta["origin"], json!(q1_id));
+    assert_eq!(r1.meta["run"], json!(t1_id));
+    assert_eq!(r1.meta["receipt"], json!(rcpt1_id.id));
+    assert_eq!(r1.meta["run_receipt"], json!(true));
+
+    // Also verify a non-object `reply_meta` (e.g. string `"bad"`) is normalized into an object.
+    let sub_str = s
+        .write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: thread::MAIN_SPACE,
+                    actor_key: "u1",
+                    submit_key: "k_str_reply",
+                    payload_digest: "d_str",
+                    text: "question 2",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: Some("u1"),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight: true,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap();
+    let SubmitOutcome::Accepted {
+        message_id: q2_id,
+        task_id: Some(t2_id),
+        ..
+    } = sub_str
+    else {
+        panic!("expected accepted");
+    };
+    let claimed2 = s
+        .write(|w| thread::claim_head(w, WS, thread::MAIN_SPACE, "lease_str", 10))
+        .unwrap()
+        .expect("claimed 2");
+    assert_eq!(claimed2.id, t2_id);
+    let CommitOutcome::Committed {
+        reply_message_id: Some(r2_id),
+        receipt: rcpt2,
+        ..
+    } = s
+        .write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &claimed2.id,
+                    lease_token: "lease_str",
+                    expected_generation: claimed2.generation,
+                    allow_cancelled_stop: false,
+                    outcome: "answered",
+                    reply_text: Some("normal answer with string meta"),
+                    existing_reply_id: None,
+                    reply_item_id: None,
+                    reply_meta: &json!("bad"),
+                    error_code: None,
+                    route_kind: "answer",
+                    model_kind: "answer",
+                    route_guard: None,
+                    route_model: None,
+                    route_confidence: None,
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: None,
+                    item_id: None,
+                    dispatch: ReceiptDispatch::NoDispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: Some("u1"),
+                    project_id: None,
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: false,
+                },
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected committed reply 2");
+    };
+    let r2 = s.messages().get(&r2_id).unwrap().expect("stored reply 2");
+    assert_eq!(r2.meta["origin"], json!(q2_id));
+    assert_eq!(r2.meta["run"], json!(t2_id));
+    assert_eq!(r2.meta["receipt"], json!(rcpt2.id));
+    assert!(r2.meta.get("run_receipt").is_none());
+}

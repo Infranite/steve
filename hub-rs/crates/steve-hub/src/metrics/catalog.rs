@@ -825,7 +825,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
-        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_owned, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
+        "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
     ),
     MetricSpec::counter(
         "steve_github_delivery_outcome_total",
