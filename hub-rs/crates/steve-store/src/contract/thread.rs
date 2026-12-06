@@ -2616,6 +2616,26 @@ pub fn post_notice_with_code(
     )
 }
 
+/// Returns parsed `params` JSON of the latest open notice with `causal_key` in `ws`.
+pub fn open_notice_params_by_causal_key(
+    r: &mut impl Read,
+    ws: &str,
+    causal_key: &str,
+) -> Result<Option<Value>> {
+    let raw: Option<Option<String>> = r.one(
+        Query::select()
+            .column("params")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .and_where(Expr::col("closed_at").is_null())
+            .order_by("created", Order::Desc)
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str(&s).ok()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn post_notice_with_causal_key(
     w: &mut W<'_>,

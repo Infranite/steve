@@ -87,12 +87,12 @@ export function Chips({ chips, max = 4 }: { chips: Chip[]; max?: number }) {
   )
 }
 /** a plan's steps in a small card: done ones checked, the next one turning while the work runs */
-export function SubSteps({ steps, live }: { steps: [string, boolean][]; live: boolean }) {
+export function SubSteps({ steps, live, flat = false }: { steps: [string, boolean][]; live: boolean; flat?: boolean }) {
   const next = steps.findIndex(([, done]) => !done)
   return (
-    <ul className="mt-1.5 mb-1 flex max-w-140 flex-col rounded-xl bg-muted/60 py-1.5" data-plan>
+    <ul className={cn(flat ? "flex flex-col gap-0.5" : "mt-1.5 mb-1 flex max-w-140 flex-col rounded-xl bg-muted/60 py-1.5")} data-plan>
       {steps.map(([text, done], n) => (
-        <li key={n} className="flex min-w-0 items-start gap-2.5 px-3.5 py-1.5 type-callout" data-plan-step={done ? "done" : n === next && live ? "run" : "todo"}>
+        <li key={n} className={cn("flex min-w-0 items-start type-callout", flat ? "gap-2 py-0.5" : "gap-2.5 px-3.5 py-1.5")} data-plan-step={done ? "done" : n === next && live ? "run" : "todo"}>
           <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">{done
             ? <CheckIcon className="size-3.5 text-muted-foreground" strokeWidth={2} />
             : n === next && live ? <Spinner className="size-3.5 text-muted-foreground" /> : <CircleIcon className="size-3.5 text-tertiary" strokeWidth={1.75} />}</span>

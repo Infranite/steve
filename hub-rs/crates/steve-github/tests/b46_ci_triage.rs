@@ -2457,11 +2457,25 @@ jobs:
     emit_suite_completed(&h, sha4, "main").await;
 
     let open4 = h.env.store().decisions().open(WS).unwrap();
+    let open4_reruns: Vec<_> = open4
+        .iter()
+        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .collect();
+    let open4_items: Vec<_> = open4
+        .iter()
+        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .collect();
     assert_eq!(
-        open4.len(),
+        open4_reruns.len(),
         2,
         "step-level timed_out must open a rerun card"
     );
+    assert_eq!(
+        open4_items.len(),
+        1,
+        "code-fix item opened by FakeCore must carry its propose item decision"
+    );
+    assert_eq!(open4.len(), 3);
 
     // 5) Default omitted `timeout-minutes` (360m): `.github/workflows/default-timeout.yml`
     //    cancelled at 360m + 2s -> opens 3rd `gh_ci_rerun` card!
@@ -2491,11 +2505,25 @@ jobs:
     emit_suite_completed(&h, sha5, "main").await;
 
     let open5 = h.env.store().decisions().open(WS).unwrap();
+    let open5_reruns: Vec<_> = open5
+        .iter()
+        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .collect();
+    let open5_items: Vec<_> = open5
+        .iter()
+        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .collect();
     assert_eq!(
-        open5.len(),
+        open5_reruns.len(),
         3,
         "default omitted 360m timeout-minutes must classify elapsed >= 360m as timeout rerun"
     );
+    assert_eq!(
+        open5_items.len(),
+        1,
+        "code-fix item opened by FakeCore must carry its propose item decision"
+    );
+    assert_eq!(open5.len(), 4);
     assert_eq!(
         h.flow_core.created().len(),
         1,
@@ -3495,5 +3523,20 @@ jobs:
         }
         other => panic!("expected Unknown/FixCode proposal on YAML 500: {other:?}"),
     }
-    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 1);
+    let open5 = h.env.store().decisions().open(WS).unwrap();
+    let open5_reruns: Vec<_> = open5
+        .iter()
+        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .collect();
+    let open5_items: Vec<_> = open5
+        .iter()
+        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .collect();
+    assert_eq!(open5_reruns.len(), 1);
+    assert_eq!(
+        open5_items.len(),
+        2,
+        "failing gate items on YAML 404 and YAML 500 must open propose item decisions"
+    );
+    assert_eq!(open5.len(), 3);
 }

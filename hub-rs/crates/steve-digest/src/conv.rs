@@ -116,11 +116,33 @@ pub struct Msg {
     pub subject: Option<String>,
 }
 
+fn canonical_party_id(c: &mut impl Read, ws: &str, id: &str) -> Result<String> {
+    let mut contacts = Contacts::new(c);
+    let Some(start) = contacts.party(id)? else {
+        return Ok(id.to_owned());
+    };
+    if start.workspace_id != ws {
+        return Ok(id.to_owned());
+    }
+    if start.status == "merged" && start.merged_into.is_some() {
+        let resolved = contacts
+            .current_party(&start.id)?
+            .filter(|p| p.workspace_id == ws)
+            .map(|p| p.id)
+            .unwrap_or(start.id);
+        if resolved != id {
+            tracing::debug!(ws, from = id, into = %resolved, "resolved merged party in conversation");
+        }
+        return Ok(resolved);
+    }
+    Ok(start.id)
+}
+
 /// The party of the workspace owner, if Steve has one.
 pub fn my_party(c: &mut impl Read, ws: &str) -> Result<Option<String>> {
     for user in Members::new(c).owners(ws)? {
         if let Some(party) = Contacts::new(c).user_party(ws, &user)? {
-            return Ok(Some(party));
+            return Ok(Some(canonical_party_id(c, ws, &party)?));
         }
     }
     Ok(None)
@@ -219,12 +241,41 @@ pub fn with_news(store: &Store, ws: &str) -> Result<Vec<(ConvRef, i64)>> {
 struct People {
     me: Option<String>,
     accounts: HashMap<String, AccountIdentity>,
+    canonical_parties: HashMap<String, String>,
 }
 
 impl People {
+    fn load<'a>(
+        c: &mut impl Read,
+        ws: &str,
+        account_ids: impl IntoIterator<Item = &'a str>,
+        party_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let me = my_party(c, ws)?;
+        let accounts = Contacts::new(c).account_identities(account_ids)?;
+        let mut canonical_parties = HashMap::new();
+        for id in party_ids {
+            if !canonical_parties.contains_key(id) {
+                canonical_parties.insert(id.to_owned(), canonical_party_id(c, ws, id)?);
+            }
+        }
+        for acc in accounts.values() {
+            if !canonical_parties.contains_key(&acc.party) {
+                canonical_parties.insert(acc.party.clone(), canonical_party_id(c, ws, &acc.party)?);
+            }
+        }
+        Ok(Self {
+            me,
+            accounts,
+            canonical_parties,
+        })
+    }
+
     fn person(&self, account: Option<&str>, party: Option<String>, name: &str) -> Person {
         let identity = account.and_then(|id| self.accounts.get(id));
-        let party = party.or_else(|| identity.map(|a| a.party.clone()));
+        let party = party
+            .or_else(|| identity.map(|a| a.party.clone()))
+            .map(|id| self.canonical_parties.get(&id).cloned().unwrap_or(id));
         let mine = party.is_some() && party == self.me;
         let name = if name.trim().is_empty() {
             identity.map(|a| a.name.clone()).unwrap_or_default()
@@ -338,10 +389,7 @@ fn messages(
                     .into_iter()
                     .chain(account_ids(&r.mentions))
             });
-            let people = People {
-                me: my_party(c, ws)?,
-                accounts: Contacts::new(c).account_identities(ids)?,
-            };
+            let people = People::load(c, ws, ids, rows.iter().filter_map(|r| r.party.as_deref()))?;
             Ok(rows
                 .into_iter()
                 .map(|r| channel_message(r, &people))
@@ -356,10 +404,7 @@ fn messages(
                     .chain(account_ids(&r.to))
                     .chain(account_ids(&r.cc))
             });
-            let people = People {
-                me: my_party(c, ws)?,
-                accounts: Contacts::new(c).account_identities(ids)?,
-            };
+            let people = People::load(c, ws, ids, rows.iter().filter_map(|r| r.party.as_deref()))?;
             let ids: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
             let mut attachments = MailSources(c).attachments(&ids)?;
             Ok(rows

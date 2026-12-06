@@ -120,7 +120,7 @@ impl Core for FakeCore {
                         .id
                 }
             };
-            flow_store::create_item(
+            let item_id = flow_store::create_item(
                 s,
                 flow_store::FixtureItem {
                     ws: &req.ws,
@@ -134,7 +134,35 @@ impl Core for FakeCore {
                     accept_auto: req.accept_auto,
                 },
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            if req.propose
+                && let Some(ref prompt) = req.proposal_prompt
+            {
+                let mut clean_prompt = prompt.clone();
+                steve_modules::outbound::strip_decision_prompt_fences(&mut clean_prompt);
+                let options = match &clean_prompt {
+                    steve_types::DecisionPrompt::BotNoticeProposal(p) => p.decision_options(),
+                    _ => vec!["yes".into(), "no".into()],
+                };
+                s.write::<_, steve_store::StoreError>(|w| {
+                    steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws.clone(),
+                        kind: "propose".into(),
+                        subject_type: "item".into(),
+                        subject_id: item_id.clone(),
+                        item_id: Some(item_id.clone()),
+                        question: String::new(),
+                        question_template: Some(clean_prompt),
+                        draft: req.proposal_draft.clone(),
+                        options: Some(options),
+                        requested_by: "steve".into(),
+                        ..Default::default()
+                    })?;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(item_id)
         })
     }
 
