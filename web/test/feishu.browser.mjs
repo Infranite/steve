@@ -72,8 +72,89 @@ try {
   assert.equal(await page.locator("[data-redirect-url]").count(), 0, "no location.origin fallback")
   assert.match(await page.locator("body").innerText(), /尚未配置回调地址/)
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "mobile must not overflow")
-  registration = { ...pending(), state: "credentials_saved", error: "检查失败，凭据已保存" }
+  registration = {
+    ...pending(),
+    state: "credentials_saved",
+    error: "这个应用的机器人能力还不能用（返回码 99991672）：请到开发者后台开启机器人能力并发布一个版本，再回来重试连接检查",
+    error_kind: "verify_bot_unavailable",
+    feishu_code: 99991672,
+  }
   await page.reload()
+  await page.locator('[data-registration-error-kind="verify_bot_unavailable"]').waitFor()
+  assert.match(await page.locator('[data-registration-error-kind="verify_bot_unavailable"]').innerText(), /机器人能力/)
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /开启机器人能力并发布一个版本/)
+  assert.match(await page.locator("[data-registration-error-code]").innerText(), /99991672/)
+  if (process.env.STEVE_TEST_ARTIFACTS) {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-bot-unavailable-desktop.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 390, height: 844 })
+  }
+
+  registration = {
+    ...pending(),
+    state: "credentials_saved",
+    error: "这个应用不是企业自建应用（应用类型编号 1），Steve 只支持企业自建应用：请在开发者后台创建企业自建应用后再接入",
+    error_kind: "verify_not_self_built",
+    scene_type: 1,
+  }
+  await page.reload()
+  await page.locator('[data-registration-error-kind="verify_not_self_built"]').waitFor()
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /企业自建应用/)
+  assert.match(await page.locator("[data-registration-error-code]").innerText(), /1/)
+  if (process.env.STEVE_TEST_ARTIFACTS) {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-not-self-built-desktop.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 390, height: 844 })
+  }
+
+  registration = {
+    ...pending(),
+    brand: "lark",
+    state: "credentials_saved",
+    error: "飞书和 Lark 版本与当前应用不匹配（返回码 10003）：请核对应用所在的平台并重新发起连接",
+    error_kind: "verify_brand_mismatch",
+    feishu_code: 10003,
+  }
+  await page.reload()
+  await page.locator('[data-registration-error-kind="verify_brand_mismatch"]').waitFor()
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /飞书还是 Lark/)
+  assert.match(await page.locator("[data-registration-error-code]").innerText(), /Lark.*10003/)
+
+  registration = {
+    ...pending(),
+    state: "credentials_saved",
+    error: "验证机器人连接时网络不通，请稍后点击“重试连接检查”",
+    error_kind: "verify_network",
+  }
+  await page.reload()
+  await page.locator('[data-registration-error-kind="verify_network"]').waitFor()
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /重试连接检查/)
+  assert.equal(await page.locator("[data-registration-error-code]").count(), 0)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "mobile must not overflow on verify error")
+  if (process.env.STEVE_TEST_ARTIFACTS) {
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-network-mobile.png", fullPage: true, animations: "disabled" })
+  }
+
+  registration = {
+    ...pending(),
+    state: "credentials_saved",
+    error: "本机保险箱暂时不可用，暂时无法读取已保存的应用凭据（凭据仍保留在本地，请勿取消）；请解锁保险箱、恢复密钥、允许钥匙串访问或等待密钥轮换完成后点击“重试连接检查”",
+    error_kind: "verify_vault_unavailable",
+  }
+  await page.reload()
+  await page.locator('[data-registration-error-kind="verify_vault_unavailable"]').waitFor()
+  assert.match(await page.locator('[data-registration-error-kind="verify_vault_unavailable"]').innerText(), /保险箱暂时不可用/)
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /请勿取消/)
+  assert.match(await page.locator("[data-registration-error-hint]").innerText(), /重试连接检查/)
+  assert.equal(await page.locator("[data-registration-error-code]").count(), 0)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "mobile must not overflow on verify vault unavailable")
+  if (process.env.STEVE_TEST_ARTIFACTS) {
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-vault-unavailable-mobile.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/verify-vault-unavailable-desktop.png", fullPage: true, animations: "disabled" })
+    await page.setViewportSize({ width: 390, height: 844 })
+  }
+
   await page.getByRole("button", { name: "重试连接检查" }).click()
   await page.locator('[data-registration-state="succeeded"]').waitFor()
   assert.equal(retry, 1)

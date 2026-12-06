@@ -207,8 +207,57 @@ pub const NO_SCOPE_CODES: &[i64] = &[99991672, 99991679];
 /// Gateway frequency limit, IM send limit.
 pub const RATE_LIMIT_CODES: &[i64] = &[99991400, 230020];
 
+/// Max characters kept from provider error `msg` / `detail` after scrubbing known secrets.
+pub(crate) const MAX_ERROR_DETAIL_CHARS: usize = 200;
+const SECRET_MASK: &str = "***";
+
+/// Replaces any exact managed secret (`known`) with `"***"` before truncating to [`MAX_ERROR_DETAIL_CHARS`].
+pub(crate) fn scrub_detail(raw: &str, known: &[&str]) -> String {
+    let mut out = raw.to_string();
+    for secret in known {
+        if !secret.is_empty() && out.contains(secret) {
+            out = out.replace(secret, SECRET_MASK);
+        }
+    }
+    out.chars().take(MAX_ERROR_DETAIL_CHARS).collect()
+}
+
+/// Transport-level network failure kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkKind {
+    Timeout,
+    Connect,
+    Other,
+}
+
+impl NetworkKind {
+    pub(crate) fn from_reqwest(e: &reqwest::Error) -> Self {
+        if e.is_timeout() {
+            Self::Timeout
+        } else if e.is_connect() {
+            Self::Connect
+        } else {
+            Self::Other
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "超时",
+            Self::Connect => "连接失败",
+            Self::Other => "网络错误",
+        }
+    }
+}
+
+impl std::fmt::Display for NetworkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// What went wrong talking to Feishu. Messages are short Chinese summaries; Feishu's own `msg`
-/// is kept (it never carries a token) but cut to 200 characters.
+/// is scrubbed of any known credential/token and cut to 200 characters.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FeishuError {
     /// The token was refused, also after one fresh token.
@@ -233,7 +282,7 @@ pub enum FeishuError {
     #[error("飞书暂时不可用（HTTP {0}）")]
     Server(u16),
     #[error("飞书暂时连不上（{0}）")]
-    Network(&'static str),
+    Network(NetworkKind),
     /// Refused by the test guard (`STEVE_FORBID_REAL_HOSTS=1`), nothing sent.
     #[error("{0}")]
     HostForbidden(String),
@@ -429,13 +478,15 @@ impl TokenSource for VerifyTokens<'_> {
     async fn refused_again(&self, _code: i64) {}
 }
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A client for one open-platform base URL.
 #[derive(Clone)]
 pub struct FeishuClient {
     http: reqwest::Client,
     base: String,
+    timeout: Duration,
+    known_secrets: Vec<Zeroizing<String>>,
 }
 
 impl FeishuClient {
@@ -443,7 +494,21 @@ impl FeishuClient {
         Self {
             http,
             base: base.into().trim_end_matches('/').to_string(),
+            timeout: TIMEOUT,
+            known_secrets: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub(crate) fn with_known_secret(mut self, secret: Zeroizing<String>) -> Self {
+        if !secret.is_empty() {
+            self.known_secrets.push(secret);
+        }
+        self
     }
 
     /// The client of a connection (its `api_base` or domain, the shared HTTP pool).
@@ -534,16 +599,25 @@ impl FeishuClient {
                     .http
                     .request(method.clone(), url)
                     .header(reqwest::header::AUTHORIZATION, bearer)
-                    .timeout(TIMEOUT);
+                    .timeout(self.timeout);
                 if !query.is_empty() {
                     req = req.query(query);
                 }
                 if let Some(b) = body {
                     req = req.json(b);
                 }
+                let raw_bearer = bearer
+                    .strip_prefix("Bearer ")
+                    .or_else(|| bearer.strip_prefix("bearer "))
+                    .unwrap_or(bearer)
+                    .trim();
+                let mut known: Vec<&str> = self.known_secrets.iter().map(|s| s.as_str()).collect();
+                if !raw_bearer.is_empty() {
+                    known.push(raw_bearer);
+                }
                 match req.send().await {
-                    Ok(res) => read_answer(res).await,
-                    Err(e) => Err(FeishuError::Network(short(&e))),
+                    Ok(res) => read_answer_scrubbed(res, &known).await,
+                    Err(e) => Err(FeishuError::Network(NetworkKind::from_reqwest(&e))),
                 }
             }
         };
@@ -611,7 +685,7 @@ fn feishu_result_label<T>(r: &Result<T, FeishuError>) -> &'static str {
     }
 }
 
-fn record_feishu_api(endpoint: &'static str, result: &'static str, elapsed_secs: f64) {
+pub(crate) fn record_feishu_api(endpoint: &'static str, result: &'static str, elapsed_secs: f64) {
     thread_local! {
         static REQS: std::cell::RefCell<std::collections::HashMap<(&'static str, &'static str), metrics::Counter>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
@@ -642,6 +716,13 @@ fn record_feishu_api(endpoint: &'static str, result: &'static str, elapsed_secs:
 
 /// Classifies an answer: `code == 0` and 2xx → the object; errors by code, then by status.
 pub async fn read_answer(res: reqwest::Response) -> Result<Value, FeishuError> {
+    read_answer_scrubbed(res, &[]).await
+}
+
+pub(crate) async fn read_answer_scrubbed(
+    res: reqwest::Response,
+    known_secrets: &[&str],
+) -> Result<Value, FeishuError> {
     let status = res.status().as_u16();
     let reset = res
         .headers()
@@ -652,20 +733,25 @@ pub async fn read_answer(res: reqwest::Response) -> Result<Value, FeishuError> {
     let bytes = res
         .bytes()
         .await
-        .map_err(|e| FeishuError::Network(short(&e)))?;
+        .map_err(|e| FeishuError::Network(NetworkKind::from_reqwest(&e)))?;
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    classify(status, reset, v)
+    classify_with_secrets(status, reset, v, known_secrets)
 }
 
+#[cfg(test)]
 fn classify(status: u16, reset: Option<Duration>, v: Value) -> Result<Value, FeishuError> {
+    classify_with_secrets(status, reset, v, &[])
+}
+
+fn classify_with_secrets(
+    status: u16,
+    reset: Option<Duration>,
+    v: Value,
+    known_secrets: &[&str],
+) -> Result<Value, FeishuError> {
     let code = v.get("code").and_then(Value::as_i64);
-    let msg: String = v
-        .get("msg")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .take(200)
-        .collect();
+    let raw_msg = v.get("msg").and_then(Value::as_str).unwrap_or_default();
+    let msg = scrub_detail(raw_msg, known_secrets);
     match code {
         Some(0) if (200..300).contains(&status) => Ok(v),
         Some(c) if TOKEN_INVALID_CODES.contains(&c) => Err(FeishuError::TokenInvalid { code: c }),
@@ -700,17 +786,6 @@ fn classify(status: u16, reset: Option<Duration>, v: Value) -> Result<Value, Fei
 /// `data` of an answer, or the answer itself when it has none.
 pub fn data(v: &Value) -> &Value {
     v.get("data").unwrap_or(v)
-}
-
-/// A reqwest error, without its URL.
-pub(crate) fn short(e: &reqwest::Error) -> &'static str {
-    if e.is_timeout() {
-        "超时"
-    } else if e.is_connect() {
-        "连接失败"
-    } else {
-        "网络错误"
-    }
 }
 
 #[cfg(test)]

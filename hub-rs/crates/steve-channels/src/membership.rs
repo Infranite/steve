@@ -1213,6 +1213,7 @@ fn reconcile_v2_member_snapshot(
     let mut synced_humans: u32 = 0;
     let mut synced_bots: u32 = 0;
     let mut any_external = force_external;
+    let mut members_changed = false;
     let mut unidentified_members = false;
     for m in &snapshot.members {
         if m.external {
@@ -1239,8 +1240,10 @@ fn reconcile_v2_member_snapshot(
                 m.avatar_asset_id.as_deref(),
             );
             let member_is_bot = m.role == "bot" || is_bot_account(w, &id.account_id)?;
-            if id.account_id != facts.account_id || !member_is_bot {
-                member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
+            if (id.account_id != facts.account_id || !member_is_bot)
+                && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
+            {
+                members_changed = true;
             }
             present_accounts.insert(id.account_id.clone());
             if member_is_bot {
@@ -1270,8 +1273,9 @@ fn reconcile_v2_member_snapshot(
         for existing in existing_members {
             if existing.account_id != facts.account_id
                 && !present_accounts.contains(&existing.account_id)
+                && member_repo::remove(w, &space.id, &existing.account_id)?
             {
-                let _ = member_repo::remove(w, &space.id, &existing.account_id)?;
+                members_changed = true;
             }
         }
     }
@@ -1317,10 +1321,9 @@ fn reconcile_v2_member_snapshot(
         && effective_meta.bot_member_count.is_some()
         && (is_dm || tracks_membership))
         .then_some(conn);
-    if !effective_meta.name.trim().is_empty() {
-        registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
-    }
-    crate::avatars::sync_space_v2_metadata(
+    let renamed = !effective_meta.name.trim().is_empty()
+        && registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
+    let meta_emitted = crate::avatars::sync_space_v2_metadata(
         w,
         ws,
         &space.id,
@@ -1329,6 +1332,9 @@ fn reconcile_v2_member_snapshot(
         verified_conn,
         now,
     )?;
+    if (renamed || members_changed) && !meta_emitted {
+        registration::emit(w, ws, &space.id);
+    }
     metrics::counter!(
         "steve_channel_v2_member_sync_total",
         "complete" => if members_complete { "true" } else { "false" },

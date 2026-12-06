@@ -136,3 +136,63 @@ pub fn remove_member(store: &Store, ws: &str, user: &str) -> Result<()> {
         Ok(())
     })
 }
+
+pub fn clear_vault_item(store: &Store, id: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET vault_item = NULL WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn clear_client_id(store: &Store, id: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET client_id = NULL WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_brand(store: &Store, id: &str, brand: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET brand = ? WHERE id = ?",
+            params![brand, id],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_legacy_verify_failed(store: &Store, id: &str, text: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET state = 'credentials_saved', error = ?, error_kind = 'verify_failed' WHERE id = ?",
+            params![text, id],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_error_kind_only(store: &Store, id: &str, kind: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE chan_app_registrations SET state = 'credentials_saved', error = NULL, error_kind = ? WHERE id = ?",
+            params![kind, id],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_system_handle_rule(store: &Store, system_id: &str, rule_json: &str) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "UPDATE systems SET handle_rule = ? WHERE id = ?",
+            params![rule_json, system_id],
+        )?;
+        Ok(())
+    })
+}

@@ -266,6 +266,7 @@ pub(super) fn gate(
     headers: &HeaderMap,
 ) -> Result<Ctx, Response> {
     let token = bearer(headers);
+    let raw_token = token.clone();
     // before the runtime lock: never hold both
     let app_id = sh.world().app.app_id.clone();
     let mut rt = sh.rt();
@@ -361,6 +362,22 @@ pub(super) fn gate(
         || (matches!(caller, Caller::Tenant) && rt.denied_tenant.contains(&ep))
     {
         return Err(fail(&mut rt, no_scope(&app_id, scopes_of(ep))));
+    }
+    if let Some(ov) = rt.next_response.get_mut(&ep).and_then(|q| q.pop_front()) {
+        let mut body = ov.body;
+        if ov.append_bearer
+            && let Some(tok) = raw_token.as_deref()
+        {
+            let msg = body
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            body["msg"] = json!(format!("{msg} {tok}"));
+        }
+        rt.requests[idx].code = body.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let status = StatusCode::from_u16(ov.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err((status, axum::Json(body)).into_response());
     }
     Ok(Ctx {
         idx,
@@ -466,6 +483,15 @@ async fn tenant_token(
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let delay = sh
+        .rt()
+        .endpoint_delay
+        .get(&Endpoint::TenantToken)
+        .copied()
+        .unwrap_or(Duration::ZERO);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let ctx = match gate(&sh, Endpoint::TenantToken, Auth::None, &m, &u, &h) {
         Ok(c) => c,
         Err(r) => return r,
@@ -515,6 +541,15 @@ async fn tenant_token(
 }
 
 async fn bot_info(State(sh): St, m: Method, OriginalUri(u): OriginalUri, h: HeaderMap) -> Response {
+    let delay = sh
+        .rt()
+        .endpoint_delay
+        .get(&Endpoint::BotInfo)
+        .copied()
+        .unwrap_or(Duration::ZERO);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let ctx = match gate(&sh, Endpoint::BotInfo, Auth::Tenant, &m, &u, &h) {
         Ok(c) => c,
         Err(r) => return r,
