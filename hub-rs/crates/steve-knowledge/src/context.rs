@@ -244,8 +244,8 @@ pub fn owner_personal_mems(
     } else {
         None
     };
-    let mem_budget =
-        L1_ME_MAX_CHARS.saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 2));
+    let mem_budget = L1_ME_MAX_CHARS
+        .saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 2));
     let mut me_hits = if me_anchors.is_empty() {
         Vec::new()
     } else {
@@ -452,11 +452,8 @@ pub fn chat_context(
     } else {
         None
     };
-    let mem_budget = L1_ME_MAX_CHARS.saturating_sub(
-        profile_header
-            .as_ref()
-            .map_or(0, |h| h.chars().count() + 1),
-    );
+    let mem_budget = L1_ME_MAX_CHARS
+        .saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 1));
     let rules = if me_anchors.is_empty() {
         Vec::new()
     } else {

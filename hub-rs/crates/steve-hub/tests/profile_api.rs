@@ -121,8 +121,7 @@ impl TestEnv {
         path: &str,
         body: Option<Value>,
     ) -> (u16, Value) {
-        let (status, _, v) =
-            send_req(&self.app, self.port, Some(cookie), method, path, body).await;
+        let (status, _, v) = send_req(&self.app, self.port, Some(cookie), method, path, body).await;
         (status, v)
     }
 }
@@ -262,11 +261,7 @@ fn ensure_owner_channel_and_space(
                 },
             )?;
             let spaces = by_chat(w, WS, space_ext)?;
-            let space_id = spaces
-                .into_iter()
-                .next()
-                .expect("created space")
-                .id;
+            let space_id = spaces.into_iter().next().expect("created space").id;
             Ok::<_, steve_store::StoreError>((conn_id, acc_id, space_id))
         })
         .expect("ensure space")
@@ -313,8 +308,13 @@ async fn directory_fixture_populates_bot_prompt_header_under_300_chars_with_rule
     let env = start_env().await;
     let now = env.modules.clock.now();
 
-    let (conn_id, acc_id, space_id) =
-        ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_sp_eng", "Platform Chat", now);
+    let (conn_id, acc_id, space_id) = ensure_owner_channel_and_space(
+        &env.store,
+        &env.owner_id,
+        "ext_sp_eng",
+        "Platform Chat",
+        now,
+    );
 
     // Seed enterprise directory capability (`provides_work_location = true`), works_at, timezone, and facts.
     let mut caps = delegated_user_capabilities();
@@ -448,7 +448,10 @@ async fn directory_fixture_populates_bot_prompt_header_under_300_chars_with_rule
             let m = day_cursor.month();
             let d = day_cursor.day();
             for hr in [9u32, 11, 14, 17, 19] {
-                events.push((utc_day_ms(y, m, d, hr, 0), "Let us ship the contract tests cleanly."));
+                events.push((
+                    utc_day_ms(y, m, d, hr, 0),
+                    "Let us ship the contract tests cleanly.",
+                ));
             }
             weekdays_seeded += 1;
         }
@@ -483,14 +486,23 @@ async fn directory_fixture_populates_bot_prompt_header_under_300_chars_with_rule
         .await;
     assert_eq!(rst, 200);
     assert_eq!(refreshed["profile"]["has_directory_plugin"], json!(true));
-    assert_eq!(refreshed["profile"]["title"]["value"], json!("Staff Engineer"));
+    assert_eq!(
+        refreshed["profile"]["title"]["value"],
+        json!("Staff Engineer")
+    );
     assert_eq!(refreshed["profile"]["manager"]["value"], json!("Maya Chen"));
     assert_eq!(
         refreshed["profile"]["work_location"]["value"]["city"],
         json!("Zurich")
     );
-    assert_eq!(refreshed["profile"]["timezone"]["iana"], json!("Europe/Zurich"));
-    assert_eq!(refreshed["profile"]["online_hours"]["status"], json!("available"));
+    assert_eq!(
+        refreshed["profile"]["timezone"]["iana"],
+        json!("Europe/Zurich")
+    );
+    assert_eq!(
+        refreshed["profile"]["online_hours"]["status"],
+        json!("available")
+    );
 
     // Assemble real Bot personal context and verify header + rules + prefs all fit inside budget.
     let (hits, prompt) = env
@@ -746,7 +758,10 @@ async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
     let mut cursor = today;
     let mut seeded = 0usize;
     while seeded < 20 {
-        if !matches!(cursor.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        if !matches!(
+            cursor.weekday(),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        ) {
             let y = cursor.year();
             let m = cursor.month();
             let d = cursor.day();
@@ -774,9 +789,14 @@ async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
         )
         .await;
     assert_eq!(s9, 200);
-    assert_eq!(r9["profile"]["online_hours"]["status"], json!("not_enough_data"));
+    assert_eq!(
+        r9["profile"]["online_hours"]["status"],
+        json!("not_enough_data")
+    );
     assert_eq!(r9["profile"]["online_hours"]["sample_days"], json!(9));
-    let header9 = r9["profile"]["prompt_header_preview"].as_str().unwrap_or("");
+    let header9 = r9["profile"]["prompt_header_preview"]
+        .as_str()
+        .unwrap_or("");
     assert!(!header9.contains("usually online:"));
 
     seed_proxy_messages(
@@ -845,7 +865,10 @@ async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
         )
         .await;
     assert_eq!(sr, 200);
-    assert_eq!(rr["profile"]["online_hours"]["status"], json!("owner_override"));
+    assert_eq!(
+        rr["profile"]["online_hours"]["status"],
+        json!("owner_override")
+    );
     assert_eq!(
         rr["profile"]["online_hours"]["windows"]["weekdays"],
         json!({ "start_minute": 540, "end_minute": 1080 })
@@ -888,7 +911,12 @@ async fn multi_member_workspace_isolates_profile_and_blocks_non_owner_memory_edi
     let member_b = env
         .store
         .users()
-        .create("member_b", "Sam Patel", Some("sam@example.invalid"), "member")
+        .create(
+            "member_b",
+            "Sam Patel",
+            Some("sam@example.invalid"),
+            "member",
+        )
         .expect("create member_b");
     let token_b = "tok_member_b_secret";
     env.store
@@ -920,7 +948,9 @@ async fn multi_member_workspace_isolates_profile_and_blocks_non_owner_memory_edi
 
 #[test]
 fn all_four_profile_metrics_record_under_local_recorder() {
-    use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
 
     #[derive(Default)]
     struct CountingRecorder {

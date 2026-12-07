@@ -554,10 +554,30 @@ fn enrich_owner_org_profile(
         if provides_work_location {
             let clean_loc = p.work_location.as_ref().and_then(|loc| {
                 let converted = ProfileWorkLocation {
-                    city: loc.city.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-                    region: loc.region.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-                    country_code: loc.country_code.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-                    site: loc.site.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                    city: loc
+                        .city
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    region: loc
+                        .region
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    country_code: loc
+                        .country_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    site: loc
+                        .site
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                 };
                 (!converted.is_empty()).then_some(converted)
             });
@@ -583,7 +603,9 @@ fn enrich_owner_org_profile(
                                 .increment(1);
                             }
                             Ok(false) => {}
-                            Err(err) => tracing::warn!("directory work_location fact failed: {err}"),
+                            Err(err) => {
+                                tracing::warn!("directory work_location fact failed: {err}")
+                            }
                         }
                     }
                 }
@@ -602,7 +624,9 @@ fn enrich_owner_org_profile(
                             .increment(1);
                         }
                         Ok(false) => {}
-                        Err(err) => tracing::warn!("clear directory work_location fact failed: {err}"),
+                        Err(err) => {
+                            tracing::warn!("clear directory work_location fact failed: {err}")
+                        }
                     }
                 }
             }

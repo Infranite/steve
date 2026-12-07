@@ -11,13 +11,13 @@
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use steve_knowledge::FolderPolicy;
 use steve_knowledge::ingest::{IngestItem, IngestOutcome, ingest_in};
 use steve_knowledge::memory_file::{self, target_rel_path};
 use steve_knowledge::profile::{
     find_me_memory_source, load_private_profile_view, refresh_member_profile_facts,
 };
 use steve_knowledge::synthesis;
-use steve_knowledge::FolderPolicy;
 use steve_store::base::{Level, Viewer, Visibility};
 use steve_store::knowledge::{
     EntryStatus, MemoryEntries, MemoryKind, MemoryRevisions, OriginClass, SourceTrustTier,
@@ -85,7 +85,10 @@ fn unavailable() -> ApiError {
 }
 
 fn forbidden_me_edit() -> ApiError {
-    ApiError::Json(403, "profile memory is restricted to the workspace owner".into())
+    ApiError::Json(
+        403,
+        "profile memory is restricted to the workspace owner".into(),
+    )
 }
 
 fn json_ok<T: serde::Serialize>(val: &T) -> ApiResult {
@@ -183,8 +186,11 @@ fn read_view_blocking(st: &AppState, ws: &str, me: &str) -> Result<PrivateProfil
     let now_ms = m.clock.now();
     m.store
         .read(|r| {
-            let can_edit = workspace_member_count(r, ws)? <= 1 || Members::new(r).is_owner(ws, me)?;
-            Ok::<_, steve_modules::ApiError>(load_private_profile_view(r, ws, me, can_edit, now_ms)?)
+            let can_edit =
+                workspace_member_count(r, ws)? <= 1 || Members::new(r).is_owner(ws, me)?;
+            Ok::<_, steve_modules::ApiError>(load_private_profile_view(
+                r, ws, me, can_edit, now_ms,
+            )?)
         })
         .map_err(mod_err)
 }
@@ -218,8 +224,8 @@ pub async fn get_profile(State(st): State<AppState>, Extension(c): Extension<Ctx
     let now_ms = m.clock.now();
     let view = tokio::task::spawn_blocking(move || {
         m.store.read(|r| {
-            let can_edit = workspace_member_count(r, &ws)? <= 1
-                || Members::new(r).is_owner(&ws, &me)?;
+            let can_edit =
+                workspace_member_count(r, &ws)? <= 1 || Members::new(r).is_owner(&ws, &me)?;
             Ok::<_, steve_modules::ApiError>(load_private_profile_view(
                 r, &ws, &me, can_edit, now_ms,
             )?)
@@ -263,12 +269,10 @@ pub async fn patch_fields(
         let backend = st.backend.clone();
         let ws = c.ws.clone();
         let me = c.me.clone();
-        tokio::task::spawn_blocking(move || {
-            backend.set_user_timezone(&ws, &me, tz_opt.as_deref())
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(ApiError::from)?;
+        tokio::task::spawn_blocking(move || backend.set_user_timezone(&ws, &me, tz_opt.as_deref()))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(ApiError::from)?;
         updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
     }
 
@@ -276,259 +280,293 @@ pub async fn patch_fields(
     let ws = c.ws.clone();
     let me = c.me.clone();
     let store = m.store.clone();
-    let (write_updates, write_overrides) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let mut updates = Vec::new();
-        let mut overrides = 0u64;
-        store
-            .write(|w| -> Result<(), ProfileWriteErr> {
-            let mut apply_text_patch = |key: ProfileFactKey,
-                                        field_name: &str,
-                                        patch: Option<steve_types::ProfileTextPatch>|
-             -> Result<(), ProfileWriteErr> {
-                let Some(p) = patch else {
-                    return Ok(());
-                };
-                if p.clear_override {
-                    ProfileFacts(w).delete(&ws, &me, key)?;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                } else {
-                    let raw = p
-                        .value
-                        .ok_or_else(|| ApiError::Invalid(vec![field_name.into()]))?;
-                    let clean =
-                        validate_control_bytes_and_len(&raw, PROFILE_FIELD_MAX_BYTES, field_name)?;
-                    let value_json = serde_json::to_string(&clean)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    ProfileFacts(w).upsert(&ProfileFactRow {
-                        workspace_id: ws.clone(),
-                        user_id: me.clone(),
-                        field: key,
-                        origin_class: ProfileFactOrigin::OwnerExplicit,
-                        value_json,
-                        computed_at: now_ms,
-                        sample_days: 0,
-                        updated_at: now_ms,
-                    })?;
-                    overrides += 1;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                }
-                Ok(())
-            };
-
-            apply_text_patch(ProfileFactKey::OverrideName, "name", req.name)?;
-            apply_text_patch(ProfileFactKey::OverrideTitle, "title", req.title)?;
-            apply_text_patch(ProfileFactKey::OverrideManager, "manager", req.manager)?;
-
-            if let Some(dept_patch) = req.department {
-                if dept_patch.clear_override {
-                    ProfileFacts(w)
-                        .delete(&ws, &me, ProfileFactKey::OverrideDepartmentChain)
-                        .map_err(store_err)?;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                } else {
-                    let raw_chain = dept_patch
-                        .chain
-                        .ok_or_else(|| ApiError::Invalid(vec!["department".into()]))?;
-                    if raw_chain.is_empty() || raw_chain.len() > PROFILE_DEPT_CHAIN_MAX_DEPTH {
-                        return Err(ApiError::Invalid(vec!["department".into()]).into());
-                    }
-                    let mut clean_chain = Vec::with_capacity(raw_chain.len());
-                    for seg in &raw_chain {
-                        clean_chain.push(validate_control_bytes_and_len(
-                            seg,
-                            PROFILE_FIELD_MAX_BYTES,
-                            "department",
-                        )?);
-                    }
-                    let value_json = serde_json::to_string(&clean_chain)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    ProfileFacts(w)
-                        .upsert(&ProfileFactRow {
-                            workspace_id: ws.clone(),
-                            user_id: me.clone(),
-                            field: ProfileFactKey::OverrideDepartmentChain,
-                            origin_class: ProfileFactOrigin::OwnerExplicit,
-                            value_json,
-                            computed_at: now_ms,
-                            sample_days: 0,
-                            updated_at: now_ms,
-                        })
-                        .map_err(store_err)?;
-                    overrides += 1;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                }
-            }
-
-            if let Some(loc_patch) = req.work_location {
-                if loc_patch.clear_override {
-                    ProfileFacts(w)
-                        .delete(&ws, &me, ProfileFactKey::OverrideWorkLocation)
-                        .map_err(store_err)?;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                } else {
-                    let raw = loc_patch
-                        .value
-                        .ok_or_else(|| ApiError::Invalid(vec!["work_location".into()]))?;
-                    let clean = validate_work_location(&raw)?;
-                    let value_json = serde_json::to_string(&clean)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    ProfileFacts(w)
-                        .upsert(&ProfileFactRow {
-                            workspace_id: ws.clone(),
-                            user_id: me.clone(),
-                            field: ProfileFactKey::OverrideWorkLocation,
-                            origin_class: ProfileFactOrigin::OwnerExplicit,
-                            value_json,
-                            computed_at: now_ms,
-                            sample_days: 0,
-                            updated_at: now_ms,
-                        })
-                        .map_err(store_err)?;
-                    overrides += 1;
-                    updates.push((ProfileFieldClass::Deterministic, ProfileFieldWriter::Owner));
-                }
-            }
-
-            if let Some(oh_patch) = req.online_hours {
-                if oh_patch.clear_override {
-                    ProfileFacts(w)
-                        .delete(&ws, &me, ProfileFactKey::OnlineHours)
-                        .map_err(store_err)?;
-                    need_recompute = true;
-                    updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
-                } else {
-                    if let Some(wd) = oh_patch.weekdays
-                        && !wd.is_valid()
-                    {
-                        return Err(ApiError::Invalid(vec!["online_hours.weekdays".into()]).into());
-                    }
-                    if let Some(we) = oh_patch.weekends
-                        && !we.is_valid()
-                    {
-                        return Err(ApiError::Invalid(vec!["online_hours.weekends".into()]).into());
-                    }
-                    if oh_patch.weekdays.is_none() && oh_patch.weekends.is_none() {
-                        return Err(ApiError::Invalid(vec!["online_hours".into()]).into());
-                    }
-                    let windows = steve_types::WeeklyWindows {
-                        weekdays: oh_patch.weekdays,
-                        weekends: oh_patch.weekends,
-                        weekday_active_days: 0,
-                        weekend_active_days: 0,
-                        total_active_days: 0,
-                    };
-                    let value_json = serde_json::to_string(&windows)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    ProfileFacts(w)
-                        .upsert(&ProfileFactRow {
-                            workspace_id: ws.clone(),
-                            user_id: me.clone(),
-                            field: ProfileFactKey::OnlineHours,
-                            origin_class: ProfileFactOrigin::OwnerExplicit,
-                            value_json,
-                            computed_at: now_ms,
-                            sample_days: 0,
-                            updated_at: now_ms,
-                        })
-                        .map_err(store_err)?;
-                    overrides += 1;
-                    updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
-                }
-            }
-
-            if let Some(lang_patch) = req.languages {
-                if lang_patch.clear_override {
-                    ProfileFacts(w)
-                        .delete(&ws, &me, ProfileFactKey::Languages)
-                        .map_err(store_err)?;
-                    need_recompute = true;
-                    updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
-                } else {
-                    let shares = lang_patch
-                        .shares
-                        .ok_or_else(|| ApiError::Invalid(vec!["languages".into()]))?;
-                    if shares.len() > PROFILE_LANGUAGE_MAX_ENTRIES {
-                        return Err(ApiError::Invalid(vec!["languages".into()]).into());
-                    }
-                    let mut clean = Vec::with_capacity(shares.len());
-                    for s in shares {
-                        let code = validate_control_bytes_and_len(&s.code, 16, "languages.code")?;
-                        if s.share_pct > 100 {
-                            return Err(ApiError::Invalid(vec!["languages.share_pct".into()]).into());
+    let (write_updates, write_overrides) =
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let mut updates = Vec::new();
+            let mut overrides = 0u64;
+            store
+                .write(|w| -> Result<(), ProfileWriteErr> {
+                    let mut apply_text_patch = |key: ProfileFactKey,
+                                                field_name: &str,
+                                                patch: Option<steve_types::ProfileTextPatch>|
+                     -> Result<(), ProfileWriteErr> {
+                        let Some(p) = patch else {
+                            return Ok(());
+                        };
+                        if p.clear_override {
+                            ProfileFacts(w).delete(&ws, &me, key)?;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
+                        } else {
+                            let raw = p
+                                .value
+                                .ok_or_else(|| ApiError::Invalid(vec![field_name.into()]))?;
+                            let clean = validate_control_bytes_and_len(
+                                &raw,
+                                PROFILE_FIELD_MAX_BYTES,
+                                field_name,
+                            )?;
+                            let value_json = serde_json::to_string(&clean)
+                                .map_err(|e| ApiError::internal(e.to_string()))?;
+                            ProfileFacts(w).upsert(&ProfileFactRow {
+                                workspace_id: ws.clone(),
+                                user_id: me.clone(),
+                                field: key,
+                                origin_class: ProfileFactOrigin::OwnerExplicit,
+                                value_json,
+                                computed_at: now_ms,
+                                sample_days: 0,
+                                updated_at: now_ms,
+                            })?;
+                            overrides += 1;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
                         }
-                        clean.push(steve_types::LangShare {
-                            code,
-                            share_pct: s.share_pct,
-                            message_count: s.message_count,
-                        });
+                        Ok(())
+                    };
+
+                    apply_text_patch(ProfileFactKey::OverrideName, "name", req.name)?;
+                    apply_text_patch(ProfileFactKey::OverrideTitle, "title", req.title)?;
+                    apply_text_patch(ProfileFactKey::OverrideManager, "manager", req.manager)?;
+
+                    if let Some(dept_patch) = req.department {
+                        if dept_patch.clear_override {
+                            ProfileFacts(w)
+                                .delete(&ws, &me, ProfileFactKey::OverrideDepartmentChain)
+                                .map_err(store_err)?;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
+                        } else {
+                            let raw_chain = dept_patch
+                                .chain
+                                .ok_or_else(|| ApiError::Invalid(vec!["department".into()]))?;
+                            if raw_chain.is_empty()
+                                || raw_chain.len() > PROFILE_DEPT_CHAIN_MAX_DEPTH
+                            {
+                                return Err(ApiError::Invalid(vec!["department".into()]).into());
+                            }
+                            let mut clean_chain = Vec::with_capacity(raw_chain.len());
+                            for seg in &raw_chain {
+                                clean_chain.push(validate_control_bytes_and_len(
+                                    seg,
+                                    PROFILE_FIELD_MAX_BYTES,
+                                    "department",
+                                )?);
+                            }
+                            let value_json = serde_json::to_string(&clean_chain)
+                                .map_err(|e| ApiError::internal(e.to_string()))?;
+                            ProfileFacts(w)
+                                .upsert(&ProfileFactRow {
+                                    workspace_id: ws.clone(),
+                                    user_id: me.clone(),
+                                    field: ProfileFactKey::OverrideDepartmentChain,
+                                    origin_class: ProfileFactOrigin::OwnerExplicit,
+                                    value_json,
+                                    computed_at: now_ms,
+                                    sample_days: 0,
+                                    updated_at: now_ms,
+                                })
+                                .map_err(store_err)?;
+                            overrides += 1;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
+                        }
                     }
-                    let value_json = serde_json::to_string(&clean)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    ProfileFacts(w)
-                        .upsert(&ProfileFactRow {
-                            workspace_id: ws.clone(),
-                            user_id: me.clone(),
-                            field: ProfileFactKey::Languages,
-                            origin_class: ProfileFactOrigin::OwnerExplicit,
-                            value_json,
-                            computed_at: now_ms,
-                            sample_days: 0,
-                            updated_at: now_ms,
-                        })
-                        .map_err(store_err)?;
-                    overrides += 1;
-                    updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
-                }
-            }
 
-            if let Some(help_with) = req.help_with {
-                let clean = validate_owner_lines(&help_with, "help_with")?;
-                let value_json =
-                    serde_json::to_string(&clean).map_err(|e| ApiError::internal(e.to_string()))?;
-                ProfileFacts(w)
-                    .upsert(&ProfileFactRow {
-                        workspace_id: ws.clone(),
-                        user_id: me.clone(),
-                        field: ProfileFactKey::OwnerHelpWith,
-                        origin_class: ProfileFactOrigin::OwnerExplicit,
-                        value_json,
-                        computed_at: now_ms,
-                        sample_days: 0,
-                        updated_at: now_ms,
-                    })
-                    .map_err(store_err)?;
-                updates.push((ProfileFieldClass::OwnerWritten, ProfileFieldWriter::Owner));
-            }
+                    if let Some(loc_patch) = req.work_location {
+                        if loc_patch.clear_override {
+                            ProfileFacts(w)
+                                .delete(&ws, &me, ProfileFactKey::OverrideWorkLocation)
+                                .map_err(store_err)?;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
+                        } else {
+                            let raw = loc_patch
+                                .value
+                                .ok_or_else(|| ApiError::Invalid(vec!["work_location".into()]))?;
+                            let clean = validate_work_location(&raw)?;
+                            let value_json = serde_json::to_string(&clean)
+                                .map_err(|e| ApiError::internal(e.to_string()))?;
+                            ProfileFacts(w)
+                                .upsert(&ProfileFactRow {
+                                    workspace_id: ws.clone(),
+                                    user_id: me.clone(),
+                                    field: ProfileFactKey::OverrideWorkLocation,
+                                    origin_class: ProfileFactOrigin::OwnerExplicit,
+                                    value_json,
+                                    computed_at: now_ms,
+                                    sample_days: 0,
+                                    updated_at: now_ms,
+                                })
+                                .map_err(store_err)?;
+                            overrides += 1;
+                            updates.push((
+                                ProfileFieldClass::Deterministic,
+                                ProfileFieldWriter::Owner,
+                            ));
+                        }
+                    }
 
-            if let Some(interests) = req.interests {
-                let clean = validate_owner_lines(&interests, "interests")?;
-                let value_json =
-                    serde_json::to_string(&clean).map_err(|e| ApiError::internal(e.to_string()))?;
-                ProfileFacts(w)
-                    .upsert(&ProfileFactRow {
-                        workspace_id: ws.clone(),
-                        user_id: me.clone(),
-                        field: ProfileFactKey::OwnerInterests,
-                        origin_class: ProfileFactOrigin::OwnerExplicit,
-                        value_json,
-                        computed_at: now_ms,
-                        sample_days: 0,
-                        updated_at: now_ms,
-                    })
-                    .map_err(store_err)?;
-                updates.push((ProfileFieldClass::OwnerWritten, ProfileFieldWriter::Owner));
-            }
+                    if let Some(oh_patch) = req.online_hours {
+                        if oh_patch.clear_override {
+                            ProfileFacts(w)
+                                .delete(&ws, &me, ProfileFactKey::OnlineHours)
+                                .map_err(store_err)?;
+                            need_recompute = true;
+                            updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
+                        } else {
+                            if let Some(wd) = oh_patch.weekdays
+                                && !wd.is_valid()
+                            {
+                                return Err(ApiError::Invalid(vec![
+                                    "online_hours.weekdays".into(),
+                                ])
+                                .into());
+                            }
+                            if let Some(we) = oh_patch.weekends
+                                && !we.is_valid()
+                            {
+                                return Err(ApiError::Invalid(vec![
+                                    "online_hours.weekends".into(),
+                                ])
+                                .into());
+                            }
+                            if oh_patch.weekdays.is_none() && oh_patch.weekends.is_none() {
+                                return Err(ApiError::Invalid(vec!["online_hours".into()]).into());
+                            }
+                            let windows = steve_types::WeeklyWindows {
+                                weekdays: oh_patch.weekdays,
+                                weekends: oh_patch.weekends,
+                                weekday_active_days: 0,
+                                weekend_active_days: 0,
+                                total_active_days: 0,
+                            };
+                            let value_json = serde_json::to_string(&windows)
+                                .map_err(|e| ApiError::internal(e.to_string()))?;
+                            ProfileFacts(w)
+                                .upsert(&ProfileFactRow {
+                                    workspace_id: ws.clone(),
+                                    user_id: me.clone(),
+                                    field: ProfileFactKey::OnlineHours,
+                                    origin_class: ProfileFactOrigin::OwnerExplicit,
+                                    value_json,
+                                    computed_at: now_ms,
+                                    sample_days: 0,
+                                    updated_at: now_ms,
+                                })
+                                .map_err(store_err)?;
+                            overrides += 1;
+                            updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
+                        }
+                    }
 
-            Ok(())
+                    if let Some(lang_patch) = req.languages {
+                        if lang_patch.clear_override {
+                            ProfileFacts(w)
+                                .delete(&ws, &me, ProfileFactKey::Languages)
+                                .map_err(store_err)?;
+                            need_recompute = true;
+                            updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
+                        } else {
+                            let shares = lang_patch
+                                .shares
+                                .ok_or_else(|| ApiError::Invalid(vec!["languages".into()]))?;
+                            if shares.len() > PROFILE_LANGUAGE_MAX_ENTRIES {
+                                return Err(ApiError::Invalid(vec!["languages".into()]).into());
+                            }
+                            let mut clean = Vec::with_capacity(shares.len());
+                            for s in shares {
+                                let code =
+                                    validate_control_bytes_and_len(&s.code, 16, "languages.code")?;
+                                if s.share_pct > 100 {
+                                    return Err(ApiError::Invalid(vec![
+                                        "languages.share_pct".into(),
+                                    ])
+                                    .into());
+                                }
+                                clean.push(steve_types::LangShare {
+                                    code,
+                                    share_pct: s.share_pct,
+                                    message_count: s.message_count,
+                                });
+                            }
+                            let value_json = serde_json::to_string(&clean)
+                                .map_err(|e| ApiError::internal(e.to_string()))?;
+                            ProfileFacts(w)
+                                .upsert(&ProfileFactRow {
+                                    workspace_id: ws.clone(),
+                                    user_id: me.clone(),
+                                    field: ProfileFactKey::Languages,
+                                    origin_class: ProfileFactOrigin::OwnerExplicit,
+                                    value_json,
+                                    computed_at: now_ms,
+                                    sample_days: 0,
+                                    updated_at: now_ms,
+                                })
+                                .map_err(store_err)?;
+                            overrides += 1;
+                            updates.push((ProfileFieldClass::Computed, ProfileFieldWriter::Owner));
+                        }
+                    }
+
+                    if let Some(help_with) = req.help_with {
+                        let clean = validate_owner_lines(&help_with, "help_with")?;
+                        let value_json = serde_json::to_string(&clean)
+                            .map_err(|e| ApiError::internal(e.to_string()))?;
+                        ProfileFacts(w)
+                            .upsert(&ProfileFactRow {
+                                workspace_id: ws.clone(),
+                                user_id: me.clone(),
+                                field: ProfileFactKey::OwnerHelpWith,
+                                origin_class: ProfileFactOrigin::OwnerExplicit,
+                                value_json,
+                                computed_at: now_ms,
+                                sample_days: 0,
+                                updated_at: now_ms,
+                            })
+                            .map_err(store_err)?;
+                        updates.push((ProfileFieldClass::OwnerWritten, ProfileFieldWriter::Owner));
+                    }
+
+                    if let Some(interests) = req.interests {
+                        let clean = validate_owner_lines(&interests, "interests")?;
+                        let value_json = serde_json::to_string(&clean)
+                            .map_err(|e| ApiError::internal(e.to_string()))?;
+                        ProfileFacts(w)
+                            .upsert(&ProfileFactRow {
+                                workspace_id: ws.clone(),
+                                user_id: me.clone(),
+                                field: ProfileFactKey::OwnerInterests,
+                                origin_class: ProfileFactOrigin::OwnerExplicit,
+                                value_json,
+                                computed_at: now_ms,
+                                sample_days: 0,
+                                updated_at: now_ms,
+                            })
+                            .map_err(store_err)?;
+                        updates.push((ProfileFieldClass::OwnerWritten, ProfileFieldWriter::Owner));
+                    }
+
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            if need_recompute {
+                refresh_member_profile_facts(&store, &ws, &me, now_ms).map_err(mod_err)?;
+            }
+            Ok((updates, overrides))
         })
-        .map_err(ApiError::from)?;
-        if need_recompute {
-            refresh_member_profile_facts(&store, &ws, &me, now_ms).map_err(mod_err)?;
-        }
-        Ok((updates, overrides))
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     updates.extend(write_updates);
     override_count += write_overrides;
     if override_count > 0 {
@@ -555,7 +593,8 @@ pub async fn create_line(
     b: Bytes,
 ) -> ApiResult {
     let req: CreateProfileLineRequest = json_body(&b)?;
-    let text = validate_control_bytes_and_len(&req.text, PROFILE_SYNTHESIZED_LINE_MAX_CHARS * 4, "text")?;
+    let text =
+        validate_control_bytes_and_len(&req.text, PROFILE_SYNTHESIZED_LINE_MAX_CHARS * 4, "text")?;
     if text.chars().count() > PROFILE_SYNTHESIZED_LINE_MAX_CHARS {
         return Err(ApiError::Invalid(vec!["text".into()]));
     }
@@ -594,7 +633,14 @@ pub async fn create_line(
                             now_ms,
                         )?;
                     } else {
-                        memory_file::write_owner_overview(tx, &src, ME_REL_PATH, &text, &me, now_ms)?;
+                        memory_file::write_owner_overview(
+                            tx,
+                            &src,
+                            ME_REL_PATH,
+                            &text,
+                            &me,
+                            now_ms,
+                        )?;
                     }
                 } else {
                     let outcome = ingest_in(

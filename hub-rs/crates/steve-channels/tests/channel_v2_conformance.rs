@@ -1179,7 +1179,10 @@ async fn conformance_rejects_control_chars_and_undeclared_work_location() {
     undeclared.set_capabilities(caps);
     let h2 = FakeDriverHarness::new(undeclared.clone(), cfg.peer.clone());
     let report2 = ConformanceSuite::run(&undeclared, Some(&h2), &cfg).await;
-    assert!(!report2.is_certified(), "undeclared work_location must fail");
+    assert!(
+        !report2.is_certified(),
+        "undeclared work_location must fail"
+    );
     let failed_names2: Vec<&str> = report2.failures().into_iter().map(|c| c.name).collect();
     assert!(
         failed_names2.contains(&"directory_self_context_bounded")
@@ -1188,7 +1191,20 @@ async fn conformance_rejects_control_chars_and_undeclared_work_location() {
     );
 
     // 3. Clearing work_location when `provides_work_location` is false passes conformance.
-    undeclared.set_tenant(
+    let cleared = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+    let mut cleared_caps = cleared.hello().await.expect("hello").capabilities;
+    cleared_caps.directory = CapabilityState::available(DirectorySpec {
+        supports_self_context: true,
+        supports_people_lookup: true,
+        supports_department_list: true,
+        supports_department_members: true,
+        supports_search: true,
+        provides_reporting_line: true,
+        provides_work_location: false,
+        max_page_limit: 50,
+    });
+    cleared.set_capabilities(cleared_caps);
+    cleared.set_tenant(
         tenant,
         Some(OrgMemberProfile {
             department_chain: Vec::new(),
@@ -1198,6 +1214,7 @@ async fn conformance_rejects_control_chars_and_undeclared_work_location() {
             active: true,
         }),
     );
-    let report3 = ConformanceSuite::run(&undeclared, Some(&h2), &cfg).await;
+    let h3 = FakeDriverHarness::new(cleared.clone(), cfg.peer.clone());
+    let report3 = ConformanceSuite::run(&cleared, Some(&h3), &cfg).await;
     report3.assert_certified();
 }

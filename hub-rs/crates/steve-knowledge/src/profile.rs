@@ -23,24 +23,23 @@ use steve_store::knowledge::{
 };
 use steve_store::profile::{
     DirectoryIdentityRow, ProfileActivityEvent, ProfileFactKey, ProfileFactRow, ProfileFacts,
-    ProfileSourceExclusions, activity_events_since, list_profile_data_sources,
-    query_current_focus, query_directory_identity, query_recent_results,
+    ProfileSourceExclusions, activity_events_since, list_profile_data_sources, query_current_focus,
+    query_directory_identity, query_recent_results,
 };
 use steve_store::{R, Read, Store};
 use steve_types::{
     DayWindow, LangShare, MINUTES_PER_DAY, ONLINE_HOURS_MIN_ACTIVE_DAYS,
     ONLINE_HOURS_MIN_BUCKET_ACTIVE_DAYS, ONLINE_HOURS_PERCENTILES, ONLINE_HOURS_WINDOW_DAYS,
     PROFILE_CURRENT_FOCUS_MAX, PROFILE_FACTS_REFRESH_INTERVAL_DAYS,
-    PROFILE_HEADER_FIELD_CLIP_CHARS, PROFILE_HEADER_FOCUS_ITEM_MAX_CHARS,
-    PROFILE_HEADER_FOCUS_MAX, PROFILE_HEADER_MAX_CHARS, PROFILE_LANGUAGE_MAX_ENTRIES,
-    PROFILE_LANGUAGE_MIN_ALPHA_CHARS, PROFILE_LANGUAGE_MIN_SHARE_PCT,
-    PROFILE_RECENT_RESULTS_MAX, PROFILE_RECENT_RESULTS_WINDOW_DAYS, PrivateProfileView,
-    ProfileDataSourceView, ProfileDeptChainField, ProfileEvidenceItem, ProfileFactOrigin,
-    ProfileFieldClass, ProfileFieldWriter, ProfileFocusItem, ProfileLanguagesView,
-    ProfileLineSection, ProfileLocationField, ProfileOnlineHoursStatus, ProfileOnlineHoursView,
-    ProfileRecentResultItem, ProfileRecentResultsView, ProfileRevisionItem, ProfileSourceKind,
-    ProfileSynthesizedLine, ProfileTextField, ProfileTimezoneField, ProfileWorkLocation,
-    RECENT_FOCUS_WINDOW_DAYS, WeeklyWindows,
+    PROFILE_HEADER_FIELD_CLIP_CHARS, PROFILE_HEADER_FOCUS_ITEM_MAX_CHARS, PROFILE_HEADER_FOCUS_MAX,
+    PROFILE_HEADER_MAX_CHARS, PROFILE_LANGUAGE_MAX_ENTRIES, PROFILE_LANGUAGE_MIN_ALPHA_CHARS,
+    PROFILE_LANGUAGE_MIN_SHARE_PCT, PROFILE_RECENT_RESULTS_MAX, PROFILE_RECENT_RESULTS_WINDOW_DAYS,
+    PrivateProfileView, ProfileDataSourceView, ProfileDeptChainField, ProfileEvidenceItem,
+    ProfileFactOrigin, ProfileFieldClass, ProfileFieldWriter, ProfileFocusItem,
+    ProfileLanguagesView, ProfileLineSection, ProfileLocationField, ProfileOnlineHoursStatus,
+    ProfileOnlineHoursView, ProfileRecentResultItem, ProfileRecentResultsView, ProfileRevisionItem,
+    ProfileSourceKind, ProfileSynthesizedLine, ProfileTextField, ProfileTimezoneField,
+    ProfileWorkLocation, RECENT_FOCUS_WINDOW_DAYS, WeeklyWindows,
 };
 
 use crate::memory_file;
@@ -531,9 +530,13 @@ pub fn assemble_profile_header(input: &ProfileHeaderInput) -> Option<String> {
             0,
         ));
     }
-    candidates.push(render_header_candidate(input, false, None, true, 0, None, 0));
+    candidates.push(render_header_candidate(
+        input, false, None, true, 0, None, 0,
+    ));
     candidates.push(render_header_candidate(input, true, None, true, 0, None, 0));
-    candidates.push(render_header_candidate(input, true, None, false, 0, None, 0));
+    candidates.push(render_header_candidate(
+        input, true, None, false, 0, None, 0,
+    ));
     candidates.push(render_header_candidate(
         input,
         true,
@@ -631,9 +634,12 @@ fn resolve_fields(
     let name = ProfileTextField {
         value: name_ov.clone().or_else(|| dir_name.clone()),
         directory_value: dir_name,
-        origin: ov_name
-            .map(|row| row.origin_class)
-            .or_else(|| identity.directory_source_label.as_ref().map(|_| ProfileFactOrigin::DirectorySync)),
+        origin: ov_name.map(|row| row.origin_class).or_else(|| {
+            identity
+                .directory_source_label
+                .as_ref()
+                .map(|_| ProfileFactOrigin::DirectorySync)
+        }),
         overridden: name_ov.is_some(),
         source_label: identity.directory_source_label.clone(),
         updated_at: ov_name.map(|row| row.updated_at),
@@ -720,9 +726,13 @@ fn resolve_fields(
 
     let oh_row = by_key.get(&ProfileFactKey::OnlineHours);
     let oh_windows = oh_row.and_then(parse_fact_json::<WeeklyWindows>);
-    let oh_overridden = oh_row.is_some_and(|row| row.origin_class == ProfileFactOrigin::OwnerExplicit);
+    let oh_overridden =
+        oh_row.is_some_and(|row| row.origin_class == ProfileFactOrigin::OwnerExplicit);
     let oh_sample_days = oh_row
-        .map(|row| row.sample_days.max(oh_windows.as_ref().map_or(0, |w| w.total_active_days)))
+        .map(|row| {
+            row.sample_days
+                .max(oh_windows.as_ref().map_or(0, |w| w.total_active_days))
+        })
         .unwrap_or(0);
     let oh_status = if oh_overridden {
         ProfileOnlineHoursStatus::OwnerOverride
@@ -752,7 +762,8 @@ fn resolve_fields(
     let languages = ProfileLanguagesView {
         shares: lang_shares,
         origin: lang_row.map(|row| row.origin_class),
-        overridden: lang_row.is_some_and(|row| row.origin_class == ProfileFactOrigin::OwnerExplicit),
+        overridden: lang_row
+            .is_some_and(|row| row.origin_class == ProfileFactOrigin::OwnerExplicit),
         sample_days: lang_row.map_or(0, |row| row.sample_days),
         computed_at: lang_row.map(|row| row.computed_at),
     };
@@ -887,7 +898,9 @@ pub fn find_me_memory_source(r: &mut impl Read, ws: &str) -> ApiResult<Option<So
         .collect();
     for src in &sources {
         if Documents(r).doc_by_ref(&src.id, &rel_path)?.is_some()
-            || !MemoryEntries(r).active_by_source_path(&src.id, &rel_path)?.is_empty()
+            || !MemoryEntries(r)
+                .active_by_source_path(&src.id, &rel_path)?
+                .is_empty()
         {
             return Ok(Some(src.clone()));
         }
@@ -963,9 +976,7 @@ fn load_me_profile_lines(
         if text.trim().is_empty() {
             continue;
         }
-        let line_ev = ev_by_entry
-            .remove(entry.id.as_str())
-            .unwrap_or_default();
+        let line_ev = ev_by_entry.remove(entry.id.as_str()).unwrap_or_default();
         let last_evidence_at = line_ev.iter().map(|e| e.observed_at).max();
         let evidence_count = (line_ev.len() as u32).max(entry.episode_count.max(0) as u32);
         let status = if entry.confidence_tier == steve_store::knowledge::ConfidenceTier::Provisional
@@ -1297,7 +1308,10 @@ mod tests {
             mk_event(ts, Some("今天先确认发布边界和回归测试")),
             mk_event(ts, Some("好的，明天同步接口契约")),
             mk_event(ts, Some("Please review the pull request when free")),
-            mk_event(ts, Some("```rust\nfn main() {}\n``` https://example.com/path @alice")),
+            mk_event(
+                ts,
+                Some("```rust\nfn main() {}\n``` https://example.com/path @alice"),
+            ),
             mk_event(ts, Some("ok")), // < 4 alpha chars -> ignored
         ];
         let (shares, days) = compute_languages(&events, zone);

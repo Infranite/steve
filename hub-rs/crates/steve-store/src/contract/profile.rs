@@ -148,7 +148,7 @@ fn fact_from_row(r: &crate::contract::Row<'_>) -> Result<ProfileFactRow> {
         origin_class,
         value_json: r.get(4)?,
         computed_at: r.get(5)?,
-        sample_days: u32::try_from(sample_days_raw.max(0)).unwrap_or(u32::MAX),
+        sample_days: u32::try_from(std::cmp::Ord::max(sample_days_raw, 0)).unwrap_or(u32::MAX),
         updated_at: r.get(7)?,
     })
 }
@@ -235,13 +235,15 @@ impl<C: Read> ProfileFacts<'_, C> {
         let mut out = Vec::new();
         for (ws, user) in members {
             let entry = by_member.get(&(ws.as_str(), user.as_str()));
-            let is_stale = required.iter().any(|field| match entry.and_then(|m| m.get(field)) {
-                None => true,
-                Some((origin, computed_at)) => {
-                    *origin != ProfileFactOrigin::OwnerExplicit.as_str()
-                        && *computed_at < stale_before_ms
-                }
-            });
+            let is_stale = required
+                .iter()
+                .any(|field| match entry.and_then(|m| m.get(field)) {
+                    None => true,
+                    Some((origin, computed_at)) => {
+                        *origin != ProfileFactOrigin::OwnerExplicit.as_str()
+                            && *computed_at < stale_before_ms
+                    }
+                });
             if is_stale {
                 out.push((ws, user));
                 if out.len() >= limit {
@@ -438,11 +440,7 @@ struct OwnerIdentityClosure {
     member_count: i64,
 }
 
-fn load_owner_closure(
-    r: &mut impl Read,
-    ws: &str,
-    user_id: &str,
-) -> Result<OwnerIdentityClosure> {
+fn load_owner_closure(r: &mut impl Read, ws: &str, user_id: &str) -> Result<OwnerIdentityClosure> {
     let member_count = crate::Members::new(r).count(ws)?;
     let parties: Vec<String> = r.all(
         Query::select()
@@ -502,7 +500,9 @@ fn collect_activity_events_all(
 
     // 1. Channel IM messages: owner manual inbound or owner/proxy outbound, excluding bot-authored
     // `on_behalf IN ('none', 'persona')`, deduplicated across multiple connections sharing a space.
-    let chan_ts = Expr::cust("COALESCE(cm.ext_created, CASE WHEN cm.direction = 'out' THEN COALESCE(cm.sent, cm.created) ELSE cm.created END)");
+    let chan_ts = Expr::cust(
+        "COALESCE(cm.ext_created, CASE WHEN cm.direction = 'out' THEN COALESCE(cm.sent, cm.created) ELSE cm.created END)",
+    );
     let chan_rows: Vec<(
         String,
         String,
@@ -1106,6 +1106,8 @@ impl TenantKindCode for TenantKind {
         match self {
             Self::Personal => "personal",
             Self::Enterprise => "enterprise",
+            Self::Community => "community",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -1203,7 +1205,11 @@ pub fn query_current_focus(
         }
     }
 
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out.truncate(limit);
     Ok(out)
 }
@@ -1244,10 +1250,7 @@ pub fn query_recent_results(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
 
-    let item_ts = Func::coalesce([
-        Expr::col(("i", "closed_at")),
-        Expr::col(("i", "updated")),
-    ]);
+    let item_ts = Func::coalesce([Expr::col(("i", "closed_at")), Expr::col(("i", "updated"))]);
     let mut items_q = Query::select();
     items_q
         .column(("i", "id"))
@@ -1291,9 +1294,13 @@ pub fn query_recent_results(
                     )
                     .take(),
             ));
-            r.all(&matters_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            r.all(&matters_q, |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
         }
-        None => r.all(&matters_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?,
+        None => r.all(&matters_q, |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?,
     };
 
     // Map each matter id to related item ids (via `links(about)` or `todos.matter_id -> item_id`).
@@ -1436,4 +1443,3 @@ pub fn query_recent_results(
     out.truncate(limit);
     Ok(out)
 }
-

@@ -147,12 +147,6 @@ pub use party_rows::{
     normalize_human_name,
 };
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
-pub use profile::{
-    DirectoryIdentityRow, ProfileActivityEvent, ProfileFactKey, ProfileFactRow, ProfileFacts,
-    ProfileSourceExclusions, STEVE_CHAT_SOURCE_ID, activity_events_since,
-    list_profile_data_sources, query_current_focus, query_directory_identity, query_recent_results,
-    workspace_member_count,
-};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
 pub use run_rows::{NewRun, NewStep, RunOutcomeMeta, RunRow, RunRows, RunStep, StartupRecord};
