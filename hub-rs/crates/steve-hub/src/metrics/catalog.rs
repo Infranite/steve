@@ -967,6 +967,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Store connections one request took. Labels: route.",
     ),
     MetricSpec::counter(
+        "steve_hub_admin_node_actions_total",
+        Count,
+        "Hub-admin Node lifecycle actions via /api/admin/nodes/{id}/{action}. Labels: action (pause, resume, revoke, unknown), outcome (ok, forbidden, conflict, not_found, error).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_admin_node_list_total",
+        Count,
+        "Hub-admin inventory reads via GET /api/admin/nodes. Label: outcome (ok, off, forbidden, error).",
+    ),
+    MetricSpec::counter(
         "steve_hub_check_config_harness_verify_total",
         Count,
         "Core harness verification outcomes during `steve-hub --check-config` upgrade preflight. Labels: status (ready, adapter_missing, initialize_failed, version_too_old, auth_required, session_failed, probe_failed, missing_result).",

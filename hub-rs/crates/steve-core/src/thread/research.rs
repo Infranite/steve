@@ -1820,7 +1820,10 @@ fn mentioned_items(
 pub(crate) fn asked_by_owner(db: &crate::repo::Db, user: Option<&str>) -> bool {
     let users = db.store().users();
     match user {
-        Some(id) => matches!(users.get(id), Ok(Some(u)) if u.role == "owner"),
+        Some(id) => matches!(
+            users.get(id),
+            Ok(Some(u)) if steve_store::is_hub_admin_role(Some(u.role.as_str()))
+        ),
         None => matches!(users.count(), Ok(n) if n <= 1),
     }
 }

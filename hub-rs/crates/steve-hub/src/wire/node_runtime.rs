@@ -831,6 +831,10 @@ impl NodeRuntime {
         self.swap_hold_flag(&self.paused, on);
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     /// Holds new turns while the Node drains active turns before a binary switch. Kept apart from
     /// [`Self::hold`] (Hub release hold) and [`Self::set_paused`] (owner pause) so draining ends
     /// cleanly without clearing an owner's manual pause or release hold.

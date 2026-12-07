@@ -63,8 +63,12 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
     })
 }
 
-/// Tells whoever shows `node_id` that it changed (G5: `{type:"node", id, user}`, to its owner), after
-/// the commit. Nothing for a Node that is not there.
+/// Tells whoever shows `node_id` that it changed (`DevicesEvent::Node { id, user }`), after the
+/// commit. Nothing for a Node that is not there.
+///
+/// Note: `DevicesEvent::Node` uses `Scope::Hub` broadcast (see `steve_types::DevicesEvent`), not
+/// per-owner targeted delivery, so both the Node's owner and other Hub admins watching the
+/// all-Nodes table receive live refreshes (with the UI's 10s poll as fallback).
 pub fn changed(tx: &mut W<'_>, node_id: &str) -> Result<()> {
     let owner: Option<String> = tx
         .conn
@@ -155,6 +159,17 @@ pub fn claim_pairing(
     Ok(Some(owner))
 }
 
+fn close_takeover_notice(tx: &mut W<'_>, node_id: &str, now: i64) -> Result<()> {
+    crate::notify::close_cause_in(
+        tx,
+        crate::WS,
+        crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
+        crate::notify::NoticeCloseReason::Recovered,
+        now,
+    )?;
+    Ok(())
+}
+
 /// `from` → `to` for the owner's Node (confirm: pending → active, pause, resume).
 pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &str) -> Result<bool> {
     let n = tx.conn.execute(
@@ -162,34 +177,116 @@ pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &st
         params![node_id, owner, from, to],
     )?;
     if n == 1 && from == "paused" && to == "active" {
-        crate::notify::close_cause_in(
-            tx,
-            crate::WS,
-            crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
-            crate::notify::NoticeCloseReason::Recovered,
-            crate::now(),
-        )?;
+        close_takeover_notice(tx, node_id, crate::now())?;
     }
     told(tx, node_id, n)
 }
 
 /// Revoked for good, and the generation moves on so that no live link of it may act again.
+/// Built-in local Nodes (`local = 1`) cannot be revoked.
 pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bool> {
     let n = tx.conn.execute(
         "UPDATE nodes SET state='revoked', revoked_at=?3, revoked_by=?2, generation=generation+1
-         WHERE node_id=?1 AND owner=?2 AND state!='revoked'",
+         WHERE node_id=?1 AND owner=?2 AND local=0 AND state!='revoked'",
         params![node_id, owner, now],
     )?;
     if n == 1 {
-        crate::notify::close_cause_in(
-            tx,
-            crate::WS,
-            crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
-            crate::notify::NoticeCloseReason::Recovered,
-            now,
-        )?;
+        close_takeover_notice(tx, node_id, now)?;
     }
     told(tx, node_id, n)
+}
+
+/// Typed outcome for Hub administrator lifecycle mutations (`set_state_admin` / `revoke_admin`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdminNodeMutation {
+    Applied(NodeRow),
+    NotFound,
+    LocalNotSupported,
+    AlreadyRevoked,
+    InvalidState { current: String },
+}
+
+/// Hub administrator pause/resume state change for any remote (`local = 0`) paired Node regardless
+/// of owner. Returns the prior [`NodeRow`] inside [`AdminNodeMutation::Applied`] and emits
+/// `DevicesEvent::Node` on update; refuses `local` (managed via `devices.status`), missing IDs, and
+/// invalid state transitions with distinct typed variants.
+pub fn set_state_admin(
+    tx: &mut W<'_>,
+    node_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<AdminNodeMutation> {
+    let Some(row) = get_on(tx.conn, node_id)? else {
+        return Ok(AdminNodeMutation::NotFound);
+    };
+    if row.local {
+        return Ok(AdminNodeMutation::LocalNotSupported);
+    }
+    if row.state == "revoked" {
+        return Ok(AdminNodeMutation::AlreadyRevoked);
+    }
+    if row.state != from {
+        return Ok(AdminNodeMutation::InvalidState { current: row.state });
+    }
+    let n = tx.conn.execute(
+        "UPDATE nodes SET state=?3 WHERE node_id=?1 AND local=0 AND state=?2",
+        params![node_id, from, to],
+    )?;
+    if n == 1 {
+        if from == "paused" && to == "active" {
+            close_takeover_notice(tx, node_id, crate::now())?;
+        }
+        changed(tx, node_id)?;
+        return Ok(AdminNodeMutation::Applied(row));
+    }
+    Ok(AdminNodeMutation::InvalidState { current: row.state })
+}
+
+/// Hub administrator revocation of any remote (`local = 0`) Node regardless of owner; keeps
+/// `owner` intact, sets `revoked_by = actor`, bumps generation, and emits `DevicesEvent::Node`.
+pub fn revoke_admin(
+    tx: &mut W<'_>,
+    node_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<AdminNodeMutation> {
+    let Some(row) = get_on(tx.conn, node_id)? else {
+        return Ok(AdminNodeMutation::NotFound);
+    };
+    if row.local {
+        return Ok(AdminNodeMutation::LocalNotSupported);
+    }
+    if row.state == "revoked" {
+        return Ok(AdminNodeMutation::AlreadyRevoked);
+    }
+    let n = tx.conn.execute(
+        "UPDATE nodes SET state='revoked', revoked_at=?3, revoked_by=?2, generation=generation+1
+         WHERE node_id=?1 AND local=0 AND state!='revoked'",
+        params![node_id, actor, now],
+    )?;
+    if n == 1 {
+        close_takeover_notice(tx, node_id, now)?;
+        changed(tx, node_id)?;
+        return Ok(AdminNodeMutation::Applied(row));
+    }
+    Ok(AdminNodeMutation::AlreadyRevoked)
+}
+
+/// True when the latest pause/resume audit event for `node_id` is `takeover_suspected`.
+pub fn latest_pause_is_takeover(r: &mut impl crate::Read, node_id: &str) -> Result<bool> {
+    let what: Option<String> = r
+        .connection()
+        .query_row(
+            "SELECT what FROM node_audit
+             WHERE node_id=?1
+               AND what IN ('takeover_suspected','pause','admin_pause','resume','admin_resume')
+             ORDER BY at DESC, rowid DESC
+             LIMIT 1",
+            [node_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(what.as_deref() == Some("takeover_suspected"))
 }
 
 pub fn rename(tx: &mut W<'_>, node_id: &str, owner: &str, name: &str) -> Result<bool> {
@@ -764,6 +861,17 @@ pub(crate) fn list_for_owner_on(c: &Connection, owner: &str) -> Result<Vec<NodeR
     Ok(v)
 }
 
+/// Every Node registered on this Hub (local first, non-revoked before revoked).
+pub(crate) fn list_all_on(c: &Connection) -> Result<Vec<NodeRow>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {COLS} FROM nodes ORDER BY local DESC, CASE WHEN state='revoked' THEN 1 ELSE 0 END, created, node_id"
+    ))?;
+    let v = st
+        .query_map([], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
 /// Every Node that may connect (active or paused), for the fleet.
 pub(crate) fn list_live_on(c: &Connection) -> Result<Vec<NodeRow>> {
     let mut st = c.prepare(&format!(
@@ -938,6 +1046,10 @@ pub fn set_item_tags(w: &mut crate::W<'_>, item_id: &str, tags: &[String]) -> Re
 
 pub fn list_for_owner(r: &mut impl crate::Read, owner: &str) -> Result<Vec<NodeRow>> {
     list_for_owner_on(r.connection(), owner)
+}
+
+pub fn list_all(r: &mut impl crate::Read) -> Result<Vec<NodeRow>> {
+    list_all_on(r.connection())
 }
 
 pub fn all_tags(

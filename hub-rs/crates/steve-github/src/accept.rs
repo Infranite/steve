@@ -314,19 +314,17 @@ impl GitHub {
         };
         let (approved_public_repo, labels) = verify_issue_approval_snapshot(d, &r)?;
         // Public-repo boundary defense-in-depth: never create an issue on a public repository
-        // unless the approver is a workspace owner.
+        // unless the approver holds Hub administrator authority.
         if !r.private {
             let approver = d.resolved_by.as_deref().unwrap_or("");
             let is_owner = self
                 .store()
                 .read(|c| {
                     steve_store::UserRows(c)
-                        .role(approver)
+                        .is_hub_admin(approver)
                         .map_err(ApiError::from)
                 })
-                .map_err(|e| Fail::unknown(e.to_string()))?
-                .as_deref()
-                == Some("owner");
+                .map_err(|e| Fail::unknown(e.to_string()))?;
             if !is_owner {
                 return Err(Fail::definite(
                     "只有工作空间所有者可以批准向公开仓库创建 Issue",
@@ -881,7 +879,7 @@ impl DecisionHandler for IssueOpenDecisions {
             .as_deref()
             .ok_or_else(|| ApiError::not_found("事项"))?;
         if cx.choice == "yes" {
-            if steve_store::UserRows(tx).role(cx.actor)?.as_deref() != Some("owner") {
+            if !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
                 return Err(ApiError::forbidden(
                     "only the owner can approve opening a GitHub issue",
                 ));
@@ -912,7 +910,7 @@ pub(crate) async fn request_merge(
     steve_modules::Body(body): steve_modules::Body<MergeRequest>,
 ) -> ApiResult<axum::Json<String>> {
     gh.store().write(|tx| {
-        if steve_store::UserRows(tx).role(&who.me)?.as_deref() != Some("owner") {
+        if !steve_store::UserRows(tx).is_hub_admin(&who.me)? {
             return Err(ApiError::forbidden(
                 "only the owner can approve a pull request merge",
             ));
@@ -986,9 +984,7 @@ impl DecisionHandler for PrMergeDecisions {
         if pr.state != "open" {
             return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
         }
-        if cx.choice == "yes"
-            && steve_store::UserRows(tx).role(cx.actor)?.as_deref() != Some("owner")
-        {
+        if cx.choice == "yes" && !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
             return Err(ApiError::forbidden(
                 "only the owner can approve a pull request merge",
             ));
@@ -1037,9 +1033,7 @@ struct CiRerunDecisions(Slot);
 impl DecisionHandler for CiRerunDecisions {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
         let gh = self.0.need()?;
-        if cx.choice == "yes"
-            && steve_store::UserRows(tx).role(cx.actor)?.as_deref() != Some("owner")
-        {
+        if cx.choice == "yes" && !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
             return Err(ApiError::forbidden(steve_i18n::t!(
                 "github.ci.rerun_only_owner"
             )));

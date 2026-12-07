@@ -1012,12 +1012,8 @@ async fn require_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError>
     Ok(())
 }
 
-fn is_instance_owner(c: &Ctx) -> bool {
-    c.user.get("role").and_then(Value::as_str) == Some("owner")
-}
-
 fn require_instance_owner(c: &Ctx) -> Result<(), ApiError> {
-    if !is_instance_owner(c) {
+    if !crate::api::is_hub_admin(c) {
         return Err(ApiError::Json(
             403,
             "only the instance owner can access installation health watch".into(),
@@ -1138,7 +1134,7 @@ pub async fn handle_decision_resolve(
             if is_orphan_card {
                 require_instance_owner(c)?;
             }
-            let mode = if is_instance_owner(c) {
+            let mode = if crate::api::is_hub_admin(c) {
                 OrphanSweepMode::Force
             } else {
                 OrphanSweepMode::Skip

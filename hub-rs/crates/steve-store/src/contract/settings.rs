@@ -91,7 +91,7 @@ pub fn workspace_owner(r: &mut impl Read, ws: &str) -> Result<Option<String>> {
             .column("user_id")
             .from("workspace_members")
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("role").eq("owner"))
+            .and_where(Expr::col("role").eq(crate::WORKSPACE_OWNER_ROLE))
             .order_by("created", Order::Asc)
             .limit(1),
         |row| row.get(0),
