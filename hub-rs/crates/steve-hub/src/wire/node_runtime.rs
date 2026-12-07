@@ -84,7 +84,7 @@ pub(crate) use plan::{deliver_mid_turn, mid_turn_note, queue_in};
 pub use receive::Sink;
 pub use workspace::WorkspaceFact;
 
-use plan::cancelled_start_in;
+use plan::{CancelledStart, cancelled_start_in};
 #[cfg(test)]
 use send::exhausted_delay;
 use send::{command_any_session_in, receipt_state};

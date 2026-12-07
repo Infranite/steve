@@ -5268,5 +5268,160 @@ async fn immediate_cancel_upgrades_pending_after_prompt_cancel() {
     assert_eq!(h2.node.cancel_mode(&op_b_id), Some(CancelMode::Immediate));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_not_open_reopen_under_after_prompt_carries_after_prompt_to_replacement_attempt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use steve_node_api::testkit::Point;
+
+    // 1) AfterPrompt during pre-accept SessionNotOpen reopens, starts replacement attempt,
+    //    and sends Cancel { mode: AfterPrompt } on the replacement attempt instead of dropping.
+    let h = hub();
+    h.bind();
+    h.one_turn("hello").await;
+    h.node.restart();
+    assert_eq!(h.phase(), "ready");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate_hook = gate.clone();
+    let held_once = AtomicBool::new(false);
+    h.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("start_turn"))
+            && !held_once.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    h.rt.prompt(S, "again", "user", &[]).unwrap();
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync(
+        "reopened and replacement start_turn + AfterPrompt cancel sent",
+        || h.count("open_session") == 2 && h.count("start_turn") == 2 && h.count("cancel") == 1,
+    )
+    .await;
+    let turns: i64 = node_checks::attempt_distinct_turn_id_count(&h.store).unwrap();
+    assert_eq!(turns, 2, "replacement attempt must belong to the same turn");
+    assert!(h.prompt_of(2).contains("again"));
+    let op2 = node_checks::latest_command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    assert_eq!(
+        h.node.cancel_mode(&OperationId::try_from(op2).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+    let exec2 = h.attempts()[2].clone();
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec2, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h.ends().len() == 2).await;
+    assert_eq!(h.ends()[1].1, "cancelled");
+
+    // 2) Negative guard: Immediate cancel under SessionNotOpen must NOT reopen; ends in "error".
+    let h_imm = hub();
+    h_imm.bind();
+    h_imm.one_turn("hello").await;
+    h_imm.node.restart();
+
+    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+    let gate2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate2_hook = gate2.clone();
+    let held_once2 = AtomicBool::new(false);
+    h_imm.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("start_turn"))
+            && !held_once2.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx2.send(());
+            let (lock, cv) = &*gate2_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    h_imm.rt.prompt(S, "again", "user", &[]).unwrap();
+    tokio::task::spawn_blocking(move || entered_rx2.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(h_imm.rt.cancel(S).unwrap());
+
+    {
+        let (lock, cv) = &*gate2;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync("immediate refused ends error", || h_imm.ends().len() == 2).await;
+    assert_eq!(h_imm.count("open_session"), 1, "Immediate must not reopen");
+    assert_eq!(h_imm.ends()[1].1, "error");
+    assert!(!h_imm.rt.is_busy(S));
+}
+
+#[tokio::test]
+async fn gateway_retry_under_after_prompt_carries_after_prompt_to_retry_attempt() {
+    // 1) AfterPrompt + pre-action Retry::Later failure retries same turn with AfterPrompt cancel.
+    let h = hub();
+    h.bind();
+    let exec1 = h.running("hello").await;
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("first cancel sent", || h.count("cancel") == 1).await;
+
+    h.transient_failure(&exec1).await;
+    let exec2 = h.attempts()[1].clone();
+    assert!(
+        h.rt.same_turn(exec1.attempt().as_str(), exec2.attempt().as_str())
+            .unwrap()
+    );
+    assert!(h.ends().is_empty());
+
+    steve_store::testkit::hub::node_fixtures::set_node_commands_retry_at(&h.store).unwrap();
+    eventually_sync("retry start_turn and AfterPrompt cancel sent", || {
+        h.count("start_turn") == 2 && h.count("cancel") == 2
+    })
+    .await;
+    let op2 = node_checks::latest_command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    assert_eq!(
+        h.node.cancel_mode(&OperationId::try_from(op2).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec2, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h.ends().len() == 1).await;
+    assert_eq!(h.ends()[0].1, "cancelled");
+
+    // 2) Negative guard: Immediate cancel suppresses gateway retry cleanly.
+    let h_imm = hub();
+    h_imm.bind();
+    let exec_imm = h_imm.running("hello").await;
+    assert!(h_imm.rt.cancel(S).unwrap());
+    eventually_sync("immediate cancel sent", || h_imm.count("cancel") == 1).await;
+
+    let mut c = build::done();
+    c.outcome = Outcome::Failed;
+    c.stop_reason = "error".into();
+    c.transient = true;
+    c.error = Some(Error::later(Code::Unavailable, "temporary service failure"));
+    h_imm.node.finish(&exec_imm, c).await.unwrap();
+    eventually_sync("immediate ends without retry", || h_imm.ends().len() == 1).await;
+    assert_eq!(h_imm.attempts().len(), 1);
+}
+
 #[path = "node_runtime/restart_matrix.rs"]
 mod restart_matrix;

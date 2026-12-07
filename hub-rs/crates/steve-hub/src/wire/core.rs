@@ -1196,6 +1196,13 @@ impl CoreDomain {
             fn stop(&self, _: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
                 Ok(steve_core::Stop::NotRunning)
             }
+            fn stop_after_prompt(
+                &self,
+                _: &steve_core::Running,
+            ) -> steve_core::Result<steve_core::Stop> {
+                // NoSessions never executes live turns.
+                Ok(steve_core::Stop::NotRunning)
+            }
             fn is_busy(&self, _: &str) -> bool {
                 false
             }

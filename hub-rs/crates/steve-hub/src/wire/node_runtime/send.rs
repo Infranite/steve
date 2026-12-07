@@ -140,11 +140,10 @@ impl NodeRuntime {
                 if !uncertain
                     && !lease.maybe_sent
                     && lease.method == "start_turn"
-                    && let Some((attempt, session, after_prompt)) =
-                        cancelled_start_in(tx, &lease.operation)?
-                    && !after_prompt
+                    && let Some(cs) = cancelled_start_in(tx, &lease.operation)?
+                    && cs.mode.is_immediate()
                 {
-                    self.cancel_unsent_in(tx, &session, &attempt, &lease.operation)?;
+                    self.cancel_unsent_in(tx, &cs.session, &cs.attempt, &lease.operation)?;
                 }
                 // a job start given up meanwhile, every send of it refused: it never ran either
                 if !uncertain
@@ -494,28 +493,21 @@ impl NodeRuntime {
             }
             ("start_turn", ReceiptState::Accepted | ReceiptState::Active) => {
                 // a cancel held back while the start_turn's send was uncertain goes now
-                if let Some((attempt, _, after_prompt)) = cancelled_start_in(tx, op)? {
-                    if self
+                if let Some(CancelledStart { attempt, mode, .. }) = cancelled_start_in(tx, op)?
+                    && self
                         .attempt_row(&attempt)?
                         .ok_or_else(|| conflict("missing cancelled attempt"))?
                         .state
                         != "unknown"
-                    {
-                        let mode = if after_prompt {
-                            CancelMode::AfterPrompt
-                        } else {
-                            CancelMode::Immediate
-                        };
-                        self.stop_command_mode_in(tx, &attempt, op, "cancel", mode)?;
-                    }
+                {
+                    self.stop_command_mode_in(tx, &attempt, op, "cancel", mode)?;
                 }
             }
             ("cancel", ReceiptState::Finished) if success => {
                 // An Immediate cancel that arrived while the AfterPrompt cancel command was in
                 // flight upgrades once that first cancel succeeds.
                 if let Some(a) = node_turns::targeted_by(tx, op)?
-                    && a.cancelled
-                    && !a.cancel_after_prompt
+                    && a.cancel_mode == Some(CancelMode::Immediate)
                     && !matches!(a.state.as_str(), "finished" | "unknown")
                 {
                     let start_op = self
@@ -651,6 +643,7 @@ impl NodeRuntime {
         let waiting = self.store.read(|r| node_turns::waiting_to_open(r, s))?;
         if ok {
             if let Some(turn) = waiting {
+                let retry = self.store.read(|r| node_turns::retry_state(r, &turn))?;
                 if let Some(why) = self.item_blocker_in(s)? {
                     return self.after_attempt_in(
                         tx,
@@ -668,8 +661,32 @@ impl NodeRuntime {
                         },
                     );
                 }
+                if retry.cancel_mode == Some(CancelMode::Immediate) {
+                    return self.after_attempt_in(
+                        tx,
+                        s,
+                        &turn,
+                        &Completion {
+                            outcome: Outcome::Interrupted,
+                            stop_reason: "cancelled".into(),
+                            error: Some(Error::new(Code::Invalid, "turn cancelled")),
+                            result: vec![],
+                            continuation: None,
+                            transient: false,
+                            acted: false,
+                            job: None,
+                        },
+                    );
+                }
                 let (spec, ordinal) = self.store.read(|r| node_turns::latest_spec(r, &turn))?;
-                self.attempt_in(tx, s, &turn, ordinal + 1, spec.run.prompt)?;
+                self.attempt_in(
+                    tx,
+                    s,
+                    &turn,
+                    ordinal + 1,
+                    spec.run.prompt,
+                    retry.cancel_mode,
+                )?;
                 return Ok(None);
             }
             let rev = self.session_revision(s)?;
@@ -844,11 +861,13 @@ impl NodeRuntime {
             .reason
             .as_ref()
             .is_some_and(|r| r.is(steve_types::devices::NodeReason::SessionNotOpen));
-        let (attempt, rev, turn, session, cancelled) =
-            (a.id, a.revision, a.turn, a.session, a.cancelled);
+        let (attempt, rev, turn, session, cancel_mode) =
+            (a.id, a.revision, a.turn, a.session, a.cancel_mode);
         let reopened_before = self.store.read(|r| node_turns::was_released(r, &turn))?;
-        let reopen =
-            gone && !reopened_before && !cancelled && self.item_blocker_in(&session)?.is_none();
+        let reopen = gone
+            && !reopened_before
+            && cancel_mode != Some(CancelMode::Immediate)
+            && self.item_blocker_in(&session)?.is_none();
         let completion = Completion {
             outcome: Outcome::Failed,
             stop_reason: if reopen { "released" } else { "error" }.into(),

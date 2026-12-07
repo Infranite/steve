@@ -302,6 +302,13 @@ impl CancelMode {
         matches!(self, Self::AfterPrompt)
     }
 
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::AfterPrompt => "after_prompt",
+        }
+    }
+
     /// Monotonic join: `Immediate` dominates `AfterPrompt`.
     pub fn merge(current: Option<Self>, incoming: Self) -> Self {
         match (current, incoming) {

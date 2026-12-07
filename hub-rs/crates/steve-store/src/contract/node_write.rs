@@ -54,17 +54,17 @@ pub fn attempt_cas_in(
 }
 
 pub fn cancel_attempt_in(w: &mut W<'_>, id: &str, revision: i64, now: i64) -> Result<bool> {
-    cancel_attempt_with_mode_in(w, id, revision, false, now)
+    cancel_attempt_with_mode_in(w, id, revision, steve_node_api::CancelMode::Immediate, now)
 }
 
 pub fn cancel_attempt_with_mode_in(
     w: &mut W<'_>,
     id: &str,
     revision: i64,
-    after_prompt: bool,
+    mode: steve_node_api::CancelMode,
     now: i64,
 ) -> Result<bool> {
-    runtime::cancel_attempt_with_mode_in(w.conn, id, revision, after_prompt, now)
+    runtime::cancel_attempt_with_mode_in(w.conn, id, revision, mode, now)
 }
 
 pub fn turn_cas_in(

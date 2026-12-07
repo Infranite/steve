@@ -689,6 +689,10 @@ mod tests {
         fn stop(&self, _turn: &Running) -> steve_core::Result<Stop> {
             Ok(Stop::NotRunning)
         }
+        fn stop_after_prompt(&self, _turn: &Running) -> steve_core::Result<Stop> {
+            // MockRuntime never executes live turns.
+            Ok(Stop::NotRunning)
+        }
         fn is_busy(&self, _session_id: &str) -> bool {
             false
         }

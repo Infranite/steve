@@ -297,18 +297,25 @@ pub struct CancelCommandSummary {
 }
 
 pub fn cancel_command_summary(c: &mut impl Read, attempt: &str) -> Result<CancelCommandSummary> {
-    let d = c.db().dialect();
-    let modes = c.all(
+    let requests = c.all(
         Query::select()
-            .expr(d.json_path(Expr::col(("c", "request")), "$.body.mode"))
+            .column(("c", "request"))
             .from_as(TABLE, "c")
             .and_where(Expr::col(("c", "method")).eq("cancel"))
             .and_where(Expr::col(("c", "target_attempt")).eq(attempt)),
-        |r| r.get::<Option<String>>(0),
+        |r| r.get::<String>(0),
     )?;
+    let mut immediate = false;
+    for raw in &requests {
+        let cmd: steve_node_api::Command<steve_node_api::Cancel> = serde_json::from_str(raw)?;
+        match cmd.body.mode {
+            steve_node_api::CancelMode::Immediate => immediate = true,
+            steve_node_api::CancelMode::AfterPrompt => {}
+        }
+    }
     Ok(CancelCommandSummary {
-        total: modes.len() as i64,
-        immediate: modes.iter().any(|m| m.as_deref() != Some("after_prompt")),
+        total: requests.len() as i64,
+        immediate,
     })
 }
 

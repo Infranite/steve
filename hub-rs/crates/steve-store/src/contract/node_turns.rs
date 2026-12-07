@@ -49,14 +49,24 @@ pub fn attempt(c: &mut impl Read, attempt: &str) -> Result<Option<Attempt>> {
     )
 }
 
+pub(crate) fn decode_cancel_mode(
+    cancel_requested: bool,
+    cancel_after_prompt: bool,
+) -> Option<steve_node_api::CancelMode> {
+    cancel_requested.then_some(if cancel_after_prompt {
+        steve_node_api::CancelMode::AfterPrompt
+    } else {
+        steve_node_api::CancelMode::Immediate
+    })
+}
+
 pub struct OperationAttempt {
     pub id: String,
     pub revision: i64,
     pub turn: String,
     pub session: String,
     pub state: String,
-    pub cancelled: bool,
-    pub cancel_after_prompt: bool,
+    pub cancel_mode: Option<steve_node_api::CancelMode>,
 }
 
 fn operation_attempt(
@@ -100,8 +110,7 @@ fn operation_attempt(
             turn: r.get(2)?,
             session: r.get(3)?,
             state: r.get(4)?,
-            cancelled: r.get(5)?,
-            cancel_after_prompt: r.get(6)?,
+            cancel_mode: decode_cancel_mode(r.get(5)?, r.get(6)?),
         })
     })
 }
@@ -180,22 +189,39 @@ pub fn ordinal(c: &mut impl Read, attempt: &str) -> Result<i64> {
     .ok_or_else(|| StoreError::Rejected(format!("missing attempt {attempt}")))
 }
 
-pub fn retry_state(c: &mut impl Read, turn: &str) -> Result<(i64, bool)> {
-    let cancelled = Query::select()
-        .column("turn_id")
-        .from("runtime_attempts")
-        .and_where(Expr::col("turn_id").eq(turn))
-        .and_where(Expr::col("cancel_requested").eq(true))
-        .take();
-    c.one(
+pub struct RetryState {
+    pub ordinal: i64,
+    pub cancel_mode: Option<steve_node_api::CancelMode>,
+}
+
+pub fn retry_state(c: &mut impl Read, turn: &str) -> Result<RetryState> {
+    let ordinal = c
+        .one(
+            Query::select()
+                .column("retry_ordinal")
+                .from("runtime_turns")
+                .and_where(Expr::col("turn_id").eq(turn)),
+            |r| r.get::<i64>(0),
+        )?
+        .ok_or_else(|| StoreError::Rejected(format!("missing turn {turn}")))?;
+    let modes = c.all(
         Query::select()
-            .column("retry_ordinal")
-            .expr(Expr::exists(cancelled))
-            .from("runtime_turns")
-            .and_where(Expr::col("turn_id").eq(turn)),
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?
-    .ok_or_else(|| StoreError::Rejected(format!("missing turn {turn}")))
+            .columns(["cancel_requested", "cancel_after_prompt"])
+            .from("runtime_attempts")
+            .and_where(Expr::col("turn_id").eq(turn))
+            .and_where(Expr::col("cancel_requested").eq(true)),
+        |r| Ok((r.get::<bool>(0)?, r.get::<bool>(1)?)),
+    )?;
+    let mut cancel_mode: Option<steve_node_api::CancelMode> = None;
+    for (req, after_prompt) in modes {
+        if let Some(m) = decode_cancel_mode(req, after_prompt) {
+            cancel_mode = Some(steve_node_api::CancelMode::merge(cancel_mode, m));
+        }
+    }
+    Ok(RetryState {
+        ordinal,
+        cancel_mode,
+    })
 }
 
 pub fn for_attempt(c: &mut impl Read, attempt: &str) -> Result<(String, String)> {

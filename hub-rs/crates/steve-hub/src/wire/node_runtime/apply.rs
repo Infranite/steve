@@ -849,20 +849,20 @@ impl NodeRuntime {
         turn: &str,
         c: &Completion,
     ) -> Result<Option<End>, StoreError> {
-        let (ordinal, cancelled) = self.store.read(|r| node_turns::retry_state(r, turn))?;
+        let retry = self.store.read(|r| node_turns::retry_state(r, turn))?;
         let quota_reset = c
             .error
             .as_ref()
             .is_some_and(|e| steve_core::has_quota_reset(&said(e), self.clock.now()));
         if c.outcome == Outcome::Failed
             && !c.acted
-            && !cancelled
+            && retry.cancel_mode != Some(CancelMode::Immediate)
             && !quota_reset
             && let Some(Error {
                 retry: Retry::Later { after_ms },
                 ..
             }) = &c.error
-            && let Some(delay) = RETRY_DELAYS_MS.get(ordinal as usize)
+            && let Some(delay) = RETRY_DELAYS_MS.get(retry.ordinal as usize)
             && config::desired_in(&self.store, session)?.is_none()
             && self.item_blocker_in(session)?.is_none()
             && self
@@ -885,7 +885,14 @@ impl NodeRuntime {
                     },
                     self.clock.now(),
                 )?;
-                self.attempt_in(tx, session, turn, ordinal + 1, spec.run.prompt)?;
+                self.attempt_in(
+                    tx,
+                    session,
+                    turn,
+                    retry.ordinal + 1,
+                    spec.run.prompt,
+                    retry.cancel_mode,
+                )?;
                 dispatch::schedule_turn_retry(tx, turn, at)?;
                 return Ok(None);
             }

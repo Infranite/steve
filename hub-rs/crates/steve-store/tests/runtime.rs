@@ -495,45 +495,136 @@ fn projection_cas_terminal_and_identity_guards() {
 
 #[test]
 fn cancel_attempt_with_mode_is_monotonic_and_persists_after_prompt() {
+    use steve_node_api::{Cancel, CancelMode, Command, GrantId, OperationId, Timestamp};
+
     let t = fresh();
     ready(&t);
     t.store
         .write::<_, StoreError>(|tx| {
             claim_in(tx, "s", "t", 2)?;
             attempt(tx)?;
-            let read_flags = |tx: &mut steve_store::W<'_>| -> Result<(i64, i64), StoreError> {
-                let row = steve_store::node_turns::started_by(tx, "op")?.unwrap();
-                Ok((i64::from(row.cancelled), i64::from(row.cancel_after_prompt)))
-            };
-            assert_eq!(read_flags(tx)?, (0, 0));
+            let read_mode =
+                |tx: &mut steve_store::W<'_>| -> Result<Option<CancelMode>, StoreError> {
+                    Ok(steve_store::node_turns::started_by(tx, "op")?
+                        .unwrap()
+                        .cancel_mode)
+                };
+            assert_eq!(read_mode(tx)?, None);
             assert!(steve_store::node_write::cancel_attempt_with_mode_in(
-                tx, "a", 0, true, 3
+                tx,
+                "a",
+                0,
+                CancelMode::AfterPrompt,
+                3
             )?);
-            assert_eq!(read_flags(tx)?, (1, 1));
+            assert_eq!(read_mode(tx)?, Some(CancelMode::AfterPrompt));
+            let r1 = steve_store::node_turns::retry_state(tx, "t")?;
+            assert_eq!(r1.ordinal, 0);
+            assert_eq!(r1.cancel_mode, Some(CancelMode::AfterPrompt));
+
             // Immediate dominates AfterPrompt.
             assert!(steve_store::node_write::cancel_attempt_with_mode_in(
-                tx, "a", 1, false, 4
+                tx,
+                "a",
+                1,
+                CancelMode::Immediate,
+                4
             )?);
-            assert_eq!(read_flags(tx)?, (1, 0));
+            assert_eq!(read_mode(tx)?, Some(CancelMode::Immediate));
+            let r2 = steve_store::node_turns::retry_state(tx, "t")?;
+            assert_eq!(r2.cancel_mode, Some(CancelMode::Immediate));
+
             // Later AfterPrompt never downgrades Immediate.
             assert!(steve_store::node_write::cancel_attempt_with_mode_in(
-                tx, "a", 2, true, 5
+                tx,
+                "a",
+                2,
+                CancelMode::AfterPrompt,
+                5
             )?);
-            assert_eq!(read_flags(tx)?, (1, 0));
+            assert_eq!(read_mode(tx)?, Some(CancelMode::Immediate));
+
+            // `dispatch::cancel_command_summary` deserializes typed `Command<Cancel>` payloads
+            // (covering both omitted default Immediate and explicit Immediate / AfterPrompt).
+            let cancel_cmd = |op: &str, mode: CancelMode| {
+                serde_json::to_value(Command {
+                    id: OperationId::try_from(op.to_owned()).unwrap(),
+                    issued_at: Timestamp(10),
+                    accept_before: Timestamp(20),
+                    grant: GrantId::try_from("g1".to_owned()).unwrap(),
+                    body: Cancel {
+                        target: OperationId::try_from("op".to_owned()).unwrap(),
+                        reason: "test".into(),
+                        mode,
+                    },
+                })
+                .unwrap()
+            };
+            let after_req = cancel_cmd("c_after", CancelMode::AfterPrompt);
+            assert!(
+                after_req["body"].get("mode").is_some(),
+                "AfterPrompt must serialize explicitly"
+            );
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "c_after",
+                    node: "n",
+                    method: "cancel",
+                    request: &after_req,
+                    digest: "d_after",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                6
+            )?);
+            let s1 = steve_store::node_commands::dispatch::cancel_command_summary(tx, "a")?;
+            assert_eq!((s1.total, s1.immediate), (1, false));
+
+            let imm_req = cancel_cmd("c_imm", CancelMode::Immediate);
+            assert!(
+                imm_req["body"].get("mode").is_none(),
+                "Immediate omits wire mode field via serde default"
+            );
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "c_imm",
+                    node: "n",
+                    method: "cancel",
+                    request: &imm_req,
+                    digest: "d_imm",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                7
+            )?);
+            let s2 = steve_store::node_commands::dispatch::cancel_command_summary(tx, "a")?;
+            assert_eq!((s2.total, s2.immediate), (2, true));
             Ok(())
         })
         .unwrap();
     t.store
         .fixture_write(|c| {
-            let err = c
+            let err_range = c
                 .execute(
                     "UPDATE runtime_attempts SET cancel_after_prompt=2 WHERE attempt_id='a'",
                     [],
                 )
                 .unwrap_err();
             assert!(
-                err.to_string().contains("CHECK"),
-                "unexpected check error: {err}"
+                err_range.to_string().contains("CHECK"),
+                "unexpected check error: {err_range}"
+            );
+            let err_pair = c
+                .execute(
+                    "UPDATE runtime_attempts SET cancel_requested=0, cancel_after_prompt=1 WHERE attempt_id='a'",
+                    [],
+                )
+                .unwrap_err();
+            assert!(
+                err_pair.to_string().contains("CHECK"),
+                "CHECK must reject cancel_after_prompt=1 with cancel_requested=0: {err_pair}"
             );
             Ok(())
         })

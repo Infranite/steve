@@ -316,17 +316,19 @@ pub fn cancel_attempt_in(
     revision: i64,
     now: i64,
 ) -> Result<bool> {
-    cancel_attempt_with_mode_in(tx, id, revision, false, now)
+    cancel_attempt_with_mode_in(tx, id, revision, steve_node_api::CancelMode::Immediate, now)
 }
 
-/// Persist cancellation with mode (`after_prompt` stays set only while no immediate cancel arrived).
+/// Persist cancellation with [`steve_node_api::CancelMode`] (`AfterPrompt` stays set only while
+/// no `Immediate` cancel has arrived).
 pub fn cancel_attempt_with_mode_in(
     tx: &rusqlite::Connection,
     id: &str,
     revision: i64,
-    after_prompt: bool,
+    mode: steve_node_api::CancelMode,
     now: i64,
 ) -> Result<bool> {
+    let after_prompt = mode.is_after_prompt();
     Ok(tx.execute(
         "UPDATE runtime_attempts
          SET cancel_after_prompt = CASE
