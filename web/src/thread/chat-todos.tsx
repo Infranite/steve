@@ -402,7 +402,7 @@ export function ChatTodosPane({
   const renderRow = (row: ChatTodoRow, variant: "default" | "folded" | "done" = "default") => {
     const selected = activeSelected === row.key
     const report = row.analysisReport
-    const isDoneReport = variant === "done" && Boolean(report)
+    const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport && report)
     const reportTone = report ? analysisReportTone(report.state) : "neutral"
     const timeText = formatTime(row.time, now)
     const rowLabel = [row.title, isDoneReport ? t(analysisReportShortKey(report!.state)) : (row.projectName ?? row.sourceLabel), timeText]
