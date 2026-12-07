@@ -24,6 +24,7 @@ import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Trans } from "react-i18next"
 import { isChatRoute, navItemOf } from "@/nav"
+import { parseInboxFocus } from "@/inbox-link"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -398,7 +399,7 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
   const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
-    a === "inbox" ? <InboxView /> :
+    a.split("?")[0] === "inbox" ? <InboxView focusDecisionId={parseInboxFocus(a.split("?")[1])} /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :

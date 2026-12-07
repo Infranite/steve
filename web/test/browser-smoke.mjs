@@ -42,6 +42,7 @@ export const SMOKE = Object.freeze([
   "channel-record",
   "channel-states",
   "chat-anchor-restore",
+  "chat-right-decision",
   "chat-right-rail",
   "chat-todos",
   "cleanup",

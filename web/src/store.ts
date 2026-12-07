@@ -1253,11 +1253,12 @@ export function useItemRuntime(id: string) {
 export const nextItemNumber = () => 1 + Math.max(0, ...itemViews().filter((v) => v.id.startsWith(st.prefix + "-")).map((v) => v.no))
 export const pending = () => getItems().filter((i) => (i.st === "wait" || i.st === "prop" || !!i.wait) && !!i.wait && !i.snooze && !i.arch)
 const itemOfDecision = (d: DecisionView) => d.item_id ? getItem(d.item_id) : undefined
-const cardFrom = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
+/** Build the `{ i, w }` card input for one decision, shared by `pendingCards` (`inbox.tsx`) and the chat right rail. */
+export const decisionCard = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
 export const orphans = (): Orphan[] => openDecisions().filter((d) => !itemOfDecision(d)).map(orphanOf)
 const allCards = (decisions = openDecisions()): Orphan[] => decisions.flatMap((d) => {
   const i = itemOfDecision(d)
-  return i?.arch || i?.snooze ? [] : [cardFrom(d, i)]
+  return i?.arch || i?.snooze ? [] : [decisionCard(d, i)]
 })
 /** a memory to confirm: it blocks nothing, so it is counted on one line of 待处理, not shown as a card */
 export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem"
@@ -1265,6 +1266,18 @@ export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem
 export const pendingCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => !isMemCard(c.w))
 /** the open cards that ask you (tier `decide`): what the badge counts and what reminds you */
 export const decideCards = (views = openDecisions()): Orphan[] => pendingCards(views).filter((c) => c.w.tier === "decide")
+/** Open non-memory decision cards attached to `item`, with `preferDecisionId` placed first when present. */
+export const itemDecisionCards = (
+  item: Item,
+  decisions: readonly DecisionView[],
+  preferDecisionId?: string | null,
+): Orphan[] => {
+  const matched = decisions.filter((d) => d.status === "open" && d.item_id === item.id)
+  const ordered = preferDecisionId
+    ? [...matched.filter((d) => d.id === preferDecisionId), ...matched.filter((d) => d.id !== preferDecisionId)]
+    : matched
+  return ordered.map((d) => decisionCard(d, item)).filter((c) => !isMemCard(c.w))
+}
 export const decisionBadgeCount = () => {
   const now = Date.now()
   return openDecisions().filter((d) => {
@@ -1277,12 +1290,12 @@ export const useDecisionBadgeCount = () => useSyncExternalStore(onDecisionBadge,
 /** the memories waiting to be confirmed (their batch page is 知识 › 待确认) */
 export const memCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => isMemCard(c.w))
 /** the open cards a session is waiting on, with or without an item */
-export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => cardFrom(d))
+export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => decisionCard(d))
 /** "" is the stand-in id of a card without an item */
 function cardOf(id: string, decision?: string): { i?: Item; w?: Wait } {
   if (decision) {
     const d = decisionView(decision)
-    return d?.status === "open" ? cardFrom(d) : {}
+    return d?.status === "open" ? decisionCard(d) : {}
   }
   const i = it(id)
   return { i, w: i?.wait }

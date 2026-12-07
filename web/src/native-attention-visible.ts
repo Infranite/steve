@@ -26,7 +26,7 @@ export function visibleAttentionTargets(route: string): VisibleAttentionTarget[]
     if (entityID && onScreen(element)) targets.set(JSON.stringify([destination, entityID]), { destination, entityID })
   }
   if (route === "#/") for (const el of document.querySelectorAll<HTMLElement>("[data-attention-reply]")) add("reply", el.dataset.attentionReply, el)
-  if (route === "#/inbox") for (const el of document.querySelectorAll<HTMLElement>("[data-decision-id]")) add("pending", el.dataset.decisionId, el)
+  if (route.split("?")[0] === "#/inbox") for (const el of document.querySelectorAll<HTMLElement>("[data-decision-id]")) add("pending", el.dataset.decisionId, el)
   if (route.split("?")[0] === "#/feed") for (const el of document.querySelectorAll<HTMLElement>("[data-feed-entry] [data-feed-body][data-feed-ready=true]")) add("feed", el.closest<HTMLElement>("[data-feed-entry]")?.dataset.feedEntry, el)
   if (route.startsWith("#/c/")) for (const el of document.querySelectorAll<HTMLElement>("[data-chat-conversation][data-chat-conversation-ready=true]")) add("channel", el.dataset.chatConversation, el)
   // Native intentionally rejects oversized reports. Fail open for banners rather than hiding arbitrary targets.
