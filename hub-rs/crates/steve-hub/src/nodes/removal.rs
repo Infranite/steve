@@ -43,7 +43,7 @@ pub const MANUAL_COMMAND: &str = r#"S=$(command -v steve || ls ~/.steve-node/rel
 #[async_trait]
 pub trait Fleet: Send + Sync {
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery>;
-    fn linked(&self, node: &str) -> bool;
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot;
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
     /// Unpair `node` for its owner `by`, as Devices' "Unpair" does; whether it was.
@@ -63,10 +63,12 @@ impl Fleet for LiveFleet {
             None => steve_node_wire::RemoteNode::new(node.clone()),
         }
     }
-    fn linked(&self, node: &str) -> bool {
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
         self.svc
             .upgrade()
-            .is_some_and(|svc| svc.registry.current(node).is_some())
+            .map_or_else(super::LinkSnapshot::offline, |svc| {
+                svc.fleet.link_snapshot(node)
+            })
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(svc) = self.svc.upgrade()
@@ -136,12 +138,43 @@ impl Timing {
 /// bounded well below the 30 s link dead_after window so hanging links fail fast.
 const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RemovalSeen {
+    generation: u64,
+    can: bool,
+}
+
+/// Typed self-removal eligibility returned by [`Removals::assess`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalAssessment {
+    Ok,
+    Offline,
+    Manual,
+    Unknown,
+    Local,
+    Unpaired,
+}
+
+impl RemovalAssessment {
+    /// Closed wire reason code for `GET /api/nodes` removal views.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Offline => "offline",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+            Self::Local => "local",
+            Self::Unpaired => "unpaired",
+        }
+    }
+}
+
 pub struct Removals {
     store: Store,
     fleet: Arc<dyn Fleet>,
     timing: Timing,
-    /// Whether each Node said it can remove itself, the last time it was asked.
-    seen: Mutex<HashMap<String, bool>>,
+    /// Whether each Node said it can remove itself on a specific link generation.
+    seen: Mutex<HashMap<String, RemovalSeen>>,
     /// Nodes with a background removal-capability probe currently in flight.
     in_flight: Mutex<HashSet<String>>,
 }
@@ -164,8 +197,13 @@ impl Removals {
         &self.timing
     }
 
-    pub fn seen(&self, node: &str) -> Option<bool> {
-        self.seen.lock().unwrap().get(node).copied()
+    pub fn seen_for_generation(&self, node: &str, generation: u64) -> Option<bool> {
+        self.seen
+            .lock()
+            .unwrap()
+            .get(node)
+            .filter(|s| s.generation == generation)
+            .map(|s| s.can)
     }
 
     /// Spawns a background removal-capability probe for `node` unless one is already in flight.
@@ -198,35 +236,40 @@ impl Removals {
         });
     }
 
-    /// Asks a linked Node whether it can remove itself (and remembers it); `None`: it is not
-    /// linked or did not answer.
+    /// Asks a linked Node whether it can remove itself on its current link generation;
+    /// `None`: it is not linked, reconnected before replying, or did not answer.
     pub async fn look(&self, node: &str) -> Option<bool> {
         let id = NodeId::new(node).ok()?;
-        if !self.fleet.linked(node) {
-            return None;
-        }
+        let expected_gen = self.fleet.link_snapshot(node).generation?;
         let started = std::time::Instant::now();
-        let caps = match tokio::time::timeout(
+        let res = tokio::time::timeout(
             REMOVAL_PROBE_TIMEOUT,
             self.fleet.discovery(&id).probe(false),
         )
-        .await
-        {
-            Ok(Ok(caps)) => {
-                crate::metrics::record_node_probe(
-                    node,
-                    crate::metrics::NodeProbeKind::Removal,
-                    crate::metrics::NodeProbeOutcome::Ok,
-                    started.elapsed(),
-                );
-                caps
-            }
+        .await;
+        let elapsed = started.elapsed();
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
+            crate::metrics::record_node_probe(
+                node,
+                crate::metrics::NodeProbeKind::Removal,
+                crate::metrics::NodeProbeOutcome::StaleGeneration,
+                elapsed,
+            );
+            tracing::debug!(
+                node,
+                expected_gen,
+                "ignoring stale-generation node removal probe result"
+            );
+            return None;
+        }
+        let caps = match res {
+            Ok(Ok(caps)) => caps,
             Ok(Err(_)) => {
                 crate::metrics::record_node_probe(
                     node,
                     crate::metrics::NodeProbeKind::Removal,
                     crate::metrics::NodeProbeOutcome::Error,
-                    started.elapsed(),
+                    elapsed,
                 );
                 return None;
             }
@@ -235,40 +278,71 @@ impl Removals {
                     node,
                     crate::metrics::NodeProbeKind::Removal,
                     crate::metrics::NodeProbeOutcome::Timeout,
-                    started.elapsed(),
+                    elapsed,
                 );
                 return None;
             }
         };
         let can = caps.features.iter().any(|f| f == FEATURE_NODE_REMOVE);
-        self.seen.lock().unwrap().insert(node.into(), can);
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if seen
+                .get(node)
+                .is_some_and(|prev| prev.generation > expected_gen)
+            {
+                drop(seen);
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Removal,
+                    crate::metrics::NodeProbeOutcome::StaleGeneration,
+                    elapsed,
+                );
+                tracing::debug!(
+                    node,
+                    expected_gen,
+                    "dropping superseded node removal probe result"
+                );
+                return None;
+            }
+            seen.insert(
+                node.into(),
+                RemovalSeen {
+                    generation: expected_gen,
+                    can,
+                },
+            );
+        }
+        crate::metrics::record_node_probe(
+            node,
+            crate::metrics::NodeProbeKind::Removal,
+            crate::metrics::NodeProbeOutcome::Ok,
+            elapsed,
+        );
         Some(can)
     }
 
-    /// Whether the Hub could ask `node` to remove itself now, and why not: `ok`, `offline`,
-    /// `manual` (it cannot: run [`MANUAL_COMMAND`] there), `unknown` (not asked yet), `local` (the
-    /// Hub's own) or `unpaired`.
-    pub fn assess(&self, node: &NodeRow, linked: bool) -> &'static str {
+    /// Whether the Hub could ask `node` to remove itself now, and why not.
+    pub fn assess(&self, node: &NodeRow, link: &super::LinkSnapshot) -> RemovalAssessment {
         if node.local {
-            return "local";
+            return RemovalAssessment::Local;
         }
         if !matches!(node.state.as_str(), "active" | "paused") {
-            return "unpaired";
+            return RemovalAssessment::Unpaired;
         }
-        if !linked {
-            return "offline";
-        }
-        match self.seen(&node.node_id) {
-            None => "unknown",
-            Some(false) => "manual",
-            Some(true) => "ok",
+        let Some(generation) = link.generation else {
+            return RemovalAssessment::Offline;
+        };
+        match self.seen_for_generation(&node.node_id, generation) {
+            None => RemovalAssessment::Unknown,
+            Some(false) => RemovalAssessment::Manual,
+            Some(true) => RemovalAssessment::Ok,
         }
     }
 
     /// Starts removing `node` from its machine for its owner `by`; the operation id. Refused with
     /// why (`offline`, `manual`, `busy`) when the Node cannot be asked.
     pub async fn start(self: &Arc<Self>, node: &str, by: &str) -> Result<String, &'static str> {
-        if !self.fleet.linked(node) {
+        if !self.fleet.link_snapshot(node).linked() {
             return Err("offline");
         }
         match self.look(node).await {
@@ -551,9 +625,14 @@ impl Removals {
 
     /// What Devices shows for a Node: whether it can be asked (`reason`, [`Removals::assess`]),
     /// its latest removal, and the command to run on its machine otherwise.
-    pub fn view(&self, node: &NodeRow, linked: bool, latest: Option<&RemovalRow>) -> Value {
+    pub fn view(
+        &self,
+        node: &NodeRow,
+        link: &super::LinkSnapshot,
+        latest: Option<&RemovalRow>,
+    ) -> Value {
         json!({
-            "reason": self.assess(node, linked),
+            "reason": self.assess(node, link).as_code(),
             "latest": latest,
             "command": MANUAL_COMMAND,
             "grace_secs": self.timing.grace.as_secs(),
@@ -662,7 +741,7 @@ mod tests {
 
     struct TestFleet {
         node: Arc<FakeNode>,
-        linked: std::sync::atomic::AtomicBool,
+        generation: std::sync::atomic::AtomicU64,
         holds: Mutex<Vec<bool>>,
         unpaired: Mutex<Vec<(String, String)>>,
     }
@@ -672,8 +751,15 @@ mod tests {
         fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
             self.node.clone()
         }
-        fn linked(&self, _: &str) -> bool {
-            self.linked.load(std::sync::atomic::Ordering::SeqCst)
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            let g = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+            super::super::LinkSnapshot {
+                generation: (g > 0).then_some(g),
+                link_mode: steve_types::devices::NodeLinkMode::Normal,
+                protocol: (g > 0).then_some(PROTOCOL),
+                protocol_older: None,
+                link_failure: None,
+            }
         }
         fn hold(&self, _: &str, on: bool) {
             self.holds.lock().unwrap().push(on);
@@ -707,7 +793,7 @@ mod tests {
         }
         let fleet = Arc::new(TestFleet {
             node: node.clone(),
-            linked: true.into(),
+            generation: std::sync::atomic::AtomicU64::new(1),
             holds: Mutex::new(vec![]),
             unpaired: Mutex::new(vec![]),
         });
@@ -769,8 +855,8 @@ mod tests {
         let offline = fixture(true);
         offline
             .fleet
-            .linked
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+            .generation
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(offline.rm.start("n_a", "u").await.unwrap_err(), "offline");
         let old = fixture(false);
         assert_eq!(old.rm.start("n_a", "u").await.unwrap_err(), "manual");
@@ -782,7 +868,7 @@ mod tests {
                 .read(|c| store_nodes::get(c, "n_a"))
                 .unwrap()
                 .unwrap();
-            let v = f.rm.view(&n, f.fleet.linked("n_a"), None);
+            let v = f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None);
             assert_eq!(v["command"], MANUAL_COMMAND);
         }
         let n = old
@@ -790,8 +876,47 @@ mod tests {
             .read(|c| store_nodes::get(c, "n_a"))
             .unwrap()
             .unwrap();
-        assert_eq!(old.rm.view(&n, true, None)["reason"], "manual");
-        assert_eq!(offline.rm.view(&n, false, None)["reason"], "offline");
+        assert_eq!(
+            old.rm.view(&n, &old.fleet.link_snapshot("n_a"), None)["reason"],
+            "manual"
+        );
+        assert_eq!(
+            offline
+                .rm
+                .view(&n, &offline.fleet.link_snapshot("n_a"), None)["reason"],
+            "offline"
+        );
+    }
+
+    #[tokio::test]
+    async fn seen_is_scoped_to_link_generation() {
+        let f = fixture(true);
+        let n = f
+            .store
+            .read(|c| store_nodes::get(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.rm.look("n_a").await, Some(true));
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "ok"
+        );
+
+        f.fleet
+            .generation
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.rm.seen_for_generation("n_a", 2), None);
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "unknown"
+        );
+
+        f.node.set_features(vec![]);
+        assert_eq!(f.rm.look("n_a").await, Some(false));
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "manual"
+        );
     }
 
     #[tokio::test]
@@ -862,5 +987,215 @@ mod tests {
         let r = ended(&f, "nrm_x").await;
         assert_eq!(r.phase, "removed");
         assert_eq!(f.fleet.unpaired.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_generation_removal_probes_record_stale_metric_not_ok() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedRemovalDiscovery {
+            base: Arc<FakeNode>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for GatedRemovalDiscovery {
+            async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+                self.base.history(page).await
+            }
+            async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+                self.base.import_history(c).await
+            }
+            async fn import_page(
+                &self,
+                import: OperationId,
+                page: PageRequest,
+            ) -> ApiResult<ImportedPage> {
+                self.base.import_page(import, page).await
+            }
+            async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+                self.base.locate(source).await
+            }
+            async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+                self.base.set_session_capacity(sessions).await
+            }
+            async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.base.probe(fresh).await
+            }
+            async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+                self.base.probe_build().await
+            }
+        }
+
+        struct GatedFleet {
+            discovery: Arc<GatedRemovalDiscovery>,
+            generation: AtomicU64,
+        }
+
+        #[async_trait]
+        impl Fleet for GatedFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.discovery.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                let g = self.generation.load(Ordering::SeqCst);
+                super::super::LinkSnapshot {
+                    generation: (g > 0).then_some(g),
+                    link_mode: steve_types::devices::NodeLinkMode::Normal,
+                    protocol: (g > 0).then_some(PROTOCOL),
+                    protocol_older: None,
+                    link_failure: None,
+                }
+            }
+            fn hold(&self, _: &str, _: bool) {}
+            async fn unpair(&self, _: &str, _: &str) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+
+        let base = FakeNode::new("n_a");
+        base.set_features(vec![FEATURE_NODE_REMOVE.into()]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fleet = Arc::new(GatedFleet {
+            discovery: Arc::new(GatedRemovalDiscovery {
+                base,
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            generation: AtomicU64::new(1),
+        });
+        let rm = Removals::new(
+            store,
+            fleet.clone(),
+            Timing {
+                poll: Duration::from_millis(10),
+                grace: Duration::from_secs(5),
+                settle: Duration::from_millis(200),
+            },
+        );
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                // Drop path 1: link generation advances while `probe(false)` is in flight.
+                let task1 = {
+                    let rm = rm.clone();
+                    tokio::spawn(async move { rm.look("n_a").await })
+                };
+                entered.notified().await;
+                fleet.generation.store(2, Ordering::SeqCst);
+                release.notify_one();
+                assert!(task1.await.unwrap().is_none());
+
+                // Drop path 2: `seen` already records generation 2 before generation 1 probe commits.
+                fleet.generation.store(1, Ordering::SeqCst);
+                let task2 = {
+                    let rm = rm.clone();
+                    tokio::spawn(async move { rm.look("n_a").await })
+                };
+                entered.notified().await;
+                rm.seen.lock().unwrap().insert(
+                    "n_a".into(),
+                    RemovalSeen {
+                        generation: 2,
+                        can: false,
+                    },
+                );
+                release.notify_one();
+                assert!(task2.await.unwrap().is_none());
+                assert_eq!(rm.seen_for_generation("n_a", 2), Some(false));
+            });
+        });
+
+        let rendered = handle.render();
+        let count_for = |outcome: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("steve_node_probes_total{")
+                        && line.contains("node=\"n_a\"")
+                        && line.contains("kind=\"removal\"")
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+                .sum()
+        };
+        assert_eq!(
+            count_for("stale_generation"),
+            2,
+            "both discarded probes must increment outcome=\"stale_generation\":\n{rendered}"
+        );
+        assert_eq!(
+            count_for("ok"),
+            0,
+            "discarded probes must never increment outcome=\"ok\":\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn assess_returns_typed_variants_and_codes() {
+        let f = fixture(true);
+        let mut node = f
+            .store
+            .read(|c| store_nodes::get(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        let live_snap = f.fleet.link_snapshot("n_a");
+
+        node.local = true;
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Local);
+        assert_eq!(RemovalAssessment::Local.as_code(), "local");
+
+        node.local = false;
+        node.state = "revoked".into();
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Unpaired);
+        assert_eq!(RemovalAssessment::Unpaired.as_code(), "unpaired");
+
+        node.state = "active".into();
+        assert_eq!(
+            f.rm.assess(&node, &super::super::LinkSnapshot::offline()),
+            RemovalAssessment::Offline
+        );
+        assert_eq!(RemovalAssessment::Offline.as_code(), "offline");
+
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Unknown);
+        assert_eq!(RemovalAssessment::Unknown.as_code(), "unknown");
+
+        f.rm.seen.lock().unwrap().insert(
+            "n_a".into(),
+            RemovalSeen {
+                generation: 1,
+                can: false,
+            },
+        );
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Manual);
+        assert_eq!(RemovalAssessment::Manual.as_code(), "manual");
+
+        f.rm.seen.lock().unwrap().insert(
+            "n_a".into(),
+            RemovalSeen {
+                generation: 1,
+                can: true,
+            },
+        );
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Ok);
+        assert_eq!(RemovalAssessment::Ok.as_code(), "ok");
     }
 }

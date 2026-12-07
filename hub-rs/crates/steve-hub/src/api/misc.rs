@@ -2083,11 +2083,11 @@ pub struct Fresh {
 
 fn device_connected(st: &AppState) -> bool {
     st.node.as_ref().is_some_and(|node| {
-        node.connection_ready(
-            st.nodes
-                .as_ref()
-                .is_some_and(|s| s.registry.current("local").is_some()),
-        )
+        node.connection_ready(st.nodes.as_ref().is_some_and(|s| {
+            s.fleet
+                .link_snapshot(crate::wire::local_service::NODE_ID)
+                .linked()
+        }))
     })
 }
 
