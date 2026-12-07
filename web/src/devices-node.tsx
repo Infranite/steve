@@ -9,7 +9,7 @@ import { useMemo, useState, type ReactNode } from "react"
 import {
   ActivityIcon, ArrowUpCircleIcon, CheckCircle2Icon, ChevronRightIcon, CopyIcon, CpuIcon, DownloadIcon, FolderIcon,
   KeyRoundIcon, LoaderIcon, LockIcon, MessageCircleIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, PlusIcon,
-  RotateCcwIcon, ShieldAlertIcon, ShieldCheckIcon, StethoscopeIcon, TerminalIcon, WifiOffIcon, XIcon,
+  RotateCcwIcon, ShieldAlertIcon, ShieldCheckIcon, StethoscopeIcon, TerminalIcon, TriangleAlertIcon, WifiOffIcon, XIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -291,8 +291,16 @@ function ActionText({ v, item }: { v: NodeView; item: NodeActionItem }) {
         </>
       )
     }
-    case "upgradeFailed":
-      return <>{t("devices:nodeOverview.actionUpgradeFailed", { to: item.version ?? "?", from: item.from ?? "?" })}</>
+    case "upgradeFailed": {
+      const key = item.rolledBack
+        ? "devices:nodeOverview.actionUpgradeRolledBack"
+        : item.phase === "unknown"
+          ? "devices:nodeOverview.actionUpgradeUnknown"
+          : item.failureStep === "staging"
+            ? "devices:nodeOverview.actionUpgradeFailedStaging"
+            : "devices:nodeOverview.actionUpgradeFailed"
+      return <>{t(key, { to: item.version ?? "?", from: item.from ?? "?" })}</>
+    }
     case "upgradeRunning":
       if (item.local) {
         if (item.switching && (item.running ?? 0) > 0) {
@@ -402,7 +410,16 @@ function OverviewNodeTab({
     : up.kind === "running"
       ? t("devices:nodeOverview.summaryVersionUpgrading", { to: up.run.version })
     : up.kind === "failed"
-      ? t("devices:nodeOverview.summaryVersionFailed", { to: up.run.version, from: up.run.from_version ?? "?" })
+      ? t(
+          up.rolledBack
+            ? "devices:nodeOverview.summaryVersionRolledBack"
+            : up.run.phase === "unknown"
+              ? "devices:nodeOverview.summaryVersionUnknown"
+              : up.run.failure?.step === "staging"
+                ? "devices:nodeOverview.summaryVersionFailedStaging"
+                : "devices:nodeOverview.summaryVersionFailed",
+          { to: up.run.version, from: up.run.from_version ?? "?" },
+        )
       : upgradeOnly
         ? t("devices:nodeOverview.summaryVersionUpgradeRequired", { from: v.version ?? "?", to: effectiveHub || "?" })
         : up.kind === "builtIn"
@@ -448,7 +465,7 @@ function OverviewNodeTab({
             </div>
           </header>
           {actionItems.map((item) => {
-            const Icon = ACTION_ICON[item.kind]
+            const Icon = item.kind === "upgradeFailed" && !item.rolledBack ? TriangleAlertIcon : ACTION_ICON[item.kind]
             return (
               <div
                 key={item.kind}
@@ -525,7 +542,17 @@ function OverviewNodeTab({
             {upgradeOnly && up.kind !== "running" && up.kind !== "failed" && <Badge tone="danger" size="sm">{t("devices:upgrade.requiredBadge")}</Badge>}
             {!upgradeOnly && up.kind === "outdated" && <Badge tone="warning" size="sm">{t("devices:upgrade.can")}</Badge>}
             {up.kind === "running" && <Badge tone="info" size="sm" dot live>{t("devices:upgrade.upgrading")}</Badge>}
-            {up.kind === "failed" && <Badge tone="danger" size="sm">{t("devices:upgrade.rolledBack")}</Badge>}
+            {up.kind === "failed" && (
+              <Badge tone="danger" size="sm">
+                {t(
+                  up.rolledBack
+                    ? "devices:upgrade.rolledBack"
+                    : up.run.phase === "unknown"
+                      ? "devices:upgrade.failedUnknown"
+                      : "devices:upgrade.failedNotSwitched",
+                )}
+              </Badge>
+            )}
           </DRow>
         </div>
       </DCard>

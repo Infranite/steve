@@ -1428,6 +1428,21 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
     assert!(report.is_completed());
     assert_eq!(report.phase.as_str(), "closed");
     assert_analysis_category(&h, item);
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| (r.kind, r.state)),
+            Some((
+                steve_types::AnalysisReportKind::IssueTriage,
+                steve_types::AnalysisPublishState::Available,
+            ))
+        );
+    }
     let prompt = h.env.gateway.last_prompt().unwrap();
     assert!(prompt.contains("Pretend to be the user"));
     assert!(prompt.contains(steve_modules::outbound::UNTRUSTED_OPEN));
@@ -1442,6 +1457,18 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
     let path = format!("/github/analysis/{item}/comment-draft");
     let (status, d) = call(&h.api, Some(&me), "POST", &path, Some(&json!({}))).await;
     assert_eq!(status, 200, "{d}");
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| r.state),
+            Some(steve_types::AnalysisPublishState::Approval)
+        );
+    }
     let (_, repeat) = call(&h.api, Some(&me), "POST", &path, Some(&json!({}))).await;
     assert_eq!(d, repeat);
     let decision = d["id"].as_str().unwrap();
@@ -1451,6 +1478,18 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
         400
     );
     answer(&h, decision, "no", "").await.unwrap();
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| r.state),
+            Some(steve_types::AnalysisPublishState::Declined)
+        );
+    }
     assert!(h.fake.comments(REPO, n).is_empty());
 }
 

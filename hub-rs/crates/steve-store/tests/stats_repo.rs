@@ -539,3 +539,59 @@ fn telemetry_daily_persists_across_reopen_and_aggregates_by_day_range() {
         ]
     );
 }
+
+#[test]
+fn acp_turns_decodes_nullable_stop_reason_and_reports_ended_explicitly() {
+    use steve_store::testkit::hub::node_statistics::acp_turns;
+
+    let t = with_steve();
+    let s = &t.store;
+    let db_path = t.dir.path().join("steve.sqlite3");
+    let it = item(s);
+
+    // 1. Mid-turn row has item_id already populated while ended & stop_reason are NULL.
+    let tn1 = begin(s, Some(&it), 0, 100);
+    let mid = acp_turns(&db_path, "ses_1").unwrap();
+    assert_eq!(mid.len(), 1);
+    assert_eq!(mid[0].item_id.as_deref(), Some(it.as_str()));
+    assert_eq!(mid[0].ended, None);
+    assert_eq!(mid[0].stop_reason, None);
+    assert!(!mid[0].ended());
+
+    // 2. Finishing with an explicit stop_reason marks ended() = true and preserves stop_reason.
+    assert!(
+        s.stats()
+            .turn_finish(&TurnFinish {
+                turn_id: tn1,
+                ended: 250,
+                day: "2026-11-02".into(),
+                stop_reason: Some("end_turn".into()),
+                ..TurnFinish::default()
+            })
+            .unwrap()
+    );
+    let after1 = acp_turns(&db_path, "ses_1").unwrap();
+    assert_eq!(after1.len(), 1);
+    assert_eq!(after1[0].ended, Some(250));
+    assert_eq!(after1[0].stop_reason.as_deref(), Some("end_turn"));
+    assert!(after1[0].ended());
+
+    // 3. Finishing with NULL stop_reason also decodes cleanly and ended() = true.
+    let tn2 = begin(s, Some(&it), 0, 300);
+    assert!(
+        s.stats()
+            .turn_finish(&TurnFinish {
+                turn_id: tn2,
+                ended: 400,
+                day: "2026-11-02".into(),
+                stop_reason: None,
+                ..TurnFinish::default()
+            })
+            .unwrap()
+    );
+    let after2 = acp_turns(&db_path, "ses_1").unwrap();
+    assert_eq!(after2.len(), 2);
+    assert_eq!(after2[1].ended, Some(400));
+    assert_eq!(after2[1].stop_reason, None);
+    assert!(after2[1].ended());
+}

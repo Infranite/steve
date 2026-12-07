@@ -6,6 +6,7 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
+import { NOTICE_READ_DWELL_MS } from "../src/notify-cursor.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
   headless: true,
@@ -21,6 +22,8 @@ const NOW = at(0, 14, 20)
 // Exceeds `MAX_VISIBLE_ACTIONS` (28) in `web/src/thread/chat-right-model.ts` so M4 always overflows
 // and renders `[data-chat-right-actions-toggle]` regardless of OS font metrics or viewport height.
 const M4_ACTION_COUNT = 32
+const NOTICE_READ_DWELL_MARGIN_MS = 600 // headroom for browser timer jitter past NOTICE_READ_DWELL_MS
+const NOTICE_READ_DWELL_WAIT_MS = NOTICE_READ_DWELL_MS + NOTICE_READ_DWELL_MARGIN_MS
 
 const ws = { id: "ws_c2", name: "Acme Engineering", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
 const projects = [
@@ -471,7 +474,10 @@ try {
     const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
     assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)
     assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "2", "sidebar items badge matches running + idle")
-    await page.locator('[data-chat-right-done-marker="done:item:ST-190"]').waitFor()
+    assert.equal((await page.locator('[data-rail-toggle]').innerText()).trim(), "今天", "right rail toggle must be named 今天")
+    const headText1512 = (await page.locator('[data-rail-head]').innerText()).trim()
+    assert.ok(headText1512.includes("今天"), `expected 今天 in rail header, got: ${headText1512}`)
+    assert.equal(/场会议|项已办|份报告/.test(headText1512), false, `Today header must omit manual counts, got: ${headText1512}`)
     await page.locator('[data-chat-right-tomorrow-entry="td:td_tom"]').waitFor()
     assert.equal(await page.locator('[data-chat-right-tomorrow-entry="td:td_tom"] svg').count(), 0, "open tomorrow todo must not use check icon")
     await page.evaluate(() => document.fonts.ready)
@@ -484,10 +490,18 @@ try {
     await noHorizontalOverflow(page, "1512-today-light")
     if (shots) await page.screenshot({ path: `${shots}/1512-today-light.png` })
 
-    // Clicking Steve's completed marker opens the completed item inside the right rail while staying on #/
-    await page.locator('[data-chat-right-done-marker="done:item:ST-190"]').click()
+    // Expanding left-rail 今天完成: every done title stays out of Today right panel; clicking ST-190 opens its overview on #/
+    const todayPanelText492 = await page.locator('[data-chat-right-panel="today"]').innerText()
+    await page.locator('[data-chat-todos-done-toggle]').click()
+    await page.locator('[data-chat-todo-row="done:item:ST-190"]').waitFor()
+    const leftDoneTitles = await page.locator('[data-chat-todos-done-list] [data-chat-todo-row] a').allInnerTexts()
+    assert.ok(leftDoneTitles.length > 0, "expected completed titles in left rail")
+    for (const title of leftDoneTitles) {
+      assert.equal(todayPanelText492.includes(title.trim()), false, `done title ${title} must not appear in Today right panel`)
+    }
+    await page.locator('[data-chat-todo-row="done:item:ST-190"] a').click()
     await page.locator('[data-chat-right-panel="overview"]').waitFor()
-    assert.ok(page.url().endsWith("/#/"), "clicking done marker must stay on chat")
+    assert.ok(page.url().endsWith("/#/"), "clicking done row must stay on chat")
 
     // Clicking a left-rail item opens ST-205 Overview (SubSteps, Origin, PR, Adaptive actions)
     await page.locator('[data-chat-todo-row="item:ST-205"]').click()
@@ -897,6 +911,8 @@ try {
       await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
       await page.keyboard.press("Enter")
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-chat-right-pr="art_pr_218"]').waitFor()
+      await page.locator('[data-chat-right-branch]').waitFor()
       await page.waitForFunction((expected) => (document.querySelector('[data-chat-right-actions-total]')?.getAttribute("data-chat-right-actions-total") ?? "0") === String(expected), M4_ACTION_COUNT)
 
       await check("M1 no fake CI badge & M6 flat outputs", async () => {
@@ -1039,6 +1055,584 @@ try {
     } finally {
       await ctx.close()
       sseServer.close()
+    }
+  }
+
+  /* ── 6. Dense Today timeline non-overlap, clustering popover & truthful analysis report states ── */
+  {
+    const mkReport = (no, title, h, m, state = "available", extra = {}) => ({
+      id: `ST-${no}`,
+      ws: "ws_c2",
+      no,
+      title,
+      state: { kind: "closed", outcome: "finished", by: "rule" },
+      cycle: 1,
+      revision: 1,
+      delivery_revision: 0,
+      delivery: [],
+      waits: [],
+      op_blockers: [],
+      priority: "medium",
+      star: false,
+      archived: false,
+      design_gate: false,
+      project_id: "proj_ba",
+      bot_id: "steve",
+      source: "GitHub",
+      created: at(0, h, m) - 60_000,
+      updated: at(0, h, m),
+      goals: 1,
+      tags: [],
+      plan_done: 0,
+      plan_total: 0,
+      detail_stamp: 0,
+      has_branch: false,
+      analysis_report: { kind: "pr_review", state, ...extra },
+    })
+    const mkDone = (no, title, h, m) => ({
+      id: `ST-${no}`,
+      ws: "ws_c2",
+      no,
+      title,
+      state: { kind: "closed", outcome: "finished", by: "owner" },
+      cycle: 1,
+      revision: 1,
+      delivery_revision: 0,
+      delivery: [],
+      waits: [],
+      op_blockers: [],
+      priority: "medium",
+      star: false,
+      archived: false,
+      design_gate: false,
+      project_id: "proj_oh",
+      bot_id: "steve",
+      source: "chat",
+      created: at(0, h, m) - 300_000,
+      updated: at(0, h, m),
+      goals: 1,
+      tags: [],
+      plan_done: 2,
+      plan_total: 2,
+      detail_stamp: 0,
+      has_branch: false,
+    })
+
+    const denseItems = [
+      // 3 in 09:00 hour -> clustered
+      mkReport(401, "PR 评审 #401 acme/demo-app", 9, 5, "available"),
+      mkReport(402, "PR 评审 #402 acme/demo-app", 9, 18, "done", { url: "https://github.com/acme/demo-app/pull/402#issuecomment-1" }),
+      mkDone(403, "核对发布检查", 9, 32),
+      // 5 in 12:00 hour -> clustered
+      mkReport(404, "PR 评审 #404 acme/demo-app", 12, 2, "available"),
+      mkReport(405, "PR 评审 #405 acme/demo-app", 12, 10, "approval"),
+      mkReport(406, "PR 评审 #406 acme/demo-app", 12, 19, "available"),
+      mkReport(407, "PR 评审 #407 acme/demo-app", 12, 31, "stale"),
+      mkDone(408, "清理过期配置", 12, 45),
+      // Standalone PR review report (well-spaced at 14:30)
+      mkReport(410, "PR 评审 #410 acme/demo-app", 14, 30, "available"),
+      // Standalone ordinary item whose title starts with "PR 评审" — must STILL say 办完!
+      mkDone(411, "PR 评审会议纪要", 15, 20),
+      // 4 consecutive evening items after 18:00 -> clustered without end-of-day pile-up
+      mkReport(412, "PR 评审 #412 acme/demo-app", 18, 5, "available"),
+      mkReport(413, "PR 评审 #413 acme/demo-app", 18, 16, "available"),
+      mkReport(414, "PR 评审 #414 acme/demo-app", 18, 30, "available"),
+      mkReport(415, "PR 评审 #415 acme/demo-app", 18, 48, "failed", { error: "GitHub 403" }),
+      // Report marker beside 16:00-17:00 meeting
+      mkReport(416, "PR 评审 #416 acme/demo-app", 16, 35, "available"),
+      // Ordinary done item beside short 13:00-13:15 meeting (visual height >= 22px -> overlaps 13:42 slot)
+      mkDone(417, "补齐配置文件", 13, 42),
+      // Ordinary done item beside two side-by-side cols=2 meetings at 10:00-11:00 / 10:00-10:30
+      mkDone(418, "核对发布脚本", 10, 45),
+      // Open (reopened) item with an analysis_report attached: UI must show live open status, NOT report status
+      {
+        ...mkReport(419, "PR 评审 #419 acme/demo-app", 15, 0, "available"),
+        state: { kind: "open", run: "run_419" },
+      },
+    ]
+    const denseEvents = [
+      {
+        id: "ev_dense_sync_1",
+        meeting_id: "m_dense_sync_1",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "周会同步",
+        all_day: false,
+        start_ms: at(0, 10, 0),
+        end_ms: at(0, 11, 0),
+        start: "2026-12-06 10:00",
+        end: "2026-12-06 11:00",
+        status: "confirmed",
+        busy_only: false,
+        location: "Zoom",
+        version: 1,
+      },
+      {
+        id: "ev_dense_sync_2",
+        meeting_id: "m_dense_sync_2",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "架构串讲",
+        all_day: false,
+        start_ms: at(0, 10, 0),
+        end_ms: at(0, 10, 30),
+        start: "2026-12-06 10:00",
+        end: "2026-12-06 10:30",
+        status: "confirmed",
+        busy_only: false,
+        location: "Room A",
+        version: 1,
+      },
+      {
+        id: "ev_dense_short",
+        meeting_id: "m_dense_short",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "15分钟快会",
+        all_day: false,
+        start_ms: at(0, 13, 0),
+        end_ms: at(0, 13, 15),
+        start: "2026-12-06 13:00",
+        end: "2026-12-06 13:15",
+        status: "confirmed",
+        busy_only: false,
+        location: "Meet",
+        version: 1,
+      },
+      {
+        id: "ev_dense_review",
+        meeting_id: "m_dense_review",
+        calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
+        title: "设计评审会议",
+        all_day: false,
+        start_ms: at(0, 16, 0),
+        end_ms: at(0, 17, 0),
+        start: "2026-12-06 16:00",
+        end: "2026-12-06 17:00",
+        status: "confirmed",
+        busy_only: false,
+        location: "Room B",
+        version: 1,
+      },
+    ]
+
+    const denseNow = at(0, 18, 30)
+    const denseNotifications = [
+      { id: "n_info_unread", kind: "system", level: "info", text: "工作区定时规则已同步", item_id: null, created: denseNow - 5 * 60_000 },
+      { id: "n_419", kind: "system", level: "fail", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000 },
+    ]
+    const denseMessages = [
+      { id: "m_notice_419", ws: "ws_c2", author: "steve", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000, meta: { notice: { kind: "system", level: "fail", ref: "n_419" } } },
+    ]
+    let denseEventsOverride = null
+    let denseSeenAt = null
+    let readNoticeCalls = 0
+    let readNoticeStatus = 200
+    const commentDraftCalls = []
+    const mountDense = async (page, { preserveRailPref = false } = {}) => {
+      await page.addInitScript(({ preserve, seenAt }) => {
+        localStorage.setItem("steve-lang", "zh-CN")
+        localStorage.setItem("steve-onboarded", "1")
+        localStorage.setItem("steve-theme", "light")
+        if (!preserve) localStorage.removeItem("steve-chat-rail")
+        if (seenAt != null) localStorage.setItem("steve-seen", String(seenAt))
+        else localStorage.removeItem("steve-seen")
+        sessionStorage.removeItem("steve-chat-right-selection:ws_c2")
+      }, { preserve: preserveRailPref, seenAt: denseSeenAt })
+      await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
+        const req = route.request()
+        const u = new URL(req.url())
+        const p = u.pathname
+        const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
+        if (p === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
+        if (p === "/api/stream") return
+        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotifications, notifySeen: denseNow - 30 * 60_000 })
+        if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: denseMessages, next: null, rev: 1 } } })
+        if (p === "/api/views") return json({ rev: 1, views: [], missing: [] })
+        if (p === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
+        if (p === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
+        if (p === "/api/plugins/themes") return json({ themes: [] })
+        if (p === "/api/summary") return json({ ws: "ws_c2", workspace_name: ws.name, thinking: false, hold: null })
+        if (p === "/api/notifications") return json(denseNotifications)
+        if (p === "/api/notifications/read" && req.method() === "POST") {
+          readNoticeCalls += 1
+          if (readNoticeStatus >= 400) return json({ error: "read notifications unavailable" }, readNoticeStatus)
+          return json({ seen: denseNow })
+        }
+        if (p === "/api/conversations/channels") return json({ channels: [] })
+        if (p === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
+        if (p === "/api/calendar/sources") return json([])
+        if (p === "/api/calendar/events") return json({ range: { from: "2026-12-06", to: "2026-12-07", tz: TZ, from_ms: at(0, 0, 0), to_ms: at(2, 0, 0) }, events: denseEventsOverride ?? denseEvents, calendars: [{ id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] })
+        if (p === "/api/digest/todos") return json({ todos: [] })
+        if (p === "/api/settings/models") return json({ steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null }, harnesses: [], max: 3, purposes: [], agents: [] })
+        if (p === "/api/github/analysis/ST-410/comment-draft" && req.method() === "POST") {
+          commentDraftCalls.push(p)
+          return json({ id: "dec_draft_410" })
+        }
+        if (/^\/api\/items\/ST-\d+$/.test(p)) {
+          const id = p.split("/").pop()
+          const it = denseItems.find((x) => x.id === id)
+          return json({
+            id,
+            source: [it.source, it.source],
+            cwd: "/srv/billing-api",
+            branch: null,
+            plan: [],
+            goalsList: [{ version: 1, text: it.title, created: it.created }],
+            planRounds: [],
+            timeline: [{ id: 1, ts: it.updated, actor: "steve", kind: "sys", text: "Bot 已生成内部分析报告；没有写回 GitHub。", session_id: null }],
+            artifacts: [],
+            decisions: [],
+            dependents: [],
+            annotations: [],
+            thread: null,
+          })
+        }
+        if (/^\/api\/items\/[^/]+\/git$/.test(p)) return json({ status: "no_branch", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false })
+        if (/^\/api\/items\/[^/]+\/workflow$/.test(p)) return json({ run: null })
+        if (/^\/api\/stats\/items\/[^/]+$/.test(p)) {
+          const id = p.split("/").pop()
+          return json({ item_id: id, no: 410, title: id, status: "done", age_ms: 0, usage: { coverage: { state: "complete", expected: 0, reported: 0, complete: 0, pending: 0, unavailable: 0, total: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost_reported: 0 }, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, total: 0, hit_rate: null, est: 0, reported: 0, unpriced_tokens: 0 }, facts: { created: 0, first_turn: null, first_deliver: null, last_deliver: null, accepted: null, done_at: null, dropped_at: null, lead_ms: null, cycle_ms: null, wait_ms: null, agent_ms: null, turns: 0, delivers: 0, reworks: 0, first_pass: null, fails: 0, stalls: 0, releases: 0, release_fails: 0, decisions: 0 } })
+        }
+        if (/^\/api\/sessions\/[^/]+\/events$/.test(p)) return json({ events: [], next: null })
+        if (/^\/api\/sessions\/[^/]+\/queued$/.test(p)) return json([])
+        return route.fulfill({ status: 404, json: {} }).catch(() => {})
+      })
+    }
+
+    const assertScheduleLayout = async (page, label) => {
+      const layout = await page.evaluate(() => {
+        const events = [...document.querySelectorAll('[data-chat-right-today-event]')].map((el) => {
+          const r = el.getBoundingClientRect()
+          const titleEl = el.querySelector('[data-chat-right-event-title]')
+          const titleRect = titleEl ? titleEl.getBoundingClientRect() : null
+          const timeEl = el.querySelector('[data-chat-right-event-time]')
+          const timeRect = timeEl ? timeEl.getBoundingClientRect() : null
+          const rowEl = el.querySelector('[data-chat-right-event-row]')
+          const timeClippedByRow = Boolean(
+            rowEl && timeRect && timeRect.right > rowEl.getBoundingClientRect().right + 1,
+          )
+          return {
+            id: el.getAttribute("data-chat-right-today-event"),
+            top: r.top,
+            bottom: r.bottom,
+            left: r.left,
+            right: r.right,
+            hasTitleEl: Boolean(titleEl),
+            hasTimeEl: Boolean(timeEl),
+            titleText: titleEl ? titleEl.textContent.trim() : "",
+            titleWidth: titleRect ? titleRect.width : 0,
+            timeText: timeEl ? timeEl.textContent.trim() : "",
+            timeWidth: timeRect ? timeRect.width : 0,
+            timeOverflow:
+              timeClippedByRow ||
+              (timeEl ? timeEl.scrollWidth > timeEl.clientWidth + 1 : true),
+          }
+        })
+        return { events }
+      })
+      const rectsOverlap = (a, b) =>
+        a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5
+      assert.equal(layout.events.length, 4, `${label}: expected all 4 meetings on Today schedule`)
+      for (const ev of layout.events) {
+        assert.equal(ev.hasTitleEl, true, `${label}: meeting ${ev.id} missing [data-chat-right-event-title]`)
+        assert.equal(ev.hasTimeEl, true, `${label}: meeting ${ev.id} missing [data-chat-right-event-time]`)
+        assert.ok(
+          ev.titleWidth >= 24 && ev.titleText.length > 0 && !/^\d{2}:\d{2}/.test(ev.titleText),
+          `${label}: meeting ${ev.id} title squeezed or replaced by timestamp (titleWidth=${ev.titleWidth}, titleText=${JSON.stringify(ev.titleText)})`,
+        )
+        assert.ok(
+          ev.timeWidth >= 24 && !ev.timeOverflow,
+          `${label}: meeting ${ev.id} start time clipped or missing (timeWidth=${ev.timeWidth}, timeText=${JSON.stringify(ev.timeText)}, overflow=${ev.timeOverflow})`,
+        )
+      }
+      for (let i = 0; i < layout.events.length; i += 1) {
+        for (let j = i + 1; j < layout.events.length; j += 1) {
+          const a = layout.events[i]
+          const b = layout.events[j]
+          assert.equal(
+            rectsOverlap(a, b),
+            false,
+            `${label}: meeting ${a.id} overlaps meeting ${b.id}`,
+          )
+        }
+      }
+    }
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce", locale: "zh-CN", timezoneId: TZ })
+    try {
+      const page = await ctx.newPage()
+      page.setDefaultTimeout(10_000)
+      await page.clock.setFixedTime(denseNow)
+      page.on("pageerror", (e) => errors.push(`dense-desktop: ${e.message}`))
+      await mountDense(page)
+      await page.goto(`${base}/#/`)
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+
+      // Schedule-only timeline & header without manual counts at 1440px AND 1280px
+      await assertScheduleLayout(page, "1440-today")
+      const headerText = await page.locator('[data-rail-head]').innerText()
+      assert.ok(headerText.includes("今天"), `header must include 今天, got: ${headerText}`)
+      assert.equal(/场会议|项已办|份报告/.test(headerText), false, `header must omit manual counts, got: ${headerText}`)
+      const assertFooterCounts = async (vpLabel) => {
+        const footer = await page.evaluate(() => {
+          const foot = document.querySelector('[data-chat-todos-footer]')
+          const doneBtn = foot?.querySelector('[data-chat-todos-done-toggle]')
+          const allLink = foot?.querySelector('[data-chat-todos-all-items]')
+          const doneNum = foot?.querySelector('[data-chat-todos-done-count]')?.textContent?.trim() ?? ""
+          const inlineReport = foot?.querySelector('[data-chat-todos-report-count]')
+          const dr = doneBtn?.getBoundingClientRect()
+          const ar = allLink?.getBoundingClientRect()
+          return {
+            doneNum,
+            hasInlineReport: Boolean(inlineReport),
+            scrollWidth: foot ? foot.scrollWidth : 0,
+            clientWidth: foot ? foot.clientWidth : 0,
+            overlap: Boolean(dr && ar && dr.right > ar.left + 1),
+          }
+        })
+        assert.equal(footer.doneNum, "5", `${vpLabel}: footer done count must exclude reports, got ${JSON.stringify(footer)}`)
+        assert.equal(footer.hasInlineReport, false, `${vpLabel}: collapsed footer must stay compact without inline report suffix`)
+        assert.ok(footer.scrollWidth <= footer.clientWidth + 1 && !footer.overlap, `${vpLabel}: footer overflows or collides: ${JSON.stringify(footer)}`)
+      }
+      await assertFooterCounts("1440-footer")
+
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await assertScheduleLayout(page, "1280-today")
+      await assertFooterCounts("1280-footer")
+      await page.setViewportSize({ width: 1440, height: 900 })
+
+      // Today panel never auto-renders notices or unread dot on initial load despite unread + pinned notifications
+      assert.equal(await page.locator('[data-chat-right-panel="today"] [data-rail-notices]').count(), 0, "Today must omit notices until requested")
+      assert.equal(await page.locator('[data-rail-toggle] [data-unread]').count(), 0, "Chat Today toggle must not show unread dot")
+      await page.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+      assert.equal(readNoticeCalls, 0, "readNotices must not fire when notices section is hidden")
+
+      // Left-rail expandable 今天完成: real items newest-first, none duplicated in Today right panel, and short report statuses fit without truncation at 1440px and 1280px
+      await page.locator('[data-chat-todos-done-toggle]').click()
+      await page.locator('[data-chat-todos-done-list]').waitFor()
+      const todayPanelTextDense = await page.locator('[data-chat-right-panel="today"]').innerText()
+      const denseDoneTitles = await page.locator('[data-chat-todos-done-list] > [data-chat-todo-row] a').allInnerTexts()
+      assert.equal(denseDoneTitles.length, 5)
+      for (const title of denseDoneTitles) {
+        assert.equal(todayPanelTextDense.includes(title.trim()), false, `left done item ${title} must never appear inside Today panel`)
+      }
+      const doneRowIds = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-chat-todos-done-list] > [data-chat-todo-row]')].map((el) =>
+          el.getAttribute("data-chat-todo-row"),
+        ),
+      )
+      assert.deepEqual(
+        doneRowIds,
+        ["done:item:ST-411", "done:item:ST-417", "done:item:ST-408", "done:item:ST-418", "done:item:ST-403"],
+        "expanded 今天完成 must exclude reports and sort real done items newest-first",
+      )
+      assert.equal(await page.locator('[data-chat-todos-reports-list]').count(), 0, "auto-generated reports fold shut by default")
+      const reportsToggleText = await page.locator('[data-chat-todos-reports-toggle]').innerText()
+      assert.ok(reportsToggleText.includes("自动生成 12 份报告"), `expected folded report row, got: ${reportsToggleText}`)
+      await page.locator('[data-chat-todos-reports-toggle]').click()
+      await page.locator('[data-chat-todos-reports-list]').waitFor()
+
+      const assertReportRowsFit = async (vpLabel) => {
+        const rows = await page.evaluate(() =>
+          [...document.querySelectorAll('[data-chat-todos-reports-list] > [data-chat-todo-row]')].map((el) => {
+            const status = el.querySelector('[data-chat-todo-report-status]')
+            const badge = el.querySelector('[data-chat-todo-project]')
+            return {
+              id: el.getAttribute("data-chat-todo-row"),
+              hasStatus: Boolean(status),
+              statusText: status?.textContent?.trim() ?? "",
+              className: status?.className ?? "",
+              overflow: status ? status.scrollWidth > status.clientWidth + 1 : true,
+              hasProjectBadge: Boolean(badge),
+            }
+          }),
+        )
+        assert.equal(rows.length, 12, `${vpLabel}: expected 12 report rows`)
+        for (const r of rows) {
+          assert.equal(r.hasStatus, true, `${vpLabel}: ${r.id} missing [data-chat-todo-report-status]`)
+          assert.ok(r.statusText.length > 0, `${vpLabel}: ${r.id} empty status`)
+          assert.equal(r.overflow, false, `${vpLabel}: ${r.id} report status truncated: ${JSON.stringify(r)}`)
+          assert.equal(r.hasProjectBadge, false, `${vpLabel}: ${r.id} must not repeat project badge`)
+        }
+        const availRow = rows.find((r) => r.id === "done:item:ST-401")
+        const failRow = rows.find((r) => r.id === "done:item:ST-415")
+        assert.equal(availRow?.statusText, "报告已生成 · 未发")
+        assert.equal(failRow?.statusText, "评论发送失败")
+        assert.ok(failRow?.className.includes("text-destructive"), `${vpLabel}: failed report must use destructive tone`)
+      }
+      await assertReportRowsFit("1440-reports")
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await page.locator('[data-chat-todos-reports-list]').waitFor()
+      await assertReportRowsFit("1280-reports")
+      await page.setViewportSize({ width: 1440, height: 900 })
+
+      await page.locator('[data-chat-todo-row="done:item:ST-401"] a').click()
+      await page.locator('[data-chat-right-panel="overview"]').waitFor()
+      await page.locator('[data-analysis-report-status="available"]').waitFor()
+      await page.locator('[data-analysis-prepare-comment]').waitFor()
+
+      // Close rail ("0" pref) + HTTP 500 on /api/notifications/read:
+      // showNotices() opens wide inline rail without touching steve-chat-rail pref, stays open >3s, and calls readNotifications at most once!
+      {
+        const pNotices = await ctx.newPage()
+        pNotices.setDefaultTimeout(10_000)
+        await pNotices.clock.setFixedTime(denseNow)
+        pNotices.on("pageerror", (e) => errors.push(`dense-notices: ${e.message}`))
+        await pNotices.addInitScript(() => {
+          localStorage.setItem("steve-chat-rail", "0")
+        })
+        readNoticeStatus = 500
+        readNoticeCalls = 0
+        await mountDense(pNotices, { preserveRailPref: true })
+        await pNotices.goto(`${base}/#/`)
+        await pNotices.reload()
+        assert.equal(await pNotices.locator('[data-rail-notices]').count(), 0)
+        await pNotices.locator('[data-notice-line] [data-notice-open]').click()
+        await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
+        assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
+        assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
+        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, `requested notices must remain visible after ${NOTICE_READ_DWELL_MS}ms auto-read tick`)
+        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
+        readNoticeStatus = 200
+        await pNotices.close()
+      }
+
+      // IM page retains unread indicator on closed rail toggle when unread notifications exist
+      {
+        const pIm = await ctx.newPage()
+        pIm.setDefaultTimeout(10_000)
+        await pIm.clock.setFixedTime(denseNow)
+        pIm.on("pageerror", (e) => errors.push(`dense-im: ${e.message}`))
+        await pIm.addInitScript(() => {
+          localStorage.setItem("steve-chat-rail", "0")
+        })
+        await mountDense(pIm, { preserveRailPref: true })
+        await pIm.goto(`${base}/#/im`)
+        await pIm.locator('[data-rail-toggle]').waitFor()
+        await pIm.locator('[data-rail-toggle] [data-unread]').waitFor()
+        assert.equal(await pIm.locator('[data-rail-toggle] [data-unread]').count(), 1, "IM rail toggle must show unread dot when unread notifications exist")
+        await pIm.close()
+      }
+
+      // Away summary ([data-digest]): done count excludes reports and matches left-rail 今天完成 count
+      {
+        const pAway = await ctx.newPage()
+        pAway.setDefaultTimeout(10_000)
+        await pAway.clock.setFixedTime(denseNow)
+        pAway.on("pageerror", (e) => errors.push(`dense-away: ${e.message}`))
+        denseSeenAt = denseNow - 10 * 3600_000
+        await mountDense(pAway)
+        await pAway.goto(`${base}/#/`)
+        await pAway.locator('[data-digest]').waitFor()
+        const digestText = await pAway.locator('[data-digest]').innerText()
+        const footerCount = (await pAway.locator('[data-chat-todos-done-count]').innerText()).trim()
+        assert.equal(footerCount, "5")
+        assert.ok(
+          digestText.includes("5 件完成")
+            && digestText.includes("5 条进展")
+            && !digestText.includes("17 件")
+            && !digestText.includes("17 条")
+            && !digestText.includes("ST-410"),
+          `Away summary done count must exclude reports (expected 5, not 17), got: ${digestText}`,
+        )
+        assert.equal((await pAway.locator('[data-digest-reports="12"]').innerText()).trim(), "自动生成 12 份报告")
+        denseSeenAt = null
+        await pAway.close()
+      }
+      await page.evaluate(() => {
+        localStorage.removeItem("steve-chat-rail")
+        localStorage.removeItem("steve-seen")
+      })
+
+      // 1120px overlay rail non-overlap as well
+      await page.setViewportSize({ width: 1120, height: 800 })
+      await page.evaluate(() => {
+        localStorage.removeItem("steve-chat-rail")
+      })
+      await page.goto(`${base}/#/`)
+      await page.reload()
+      await page.locator('[data-rail-toggle]').click()
+      await page.locator('[data-rail-overlay="true"] [data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-rail-overlay="true"] [data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
+      await assertScheduleLayout(page, "1120-overlay-today")
+
+      // Zero meetings today collapses 09:00-19:00 grid into single line "今天没有日程"
+      await page.setViewportSize({ width: 1440, height: 900 })
+      denseEventsOverride = []
+      await page.goto(`${base}/#/`)
+      await page.reload()
+      await page.locator('[data-chat-right-today-empty]').waitFor()
+      const emptyScheduleText = (await page.locator('[data-chat-right-today-empty]').innerText()).trim()
+      assert.equal(emptyScheduleText, "今天没有日程", `expected single empty schedule line, got: ${emptyScheduleText}`)
+      assert.equal(await page.locator('[data-chat-right-now-bar]').count(), 0, "0-meeting state must collapse hourly grid and now line")
+      denseEventsOverride = null
+
+      // Item page (#/items/ST-410): truthful headline & Prepare GitHub Comment action
+      await page.goto(`${base}/#/items/ST-410`)
+      await page.locator('[data-state-title]').waitFor()
+      const itemTitleState = await page.locator('[data-state-title]').innerText()
+      assert.ok(itemTitleState.includes("评审报告已生成 · 未发到 GitHub"), `expected truthful item headline, got: ${itemTitleState}`)
+      assert.equal(itemTitleState.includes("已完成"), false, `report item page must not say 已完成: ${itemTitleState}`)
+      await page.locator('[data-analysis-prepare-comment]').click()
+      assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
+
+      // Items list (#/items): 最近完成 count excludes reports; reports live in [data-items-group="reports"]; ST-419 stays open
+      await page.goto(`${base}/#/items`)
+      await page.locator('[data-items-group="done"] [data-item-row="ST-411"]').waitFor()
+      await page.locator('[data-items-group="reports"] [data-item-row="ST-410"] [data-analysis-report-state="available"]').waitFor()
+      assert.equal(
+        (await page.locator('[data-items-group="done"] [data-items-group-count]').innerText()).trim(),
+        "5",
+        "最近完成 count element must equal 5 real done items",
+      )
+      assert.equal(await page.locator('[data-items-group="done"] [data-item-row="ST-410"]').count(), 0, "analysis report must not appear inside 最近完成 group")
+      assert.equal(
+        (await page.locator('[data-items-group="reports"] [data-items-group-count]').innerText()).trim(),
+        "12",
+        "自动生成的报告 count element must equal 12",
+      )
+      assert.equal(await page.locator('[data-item-row="ST-411"] [data-analysis-report-state]').count(), 0, "ordinary item must not have analysis-report badge")
+      await page.locator('[data-item-row="ST-419"]').waitFor()
+      assert.equal(await page.locator('[data-item-row="ST-419"] [data-analysis-report-state]').count(), 0, "open item must not show analysis-report badge")
+      assert.equal(await page.locator('[data-item-row="ST-419"]').getAttribute("data-item-status"), "run", "open item must keep active dot status")
+
+      // Board view: open ST-419 keeps running status; closed reports are excluded from Done column and counted in [data-board-reports]
+      await page.locator('[data-testid="items-view-board"]').click().catch(async () => {
+        await page.getByRole("tab", { name: "看板" }).click()
+      })
+      await page.locator('[data-items-board]').waitFor()
+      const boardText = await page.locator('[data-items-board]').innerText()
+      assert.ok(!boardText.includes("PR 评审 #419 acme/demo-app\n评审报告已生成"), "board open column must not show report publish status for open ST-419")
+      assert.equal(boardText.includes("PR 评审 #410"), false, "closed report ST-410 must not appear in Items board cards")
+      assert.equal((await page.locator('[data-board-reports="12"]').innerText()).trim(), "自动生成 12 份报告")
+
+      // Reopened item stage (#/items/ST-419): shows active status, hides report badge & Prepare Comment
+      await page.goto(`${base}/#/items/ST-419`)
+      await page.locator('[data-state-title]').waitFor()
+      const openStageTitle = await page.locator('[data-state-title]').innerText()
+      assert.equal(openStageTitle.includes("评审报告已生成"), false, `open item stage must not say report status, got: ${openStageTitle}`)
+      assert.equal(await page.locator('[data-analysis-prepare-comment]').count(), 0, "open item stage must not offer Prepare Comment")
+
+      // Mobile 390x844: sheet opens unified Today panel (never legacy RecentDeliveries) & showNotices scrolls in sheet
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.goto(`${base}/#/`)
+      await page.locator('[data-rail-toggle]').click()
+      await page.locator('[data-rail="sheet"] [data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-rail="sheet"] [data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
+      assert.equal(await page.locator('[data-rail="sheet"] [data-rail-done]').count(), 0, "mobile sheet must use unified Today panel, not legacy RecentDeliveries")
+      await noHorizontalOverflow(page, "390-dense-rail")
+      await page.keyboard.press("Escape")
+      await page.locator('[data-rail="sheet"]').waitFor({ state: "detached" })
+      await page.locator('[data-notice-line] [data-notice-open]').click()
+      await page.locator('[data-rail="sheet"] [data-rail-notices]').waitFor()
+      await page.goto(`${base}/#/items/ST-410`)
+      await page.locator('[data-analysis-prepare-comment]').waitFor()
+      await noHorizontalOverflow(page, "390-dense-item-report")
+    } finally {
+      await ctx.close()
     }
   }
 

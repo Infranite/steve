@@ -79,9 +79,15 @@ impl RecordingThread {
 }
 
 impl Thread for RecordingThread {
-    fn say(&self, _ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.said.lock().unwrap().push(turn.space);
-        Ok("m_unexpected".to_owned())
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            "m_unexpected",
+        ))
     }
 }
 
@@ -633,7 +639,11 @@ fn has_space_event(events: &[BusEvent], space_id: &str) -> bool {
         matches!(
             e,
             BusEvent::Domain(steve_types::DomainEvent::Channels(
-                ChannelsEvent::Space { ws, id }
+                ChannelsEvent::Space {
+                    ws,
+                    id,
+                    kind: steve_types::SpaceEventKind::Data,
+                }
             )) if ws.as_str() == WS && id.as_str() == space_id
         )
     })
@@ -1410,7 +1420,7 @@ async fn on_demand_sync_timeout_continues_in_background_and_emits_space_event() 
         matches!(
             e,
             BusEvent::Domain(steve_types::DomainEvent::Channels(
-                ChannelsEvent::Space { ws, id }
+                ChannelsEvent::Space { ws, id, .. }
             )) if ws.as_str() == WS && id.as_str() == "spc_od_slow"
         )
     });
@@ -1738,22 +1748,23 @@ async fn manual_backfill_endpoint_enforces_owner_only_bounds_audit_and_partial_f
         2
     );
 
-    // ChannelsEvent::Space emitted for spaces that recovered messages.
+    // ChannelsEvent::Space emitted with SpaceEventKind::Data for spaces that recovered messages.
     let evs = h.env.take_events();
-    let space_ev_ids: Vec<&str> = evs
+    let space_ev_ids: Vec<(&str, steve_types::SpaceEventKind)> = evs
         .iter()
         .filter_map(|e| match e {
             BusEvent::Domain(steve_types::DomainEvent::Channels(ChannelsEvent::Space {
                 id,
+                kind,
                 ..
-            })) => Some(id.as_str()),
+            })) => Some((id.as_str(), *kind)),
             _ => None,
         })
         .collect();
-    assert!(space_ev_ids.contains(&"spc_bf_ok"));
-    assert!(space_ev_ids.contains(&"spc_bf_dm"));
-    assert!(space_ev_ids.contains(&"spc_bf_trunc"));
-    assert!(!space_ev_ids.contains(&"spc_bf_fail"));
+    assert!(space_ev_ids.contains(&("spc_bf_ok", steve_types::SpaceEventKind::Data)));
+    assert!(space_ev_ids.contains(&("spc_bf_dm", steve_types::SpaceEventKind::Data)));
+    assert!(space_ev_ids.contains(&("spc_bf_trunc", steve_types::SpaceEventKind::Data)));
+    assert!(!space_ev_ids.iter().any(|(id, _)| *id == "spc_bf_fail"));
     assert_eq!(h.thread.said_count(), 0);
 }
 
@@ -3334,7 +3345,7 @@ async fn on_demand_open_with_local_records_returns_immediately_while_empty_space
         matches!(
             e,
             BusEvent::Domain(steve_types::DomainEvent::Channels(
-                ChannelsEvent::Space { ws, id }
+                ChannelsEvent::Space { ws, id, .. }
             )) if ws.as_str() == WS && id.as_str() == "spc_open_pop"
         )
     });

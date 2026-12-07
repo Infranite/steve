@@ -14,7 +14,7 @@ import { partyActor } from "@/actor"
 import { ChannelMessageBody, isStandaloneCardMessage } from "@/channels/message-body"
 import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
-import { ChatRail, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
+import { ChatRail, IM_RAIL_TRIGGER, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
 import { useSpaceLive } from "@/data/live"
 import { Hero } from "@/chat-view"
 import { ActorAvatar } from "@/components/actor-avatar"
@@ -172,7 +172,7 @@ export default function ImPage({ connection, space, focusMessage }: { connection
           <MineButton />
           <Hero />
           <div className="flex-1" />
-          <RailToggle />
+          <RailToggle spec={IM_RAIL_TRIGGER} />
         </header>
         {channelsError && <div role="alert" className="flex items-center gap-2 px-4 type-footnote text-destructive sm:px-6">{channelsError}<Button size="xs" variant="ghost" onClick={retry}>{t("common:action.retry")}</Button></div>}
         <ChannelTabs channels={channels} current={tabCurrent} className="border-b border-border/60 px-4 sm:px-6" />
@@ -833,10 +833,11 @@ function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side:
       {outStatusText(label, out.error)}
     </span>
   )
-  if (!decision || (shown !== "draft" && shown !== "failed" && shown !== "blocked" && shown !== "unknown")) return <div className="px-1">{note}</div>
-  const discard = async () => { if (await discardOut(decision)) setClosed(true) }
+  const activeDecision = closed && out.status === "draft" ? undefined : decision
+  if (!activeDecision) return <div className="px-1">{note}</div>
+  const discard = async () => { if (await discardOut(activeDecision)) setClosed(true) }
   return (
-    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={decision}>
+    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={activeDecision}>
       {note}
       {shown === "draft" && <Button size="xs" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void discard()} data-chan-out-discard>{t("thread:chanOut.discard")}</Button>}
       <Button size="xs" variant="outline" disabled={busy} onClick={() => go("#/inbox")} data-chan-out-review>{t("thread:record.open")}</Button>

@@ -12,7 +12,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { useMe } from "@/mine"
 import { currentWorkspaceRole, st, useShellStore } from "@/store"
 import { AvatarEdit } from "@/people/avatar-edit"
-import { PEOPLE_EVENTS, act } from "@/people/common"
+import { act } from "@/people/common"
 import { ScopeHint } from "@/settings-shell"
 import { SetSelect } from "@/settings-controls"
 import { UserTimezoneControl } from "@/timezone"
@@ -144,11 +144,21 @@ export function ProfileSettingsPane() {
   const t = useT()
   const me = useMe()
   const avatarWrapRef = useRef<HTMLDivElement>(null)
+  const knownTargetId = me?.party_id ?? st.me?.party_id ?? null
+  const contactIdRef = useRef<string | null>(knownTargetId)
   const { data: contact, error, loading, reload } = useHubQuery(
     ["people", "contact", "me"],
     () => people.contact("me"),
-    { events: PEOPLE_EVENTS },
+    {
+      events: ["party"],
+      filter: (e) => {
+        if (e.type !== "party") return false
+        const targetId = contactIdRef.current ?? st.me?.party_id ?? null
+        return targetId !== null && e.id === targetId
+      },
+    },
   )
+  contactIdRef.current = contact?.id ?? knownTargetId
   const [langBusy, setLangBusy] = useState(false)
 
   useEffect(() => {

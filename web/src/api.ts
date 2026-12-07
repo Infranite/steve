@@ -27,6 +27,11 @@ import type {
   NodePolicyState,
   NodePolicyView,
   NodeProtocolOlder,
+  NodeUpgradeFailure,
+  NodeUpgradeFailureCode,
+  NodeUpgradeStep,
+  NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
   Params,
   Reason,
   ReasoningEffort,
@@ -45,6 +50,11 @@ export type {
   NodePolicyRequestView,
   NodePolicyState,
   NodePolicyView,
+  NodeUpgradeFailure,
+  NodeUpgradeFailureCode,
+  NodeUpgradeStep,
+  NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
 }
 import type { BusEvent, Envelope, StreamControl, ById, DecisionView, PageOf, Snapshot, ItemView, SessionView, OptionalModules, BotAccessory, BotProposal, PlacementBlocked, MemberIdentity, ThreadLiveSnapshot } from "./gen"
 /* Hub API: raw shapes (as the Hub's store returns them) and calls. store.ts maps them onto the view model. */
@@ -112,9 +122,24 @@ export type RBuild = { version: string; commit: string; target: string }
 export type RUpgradePolicy = "auto" | "notify" | "off"
 export type RUpgradeDefault = { policy: RUpgradePolicy; hub?: RBuild | null; drain_secs?: number | null; health_secs?: number | null }
 /** one Hub-managed upgrade of a Node, as the Hub records it */
-export type RNodeUpgradeRun = { operation_id: string; version: string; from_version?: string | null; phase: string; error?: string | null; requested_by: string; force: boolean; created: number; updated: number }
+export type RNodeUpgradeRun = {
+  operation_id: string
+  version: string
+  from_version?: string | null
+  phase: string
+  error?: string | null
+  failure?: NodeUpgradeFailure | null
+  requested_by: string
+  requested_by_name?: string | null
+  requested_by_self?: boolean
+  force: boolean
+  created: number
+  updated: number
+}
+/** live archive transfer progress during `staging`, kept in memory on the Hub */
+export type RNodeUpgradeTransfer = { done: number; total: number; rate: number | null; last_byte_at: number | null; path: NodeUpgradeTransferPath | null; restarts: number }
 /** what the Hub knows of a Node's build and whether it can upgrade it (`reason`: outdated | current | manual | unknown | hub_dev_build) */
-export type RNodeUpgrade = { build?: RBuild | null; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null }
+export type RNodeUpgrade = { build?: RBuild | null; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
 /** how a Node's latest link reached the Hub, as the Hub saw it arrive (kept while it is away; `linked` says whether it is up):
  * `route` where its machine is, `via` what it came through, `latency_ms` the latest round trip of a call while it is linked */
 export type RNodeLink = { route: "loopback" | "lan" | "tailnet" | "public" | "unknown"; tls: boolean; via: "direct" | "proxy" | "tailcat"; peer?: string; since: number; latency_ms: number | null; latency_at: number | null }
@@ -310,7 +335,15 @@ async function apiFetch(method: string, path: string, body?: unknown, signal?: A
   return scope ? p : p.catch(refused)
 }
 /** what a command on a decision answers: the decision as it now stands */
-export type DecisionAnswer = { id: string; revision: number; status: string; kind: string; subject_type: string; result?: any }
+export type DecisionAnswer = {
+  id: string
+  revision: number
+  status: string
+  kind: string
+  subject_type: string
+  result?: any
+  undo?: { operation: string } | null
+}
 /* the newest revision a command committed (`x-steve-rev`), by its answer: the views catch up to it (data/sync.ts) */
 const writeRevs = new WeakMap<object, number>()
 export const revOf = (answer: unknown): number => (answer && typeof answer === "object" ? writeRevs.get(answer) ?? 0 : 0)
@@ -433,7 +466,7 @@ export const api = {
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
   me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),

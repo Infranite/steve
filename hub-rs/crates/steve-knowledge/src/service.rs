@@ -615,7 +615,9 @@ pub(crate) fn memory_entry_json(
             };
             let href = match ev.origin_kind.as_str() {
                 "item" if !ev.origin_id.is_empty() => format!("#/items/{}", ev.origin_id),
-                "mail" if !ev.origin_id.is_empty() => format!("#/mail/{}", ev.origin_id),
+                "mail" if !ev.origin_id.is_empty() => {
+                    steve_types::routes::mail_thread_href(&ev.origin_id)
+                }
                 _ => String::new(),
             };
             let label = if ev.origin_label.trim().is_empty() {

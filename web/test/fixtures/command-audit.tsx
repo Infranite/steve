@@ -1,7 +1,7 @@
 import { fixtureBot, fixtureItem, fixtureSess, seedItems, seedSessions } from "./view-data"
 /* ⌘K (the affectUI Command Menu over Steve's data) and 设置 · 操作记录 (the affectUI Activity list over the audit
  * trail), with a seeded store; the Hub's searches and the audit trail come from the test's routes. */
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { emit, st, useStore, type Item, type Sess } from "../../src/store"
 import { onJump } from "../../src/thread/history"
@@ -31,4 +31,4 @@ function App() {
 window.renameSession = (id: string, title: string) => { seedSessions({ [id]: { ...sessionRows[id], title } }); emit() }
 window.listenJump = () => new Promise((res) => { const off = onJump((j) => { off(); res(j) }); setTimeout(() => { off(); res(null) }, 1000) })
 window.addEventListener("hashchange", () => { const r = document.querySelector("[data-route]"); if (r) r.textContent = location.hash })
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)

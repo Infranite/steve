@@ -43,10 +43,12 @@ export function formatElapsed(ms: number): string {
   return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`
 }
 
-const percentOf = (p: RInstallProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : undefined)
+export type ByteProgress = { done: number; total?: number | null; rate?: number | null }
+
+export const percentOf = (p: ByteProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : undefined)
 
 /** "12.3 MB / 40.1 MB · 2.1 MB/s" */
-export function bytesLine(p: RInstallProgress, t: T): string {
+export function bytesLine(p: ByteProgress, t: T): string {
   const amount = p.total ? t("shell:devices.install.of", { done: formatBytes(p.done), total: formatBytes(p.total) }) : formatBytes(p.done)
   return p.rate ? `${amount} · ${formatBytes(p.rate)}/s` : amount
 }

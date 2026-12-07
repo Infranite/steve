@@ -942,7 +942,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
   })
 
   const dataPlaneBurst = [
-    { type: "space", id: "sp_sync_1" },
+    { type: "space", id: "sp_sync_1", kind: "data" },
     { type: "party", id: "pty_member_1" },
     { type: "party", id: "p_me" },
     { type: "account", id: "acc_member_1" },
@@ -980,6 +980,15 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(counts["/accounts?scope=mine"], 1, "account_config must refresh AccountsSummarySection once")
     assert.equal(counts["/github"] ?? 0, 0, "account_config must not refresh /github")
 
+    // Config event: gh_config -> refreshes GitHubReposSection (/github) once without triggering integrations/accounts
+    resetCounts()
+    await emitEvents([{ type: "gh_config", id: "ghr_1" }])
+    await page.waitForTimeout(600)
+    await waitIdle()
+    assert.equal(counts["/github"], 1, "gh_config must refresh GitHubReposSection (/github) once")
+    assert.equal(counts["/connections/integrations"] ?? 0, 0, "gh_config must not refresh /connections/integrations")
+    assert.equal(counts["/accounts?scope=mine"] ?? 0, 0, "gh_config must not refresh /accounts?scope=mine")
+
     // 2. Provider view (#/integrations/feishu): integrations + channelsApi.accounts() + Leftovers + CalendarSection
     await page.goto(`${base}/test/fixtures/connections-by-domain.html?embedded#/integrations/feishu`)
     await page.locator('[data-provider-page="feishu"]').waitFor()
@@ -1010,7 +1019,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
     await emitEvents([{ type: "channel", id: "con_29eaf" }])
     await page.waitForTimeout(600)
     await waitIdle()
-    assert.equal(counts["/connections/integrations"], 2, "channel must refresh integrations (L + channelsApi.accounts providers()) once")
+    assert.equal(counts["/connections/integrations"], 1, "channel must refresh integrations (x reused by channelsApi.accounts()) once")
     assert.equal(counts["/personas"], 1, "channel must refresh /personas once")
     assert.equal(counts["/channels"], 1, "channel must refresh /channels once")
     assert.equal(counts["/channels/cleanup/leftovers"] ?? 0, 0, "channel must not refresh leftovers")
@@ -1062,7 +1071,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
     await emitEvents([{ type: "channel", id: "con_29eaf" }])
     await page.waitForTimeout(600)
     await waitIdle()
-    assert.equal(counts["/connections/integrations"], 2, "channel must refresh detail integrations (L + channelsApi.accounts providers()) once")
+    assert.equal(counts["/connections/integrations"], 1, "channel must refresh detail integrations (x reused by channelsApi.accounts()) once")
     assert.equal(counts["/personas"], 1, "channel must refresh detail /personas once")
     assert.equal(counts["/channels"], 1, "channel must refresh detail /channels once")
     assert.equal(counts["/spaces"], 1, "channel must refresh detail /spaces once without remounting ChannelSettingsBlock")

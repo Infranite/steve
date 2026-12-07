@@ -548,6 +548,10 @@ impl Capabilities {
     pub fn supports_exec_policy_contract(&self) -> bool {
         self.has_feature(FEATURE_EXEC_POLICY_CONTRACT)
     }
+
+    pub fn supports_node_upgrade_status(&self) -> bool {
+        self.has_feature(FEATURE_NODE_UPGRADE_STATUS)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -619,6 +623,9 @@ pub struct NodeUpgradeState {
     pub previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Typed failure facts emitted by the Node on ordinary-mode links; absent on frozen v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<steve_types::devices::NodeUpgradeFailure>,
     /// When it last changed (ms).
     pub updated: Timestamp,
 }
@@ -636,6 +643,8 @@ impl NodeUpgradeState {
 /// confirms, stop and uninstall its service and delete its home. Only a Node installed as a
 /// service says so: one run by hand has no service to uninstall.
 pub const FEATURE_NODE_REMOVE: &str = "node-remove-v1";
+/// The Node answers ordinary-mode `node.upgrade_status` calls returning structured failure facts.
+pub const FEATURE_NODE_UPGRADE_STATUS: &str = "node-upgrade-status-v1";
 
 /// Begin removing the Node from its machine (H→N `node.remove`), under `operation`. The Node stops
 /// taking new work at once and waits up to `grace_secs` for what runs to end; past it, it cancels

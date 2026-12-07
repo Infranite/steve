@@ -151,6 +151,11 @@ fn bindings_match() {
         devices::LocalNodeUpdating,
         devices::NodeLinkMode,
         devices::NodeProtocolOlder,
+        devices::NodeUpgradeTransferPath,
+        devices::NodeUpgradeStep,
+        devices::NodeUpgradeFailureCode,
+        devices::NodeUpgradeTransientError,
+        devices::NodeUpgradeFailure,
         devices::NodeOffline,
         devices::NodeOfflineReason,
         devices::HarnessDegradedReason,
@@ -217,6 +222,7 @@ fn bindings_match() {
         devices::NodePolicyState,
         devices::CreateNodePolicyRequest,
         ChannelsEvent,
+        SpaceEventKind,
         PeopleEvent,
         AvatarRef,
         MemberIdentity,
@@ -257,6 +263,9 @@ fn bindings_match() {
         StallBlockerKind,
         WfBudgetScope,
         Said,
+        AnalysisReportKind,
+        AnalysisPublishState,
+        ItemAnalysisReport,
         ItemView,
         MessageView,
         ItemParent,
@@ -404,8 +413,9 @@ fn settings_schema_binding() -> String {
             let vals = serde_json::to_string(&spec.values).unwrap();
             let def = serde_json::to_string(&spec.def).unwrap();
             let live = spec.live;
+            let scope = serde_json::to_string(&spec.scope).unwrap();
             categories.push_str(&format!(
-                "    {{ key: {key}, values: {vals}, def: {def}, live: {live} }},\n"
+                "    {{ key: {key}, values: {vals}, def: {def}, live: {live}, scope: {scope} }},\n"
             ));
         }
         categories.push_str("  ],\n");

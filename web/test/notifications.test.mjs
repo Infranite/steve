@@ -61,3 +61,52 @@ test("module requests bind explicit workspace and Hub without changing the defau
   assert.equal(requests[3].url, "https://changed.example/api/me/notification-policy")
   assert.equal(requests[3].options.headers["x-steve-ws"], "workspace-b")
 })
+
+test("notification read cursor stays monotonic per (user, workspace) and resets on user or workspace switch", () => {
+  const cursorExports = {}
+  const cursorCode = ts.transpileModule(readFileSync(new URL("../src/notify-cursor.ts", import.meta.url), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
+  runInNewContext(cursorCode, { exports: cursorExports })
+  const {
+    scopeOfShell,
+    sameNoticeScope,
+    nextNoticeSeen,
+    reconcileReadNotificationsAck,
+    reconcileReadNotificationsError,
+  } = cursorExports
+
+  const schemaExports = {}
+  const schemaCode = ts.transpileModule(readFileSync(new URL("../src/gen/settings-schema.ts", import.meta.url), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
+  runInNewContext(schemaCode, { exports: schemaExports })
+  const awaySpec = schemaExports.WORKSPACE_SETTINGS_SCHEMA.general.find((entry) => entry.key === "awayH")
+  assert.equal(awaySpec?.scope, "member")
+
+  const aliceWs1 = scopeOfShell({ user_id: "usr_alice" }, { id: "ws_1" })
+  const bobWs1 = scopeOfShell({ user_id: "usr_bob" }, { id: "ws_1" })
+  const aliceWs2 = scopeOfShell({ user_id: "usr_alice" }, { id: "ws_2" })
+  const nullUserWs1 = scopeOfShell(null, { id: "ws_1" })
+  const aliceNullWs = scopeOfShell({ user_id: "usr_alice" }, null)
+
+  // Missing userId or workspaceId never matches a scope (not even null === null).
+  assert.equal(sameNoticeScope(nullUserWs1, nullUserWs1), false)
+  assert.equal(sameNoticeScope(aliceNullWs, aliceNullWs), false)
+  assert.equal(nextNoticeSeen(2000, nullUserWs1, 500, nullUserWs1), 500)
+
+  // Same user + workspace stays monotonic across refreshes.
+  assert.equal(nextNoticeSeen(2000, aliceWs1, 1500, aliceWs1), 2000)
+  assert.equal(nextNoticeSeen(2000, aliceWs1, 2500, aliceWs1), 2500)
+  // Switching user in the same workspace resets to the new user's cursor.
+  assert.equal(nextNoticeSeen(2500, aliceWs1, 900, bobWs1), 900)
+  // Switching workspace resets to that workspace's cursor.
+  assert.equal(nextNoticeSeen(2500, aliceWs1, 0, aliceWs2), 0)
+
+  // Server ack advances higher monotonic value in matching scope, ignores stale ack after switch.
+  assert.equal(reconcileReadNotificationsAck(1200, aliceWs1, aliceWs1, 1800), 1800)
+  assert.equal(reconcileReadNotificationsAck(1800, aliceWs1, aliceWs1, 1500), 1800)
+  assert.equal(reconcileReadNotificationsAck(900, bobWs1, aliceWs1, 2500), 900)
+
+  // Optimistic readNotifications rolls back to confirmed server cursor on failure, unless a newer ack or pending read supersedes it, or scope changed.
+  assert.equal(reconcileReadNotificationsError(200, 100, aliceWs1, aliceWs1, 0), 100)
+  assert.equal(reconcileReadNotificationsError(200, 300, aliceWs1, aliceWs1, 0), 300)
+  assert.equal(reconcileReadNotificationsError(300, 100, aliceWs1, aliceWs1, 250), 250)
+  assert.equal(reconcileReadNotificationsError(900, 100, bobWs1, aliceWs1, 0), 900)
+})

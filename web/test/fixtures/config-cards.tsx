@@ -1,5 +1,5 @@
 import { seedMessages } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import type { ConversationMessage } from "../../src/api"
 import { ChatView } from "../../src/chat-view"
@@ -76,4 +76,4 @@ function Fixture() {
   useStore()
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}><ChatView /></main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

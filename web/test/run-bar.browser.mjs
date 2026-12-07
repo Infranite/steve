@@ -22,7 +22,6 @@ try {
     /* running: the step under way is the label, cut off with an ellipsis; one live region, not two */
     const bar = page.locator('[data-runbar="run"]')
     await bar.waitFor()
-    await page.waitForFunction((l) => document.documentElement.lang === l, lang)
     assert.equal((await bar.locator("[data-runbar-state]").innerText()).trim(), w.executing)
     assert.equal(await bar.locator(".dot-running").count(), 1, "running RunBar shows one breathing dot")
     const label = bar.locator(".ui-tlc__label:not(.ui-tlc__label--out)")

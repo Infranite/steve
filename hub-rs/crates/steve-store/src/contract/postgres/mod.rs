@@ -148,6 +148,8 @@ impl Backend for Pg {
         values: &Values,
         each: &mut dyn FnMut(&Row<'_>) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(feature = "testkit")]
+        crate::instrumentation::record_query_for_test();
         let params: Vec<_> = values
             .0
             .iter()

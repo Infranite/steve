@@ -1353,7 +1353,12 @@ impl InboundWrite<'_> {
                 now,
             )? && !msg.backfill
             {
-                steve_store::channel_spaces::registration::emit(w, ws, &space.id);
+                steve_store::channel_spaces::registration::emit(
+                    w,
+                    ws,
+                    &space.id,
+                    steve_types::SpaceEventKind::Data,
+                );
             }
         }
         let (sender_account, sender_party) = match &sender {

@@ -1,9 +1,12 @@
 /* Pure data model for the Chat view's left-hand global todos pane (UX v2 Phase 1 C1).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
+import { isClosedAnalysisReport, partitionDoneAndReports } from "../analysis-report.ts"
+import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
-import { byUrgency, dayOf, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
+import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
+import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
 export const GROUP_VISIBLE_LIMIT = 5
@@ -11,6 +14,11 @@ export const FILTER_TTL_MS = 4 * 60 * 60 * 1000
 export const FILTER_STORAGE_PREFIX = "steve-chat-todo-filter:"
 export const ONE_MINUTE_MS = 60_000
 export const ONE_HOUR_MS = 60 * 60_000
+
+/** Option id identifying uncertain-outcome `chan_message` fail decisions (`outbound.rs::UNKNOWN_OPTIONS`). */
+const CHAN_UNKNOWN_SEND_OPTION = "sent"
+/** Option id identifying uncertain-outcome `mail_draft` fail decisions (`steve-mail/src/send.rs::UNKNOWN_OPTIONS`). */
+const MAIL_UNKNOWN_SEND_OPTION = "confirmed_not_sent"
 
 export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
 export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal"
@@ -45,6 +53,7 @@ export type ChatTodoItemInput = {
   q?: unknown[] | null
   dispatching?: boolean
   waitingSubtasks?: boolean
+  analysisReport?: ItemAnalysisReport
   created: number
   updated: number
   ss?: readonly string[]
@@ -84,6 +93,7 @@ export type ChatTodoRow = {
   urgent: boolean
   urgentDetail?: string
   todo?: Todo
+  analysisReport?: ItemAnalysisReport
   sortAt: number
   priorityRank: number
 }
@@ -101,6 +111,7 @@ export type BuiltChatTodos = {
   running: ChatTodoRow[]
   idle: ChatTodoRow[]
   doneToday: ChatTodoRow[]
+  reportsToday: ChatTodoRow[]
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -117,6 +128,9 @@ export type FilteredGroup = {
 export type ChatTodosSnapshot = {
   groups: FilteredGroup[]
   doneToday: ChatTodoRow[]
+  reportsToday: ChatTodoRow[]
+  doneTodayCount: number
+  reportsTodayCount: number
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -129,6 +143,8 @@ export type BuildChatTodosLabels = {
   formatDecisionQuestion?: (d: DecisionView) => string
   cleanPermissionQuestion?: (text: string) => string
   draftReady?: string
+  sendFailed?: string
+  sendUnknown?: string
   stepText?: (done: number, total: number) => string
   itemStateText?: (kind: StateKind) => string
   runningStateText?: string
@@ -145,6 +161,7 @@ export type BuildChatTodosInput = {
   projects: readonly ChatTodoProjectInput[]
   bots: Readonly<Record<string, ChatTodoBotInput>>
   now: number
+  tz?: string | null
   isItemRunning?: (itemId: string) => boolean
   labels?: BuildChatTodosLabels
 }
@@ -252,9 +269,10 @@ export function sourceKindForDecision(
   return "chat"
 }
 
-export function decisionTime(created: number, now: number): ChatTodoTime {
+export function decisionTime(created: number, now: number, tz?: string | null): ChatTodoTime {
   if (!created) return { kind: "none" }
-  if (dayOf(created) !== dayOf(now)) return { kind: "date", at: created }
+  const resolvedTz = resolveTodayTz(tz)
+  if (todayKeyIn(created, resolvedTz) !== todayKeyIn(now, resolvedTz)) return { kind: "date", at: created }
   const ageMs = Math.max(0, now - created)
   if (ageMs < ONE_HOUR_MS) {
     return { kind: "minutes", count: Math.max(1, Math.floor(ageMs / ONE_MINUTE_MS)) }
@@ -384,6 +402,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     isItemRunning,
     labels = {},
   } = input
+  const resolvedTz = resolveTodayTz(input.tz)
+  const today = todayKeyIn(now, resolvedTz)
   const itemById = new Map<string, ChatTodoItemInput>()
   for (const it of items) itemById.set(it.id, it)
   const sessionById = new Map<string, SessionView>()
@@ -415,12 +435,20 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const session = d.session_id ? sessionById.get(d.session_id) : undefined
     const question = cleanQ(formatQ(d))
     const title = linked?.t || session?.title || question || labels.orphanTitle || d.id
-    const hasDraft = Boolean(
-      d.draft?.trim() && (d.subject_type === "chan_message" || d.subject_type === "mail_draft"),
+    const isMessageSubject = d.subject_type === "chan_message" || d.subject_type === "mail_draft"
+    const isDraftApproval = isMessageSubject && d.kind === "approve" && Boolean(d.draft?.trim())
+    const isSendFailure = isMessageSubject && d.kind === "fail"
+    const isSendUnknown = isSendFailure && (
+      (d.subject_type === "chan_message" && d.options.includes(CHAN_UNKNOWN_SEND_OPTION)) ||
+      (d.subject_type === "mail_draft" && d.options.includes(MAIL_UNKNOWN_SEND_OPTION))
     )
-    const note = hasDraft
+    const note = isDraftApproval
       ? (labels.draftReady ?? "Draft ready")
-      : (question && question !== title ? question : "")
+      : isSendUnknown
+        ? (labels.sendUnknown ?? "May have been sent, checking")
+        : isSendFailure
+          ? (labels.sendFailed ?? "Not sent")
+          : (question && question !== title ? question : "")
     const proj = projectInfo(linked?.project ?? (session ? matchSessionProject(session.cwd, projects) : null))
     const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
     const harness = visibleHarness(
@@ -450,7 +478,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         sourceKind: srcKind,
         href,
         harness,
-        time: decisionTime(d.created, now),
+        time: decisionTime(d.created, now, resolvedTz),
         dueUrgent: false,
         urgent: true,
         urgentDetail: note || undefined,
@@ -469,17 +497,17 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
 
   /* 2. 我的待办 & 4a. 今日完成个人待办 */
   const openTodos: Todo[] = []
-  const doneToday: ChatTodoRow[] = []
-  const today = dayOf(now)
+  const closedToday: ChatTodoRow[] = []
+  const closedReportKeys = new Set<string>()
   for (const td of todos ?? []) {
     if (td.kind !== "todo") continue
     if (td.state === "done") {
       const closedAt = td.closed ?? td.updated
-      if (closedAt && dayOf(closedAt) === today) {
+      if (closedAt && todayKeyIn(closedAt, resolvedTz) === today) {
         const linked = td.item_id ? itemById.get(td.item_id) : undefined
         const proj = projectInfo(linked?.project ?? null)
         const src = sourceKindForTodo(td)
-        doneToday.push({
+        closedToday.push({
           key: `done:todo:${td.id}`,
           group: "done",
           entityKind: "todo",
@@ -508,8 +536,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
   }
   const todoUrgencyBucket = (td: Todo): number => {
-    if (isOverdue(td, now)) return 0
-    const dd = dueDay(td)
+    if (isOverdue(td, now, resolvedTz)) return 0
+    const dd = dueDay(td, resolvedTz)
     if (dd != null && dd <= today) return 1
     return 2
   }
@@ -518,8 +546,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const linked = td.item_id ? itemById.get(td.item_id) : undefined
     const proj = projectInfo(linked?.project ?? null)
     const src = sourceKindForTodo(td)
-    const dd = dueDay(td)
-    const dueUrgent = dd != null && (isOverdue(td, now) || dd <= today)
+    const dd = dueDay(td, resolvedTz)
+    const dueUrgent = dd != null && (isOverdue(td, now, resolvedTz) || dd <= today)
     const note = linked
       ? (linked.t ? `${linked.id} · ${linked.t}` : linked.id)
       : (td.matter?.title && td.matter.title !== src.label ? td.matter.title : "")
@@ -553,10 +581,14 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
 
   for (const item of items) {
     if (item.arch) continue
-    if (item.st === "done" && item.updated && dayOf(item.updated) === today) {
+    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
+    const state = itemState(item, live)
+    if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
+      const key = `done:item:${item.id}`
+      if (isClosedAnalysisReport(state.kind, item.analysisReport)) closedReportKeys.add(key)
       const proj = projectInfo(item.project)
-      doneToday.push({
-        key: `done:item:${item.id}`,
+      closedToday.push({
+        key,
         group: "done",
         entityKind: "item",
         entityId: item.id,
@@ -571,6 +603,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         time: { kind: "hm", at: item.updated },
         dueUrgent: false,
         urgent: false,
+        ...(item.analysisReport ? { analysisReport: item.analysisReport } : {}),
         sortAt: item.updated,
         priorityRank: 0,
       })
@@ -578,8 +611,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
     if ((item.snoozeUntil ?? 0) > now) continue
     if (decideItemIds.has(item.id)) continue
-    const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
-    const state = itemState(item, live)
     if (laneOf(state) !== "running") continue
 
     const proj = projectInfo(item.project)
@@ -600,7 +631,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         sourceKind: sourceKindForItem(item.src[0]),
         href: `#/items/${item.id}`,
         harness: visibleHarness(null, item.b, bots),
-        time: decisionTime(stalledAt, now),
+        time: decisionTime(stalledAt, now, resolvedTz),
         dueUrgent: false,
         urgent: false,
         sortAt: stalledAt,
@@ -668,7 +699,13 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   running.sort(byRecent)
   idle.sort(byRecent)
 
-  doneToday.sort((a, b) => b.sortAt - a.sortAt || a.key.localeCompare(b.key))
+  const { done: doneToday, reports: reportsToday } = partitionDoneAndReports(
+    closedToday,
+    (row) => closedReportKeys.has(row.key),
+  )
+  const byClosedDesc = (a: ChatTodoRow, b: ChatTodoRow) => b.sortAt - a.sortAt || a.key.localeCompare(b.key)
+  doneToday.sort(byClosedDesc)
+  reportsToday.sort(byClosedDesc)
 
   /* Project counts across all 4 open groups — fixed alphabetical order regardless of count */
   const openRows = [...decide, ...todo, ...running, ...idle]
@@ -695,6 +732,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     running,
     idle,
     doneToday,
+    reportsToday,
     projects: projectOptions,
     unattachedOpenCount,
     totalOpenCount: openRows.length,
@@ -748,9 +786,15 @@ export function applyProjectFilterAndCap(
     }
   })
 
+  const doneTodayCount = built.doneToday.length
+  const reportsTodayCount = built.reportsToday.length
+
   return {
     groups,
     doneToday: built.doneToday,
+    reportsToday: built.reportsToday,
+    doneTodayCount,
+    reportsTodayCount,
     projects: built.projects,
     unattachedOpenCount: built.unattachedOpenCount,
     totalOpenCount: built.totalOpenCount,

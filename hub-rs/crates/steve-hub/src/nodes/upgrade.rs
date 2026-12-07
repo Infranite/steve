@@ -10,9 +10,12 @@
 //! 1. `preparing`: the archive for the Node's target — this Hub's own `steve-node` and `steve` when
 //!    the Node is the Hub's platform, else the published installer archive checked against the
 //!    release's manifest ([`super::install::installer`]) — kept under `<data>/node-upgrades`.
-//! 2. `staging` → `staged`: the Node fetches it over its link (`blob.fetch` under the upgrade's
+//! 2. `staging` → `staged`: the Node fetches it either over signed HTTP `GET /node/upgrades/{operation}`
+//!    (supporting `Range` resume and `ETag`) or over its link (`blob.fetch` under the upgrade's
 //!    operation: only that Node, only that file, only while it stages), checks it and unpacks it
-//!    beside its release ([`Discovery::upgrade_stage`]).
+//!    beside its release ([`Discovery::upgrade_stage`]). Staging fails only after 10 minutes with no
+//!    transfer progress (bytes served by the Hub, HTTP resumes below the high watermark, or Node
+//!    received-byte reports) and no `staged` confirmation.
 //! 3. `draining`: no new turns go to the Node; the Hub waits for its running ones to end. Past the
 //!    drain time the upgrade is given up, unless it was forced (running turns then end with the
 //!    Node's restart and are continued as after any restart). The instance owner may also say
@@ -24,17 +27,32 @@
 //! restart an unfinished upgrade is settled from the Node's state, never run on.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    COOKIE, ETAG, IF_RANGE, RANGE, RETRY_AFTER,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use steve_node_api::*;
+use steve_node_wire::identity;
 use steve_store::Store;
 use steve_store::nodes::{self as store_nodes, UPGRADE_DONE, UpgradeRow};
+use steve_types::devices::{
+    NODE_UPGRADE_REQUESTER_HUB, NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep,
+    NodeUpgradeTransferPath,
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use super::now;
+use super::transfer::{STAGE_STALL, TransferBoard, format_stall_error, format_unpack_timeout};
+use super::{Peer, now};
 
 /// The artifact ids of upgrade archives (`node-upgrade.<operation>`).
 pub use steve_node_api::upgrade_bridge::ARTIFACT_PREFIX;
@@ -47,6 +65,94 @@ pub const BUILD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a cached `probe_build` observation counts as fresh before `GET /api/nodes` marks the
 /// cached build info stale.
 const BUILD_PROBE_FRESH_MS: i64 = 5 * 60 * 1_000;
+/// Read buffer per streamed HTTP chunk of an upgrade archive (constant memory per active download).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Fallback interval between DB phase re-checks while streaming an upgrade archive over HTTP;
+/// normal transitions wake streams immediately via the `TransferBoard` watch channel.
+const STREAM_PHASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Monotonic sequence avoiding any temporary artifact filename collision across concurrent upgrades.
+static TMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolved display attributes for the user who requested the latest Node upgrade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeRequester {
+    pub is_self: bool,
+    pub name: Option<String>,
+}
+
+/// Read buffer size when re-hashing an existing cached upgrade archive inside `spawn_blocking`:
+/// 256 KiB amortizes read syscalls across ~100 MB archives, aligns with streaming chunk scale,
+/// and keeps per-blocking-task heap allocation small.
+const SHA_VERIFY_BUF_BYTES: usize = 256 * 1024;
+
+struct UpgradeEndError {
+    phase: String,
+    message: String,
+    failure: NodeUpgradeFailure,
+}
+
+fn duration_ms_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn reported_staging_done(st: &super::transfer::StagingState) -> u64 {
+    st.node_received.unwrap_or_else(|| {
+        if st.path == Some(NodeUpgradeTransferPath::Http) && st.session_high < st.done {
+            st.session_high
+        } else {
+            st.done
+        }
+    })
+}
+
+fn step_for_hub_phase(phase: &str) -> NodeUpgradeStep {
+    match phase {
+        "preparing" => NodeUpgradeStep::Preparing,
+        "staging" => NodeUpgradeStep::Staging,
+        "staged" | "draining" => NodeUpgradeStep::Draining,
+        "switching" => NodeUpgradeStep::Switching,
+        _ => NodeUpgradeStep::Unknown,
+    }
+}
+
+fn classify_node_failure(
+    state_failure: Option<NodeUpgradeFailure>,
+    raw_error: Option<&str>,
+    phase: &str,
+    default_step: NodeUpgradeStep,
+    staging: Option<&super::transfer::StagingState>,
+) -> (String, NodeUpgradeFailure) {
+    let msg = raw_error.unwrap_or_default().to_string();
+    let backfill_staging = |failure: &mut NodeUpgradeFailure| {
+        if matches!(failure.step, NodeUpgradeStep::Staging)
+            && let Some(st) = staging
+        {
+            failure.path = failure.path.or(st.path);
+            failure.done = failure.done.or_else(|| Some(reported_staging_done(st)));
+            failure.total = failure.total.or((st.total > 0).then_some(st.total));
+        }
+    };
+    if let Some(mut failure) = state_failure {
+        failure.switched = failure.switched || phase == "rolled_back";
+        if failure.detail.is_none() && !msg.is_empty() {
+            failure.detail = Some(msg.clone());
+        }
+        backfill_staging(&mut failure);
+        return (msg, failure);
+    }
+    // Frozen v1 Node errors stay opaque plain text everywhere: never parse strings into typed
+    // codes. Classify from structured phase/step only and preserve raw text as `detail`.
+    let mut failure = if phase == "rolled_back" {
+        NodeUpgradeFailure::new(default_step, NodeUpgradeFailureCode::RolledBack, true)
+    } else {
+        NodeUpgradeFailure::new(default_step, NodeUpgradeFailureCode::NodeFailed, false)
+    };
+    if !msg.is_empty() {
+        failure.detail = Some(msg.clone());
+    }
+    backfill_staging(&mut failure);
+    (msg, failure)
+}
 
 /// What the orchestration needs of the fleet, so tests can stand in.
 pub trait Fleet: Send + Sync {
@@ -65,6 +171,10 @@ pub trait Fleet: Send + Sync {
     }
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
+    /// Shared transfer progress & HTTP stream cancellation board (when backed by [`LiveFleet`]).
+    fn upgrade_transfers(&self) -> Option<Arc<TransferBoard>> {
+        None
+    }
 }
 
 /// The real fleet: each Node's link and coordinator.
@@ -96,13 +206,17 @@ impl Fleet for LiveFleet {
             rt.set_paused(on);
         }
     }
+    fn upgrade_transfers(&self) -> Option<Arc<TransferBoard>> {
+        Some(self.fleet.upgrade_transfers())
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Timing {
     pub poll: Duration,
-    /// Fetching and unpacking on the Node.
-    pub stage: Duration,
+    /// Maximum silence with no transfer progress or unpack completion before staging fails
+    /// ([`STAGE_STALL`]).
+    pub stage_stall: Duration,
     /// Waiting for the Node's turns to end (`STEVE_NODE_UPGRADE_DRAIN_SECS`, default 30 min).
     pub drain: Duration,
     /// The new release's time to link before the Node goes back (`STEVE_NODE_UPGRADE_HEALTH_SECS`,
@@ -122,7 +236,7 @@ impl Timing {
         };
         Timing {
             poll: Duration::from_secs(2),
-            stage: Duration::from_secs(30 * 60),
+            stage_stall: STAGE_STALL,
             drain: Duration::from_secs(secs("STEVE_NODE_UPGRADE_DRAIN_SECS", 30 * 60)),
             health: Duration::from_secs(secs("STEVE_NODE_UPGRADE_HEALTH_SECS", 180)),
             probe: BUILD_PROBE_TIMEOUT,
@@ -159,6 +273,8 @@ pub struct Upgrades {
     /// Upgrades the owner asked to switch now: their drain stops waiting. Kept in memory only, as
     /// an upgrade cut off by a Hub restart is settled, never run on.
     switch_now: Mutex<HashSet<String>>,
+    /// In-memory staging progress & active HTTP stream cancellation board.
+    transfers: Arc<TransferBoard>,
 }
 
 fn hub_build() -> Option<BuildIdentity> {
@@ -201,6 +317,7 @@ impl Upgrades {
         hub: Option<BuildIdentity>,
         release_dir: Option<PathBuf>,
     ) -> Arc<Self> {
+        let transfers = fleet.upgrade_transfers().unwrap_or_default();
         Arc::new(Upgrades {
             store,
             data_dir,
@@ -213,7 +330,12 @@ impl Upgrades {
             stale: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             switch_now: Mutex::new(HashSet::new()),
+            transfers,
         })
+    }
+
+    pub fn transfers(&self) -> Arc<TransferBoard> {
+        self.transfers.clone()
     }
 
     pub fn hub(&self) -> Option<&BuildIdentity> {
@@ -471,6 +593,7 @@ impl Upgrades {
             force,
             phase: "preparing".into(),
             error: None,
+            failure: None,
             created: now(),
             updated: now(),
         };
@@ -532,14 +655,41 @@ impl Upgrades {
             .ok()?
     }
 
-    async fn phase(&self, op: &str, phase: &str, error: Option<String>) {
-        let (store, op2, phase2) = (self.store.clone(), op.to_string(), phase.to_string());
+    async fn phase(
+        &self,
+        op: &str,
+        phase: &str,
+        error: Option<String>,
+        failure: Option<&NodeUpgradeFailure>,
+    ) {
+        let (store, op2, phase2, failure2) = (
+            self.store.clone(),
+            op.to_string(),
+            phase.to_string(),
+            failure.cloned(),
+        );
         let r = tokio::task::spawn_blocking(move || {
-            store.write(|tx| store_nodes::upgrade_phase(tx, &op2, &phase2, error.as_deref(), now()))
+            store.write(|tx| {
+                store_nodes::upgrade_phase(
+                    tx,
+                    &op2,
+                    &phase2,
+                    error.as_deref(),
+                    failure2.as_ref(),
+                    now(),
+                )
+            })
         })
         .await;
         if !matches!(r, Ok(Ok(_))) {
             tracing::error!("node upgrade {op}: writing {phase}: {r:?}");
+        }
+        // Finish in-memory staging tracking after the DB row leaves `staging` so a concurrent HTTP
+        // request cannot see `staging` in SQLite after `finish_staging` removed its entry.
+        // Deliberately runs even if the DB write above failed so active streams and staging state
+        // do not linger once the Hub decided this upgrade left `staging`.
+        if phase != "staging" {
+            self.transfers.finish_staging(op);
         }
     }
 
@@ -606,21 +756,29 @@ impl Upgrades {
         if held {
             self.fleet.hold(&node, false);
         }
-        let (phase, error) = match end {
-            Ok(phase) => (phase, None),
-            Err((phase, e)) => (phase, Some(e)),
+        let (phase, plain_error, failure) = match end {
+            Ok(phase) => (phase, None, None),
+            Err(e) => (e.phase, Some(e.message), Some(e.failure)),
         };
         tracing::info!(
             node,
             op,
             phase,
-            error = error.as_deref().unwrap_or(""),
+            error = plain_error.as_deref().unwrap_or(""),
             "node upgrade"
         );
-        self.finish(op, &node, &phase, error).await;
+        self.finish(op, &node, &phase, plain_error, failure.as_ref())
+            .await;
     }
 
-    async fn finish(&self, op: &str, node: &str, phase: &str, error: Option<String>) {
+    async fn finish(
+        &self,
+        op: &str,
+        node: &str,
+        phase: &str,
+        error: Option<String>,
+        failure: Option<&NodeUpgradeFailure>,
+    ) {
         // Once the switch succeeds, the pre-upgrade observation is obsolete even if the
         // follow-up probe cannot reach the Node. Publish the terminal phase after refreshing.
         if phase == "succeeded" {
@@ -628,24 +786,53 @@ impl Upgrades {
         }
         self.look(node).await;
         self.switch_now.lock().unwrap().remove(op);
-        self.phase(op, phase, error).await;
+        self.phase(op, phase, error, failure).await;
     }
 
     /// The upgrade's steps; how it ended.
-    async fn drive(&self, row: &UpgradeRow, held: &mut bool) -> Result<String, (String, String)> {
-        let failed = |e: String| ("failed".to_string(), e);
+    async fn drive(
+        &self,
+        row: &UpgradeRow,
+        held: &mut bool,
+    ) -> Result<String, Box<UpgradeEndError>> {
+        let prepare_failed = |message: String| {
+            let mut failure = NodeUpgradeFailure::new(
+                NodeUpgradeStep::Preparing,
+                NodeUpgradeFailureCode::PrepareFailed,
+                false,
+            );
+            failure.detail = (!message.is_empty()).then_some(message.clone());
+            Box::new(UpgradeEndError {
+                phase: "failed".to_string(),
+                message,
+                failure,
+            })
+        };
+        let stage_refused = |message: String, detail: Option<String>| {
+            let mut failure = NodeUpgradeFailure::new(
+                NodeUpgradeStep::Staging,
+                NodeUpgradeFailureCode::StageRefused,
+                false,
+            );
+            failure.detail = detail.or_else(|| (!message.is_empty()).then_some(message.clone()));
+            Box::new(UpgradeEndError {
+                phase: "failed".to_string(),
+                message,
+                failure,
+            })
+        };
         let op = row.operation_id.as_str();
-        let node = NodeId::new(row.node_id.clone()).map_err(|e| failed(e.to_string()))?;
-        let operation = OperationId::new(op).map_err(|e| failed(e.to_string()))?;
+        let node = NodeId::new(row.node_id.clone()).map_err(|e| prepare_failed(e.to_string()))?;
+        let operation = OperationId::new(op).map_err(|e| prepare_failed(e.to_string()))?;
         let build = BuildIdentity {
             version: row.version.clone(),
             commit: row.commit_sha.clone(),
             target: row.target.clone(),
         };
         let (file, sha256, size) = self
-            .artifact(&build)
+            .artifact(op, &build)
             .await
-            .map_err(|e| failed(format!("preparing the release: {e:#}")))?;
+            .map_err(|e| prepare_failed(format!("preparing the release: {e:#}")))?;
         {
             let (store, op2, file2, sha2) = (
                 self.store.clone(),
@@ -665,15 +852,17 @@ impl Upgrades {
                 })
             })
             .await
-            .map_err(|e| failed(e.to_string()))?
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| prepare_failed(e.to_string()))?
+            .map_err(|e| prepare_failed(e.to_string()))?;
         }
-        self.phase(op, "staging", None).await;
+        self.transfers.begin(op, size);
+        self.phase(op, "staging", None, None).await;
         let d = self.fleet.discovery(&node);
         let ask = NodeUpgrade {
             operation: operation.clone(),
             build: build.clone(),
-            artifact: ArtifactId::new(row.artifact.clone()).map_err(|e| failed(e.to_string()))?,
+            artifact: ArtifactId::new(row.artifact.clone())
+                .map_err(|e| stage_refused(e.to_string(), None))?,
             size,
             sha256,
             health_secs: self.timing.health.as_secs() as u32,
@@ -682,16 +871,39 @@ impl Upgrades {
             Ok(_) => {}
             // it may have taken it: ask below
             Err(e) if matches!(e.code, Code::OutcomeUnknown | Code::Unavailable) => {}
-            Err(e) => return Err(failed(format!("the node refused: {}", e.safe_detail))),
+            Err(e) => {
+                let msg = format!("the node refused: {}", e.safe_detail);
+                let detail = (!e.safe_detail.is_empty()).then_some(e.safe_detail);
+                return Err(stage_refused(msg, detail));
+            }
         }
         let s = self
-            .wait(&*d, &operation, self.timing.stage, |p| p != "staging")
+            .wait_staging(&*d, &operation, size)
             .await
-            .ok_or_else(|| failed("the node did not finish staging in time".into()))?;
+            .map_err(|b| {
+                let (message, failure) = *b;
+                Box::new(UpgradeEndError {
+                    phase: "failed".to_string(),
+                    message,
+                    failure,
+                })
+            })?;
         if s.phase != "staged" {
-            return Err((s.phase.clone(), s.error.unwrap_or_default()));
+            let staging = self.transfers.staging_state(op);
+            let (message, failure) = classify_node_failure(
+                s.failure,
+                s.error.as_deref(),
+                &s.phase,
+                NodeUpgradeStep::Staging,
+                staging.as_ref(),
+            );
+            return Err(Box::new(UpgradeEndError {
+                phase: s.phase,
+                message,
+                failure,
+            }));
         }
-        self.phase(op, "draining", None).await;
+        self.phase(op, "draining", None, None).await;
         self.fleet.hold(&row.node_id, true);
         *held = true;
         let until = tokio::time::Instant::now() + self.timing.drain;
@@ -717,14 +929,26 @@ impl Upgrades {
                         force: false,
                     })
                     .await;
-                return Err(failed(format!(
+                let msg = format!(
                     "{running} turns still ran after {} s; nothing was switched",
                     self.timing.drain.as_secs()
-                )));
+                );
+                let mut failure = NodeUpgradeFailure::new(
+                    NodeUpgradeStep::Draining,
+                    NodeUpgradeFailureCode::DrainTimeout,
+                    false,
+                );
+                failure.running_turns = Some(running);
+                failure.duration_ms = Some(duration_ms_u64(self.timing.drain));
+                return Err(Box::new(UpgradeEndError {
+                    phase: "failed".to_string(),
+                    message: msg,
+                    failure,
+                }));
             }
             tokio::time::sleep(self.timing.poll).await;
         }
-        self.phase(op, "switching", None).await;
+        self.phase(op, "switching", None, None).await;
         // the Node may still finish something the Hub counted as done: a little patience
         loop {
             match d
@@ -750,10 +974,18 @@ impl Upgrades {
                             force: false,
                         })
                         .await;
-                    return Err(failed(format!(
-                        "the node refused to switch: {}",
-                        e.safe_detail
-                    )));
+                    let msg = format!("the node refused to switch: {}", e.safe_detail);
+                    let mut failure = NodeUpgradeFailure::new(
+                        NodeUpgradeStep::Switching,
+                        NodeUpgradeFailureCode::SwitchRefused,
+                        false,
+                    );
+                    failure.detail = (!e.safe_detail.is_empty()).then_some(e.safe_detail);
+                    return Err(Box::new(UpgradeEndError {
+                        phase: "failed".to_string(),
+                        message: msg,
+                        failure,
+                    }));
                 }
             }
         }
@@ -765,11 +997,121 @@ impl Upgrades {
             .await
         {
             Some(s) if s.phase == "succeeded" => Ok("succeeded".into()),
-            Some(s) => Err((s.phase, s.error.unwrap_or_default())),
-            None => Err((
-                "unknown".into(),
-                "the node did not say how the switch ended".into(),
-            )),
+            Some(s) => {
+                let (message, failure) = classify_node_failure(
+                    s.failure,
+                    s.error.as_deref(),
+                    &s.phase,
+                    NodeUpgradeStep::Switching,
+                    None,
+                );
+                Err(Box::new(UpgradeEndError {
+                    phase: s.phase,
+                    message,
+                    failure,
+                }))
+            }
+            None => Err(Box::new(UpgradeEndError {
+                phase: "unknown".into(),
+                message: "the node did not say how the switch ended".into(),
+                failure: NodeUpgradeFailure::new(
+                    NodeUpgradeStep::Switching,
+                    NodeUpgradeFailureCode::SwitchUnknown,
+                    false,
+                ),
+            })),
+        }
+    }
+
+    /// Waits for `staging` to finish using one inactivity rule: fails if [`Timing::stage_stall`]
+    /// elapses with no progress (bytes served, HTTP resumes, or Node received-byte reports) and no
+    /// `staged` completion.
+    async fn wait_staging(
+        &self,
+        d: &dyn Discovery,
+        op: &OperationId,
+        size: u64,
+    ) -> Result<NodeUpgradeState, Box<(String, NodeUpgradeFailure)>> {
+        let fallback_start = tokio::time::Instant::now();
+        loop {
+            if let Ok(s) = d.upgrade_status(op.clone()).await
+                && s.phase != "staging"
+            {
+                return Ok(s);
+            }
+            let (done, session_high, node_received, total, path, last_activity, completed_at) =
+                match self.transfers.staging_state(op.as_str()) {
+                    Some(st) => (
+                        st.done,
+                        st.session_high,
+                        st.node_received,
+                        if st.total > 0 { st.total } else { size },
+                        st.path,
+                        st.last_byte_instant.unwrap_or(st.started_at),
+                        st.completed_at,
+                    ),
+                    None => (
+                        0,
+                        0,
+                        None,
+                        size,
+                        None,
+                        fallback_start,
+                        (size == 0).then_some(fallback_start),
+                    ),
+                };
+            if last_activity.elapsed() >= self.timing.stage_stall {
+                let path_label = path.map_or("none", NodeUpgradeTransferPath::metric_label);
+                let waiting_unpack = node_received.map_or(completed_at.is_some(), |r| r >= total);
+                if waiting_unpack {
+                    metrics::counter!(
+                        "steve_hub_node_upgrade_stage_failures_total",
+                        "reason" => "unpack_timeout",
+                        "path" => path_label,
+                    )
+                    .increment(1);
+                    let mut failure = NodeUpgradeFailure::new(
+                        NodeUpgradeStep::Staging,
+                        NodeUpgradeFailureCode::UnpackTimeout,
+                        false,
+                    );
+                    failure.path = path;
+                    failure.done = Some(total);
+                    failure.total = Some(total);
+                    failure.duration_ms = Some(duration_ms_u64(self.timing.stage_stall));
+                    return Err(Box::new((
+                        format_unpack_timeout(total, total, path, self.timing.stage_stall),
+                        failure,
+                    )));
+                }
+                let reported_done = node_received.unwrap_or_else(|| {
+                    if path == Some(NodeUpgradeTransferPath::Http) && session_high < done {
+                        session_high
+                    } else {
+                        done
+                    }
+                });
+                metrics::counter!(
+                    "steve_hub_node_upgrade_stage_failures_total",
+                    "reason" => "stall",
+                    "path" => path_label,
+                )
+                .increment(1);
+                let mut failure = NodeUpgradeFailure::new(
+                    NodeUpgradeStep::Staging,
+                    NodeUpgradeFailureCode::StageStall,
+                    false,
+                );
+                failure.path = path;
+                failure.done = Some(reported_done);
+                failure.total = Some(total);
+                failure.duration_ms = Some(duration_ms_u64(self.timing.stage_stall));
+                return Err(Box::new((
+                    format_stall_error(reported_done, total, path, self.timing.stage_stall),
+                    failure,
+                )));
+            }
+            tokio::time::sleep(self.timing.poll).await;
         }
     }
 
@@ -796,15 +1138,17 @@ impl Upgrades {
         }
     }
 
-    /// The archive for `build` (the Hub's), as a file under `<data>/node-upgrades`: its path,
-    /// SHA256 and size.
-    async fn artifact(&self, build: &BuildIdentity) -> anyhow::Result<(PathBuf, String, u64)> {
+    /// Content-addressed archive for `build` under `<data>/node-upgrades/<sha256>.tar.gz`.
+    /// Written via a per-operation temp file and atomic rename so concurrent upgrades for the
+    /// same target never race; reused verbatim when already present.
+    async fn artifact(
+        &self,
+        op: &str,
+        build: &BuildIdentity,
+    ) -> anyhow::Result<(PathBuf, String, u64)> {
         let dir = self.data_dir.join("node-upgrades");
         tokio::fs::create_dir_all(&dir).await?;
-        let file = dir.join(format!(
-            "steve-node-{}-{}.tar.gz",
-            build.version, build.target
-        ));
+        let cache = dir.join("cache");
         let local = self
             .release_dir
             .clone()
@@ -812,14 +1156,38 @@ impl Upgrades {
         let bytes = upgrade_archive(
             build,
             local,
-            super::install::installer(&build.version, &build.commit, &build.target),
+            super::install::installer(&build.version, &build.commit, &build.target, Some(&cache)),
         )
         .await?;
         let sha = hex::encode(Sha256::digest(&bytes));
-        let tmp = file.with_extension("tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, &file).await?;
-        Ok((file, sha, bytes.len() as u64))
+        let size = bytes.len() as u64;
+        let file = dir.join(format!("{sha}.tar.gz"));
+        if existing_archive_matches_sha(&file, size, &sha).await {
+            return Ok((file, sha, size));
+        }
+        let safe_op: String = op
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let seq = TMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{sha}.{safe_op}.{seq}.tmp"));
+        let write_and_rename: std::io::Result<()> = async {
+            tokio::fs::write(&tmp, &bytes).await?;
+            tokio::fs::rename(&tmp, &file).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = write_and_rename {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        Ok((file, sha, size))
     }
 
     /// Settles upgrades a Hub restart left unfinished, from the Node's own state.
@@ -860,12 +1228,21 @@ impl Upgrades {
                     &row.commit_sha,
                 )
             });
-        let (phase, error) = match s {
-            _ if observed => ("succeeded".to_string(), None),
-            None => (
-                "unknown".to_string(),
-                Some("the hub restarted; the node never said".to_string()),
-            ),
+        let default_step = step_for_hub_phase(&row.phase);
+        let (phase, error, failure) = match s {
+            _ if observed => ("succeeded".to_string(), None, None),
+            None => {
+                let failure = NodeUpgradeFailure::new(
+                    default_step,
+                    NodeUpgradeFailureCode::HubRestartedUnknown,
+                    false,
+                );
+                (
+                    "unknown".to_string(),
+                    Some("the hub restarted; the node never said".to_string()),
+                    Some(failure),
+                )
+            }
             Some(s) if s.phase == "staged" || s.phase == "staging" => {
                 let _ = d
                     .upgrade_switch(UpgradeSwitch {
@@ -874,12 +1251,37 @@ impl Upgrades {
                         force: false,
                     })
                     .await;
+                let step = if s.phase == "staged" && default_step == NodeUpgradeStep::Staging {
+                    NodeUpgradeStep::Draining
+                } else {
+                    default_step
+                };
+                let failure =
+                    NodeUpgradeFailure::new(step, NodeUpgradeFailureCode::HubRestarted, false);
                 (
                     "failed".into(),
-                    Some("the hub restarted during the upgrade".into()),
+                    Some("the hub restarted during the upgrade".to_string()),
+                    Some(failure),
                 )
             }
-            Some(s) if s.is_terminal() => (s.phase.clone(), s.error.clone()),
+            Some(s) if s.is_terminal() => {
+                if s.phase == "succeeded" {
+                    (s.phase.clone(), s.error.clone(), None)
+                } else {
+                    let (msg, failure) = classify_node_failure(
+                        s.failure,
+                        s.error.as_deref(),
+                        &s.phase,
+                        default_step,
+                        None,
+                    );
+                    (
+                        s.phase.clone(),
+                        (!msg.is_empty()).then_some(msg),
+                        Some(failure),
+                    )
+                }
+            }
             // switching or linked: it ends on its own
             Some(_) => match self
                 .wait(&*d, &operation, limit, |p| {
@@ -887,14 +1289,40 @@ impl Upgrades {
                 })
                 .await
             {
-                Some(s) => (s.phase.clone(), s.error.clone()),
-                None => (
-                    "unknown".into(),
-                    Some("the node did not say how the switch ended".into()),
-                ),
+                Some(s) => {
+                    if s.phase == "succeeded" {
+                        (s.phase.clone(), s.error.clone(), None)
+                    } else {
+                        let (msg, failure) = classify_node_failure(
+                            s.failure,
+                            s.error.as_deref(),
+                            &s.phase,
+                            NodeUpgradeStep::Switching,
+                            None,
+                        );
+                        (
+                            s.phase.clone(),
+                            (!msg.is_empty()).then_some(msg),
+                            Some(failure),
+                        )
+                    }
+                }
+                None => {
+                    let failure = NodeUpgradeFailure::new(
+                        NodeUpgradeStep::Switching,
+                        NodeUpgradeFailureCode::SwitchUnknown,
+                        false,
+                    );
+                    (
+                        "unknown".into(),
+                        Some("the node did not say how the switch ended".to_string()),
+                        Some(failure),
+                    )
+                }
             },
         };
-        self.finish(&op, &row.node_id, &phase, error).await;
+        self.finish(&op, &row.node_id, &phase, error, failure.as_ref())
+            .await;
     }
 
     /// One pass of the `auto` policy: every linked Node that may be upgraded on its own and runs
@@ -968,7 +1396,10 @@ impl Upgrades {
                     }) {
                         return;
                     }
-                    match me.start(&n.node_id, "hub", false).await {
+                    match me
+                        .start(&n.node_id, NODE_UPGRADE_REQUESTER_HUB, false)
+                        .await
+                    {
                         Ok(op) => tracing::info!(
                             node = n.node_id,
                             op,
@@ -1000,6 +1431,7 @@ impl Upgrades {
         node: &steve_store::nodes::NodeRow,
         default: &str,
         latest: Option<&UpgradeRow>,
+        requester: Option<&UpgradeRequester>,
     ) -> Value {
         let seen = self.seen(&node.node_id);
         let current_gen = self.fleet.link_generation(&node.node_id);
@@ -1024,6 +1456,23 @@ impl Upgrades {
         let protocol_older = upgrade_only
             .then(|| self.fleet.protocol_older(&node.node_id))
             .flatten();
+        let transfer = latest
+            .filter(|r| r.phase == "staging")
+            .and_then(|r| self.transfers.snapshot(&r.operation_id));
+        let latest_view = latest.map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "requested_by_self".to_string(),
+                    json!(requester.is_some_and(|q| q.is_self)),
+                );
+                obj.insert(
+                    "requested_by_name".to_string(),
+                    json!(requester.and_then(|q| q.name.as_deref())),
+                );
+            }
+            v
+        });
         json!({
             "build": seen.as_ref().and_then(|s| s.build.clone()),
             "checked_at": seen.as_ref().map(|s| s.at),
@@ -1034,7 +1483,8 @@ impl Upgrades {
             "reason": why,
             "link_mode": link_mode,
             "protocol_older": protocol_older,
-            "latest": latest,
+            "latest": latest_view,
+            "transfer": transfer,
         })
     }
 }
@@ -1089,8 +1539,21 @@ fn own_bundle(release: &Path, build: &BuildIdentity) -> anyhow::Result<Vec<u8>> 
     Ok(tar.into_inner()?.finish()?)
 }
 
+fn checked_archive_path(data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    path.starts_with(data_dir.join("node-upgrades"))
+        .then_some(path)
+}
+
 /// `blob.fetch` of an upgrade archive: granted to the Node the upgrade is for, under its
 /// operation, while it stages.
+#[allow(clippy::too_many_arguments)]
 pub fn read_chunk(
     store: &Store,
     data_dir: &Path,
@@ -1099,6 +1562,7 @@ pub fn read_chunk(
     id: &ArtifactId,
     offset: u64,
     max: u32,
+    transfers: Option<&TransferBoard>,
 ) -> ApiResult<ReadChunk> {
     use std::io::{Read, Seek, SeekFrom};
     let denied = || Error::new(Code::Forbidden, "artifact not granted to this operation");
@@ -1106,12 +1570,13 @@ pub fn read_chunk(
         .read(|c| store_nodes::upgrade_get(c, operation.as_str()))
         .map_err(|e| Error::new(Code::Internal, e.to_string()))?
         .ok_or_else(denied)?;
-    let path = PathBuf::from(&row.file);
+    let Some(path) = checked_archive_path(data_dir, &row.file) else {
+        return Err(denied());
+    };
     if row.node_id != node.as_str()
         || row.artifact != id.as_str()
         || row.phase != "staging"
         || row.size <= 0
-        || !path.starts_with(data_dir.join("node-upgrades"))
     {
         return Err(denied());
     }
@@ -1133,6 +1598,15 @@ pub fn read_chunk(
     let mut bytes = vec![0; len];
     f.read_exact(&mut bytes)
         .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+    if let Some(board) = transfers {
+        board.record_chunk(
+            operation.as_str(),
+            NodeUpgradeTransferPath::Link,
+            offset,
+            len as u64,
+            size,
+        );
+    }
     Ok(ReadChunk {
         offset,
         eof: offset + len as u64 == size,
@@ -1274,6 +1748,651 @@ pub async fn put_default(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RangeSpec {
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_u64_strict(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u64>().ok())
+        .flatten()
+}
+
+fn parse_byte_range(raw: &str, total: u64) -> RangeSpec {
+    let raw = raw.trim();
+    let Some(prefix) = raw.get(..6) else {
+        return RangeSpec::Full;
+    };
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return RangeSpec::Full;
+    }
+    let spec = raw[6..].trim();
+    if spec.contains(',') {
+        return RangeSpec::Full;
+    }
+    if total == 0 {
+        return RangeSpec::Unsatisfiable;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return RangeSpec::Full;
+    };
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
+    if start_s.is_empty() {
+        let Some(suffix) = parse_u64_strict(end_s) else {
+            return RangeSpec::Full;
+        };
+        if suffix == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        let len = suffix.min(total);
+        return RangeSpec::Partial(total - len, total - 1);
+    }
+    let Some(start) = parse_u64_strict(start_s) else {
+        return RangeSpec::Full;
+    };
+    if start >= total {
+        return RangeSpec::Unsatisfiable;
+    }
+    if end_s.is_empty() {
+        return RangeSpec::Partial(start, total - 1);
+    }
+    let Some(end) = parse_u64_strict(end_s) else {
+        return RangeSpec::Full;
+    };
+    if end < start {
+        return RangeSpec::Full;
+    }
+    RangeSpec::Partial(start, end.min(total - 1))
+}
+
+async fn existing_archive_matches_sha(path: &Path, size: u64, expected_sha: &str) -> bool {
+    let path = path.to_path_buf();
+    let expected = expected_sha.to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let Ok(meta) = f.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != size {
+            return false;
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; SHA_VERIFY_BUF_BYTES];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => return hex::encode(hasher.finalize()) == expected,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(first)
+}
+
+#[derive(Clone, Copy)]
+enum UpgradeHttpEndpoint {
+    Archive,
+    Progress,
+}
+
+impl UpgradeHttpEndpoint {
+    fn limiter_prefix(self) -> &'static str {
+        match self {
+            Self::Archive => "upgrade",
+            Self::Progress => "upgrade-progress",
+        }
+    }
+
+    fn count(self, status: &'static str, reason: &'static str) {
+        match self {
+            Self::Archive => metrics::counter!(
+                "steve_hub_node_upgrade_http_requests_total",
+                "status" => status,
+                "reason" => reason,
+            )
+            .increment(1),
+            Self::Progress => metrics::counter!(
+                "steve_hub_node_upgrade_progress_reports_total",
+                "status" => status,
+                "reason" => reason,
+            )
+            .increment(1),
+        }
+    }
+
+    fn denied(self, reason: &'static str) -> Response {
+        self.count("403", reason);
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+/// Maximum JSON body size accepted by `POST /node/upgrades/{operation}/progress` (`{"received": u64}`).
+const PROGRESS_BODY_MAX_BYTES: usize = 256;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeProgressBody {
+    received: u64,
+}
+
+struct AuthenticatedUpgradePeer {
+    node_id: String,
+    at_ms: i64,
+    sig: Vec<u8>,
+    pubkey: [u8; 32],
+}
+
+fn retry_after_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
+async fn authenticate_upgrade_peer(
+    svc: &NodeService,
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    operation: &str,
+    endpoint: UpgradeHttpEndpoint,
+) -> Result<AuthenticatedUpgradePeer, Box<Response>> {
+    if !svc.ingress.allows(peer, headers) {
+        return Err(Box::new(endpoint.denied("ingress")));
+    }
+    if headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE) {
+        return Err(Box::new(endpoint.denied("owner_credential")));
+    }
+    let (Some(node_id), Some(at_raw), Some(sig_hex)) = (
+        single_header(headers, identity::UPGRADE_FETCH_NODE_HEADER).filter(|s| !s.is_empty()),
+        single_header(headers, identity::UPGRADE_FETCH_AT_HEADER),
+        single_header(headers, identity::UPGRADE_FETCH_SIG_HEADER),
+    ) else {
+        return Err(Box::new(endpoint.denied("missing_headers")));
+    };
+    let (Ok(at_ms), Ok(sig)) = (at_raw.trim().parse::<i64>(), hex::decode(sig_hex.trim())) else {
+        return Err(Box::new(endpoint.denied("malformed_headers")));
+    };
+    if let Err(wait) = svc.limiter.check_wait(&super::pairing::code_hash(&format!(
+        "{}:{node_id}:{operation}",
+        endpoint.limiter_prefix()
+    ))) {
+        endpoint.count("429", "rate_limit");
+        let mut resp = err(429, "slow down");
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, v);
+        }
+        return Err(Box::new(resp));
+    }
+    let hub_ms = now();
+    if hub_ms.abs_diff(at_ms) > identity::UPGRADE_FETCH_MAX_SKEW_MS as u64 {
+        endpoint.count("403", "clock_skew");
+        return Err(Box::new(json_response(
+            403,
+            &json!(identity::UpgradeHttpRefusal::ClockSkew { hub_ms }),
+        )));
+    }
+    let node_id = node_id.to_string();
+    let (store, lookup_node) = (svc.store.clone(), node_id.clone());
+    let link_key = tokio::task::spawn_blocking(move || {
+        store.read(|r| steve_store::node_directory::link_key(r, &lookup_node))
+    })
+    .await;
+    let pubkey = match link_key {
+        Ok(Ok(Some(k))) => match <[u8; 32]>::try_from(k.as_slice()) {
+            Ok(k) => k,
+            Err(_) => return Err(Box::new(endpoint.denied("bad_pubkey"))),
+        },
+        Ok(Ok(None)) => return Err(Box::new(endpoint.denied("unknown_node"))),
+        Ok(Err(e)) => {
+            tracing::error!(node = %node_id, op = %operation, error = %e, "node upgrade link_key read failed");
+            return Err(Box::new(err(500, "internal")));
+        }
+        Err(e) => {
+            tracing::error!(node = %node_id, op = %operation, error = %e, "node upgrade link_key task failed");
+            return Err(Box::new(err(500, "internal")));
+        }
+    };
+    Ok(AuthenticatedUpgradePeer {
+        node_id,
+        at_ms,
+        sig,
+        pubkey,
+    })
+}
+
+async fn load_staging_upgrade_row(
+    store: &Store,
+    node_id: &str,
+    operation: &str,
+    endpoint: UpgradeHttpEndpoint,
+) -> Result<UpgradeRow, Box<Response>> {
+    let (store, lookup_op) = (store.clone(), operation.to_string());
+    let row = match tokio::task::spawn_blocking(move || {
+        store.read(|r| store_nodes::upgrade_get(r, &lookup_op))
+    })
+    .await
+    {
+        Ok(Ok(Some(row))) => row,
+        Ok(Ok(None)) => return Err(Box::new(endpoint.denied("unknown_operation"))),
+        Ok(Err(e)) => {
+            tracing::error!(node = %node_id, op = %operation, error = %e, "node upgrade row read failed");
+            return Err(Box::new(err(500, "internal")));
+        }
+        Err(e) => {
+            tracing::error!(node = %node_id, op = %operation, error = %e, "node upgrade row task failed");
+            return Err(Box::new(err(500, "internal")));
+        }
+    };
+    if row.node_id != node_id {
+        return Err(Box::new(endpoint.denied("wrong_node")));
+    }
+    if row.phase != "staging" || row.size <= 0 || row.sha256.is_empty() {
+        endpoint.count("409", "not_staging");
+        return Err(Box::new(err(409, "upgrade is no longer staging")));
+    }
+    Ok(row)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PhaseProbe {
+    StillStaging,
+    LeftStaging,
+    ReadError(String),
+}
+
+type PhaseChecker = Arc<dyn Fn(String) -> BoxFuture<'static, PhaseProbe> + Send + Sync>;
+
+fn store_phase_checker(store: Store) -> PhaseChecker {
+    Arc::new(move |op: String| {
+        let store = store.clone();
+        Box::pin(async move {
+            match tokio::task::spawn_blocking(move || {
+                store.read(|c| store_nodes::upgrade_get(c, &op))
+            })
+            .await
+            {
+                Ok(Ok(Some(row))) if row.phase == "staging" => PhaseProbe::StillStaging,
+                Ok(Ok(_)) => PhaseProbe::LeftStaging,
+                Ok(Err(e)) => PhaseProbe::ReadError(e.to_string()),
+                Err(e) => PhaseProbe::ReadError(e.to_string()),
+            }
+        })
+    })
+}
+
+struct ArchiveStreamState {
+    op: String,
+    file: tokio::fs::File,
+    pos: u64,
+    remaining: u64,
+    total: u64,
+    buf: Vec<u8>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    check_phase: PhaseChecker,
+    pending_check: Option<tokio::task::JoinHandle<PhaseProbe>>,
+    transfers: Arc<TransferBoard>,
+    last_check: tokio::time::Instant,
+    started: std::time::Instant,
+}
+
+impl Drop for ArchiveStreamState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_check.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn handle_phase_probe(
+    op: &str,
+    probe: Result<PhaseProbe, tokio::task::JoinError>,
+    started: std::time::Instant,
+) -> Result<(), std::io::Error> {
+    let probe = match probe {
+        Ok(p) => p,
+        Err(e) => PhaseProbe::ReadError(e.to_string()),
+    };
+    match probe {
+        PhaseProbe::StillStaging => Ok(()),
+        PhaseProbe::LeftStaging => {
+            metrics::histogram!(
+                "steve_hub_node_upgrade_http_stream_duration_seconds",
+                "outcome" => "cancelled",
+            )
+            .record(started.elapsed().as_secs_f64());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "upgrade left staging",
+            ))
+        }
+        PhaseProbe::ReadError(why) => {
+            tracing::warn!(
+                op = %op,
+                error = %why,
+                "node upgrade stream phase recheck failed; keeping stream open"
+            );
+            crate::metrics::once!(
+                counter "steve_hub_node_upgrade_http_phase_check_errors_total"
+            )
+            .increment(1);
+            Ok(())
+        }
+    }
+}
+
+async fn next_archive_chunk(
+    mut state: ArchiveStreamState,
+) -> Result<Option<(axum::body::Bytes, ArchiveStreamState)>, std::io::Error> {
+    let aborted = || {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "upgrade left staging",
+        )
+    };
+    loop {
+        if state.remaining == 0 {
+            metrics::histogram!(
+                "steve_hub_node_upgrade_http_stream_duration_seconds",
+                "outcome" => "ok",
+            )
+            .record(state.started.elapsed().as_secs_f64());
+            return Ok(None);
+        }
+        if *state.cancel_rx.borrow() {
+            metrics::histogram!(
+                "steve_hub_node_upgrade_http_stream_duration_seconds",
+                "outcome" => "cancelled",
+            )
+            .record(state.started.elapsed().as_secs_f64());
+            return Err(aborted());
+        }
+        // Poll the background DB phase check only between chunk reads rather than inside `select!`:
+        // `tokio::fs::File::read` runs inside `spawn_blocking` and advances the OS cursor, so
+        // dropping an in-flight read on a non-fatal probe completion would skip bytes silently.
+        if state
+            .pending_check
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            let handle = state.pending_check.take().expect("checked");
+            state.last_check = tokio::time::Instant::now();
+            handle_phase_probe(&state.op, handle.await, state.started)?;
+        } else if state.pending_check.is_none()
+            && state.last_check.elapsed() >= STREAM_PHASE_CHECK_INTERVAL
+        {
+            state.pending_check = Some(tokio::spawn((state.check_phase)(state.op.clone())));
+            tokio::task::yield_now().await;
+            if state
+                .pending_check
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                let handle = state.pending_check.take().expect("checked");
+                state.last_check = tokio::time::Instant::now();
+                handle_phase_probe(&state.op, handle.await, state.started)?;
+            }
+        }
+        let to_read = (state.remaining as usize).min(STREAM_CHUNK_BYTES);
+        tokio::select! {
+            biased;
+            changed = state.cancel_rx.changed() => {
+                if changed.is_err() || *state.cancel_rx.borrow() {
+                    metrics::histogram!(
+                        "steve_hub_node_upgrade_http_stream_duration_seconds",
+                        "outcome" => "cancelled",
+                    )
+                    .record(state.started.elapsed().as_secs_f64());
+                    return Err(aborted());
+                }
+            }
+            read_res = state.file.read(&mut state.buf[..to_read]) => {
+                let n = match read_res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        metrics::histogram!(
+                            "steve_hub_node_upgrade_http_stream_duration_seconds",
+                            "outcome" => "io_error",
+                        )
+                        .record(state.started.elapsed().as_secs_f64());
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    metrics::histogram!(
+                        "steve_hub_node_upgrade_http_stream_duration_seconds",
+                        "outcome" => "truncated",
+                    )
+                    .record(state.started.elapsed().as_secs_f64());
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "archive truncated on disk",
+                    ));
+                }
+                state.transfers.record_chunk(
+                    &state.op,
+                    NodeUpgradeTransferPath::Http,
+                    state.pos,
+                    n as u64,
+                    state.total,
+                );
+                let chunk = axum::body::Bytes::copy_from_slice(&state.buf[..n]);
+                state.pos += n as u64;
+                state.remaining -= n as u64;
+                return Ok(Some((chunk, state)));
+            }
+        }
+    }
+}
+
+/// `GET /node/upgrades/{operation}`: streams the upgrade archive to the authenticated paired
+/// Node during `staging` with HTTP `Range` support. Cookies and bearer tokens are always refused.
+pub async fn serve_archive(
+    State(svc): State<Arc<NodeService>>,
+    method: axum::http::Method,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    UrlPath(operation): UrlPath<String>,
+) -> Response {
+    let endpoint = UpgradeHttpEndpoint::Archive;
+    let auth = match authenticate_upgrade_peer(&svc, peer, &headers, &operation, endpoint).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    let msg = identity::upgrade_fetch_message(&svc.hub_id, &auth.node_id, &operation, auth.at_ms);
+    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
+        return endpoint.denied("bad_signature");
+    }
+    let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
+    {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let Some(checked) = checked_archive_path(svc.fleet.data_dir(), &row.file) else {
+        return endpoint.denied("bad_path");
+    };
+    let upgrades_dir = svc.fleet.data_dir().join("node-upgrades");
+    let Ok(canon_dir) = tokio::fs::canonicalize(&upgrades_dir).await else {
+        return err(409, "the upgrade archive is gone");
+    };
+    let Ok(canon_file) = tokio::fs::canonicalize(&checked).await else {
+        return err(409, "the upgrade archive is gone");
+    };
+    if !canon_file.starts_with(&canon_dir) {
+        return endpoint.denied("bad_path");
+    }
+    let mut file = match tokio::fs::File::open(&canon_file).await {
+        Ok(f) => f,
+        Err(_) => return err(409, "the upgrade archive is gone"),
+    };
+    let Ok(meta) = file.metadata().await else {
+        return err(500, "internal");
+    };
+    let total = meta.len();
+    if !meta.is_file() || total != row.size as u64 {
+        return err(409, "the upgrade archive changed");
+    }
+
+    let etag = format!("\"{}\"", row.sha256);
+    let if_range_matches = match headers.get_all(IF_RANGE).iter().count() {
+        0 => true,
+        1 => single_header(&headers, IF_RANGE.as_str()).is_some_and(|v| v.trim() == etag),
+        _ => false,
+    };
+    let range = if !if_range_matches {
+        RangeSpec::Full
+    } else if let Some(raw) = single_header(&headers, RANGE.as_str()) {
+        parse_byte_range(raw, total)
+    } else {
+        RangeSpec::Full
+    };
+
+    let (status, start, end) = match range {
+        RangeSpec::Full => (StatusCode::OK, 0, total - 1),
+        RangeSpec::Partial(s, e) => (StatusCode::PARTIAL_CONTENT, s, e),
+        RangeSpec::Unsatisfiable => {
+            endpoint.count("416", "unsatisfiable_range");
+            let mut resp = Response::new(axum::body::Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                h.insert(CONTENT_RANGE, v);
+            }
+            h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                h.insert(ETAG, v);
+            }
+            return resp;
+        }
+    };
+
+    let content_len = end - start + 1;
+    let transfers = svc.fleet.upgrade_transfers();
+    let body = if method == axum::http::Method::HEAD {
+        if !transfers.is_active(&operation) {
+            endpoint.count("409", "not_staging");
+            return err(409, "upgrade is no longer staging");
+        }
+        axum::body::Body::empty()
+    } else {
+        let Some(cancel_rx) = transfers.open_http(&operation, start) else {
+            endpoint.count("409", "not_staging");
+            return err(409, "upgrade is no longer staging");
+        };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return err(500, "internal");
+        }
+        let state = ArchiveStreamState {
+            op: operation,
+            file,
+            pos: start,
+            remaining: content_len,
+            total,
+            buf: vec![0u8; STREAM_CHUNK_BYTES],
+            cancel_rx,
+            check_phase: store_phase_checker(svc.store.clone()),
+            pending_check: None,
+            transfers,
+            last_check: tokio::time::Instant::now(),
+            started: std::time::Instant::now(),
+        };
+        axum::body::Body::from_stream(futures::stream::try_unfold(state, next_archive_chunk))
+    };
+    endpoint.count(
+        if status == StatusCode::PARTIAL_CONTENT {
+            "206"
+        } else {
+            "200"
+        },
+        "ok",
+    );
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&content_len.to_string()) {
+        h.insert(CONTENT_LENGTH, v);
+    }
+    if status == StatusCode::PARTIAL_CONTENT
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+    {
+        h.insert(CONTENT_RANGE, v);
+    }
+    resp
+}
+
+/// `POST /node/upgrades/{operation}/progress`: records the paired Node's monotonically advancing
+/// received byte count while `operation` is actively `staging`, refreshing the Hub's stall watchdog.
+pub async fn report_progress(
+    State(svc): State<Arc<NodeService>>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    UrlPath(operation): UrlPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    let endpoint = UpgradeHttpEndpoint::Progress;
+    let auth = match authenticate_upgrade_peer(&svc, peer, &headers, &operation, endpoint).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    let raw = match axum::body::to_bytes(body, PROGRESS_BODY_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            endpoint.count("400", "bad_body");
+            return err(400, "invalid progress payload");
+        }
+    };
+    let parsed: UpgradeProgressBody = match serde_json::from_slice(&raw) {
+        Ok(p) => p,
+        Err(_) => {
+            endpoint.count("400", "bad_body");
+            return err(400, "invalid progress payload");
+        }
+    };
+    let msg = identity::upgrade_progress_message(
+        &svc.hub_id,
+        &auth.node_id,
+        &operation,
+        auth.at_ms,
+        parsed.received,
+    );
+    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
+        return endpoint.denied("bad_signature");
+    }
+    let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
+    {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    if parsed.received > row.size as u64 {
+        endpoint.count("400", "out_of_range");
+        return err(400, "received exceeds archive size");
+    }
+    let transfers = svc.fleet.upgrade_transfers();
+    if !transfers.is_active(&operation) {
+        endpoint.count("409", "not_staging");
+        return err(409, "upgrade is no longer staging");
+    }
+    transfers.record_node_received(&operation, parsed.received);
+    endpoint.count("204", "ok");
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,7 +2492,7 @@ mod tests {
         });
         let timing = Timing {
             poll: Duration::from_millis(20),
-            stage: Duration::from_secs(5),
+            stage_stall: Duration::from_secs(5),
             drain: Duration::from_millis(drain_ms),
             health: Duration::from_secs(1),
             probe: BUILD_PROBE_TIMEOUT,
@@ -1435,6 +2554,7 @@ mod tests {
                 &id,
                 offset,
                 max,
+                None,
             )
             .map_err(upgrade_v1::Error::from)?;
             steve_node_wire::upgrade::encode(upgrade_v1::FetchResponse::from(chunk))
@@ -1457,22 +2577,24 @@ mod tests {
             if method == upgrade_v1::UPGRADE_STAGE {
                 let request: upgrade_v1::StageRequest =
                     steve_node_wire::upgrade::decode(p.clone())?;
-                let operation = upgrade_bridge::operation(request.operation)?;
-                let artifact = ArtifactId::new(format!("{ARTIFACT_PREFIX}{operation}")).unwrap();
-                let files = steve_node_wire::RemoteFiles(self.link.clone());
+                let conn = self.link.current().ok_or_else(|| {
+                    upgrade_v1::Error::from(steve_node_api::Error::later(
+                        steve_node_api::Code::Unavailable,
+                        "hub not connected",
+                    ))
+                })?;
                 let mut bytes = vec![];
                 loop {
-                    let chunk = files
-                        .fetch(
-                            FileAccess::Operation {
-                                operation: operation.clone(),
-                            },
-                            artifact.clone(),
-                            bytes.len() as u64,
-                            steve_node_wire::envelope::CHUNK_BYTES,
-                        )
+                    let payload = steve_node_wire::upgrade::encode(upgrade_v1::FetchRequest {
+                        operation: request.operation.clone(),
+                        offset: bytes.len() as u64,
+                        max: steve_node_wire::envelope::CHUNK_BYTES,
+                    })?;
+                    let raw = conn
+                        .call_upgrade(upgrade_v1::UPGRADE_FETCH, payload, None)
                         .await
                         .map_err(upgrade_v1::Error::from)?;
+                    let chunk: upgrade_v1::FetchResponse = steve_node_wire::upgrade::decode(raw)?;
                     assert_eq!(chunk.offset, bytes.len() as u64);
                     bytes.extend(chunk.bytes);
                     if chunk.eof {
@@ -1521,7 +2643,7 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None);
+        let view = f.up.view(&row, "notify", None, None);
         assert_eq!(view["link_mode"], "upgrade_only");
         assert_eq!(view["protocol_older"], "node");
         assert_eq!(view["reason"], "outdated");
@@ -2061,7 +3183,7 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None);
+        let view = f.up.view(&row, "notify", None, None);
         assert_eq!(view["reason"], "manual");
         assert_eq!(view["can"], false);
         assert_eq!(view["link_mode"], "upgrade_only");
@@ -2151,6 +3273,7 @@ mod tests {
             force: false,
             phase: "staging".into(),
             error: None,
+            failure: None,
             created: 1,
             updated: 1,
         };
@@ -2162,22 +3285,22 @@ mod tests {
             OperationId::new("nup_x").unwrap(),
             ArtifactId::new(row.artifact.clone()).unwrap(),
         );
-        let c = read_chunk(&f.store, &f.data, &n, &op, &id, 4, 4).unwrap();
+        let c = read_chunk(&f.store, &f.data, &n, &op, &id, 4, 4, None).unwrap();
         assert_eq!((c.bytes.as_slice(), c.eof), (&b"4567"[..], false));
         let other = NodeId::new("n_b").unwrap();
         assert_eq!(
-            read_chunk(&f.store, &f.data, &other, &op, &id, 0, 4)
+            read_chunk(&f.store, &f.data, &other, &op, &id, 0, 4, None)
                 .unwrap_err()
                 .code,
             Code::Forbidden
         );
         let wrong_op = OperationId::new("nup_y").unwrap();
-        assert!(read_chunk(&f.store, &f.data, &n, &wrong_op, &id, 0, 4).is_err());
+        assert!(read_chunk(&f.store, &f.data, &n, &wrong_op, &id, 0, 4, None).is_err());
         f.store
-            .write(|tx| store_nodes::upgrade_phase(tx, "nup_x", "staged", None, 2))
+            .write(|tx| store_nodes::upgrade_phase(tx, "nup_x", "staged", None, None, 2))
             .unwrap();
         assert_eq!(
-            read_chunk(&f.store, &f.data, &n, &op, &id, 0, 4)
+            read_chunk(&f.store, &f.data, &n, &op, &id, 0, 4, None)
                 .unwrap_err()
                 .code,
             Code::Forbidden,
@@ -2204,6 +3327,7 @@ mod tests {
             force: false,
             phase: "failed".into(),
             error: Some("the hub restarted during the upgrade".into()),
+            failure: None,
             created: 100,
             updated: 200,
         };
@@ -2268,6 +3392,7 @@ mod tests {
             force: false,
             phase: "failed".into(),
             error: Some("switch timed out".into()),
+            failure: None,
             created: 300,
             updated: 400,
         };
@@ -2300,6 +3425,7 @@ mod tests {
             force: false,
             phase: "failed".into(),
             error: Some("legacy timeout".into()),
+            failure: None,
             created: 500,
             updated: 600,
         };
@@ -2329,7 +3455,7 @@ mod tests {
             .into_iter()
             .find(|n| n.node_id == "n_a")
             .expect("node row");
-        let fresh_view = f.up.view(&node_row, "manual", None);
+        let fresh_view = f.up.view(&node_row, "manual", None, None);
         assert_eq!(fresh_view["stale"], false);
         assert_eq!(fresh_view["checked_at"], first.at);
         assert_eq!(fresh_view["build"]["version"], "1.0.0");
@@ -2339,7 +3465,7 @@ mod tests {
         let detached = steve_node_wire::RemoteNode::new(NodeId::new("n_a").unwrap());
         *f.fleet.remote.lock().unwrap() = Some(detached);
         assert!(f.up.look("n_a").await.is_none());
-        let stale_view = f.up.view(&node_row, "manual", None);
+        let stale_view = f.up.view(&node_row, "manual", None, None);
         assert_eq!(stale_view["stale"], true);
         assert_eq!(stale_view["checked_at"], first.at);
         assert_eq!(stale_view["build"]["version"], "1.0.0");
@@ -2347,7 +3473,7 @@ mod tests {
         // Recovery clears the stale flag.
         *f.fleet.remote.lock().unwrap() = None;
         let recovered = f.up.look("n_a").await.expect("recovered build probe");
-        let recovered_view = f.up.view(&node_row, "manual", None);
+        let recovered_view = f.up.view(&node_row, "manual", None, None);
         assert_eq!(recovered_view["stale"], false);
         assert_eq!(recovered_view["checked_at"], recovered.at);
     }
@@ -2502,7 +3628,7 @@ mod tests {
                 .is_some_and(|b| b.version == "2.0.0")
         })
         .await;
-        let view_gen2 = up.view(&node_row, "manual", None);
+        let view_gen2 = up.view(&node_row, "manual", None, None);
         assert_eq!(view_gen2["stale"], false);
         assert_eq!(view_gen2["build"]["version"], "2.0.0");
 
@@ -2511,7 +3637,7 @@ mod tests {
             .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_err = up.view(&node_row, "manual", None);
+        let view_after_late_err = up.view(&node_row, "manual", None, None);
         assert_eq!(view_after_late_err["stale"], false);
         assert_eq!(view_after_late_err["build"]["version"], "2.0.0");
 
@@ -2540,7 +3666,7 @@ mod tests {
         .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_ok = up.view(&node_row, "manual", None);
+        let view_after_late_ok = up.view(&node_row, "manual", None, None);
         assert_eq!(view_after_late_ok["stale"], false);
         assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
     }
@@ -2559,10 +3685,11 @@ mod tests {
                 file: String::new(),
                 sha256: String::new(),
                 size: 0,
-                requested_by: "hub".into(),
+                requested_by: NODE_UPGRADE_REQUESTER_HUB.into(),
                 force: false,
                 phase: phase.into(),
                 error: (phase != "succeeded").then(|| "prior failure".into()),
+                failure: None,
                 created: ts,
                 updated: ts,
             };
@@ -2876,6 +4003,7 @@ mod tests {
                     previous: Some("0.25.0".into()),
                     error: (init_phase == "rolled_back" || init_phase == "failed")
                         .then(|| "switch failed".into()),
+                    failure: None,
                     updated: Timestamp(1),
                 }),
                 status_calls: AtomicUsize::new(0),
@@ -2892,10 +4020,11 @@ mod tests {
                 file: String::new(),
                 sha256: String::new(),
                 size: 0,
-                requested_by: "hub".into(),
+                requested_by: NODE_UPGRADE_REQUESTER_HUB.into(),
                 force: false,
                 phase: "switching".into(),
                 error: None,
+                failure: None,
                 created: 1,
                 updated: 1,
             };
@@ -2904,7 +4033,7 @@ mod tests {
                 .unwrap();
             let timing = Timing {
                 poll: Duration::from_millis(15),
-                stage: Duration::from_secs(5),
+                stage_stall: Duration::from_secs(5),
                 drain: Duration::from_secs(1),
                 health: Duration::from_secs(1),
                 probe: BUILD_PROBE_TIMEOUT,
@@ -2984,5 +4113,966 @@ mod tests {
             make("nup_settle_dev", build("0.25.0", 'a'), "", "staged");
         up5.settle(row5).await;
         assert_eq!(up5.row("nup_settle_dev").await.unwrap().phase, "succeeded");
+
+        // 5. Hub restarted while draining -> settle derives Draining step from row.phase.
+        let (_d6, _s6, _b6, _disc6, up6, mut row6) = make(
+            "nup_settle_draining",
+            build("0.25.0", 'a'),
+            &"b".repeat(40),
+            "staged",
+        );
+        row6.phase = "draining".into();
+        up6.settle(row6).await;
+        let r6 = up6.row("nup_settle_draining").await.unwrap();
+        assert_eq!(r6.phase, "failed");
+        let f6 = r6.failure.expect("structured HubRestarted failure");
+        assert_eq!(f6.step, NodeUpgradeStep::Draining);
+        assert_eq!(f6.code, NodeUpgradeFailureCode::HubRestarted);
+        assert!(!f6.switched);
+
+        // 6. Hub restarted while row was `staging` after Node already reached `staged` -> Draining step.
+        let (_d7, _s7, _b7, _disc7, up7, mut row7) = make(
+            "nup_settle_staged_node",
+            build("0.25.0", 'a'),
+            &"b".repeat(40),
+            "staged",
+        );
+        row7.phase = "staging".into();
+        up7.settle(row7).await;
+        let r7 = up7.row("nup_settle_staged_node").await.unwrap();
+        assert_eq!(r7.phase, "failed");
+        let f7 = r7.failure.expect("structured HubRestarted failure");
+        assert_eq!(f7.step, NodeUpgradeStep::Draining);
+        assert_eq!(f7.code, NodeUpgradeFailureCode::HubRestarted);
+        assert!(!f7.switched);
+    }
+
+    struct StagingDiscovery {
+        base: Arc<FakeNode>,
+        phase: Mutex<String>,
+        staged_ask: Mutex<Option<NodeUpgrade>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Discovery for StagingDiscovery {
+        async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+            self.base.history(page).await
+        }
+        async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+            self.base.import_history(c).await
+        }
+        async fn import_page(
+            &self,
+            import: OperationId,
+            page: PageRequest,
+        ) -> ApiResult<ImportedPage> {
+            self.base.import_page(import, page).await
+        }
+        async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+            self.base.locate(source).await
+        }
+        async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+            self.base.set_session_capacity(sessions).await
+        }
+        async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+            self.base.probe(fresh).await
+        }
+        async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+            self.base.probe_build().await
+        }
+        async fn upgrade_stage(&self, upgrade: NodeUpgrade) -> ApiResult<NodeUpgradeState> {
+            let op = upgrade.operation.clone();
+            let v = upgrade.build.version.clone();
+            *self.staged_ask.lock().unwrap() = Some(upgrade);
+            Ok(NodeUpgradeState {
+                operation: op,
+                phase: self.phase.lock().unwrap().clone(),
+                version: v,
+                previous: Some("1.0.0".into()),
+                error: None,
+                failure: None,
+                updated: Timestamp(1),
+            })
+        }
+        async fn upgrade_switch(&self, s: UpgradeSwitch) -> ApiResult<NodeUpgradeState> {
+            if s.abandon {
+                *self.phase.lock().unwrap() = "abandoned".into();
+                return Ok(NodeUpgradeState {
+                    operation: s.operation,
+                    phase: "abandoned".into(),
+                    version: "2.0.0".into(),
+                    previous: Some("1.0.0".into()),
+                    error: None,
+                    failure: None,
+                    updated: Timestamp(1),
+                });
+            }
+            self.base.set_build(Some(build("2.0.0", 'b')));
+            *self.phase.lock().unwrap() = "succeeded".into();
+            Ok(NodeUpgradeState {
+                operation: s.operation,
+                phase: "succeeded".into(),
+                version: "2.0.0".into(),
+                previous: Some("1.0.0".into()),
+                error: None,
+                failure: None,
+                updated: Timestamp(1),
+            })
+        }
+        async fn upgrade_status(&self, op: OperationId) -> ApiResult<NodeUpgradeState> {
+            Ok(NodeUpgradeState {
+                operation: op,
+                phase: self.phase.lock().unwrap().clone(),
+                version: "2.0.0".into(),
+                previous: Some("1.0.0".into()),
+                error: None,
+                failure: None,
+                updated: Timestamp(1),
+            })
+        }
+    }
+
+    struct StagingFleet {
+        disc: Arc<StagingDiscovery>,
+        transfers: Arc<super::super::transfer::TransferBoard>,
+    }
+
+    impl Fleet for StagingFleet {
+        fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+            self.disc.clone()
+        }
+        fn linked(&self, _: &str) -> bool {
+            true
+        }
+        fn hold(&self, _: &str, _: bool) {}
+        fn upgrade_transfers(&self) -> Option<Arc<super::super::transfer::TransferBoard>> {
+            Some(self.transfers.clone())
+        }
+    }
+
+    fn staging_fixture(
+        stage_stall: Duration,
+        poll: Duration,
+    ) -> (
+        tempfile::TempDir,
+        Store,
+        PathBuf,
+        Arc<StagingDiscovery>,
+        Arc<Upgrades>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+        let release = dir.path().join("release");
+        std::fs::create_dir_all(release.join("bin")).unwrap();
+        let hub = build("2.0.0", 'b');
+        std::fs::write(
+            release.join("release.json"),
+            json!({"format_version":1,"version":hub.version,"commit":hub.commit}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(release.join("bin/steve-node"), vec![0x5au8; 8192]).unwrap();
+        std::fs::write(release.join("bin/steve"), b"maintenance CLI fixture\n").unwrap();
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("1.0.0", 'a')));
+        let disc = Arc::new(StagingDiscovery {
+            base,
+            phase: Mutex::new("staging".into()),
+            staged_ask: Mutex::new(None),
+        });
+        let fleet = Arc::new(StagingFleet {
+            disc: disc.clone(),
+            transfers: Arc::new(super::super::transfer::TransferBoard::default()),
+        });
+        let timing = Timing {
+            poll,
+            stage_stall,
+            drain: Duration::from_secs(1),
+            health: Duration::from_secs(1),
+            probe: BUILD_PROBE_TIMEOUT,
+        };
+        let data = dir.path().join("data");
+        let up = Upgrades::with(
+            store.clone(),
+            data.clone(),
+            fleet,
+            timing,
+            Some(hub),
+            Some(release),
+        );
+        (dir, store, data, disc, up)
+    }
+
+    #[tokio::test]
+    async fn slow_continuous_fetcher_exceeds_stall_window_and_succeeds() {
+        let (_dir, store, data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let n = NodeId::new("n_a").unwrap();
+        let op_id = OperationId::new(op.clone()).unwrap();
+        let mut offset = 0u64;
+        // Freeze time once staging has begun and verify 18 minutes of steady chunks survive a
+        // 10-minute inactivity stall window deterministically.
+        tokio::time::pause();
+        for _ in 0..9 {
+            let chunk = read_chunk(
+                &store,
+                &data,
+                &n,
+                &op_id,
+                &ask.artifact,
+                offset,
+                16,
+                Some(&up.transfers()),
+            )
+            .unwrap();
+            offset += chunk.bytes.len() as u64;
+            assert!(!chunk.eof);
+            tokio::time::advance(Duration::from_secs(120)).await;
+            tokio::task::yield_now().await;
+        }
+        loop {
+            let chunk = read_chunk(
+                &store,
+                &data,
+                &n,
+                &op_id,
+                &ask.artifact,
+                offset,
+                256 * 1024,
+                Some(&up.transfers()),
+            )
+            .unwrap();
+            offset += chunk.bytes.len() as u64;
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(offset, ask.size);
+        *disc.phase.lock().unwrap() = "staged".into();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let done = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(done.phase, "succeeded", "{:?}", done.error);
+    }
+
+    #[tokio::test]
+    async fn stalled_node_fails_naming_bytes_and_stall_duration() {
+        let (_dir, store, data, disc, up) =
+            staging_fixture(Duration::from_millis(120), Duration::from_millis(15));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let n = NodeId::new("n_a").unwrap();
+        let op_id = OperationId::new(op.clone()).unwrap();
+        let half = (ask.size / 2).max(1) as u32;
+        let chunk = read_chunk(
+            &store,
+            &data,
+            &n,
+            &op_id,
+            &ask.artifact,
+            0,
+            half,
+            Some(&up.transfers()),
+        )
+        .unwrap();
+        assert!(!chunk.eof);
+        let ended_row = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(ended_row.phase, "failed");
+        let plain = ended_row.error.clone().unwrap_or_default();
+        let failure = ended_row.failure.clone().expect("structured stall failure");
+        assert_eq!(failure.step, NodeUpgradeStep::Staging);
+        assert_eq!(failure.code, NodeUpgradeFailureCode::StageStall);
+        assert!(!failure.switched);
+        assert_eq!(failure.path, Some(NodeUpgradeTransferPath::Link));
+        assert_eq!(failure.done, Some(chunk.bytes.len() as u64));
+        assert_eq!(failure.total, Some(ask.size));
+        assert_eq!(failure.duration_ms, Some(120));
+        assert!(
+            plain.contains("link")
+                && plain.contains("120 ms")
+                && plain.contains(&super::super::transfer::format_bytes(
+                    chunk.bytes.len() as u64
+                ))
+                && plain.contains(&super::super::transfer::format_bytes(ask.size)),
+            "unexpected stall error: {plain}"
+        );
+        let node = store
+            .read(|db| store_nodes::get(db, "n_a"))
+            .unwrap()
+            .unwrap();
+        let req = UpgradeRequester {
+            is_self: true,
+            name: Some("Alice".into()),
+        };
+        let viewed = up.view(&node, "notify", Some(&ended_row), Some(&req));
+        assert_eq!(viewed["latest"]["error"], plain);
+        assert_eq!(viewed["latest"]["failure"]["code"], "stage_stall");
+        assert_eq!(viewed["latest"]["failure"]["switched"], false);
+        assert_eq!(viewed["latest"]["requested_by_self"], true);
+        assert_eq!(viewed["latest"]["requested_by_name"], "Alice");
+    }
+
+    #[tokio::test]
+    async fn unpack_timeout_after_all_bytes_served_fails_clearly() {
+        let (_dir, store, data, disc, up) =
+            staging_fixture(Duration::from_millis(120), Duration::from_millis(15));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let n = NodeId::new("n_a").unwrap();
+        let op_id = OperationId::new(op.clone()).unwrap();
+        let chunk = read_chunk(
+            &store,
+            &data,
+            &n,
+            &op_id,
+            &ask.artifact,
+            0,
+            256 * 1024,
+            Some(&up.transfers()),
+        )
+        .unwrap();
+        assert!(chunk.eof);
+        let ended_row = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(ended_row.phase, "failed");
+        let plain = ended_row.error.clone().unwrap_or_default();
+        let failure = ended_row
+            .failure
+            .clone()
+            .expect("structured unpack timeout failure");
+        assert_eq!(failure.step, NodeUpgradeStep::Staging);
+        assert_eq!(failure.code, NodeUpgradeFailureCode::UnpackTimeout);
+        assert!(!failure.switched);
+        assert_eq!(failure.path, Some(NodeUpgradeTransferPath::Link));
+        assert_eq!(failure.done, Some(ask.size));
+        assert_eq!(failure.total, Some(ask.size));
+        assert_eq!(failure.duration_ms, Some(120));
+        assert!(
+            plain.contains("120 ms")
+                && plain.contains(&super::super::transfer::format_bytes(ask.size)),
+            "unexpected unpack timeout error: {plain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_target_artifacts_yield_intact_archives() {
+        let f = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        let target = build("2.0.0", 'b');
+        let res = futures::future::join_all([
+            f.up.artifact("nup_race_1", &target),
+            f.up.artifact("nup_race_2", &target),
+            f.up.artifact("nup_race_3", &target),
+            f.up.artifact("nup_race_4", &target),
+        ])
+        .await;
+        let first = res[0].as_ref().expect("artifact 1");
+        let expected_name = format!("{}.tar.gz", first.1);
+        assert_eq!(
+            first.0.file_name().unwrap().to_str().unwrap(),
+            expected_name
+        );
+        let bytes = std::fs::read(&first.0).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), first.1);
+        assert_eq!(bytes.len() as u64, first.2);
+        for item in &res[1..] {
+            let got = item.as_ref().expect("concurrent artifact");
+            assert_eq!(got, first);
+        }
+        let entries: Vec<String> = std::fs::read_dir(f.data.join("node-upgrades"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![expected_name], "no stray temp files");
+    }
+
+    #[tokio::test]
+    async fn own_bundle_and_artifact_are_byte_identical_across_calls() {
+        let f = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        let release = f.up.release_dir.clone().unwrap();
+        let target = build("2.0.0", 'b');
+        let raw1 = own_bundle(&release, &target).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let raw2 = own_bundle(&release, &target).unwrap();
+        let sha1 = hex::encode(Sha256::digest(&raw1));
+        assert_eq!(sha1, hex::encode(Sha256::digest(&raw2)));
+        assert_eq!(raw1, raw2, "own_bundle output must be byte-identical");
+        eprintln!(
+            "own_bundle header={:02x?} sha256={} len={}",
+            &raw1[..10],
+            sha1,
+            raw1.len()
+        );
+        // Record gzip header determinism facts: [1f, 8b, 08, flags, mtime(4), xfl, os].
+        assert_eq!(
+            &raw1[..8],
+            &[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+
+        let a1 = f.up.artifact("nup_det_1", &target).await.unwrap();
+        let a2 = f.up.artifact("nup_det_2", &target).await.unwrap();
+        assert_eq!(a1, a2);
+    }
+
+    #[tokio::test]
+    async fn view_includes_transfer_while_staging_and_clears_after() {
+        let f = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        let row = UpgradeRow {
+            operation_id: "nup_view".into(),
+            node_id: "n_a".into(),
+            version: "2.0.0".into(),
+            commit_sha: "b".repeat(40),
+            target: TARGET.into(),
+            from_version: Some("1.0.0".into()),
+            artifact: format!("{ARTIFACT_PREFIX}nup_view"),
+            file: f.data.join("node-upgrades/x.tar.gz").display().to_string(),
+            sha256: "a".repeat(64),
+            size: 1000,
+            requested_by: "u".into(),
+            force: false,
+            phase: "staging".into(),
+            error: None,
+            failure: None,
+            created: 1,
+            updated: 1,
+        };
+        f.store
+            .write(|tx| store_nodes::upgrade_insert(tx, &row))
+            .unwrap();
+        f.up.transfers().begin("nup_view", 1000);
+        f.up.transfers()
+            .record_chunk("nup_view", NodeUpgradeTransferPath::Http, 0, 400, 1000);
+        let node = f
+            .store
+            .read(|db| store_nodes::get(db, "n_a"))
+            .unwrap()
+            .unwrap();
+        let v = f.up.view(&node, "notify", Some(&row), None);
+        assert_eq!(v["transfer"]["done"], 400);
+        assert_eq!(v["transfer"]["total"], 1000);
+        assert_eq!(v["transfer"]["path"], "http");
+        assert_eq!(v["transfer"]["restarts"], 0);
+        assert!(v["transfer"]["last_byte_at"].as_i64().is_some());
+
+        f.up.phase("nup_view", "staged", None, None).await;
+        let updated = f.up.row("nup_view").await.unwrap();
+        let v_after = f.up.view(&node, "notify", Some(&updated), None);
+        assert!(v_after["transfer"].is_null());
+    }
+
+    #[tokio::test]
+    async fn view_uses_structured_failure_column_and_never_parses_v1_error_text() {
+        let f = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        let mut dl_stall = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::DownloadStall,
+            false,
+        );
+        dl_stall.path = Some(NodeUpgradeTransferPath::Http);
+        dl_stall.offset = Some(12 * 1024 * 1024);
+        dl_stall.total = Some(93 * 1024 * 1024);
+        dl_stall.duration_ms = Some(90_000);
+        let (msg, f_dl) = classify_node_failure(
+            Some(dl_stall),
+            Some("node download stalled at offset 12582912"),
+            "failed",
+            NodeUpgradeStep::Staging,
+            None,
+        );
+        assert_eq!(msg, "node download stalled at offset 12582912");
+        assert_eq!(f_dl.code, NodeUpgradeFailureCode::DownloadStall);
+        assert_eq!(f_dl.offset, Some(12 * 1024 * 1024));
+        assert!(!f_dl.switched);
+
+        // Frozen v1 `rolled_back` without structured failure classifies as `RolledBack`, keeping
+        // raw text in `detail` without assuming a cause.
+        let (v1_msg, f_v1_rb) = classify_node_failure(
+            None,
+            Some("candidate process exited early"),
+            "rolled_back",
+            NodeUpgradeStep::Switching,
+            None,
+        );
+        assert_eq!(v1_msg, "candidate process exited early");
+        assert_eq!(f_v1_rb.step, NodeUpgradeStep::Switching);
+        assert_eq!(f_v1_rb.code, NodeUpgradeFailureCode::RolledBack);
+        assert!(f_v1_rb.switched);
+        assert_eq!(
+            f_v1_rb.detail.as_deref(),
+            Some("candidate process exited early")
+        );
+
+        // Ordinary-mode explicit `RollbackFailedHealth` stays intact.
+        let explicit_rb = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Linking,
+            NodeUpgradeFailureCode::RollbackFailedHealth,
+            true,
+        );
+        let (_, f_explicit_rb) = classify_node_failure(
+            Some(explicit_rb),
+            Some("never re-linked within 30 s"),
+            "rolled_back",
+            NodeUpgradeStep::Switching,
+            None,
+        );
+        assert_eq!(
+            f_explicit_rb.code,
+            NodeUpgradeFailureCode::RollbackFailedHealth
+        );
+        assert!(f_explicit_rb.switched);
+
+        // Frozen v1 JSON-shaped text in `error` is never parsed into structured failure fields.
+        let raw_json_like = r#"{"code":"checksum_mismatch","step":"staging"}"#;
+        let (raw_msg, f_raw) = classify_node_failure(
+            None,
+            Some(raw_json_like),
+            "failed",
+            NodeUpgradeStep::Staging,
+            None,
+        );
+        assert_eq!(raw_msg, raw_json_like);
+        assert_eq!(f_raw.code, NodeUpgradeFailureCode::NodeFailed);
+        assert_eq!(f_raw.detail.as_deref(), Some(raw_json_like));
+
+        let mut sha = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::ChecksumMismatch,
+            false,
+        );
+        sha.expected_sha256 = Some("a".repeat(64));
+        sha.actual_sha256 = Some("b".repeat(64));
+        let row = UpgradeRow {
+            operation_id: "nup_sha".into(),
+            node_id: "n_a".into(),
+            version: "2.0.0".into(),
+            commit_sha: "b".repeat(40),
+            target: TARGET.into(),
+            from_version: Some("1.0.0".into()),
+            artifact: format!("{ARTIFACT_PREFIX}nup_sha"),
+            file: String::new(),
+            sha256: "a".repeat(64),
+            size: 1000,
+            requested_by: "usr_bob".into(),
+            force: false,
+            phase: "failed".into(),
+            error: Some("sha256 mismatch on archive".into()),
+            failure: Some(sha),
+            created: 1,
+            updated: 2,
+        };
+        let node = f
+            .store
+            .read(|db| store_nodes::get(db, "n_a"))
+            .unwrap()
+            .unwrap();
+        let req = UpgradeRequester {
+            is_self: false,
+            name: Some("Bob".into()),
+        };
+        let v_sha = f.up.view(&node, "notify", Some(&row), Some(&req));
+        assert_eq!(v_sha["latest"]["error"], "sha256 mismatch on archive");
+        assert_eq!(v_sha["latest"]["failure"]["code"], "checksum_mismatch");
+        assert_eq!(v_sha["latest"]["failure"]["switched"], false);
+        assert_eq!(v_sha["latest"]["requested_by_self"], false);
+        assert_eq!(v_sha["latest"]["requested_by_name"], "Bob");
+
+        // A row without structured failure metadata keeps raw error untouched and failure: null in `view()`.
+        let mut legacy = row.clone();
+        legacy.error = Some(raw_json_like.into());
+        legacy.failure = None;
+        let v_legacy = f.up.view(&node, "notify", Some(&legacy), None);
+        assert_eq!(v_legacy["latest"]["error"], raw_json_like);
+        assert!(v_legacy["latest"]["failure"].is_null());
+        assert_eq!(v_legacy["latest"]["requested_by_self"], false);
+        assert!(v_legacy["latest"]["requested_by_name"].is_null());
+    }
+
+    #[tokio::test]
+    async fn stream_phase_recheck_read_error_keeps_stream_and_progress_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db_path, steve_store::NoPublisher).unwrap();
+        // Corrupt main file and remove WAL/SHM sidecars so a fresh pooled reader cannot read cached pages.
+        let _ = std::fs::remove_file(dir.path().join("steve.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.path().join("steve.sqlite3-shm"));
+        std::fs::write(&db_path, b"corrupt").unwrap();
+        let checker = store_phase_checker(store);
+        assert!(matches!(
+            checker("nup_err".into()).await,
+            PhaseProbe::ReadError(_)
+        ));
+
+        let archive = dir.path().join("archive.tar.gz");
+        let payload = vec![0x7au8; 256];
+        std::fs::write(&archive, &payload).unwrap();
+        let file = tokio::fs::File::open(&archive).await.unwrap();
+        let transfers = Arc::new(TransferBoard::default());
+        transfers.begin("nup_err", payload.len() as u64);
+        let cancel_rx = transfers.open_http("nup_err", 0).unwrap();
+        let err_checker: PhaseChecker =
+            Arc::new(|_| Box::pin(async { PhaseProbe::ReadError("pool timeout".into()) }));
+        let state = ArchiveStreamState {
+            op: "nup_err".into(),
+            file,
+            pos: 0,
+            remaining: payload.len() as u64,
+            total: payload.len() as u64,
+            buf: vec![0u8; STREAM_CHUNK_BYTES],
+            cancel_rx,
+            check_phase: err_checker,
+            pending_check: None,
+            transfers: transfers.clone(),
+            last_check: tokio::time::Instant::now() - Duration::from_secs(5),
+            started: std::time::Instant::now(),
+        };
+        let (bytes, mut next_state) = next_archive_chunk(state)
+            .await
+            .expect("read error keeps stream open")
+            .expect("yields archive chunk");
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+        assert_eq!(transfers.snapshot("nup_err").unwrap().done, 256);
+
+        // Drain any background probe before testing LeftStaging deterministically.
+        if let Some(handle) = next_state.pending_check.take() {
+            let _ = handle.await;
+        }
+        // LeftStaging terminates this stream without deleting TransferBoard entry (only phase() deletes it).
+        let left_checker: PhaseChecker = Arc::new(|_| Box::pin(async { PhaseProbe::LeftStaging }));
+        next_state.remaining = 10;
+        next_state.check_phase = left_checker;
+        next_state.last_check = tokio::time::Instant::now() - Duration::from_secs(5);
+        assert!(next_archive_chunk(next_state).await.is_err());
+        assert!(
+            transfers.is_active("nup_err"),
+            "stream exit alone must not wipe TransferBoard entry"
+        );
+
+        // Slow DB phase recheck never blocks streaming archive bytes.
+        const NON_BLOCKING_READ_BUDGET: Duration = Duration::from_secs(5);
+        let slow_file = tokio::fs::File::open(&archive).await.unwrap();
+        let slow_cancel = transfers.open_http("nup_err", 0).unwrap();
+        let slow_checker: PhaseChecker = Arc::new(|_| Box::pin(futures::future::pending()));
+        let slow_state = ArchiveStreamState {
+            op: "nup_err".into(),
+            file: slow_file,
+            pos: 0,
+            remaining: payload.len() as u64,
+            total: payload.len() as u64,
+            buf: vec![0u8; STREAM_CHUNK_BYTES],
+            cancel_rx: slow_cancel,
+            check_phase: slow_checker,
+            pending_check: None,
+            transfers: transfers.clone(),
+            last_check: tokio::time::Instant::now() - Duration::from_secs(5),
+            started: std::time::Instant::now(),
+        };
+        let (slow_bytes, slow_next) =
+            tokio::time::timeout(NON_BLOCKING_READ_BUDGET, next_archive_chunk(slow_state))
+                .await
+                .expect("slow phase recheck must not stall archive reads")
+                .expect("chunk ok")
+                .expect("chunk present");
+        assert_eq!(slow_bytes.as_ref(), payload.as_slice());
+        assert!(slow_next.pending_check.is_some());
+        drop(slow_next);
+    }
+
+    #[tokio::test]
+    async fn buffered_proxy_node_progress_survives_past_stall_window() {
+        let (_dir, _store, _data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::pause();
+        let boards = up.transfers();
+        assert!(boards.open_http(&op, 0).is_some());
+        boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
+
+        // Proxy drained 100% right away, then Node receives in 4-min slices across 16 min (> 10 min).
+        for frac in 1..=4 {
+            tokio::time::advance(Duration::from_secs(240)).await;
+            tokio::task::yield_now().await;
+            boards.record_node_received(&op, (ask.size * frac) / 4);
+        }
+        *disc.phase.lock().unwrap() = "staged".into();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let done = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(done.phase, "succeeded", "error: {:?}", done.error);
+    }
+
+    #[tokio::test]
+    async fn buffered_proxy_node_stall_reports_stage_stall_not_unpack_timeout() {
+        let (_dir, _store, _data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::pause();
+        let boards = up.transfers();
+        assert!(boards.open_http(&op, 0).is_some());
+        boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
+        let partial = (ask.size / 2).max(1);
+        boards.record_node_received(&op, partial);
+
+        tokio::time::advance(Duration::from_secs(606)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let ended_row = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(ended_row.phase, "failed");
+        let msg = ended_row.error.clone().unwrap_or_default();
+        let failure = ended_row.failure.clone().expect("structured failure");
+        assert_eq!(failure.code, NodeUpgradeFailureCode::StageStall);
+        assert_eq!(failure.done, Some(partial));
+        assert!(msg.contains("served "), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn http_resume_stall_below_global_done_reports_session_high() {
+        let (_dir, _store, _data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::pause();
+        let boards = up.transfers();
+        assert!(boards.open_http(&op, 0).is_some());
+        boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
+        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::task::yield_now().await;
+
+        let resume_start = (ask.size / 4).max(1);
+        let resume_step = (ask.size / 4).max(1);
+        assert!(boards.open_http(&op, resume_start).is_some());
+        boards.record_chunk(
+            &op,
+            NodeUpgradeTransferPath::Http,
+            resume_start,
+            resume_step,
+            ask.size,
+        );
+        let expected_high = resume_start + resume_step;
+        assert!(expected_high < ask.size);
+
+        tokio::time::advance(Duration::from_secs(606)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let ended_row = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(ended_row.phase, "failed");
+        let failure = ended_row.failure.clone().expect("structured stall failure");
+        assert_eq!(failure.code, NodeUpgradeFailureCode::StageStall);
+        assert_eq!(failure.done, Some(expected_high));
+    }
+
+    #[tokio::test]
+    async fn buffered_proxy_http_resume_clears_completed_at_and_succeeds() {
+        let (_dir, _store, _data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::pause();
+        let boards = up.transfers();
+        assert!(boards.open_http(&op, 0).is_some());
+        boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
+
+        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::task::yield_now().await;
+        // Node resumes from half past the Hub's flushed watermark, taking another 8 minutes.
+        let half = ask.size / 2;
+        assert!(boards.open_http(&op, half).is_some());
+        assert!(boards.staging_state(&op).unwrap().completed_at.is_none());
+        tokio::time::advance(Duration::from_secs(350)).await;
+        tokio::task::yield_now().await;
+        boards.record_chunk(
+            &op,
+            NodeUpgradeTransferPath::Http,
+            half,
+            ask.size - half,
+            ask.size,
+        );
+        tokio::time::advance(Duration::from_secs(100)).await;
+        tokio::task::yield_now().await;
+        *disc.phase.lock().unwrap() = "staged".into();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let done = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(done.phase, "succeeded", "error: {:?}", done.error);
+    }
+
+    #[tokio::test]
+    async fn repeated_http_reconnects_without_new_bytes_fail_with_stage_stall() {
+        let (_dir, _store, _data, disc, up) =
+            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        up.look("n_a").await.unwrap();
+        let op = up.start("n_a", "u", false).await.unwrap();
+        let ask = loop {
+            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::pause();
+        let boards = up.transfers();
+        let partial = (ask.size / 4).max(1);
+        assert!(boards.open_http(&op, 0).is_some());
+        boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
+        boards.record_node_received(&op, partial);
+
+        // Node keeps reconnecting every 60 s for > 10 min without advancing received bytes.
+        for _ in 0..11 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::task::yield_now().await;
+            assert!(boards.open_http(&op, partial).is_some());
+            boards.record_chunk(
+                &op,
+                NodeUpgradeTransferPath::Http,
+                partial,
+                ask.size - partial,
+                ask.size,
+            );
+        }
+        tokio::time::resume();
+        let ended_row = loop {
+            let r = up.row(&op).await.unwrap();
+            if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(ended_row.phase, "failed");
+        let failure = ended_row.failure.expect("structured StageStall failure");
+        assert_eq!(failure.code, NodeUpgradeFailureCode::StageStall);
+        assert_eq!(failure.done, Some(partial));
+    }
+
+    #[tokio::test]
+    async fn artifact_replaces_same_size_corrupted_file_on_sha_mismatch() {
+        let f = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        let target = build("2.0.0", 'b');
+        let first = f.up.artifact("nup_good", &target).await.unwrap();
+        let corrupt = vec![0x00u8; first.2 as usize];
+        assert_ne!(hex::encode(Sha256::digest(&corrupt)), first.1);
+        std::fs::write(&first.0, &corrupt).unwrap();
+
+        let repaired = f.up.artifact("nup_repair", &target).await.unwrap();
+        assert_eq!(repaired.0, first.0);
+        assert_eq!(repaired.1, first.1);
+        let on_disk = std::fs::read(&first.0).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&on_disk)), first.1);
+    }
+
+    #[test]
+    fn parse_byte_range_table() {
+        let cases = [
+            ("items=0-5", 100, RangeSpec::Full),
+            ("BYTES=0-9", 100, RangeSpec::Partial(0, 9)),
+            ("bytes=50-", 100, RangeSpec::Partial(50, 99)),
+            ("bytes=-10", 100, RangeSpec::Partial(90, 99)),
+            ("bytes=-500", 100, RangeSpec::Partial(0, 99)),
+            ("bytes=-0", 100, RangeSpec::Unsatisfiable),
+            ("bytes=100-", 100, RangeSpec::Unsatisfiable),
+            ("bytes=0-1", 0, RangeSpec::Unsatisfiable),
+            ("bytes=5-2", 100, RangeSpec::Full),
+            ("bytes=+1-5", 100, RangeSpec::Full),
+            ("bytes=0-1, 4-5", 100, RangeSpec::Full),
+            (
+                "bytes=99999999999999999999999999999-1",
+                100,
+                RangeSpec::Full,
+            ),
+            ("bytes=garbage", 100, RangeSpec::Full),
+        ];
+        for (raw, total, expected) in cases {
+            assert_eq!(parse_byte_range(raw, total), expected, "raw={raw}");
+        }
     }
 }

@@ -357,6 +357,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "External channel feed messages retained as dead letters instead of closing the session. Labels: reason.",
     ),
     MetricSpec::counter(
+        "steve_channel_fail_dismiss_total",
+        Count,
+        "Channel fail-card dismissals routed by lifecycle state. Labels: path (discard, stale_dismiss).",
+    ),
+    MetricSpec::counter(
         "steve_channel_group_gate_total",
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",
@@ -962,6 +967,37 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_http_phase_check_errors_total",
+        Count,
+        "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_requests_total",
+        Count,
+        "Requests handled by GET /node/upgrades/{operation}. Labels: status (200, 206, 403, 409, 416, 429), reason.",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_http_stream_duration_seconds",
+        Seconds,
+        Buckets::Long,
+        "Wall-clock duration of Node upgrade HTTP archive response streams. Label: outcome (ok, cancelled, io_error, truncated).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_progress_reports_total",
+        Count,
+        "Requests handled by POST /node/upgrades/{operation}/progress. Labels: status (204, 400, 403, 409, 429), reason.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_stage_failures_total",
+        Count,
+        "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_transfer_bytes_total",
+        Bytes,
+        "Node upgrade archive bytes served by the Hub during staging. Label: path (http, link, unknown).",
+    ),
+    MetricSpec::counter(
         "steve_item_automatic_delivery_total",
         Count,
         "Automatic delivery checks. Label: result (verified or unverified).",
@@ -1087,6 +1123,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_mail_sync_total",
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
+    ),
+    MetricSpec::counter(
+        "steve_member_settings_updates_total",
+        Count,
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
     ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
@@ -1285,6 +1326,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_link_disconnects_total",
         Count,
         "Links lost or replaced. Labels: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_link_failure_reports_total",
+        Count,
+        "Node handshake failure reports processed by outcome. Labels: node, outcome (recorded, live_link, stale_attempt).",
     ),
     MetricSpec::gauge(
         "steve_node_link_mode",
@@ -2005,6 +2051,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
+    ),
+    MetricSpec::counter(
+        "steve_thread_submit_inflight_dedup_total",
+        Count,
+        "Thread message submissions deduplicated against an identical in-flight (queued or claimed) task.",
     ),
     MetricSpec::counter(
         "steve_thread_tag_guards_total",

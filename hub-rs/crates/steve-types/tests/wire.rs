@@ -166,6 +166,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
             on: true,
             ws: "workspace-a".into(),
             space: None,
+            mid: None,
             phase: None,
             started_at: None,
             at: None,
@@ -180,6 +181,7 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
             on: true,
             ws: "workspace-a".into(),
             space: None,
+            mid: Some("message-1".into()),
             phase: Some("answer".into()),
             started_at: Some(Millis(10)),
             at: Some(Millis(20)),
@@ -507,6 +509,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     fixtures.insert("vault.json".to_owned());
     vaultevent.insert("vault");
     check(
+        VaultEvent::VaultConfig {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "vault_config",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("vault_config.json".to_owned());
+    vaultevent.insert("vault_config");
+    check(
         AutomationEvent::Signal {
             id: "entity-1".into(),
             ws: "workspace-a".into(),
@@ -541,9 +553,19 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
         ChannelsEvent::Space {
             id: "entity-1".into(),
             ws: "workspace-a".into(),
+            kind: SpaceEventKind::Config,
         },
         "space",
         Scope::Ws("workspace-a".into()),
+    );
+    assert_eq!(
+        serde_json::to_value(ChannelsEvent::Space {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+            kind: SpaceEventKind::Data,
+        })
+        .unwrap(),
+        serde_json::json!({"type": "space", "id": "entity-1", "ws": "workspace-a", "kind": "data"}),
     );
     fixtures.insert("space.json".to_owned());
     channelsevent.insert("space");
@@ -669,6 +691,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     fixtures.insert("gh.json".to_owned());
     integrationsevent.insert("gh");
     check(
+        IntegrationsEvent::GhConfig {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "gh_config",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("gh_config.json".to_owned());
+    integrationsevent.insert("gh_config");
+    check(
         IntegrationsEvent::Mail {
             id: "entity-1".into(),
             ws: "workspace-a".into(),
@@ -678,6 +710,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     );
     fixtures.insert("mail.json".to_owned());
     integrationsevent.insert("mail");
+    check(
+        IntegrationsEvent::MailConfig {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "mail_config",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("mail_config.json".to_owned());
+    integrationsevent.insert("mail_config");
     assert_eq!(
         workevent.len(),
         WorkEvent::COUNT,

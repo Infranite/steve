@@ -6,10 +6,11 @@ import { useWorkSummary } from "@/running-pill"
 /* Chat page, second pass (ST-6): what Steve did for each message, folded like an agent transcript; notifications and a
  * compact summary in a right rail (a sheet on narrow screens); failures also leave one short line in the conversation.
  * Also: the open cards a session waits on, shown inside the session page. */
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import { itemDisplayStatus } from "@/store"
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react"
+import { isClosedReportItem, itemDisplayStatus } from "@/store"
 import { cn } from "cn"
-import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
+import { partitionDoneAndReports } from "@/analysis-report"
+import { ArchiveIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, InfoIcon, ListPlusIcon, ListTodoIcon, MegaphoneIcon, PanelRightIcon, SendIcon, SlidersHorizontalIcon, SquareIcon, XIcon } from "lucide-react"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { type TrailItem } from "@/components/work-trail"
 import { SILENCE_HINT_THRESHOLD_S, recoveredCalls } from "@/thread/chat-progress"
@@ -24,6 +25,7 @@ import { ChatThinking } from "@/thread/thinking"
 import { go, StatusDot, ItemNo, SectionLabel, SidePanel, PanelHead } from "@/ui"
 import type { RNotice } from "@/api"
 import { PinnedPlan, ResearchSubtasks, liveCountsSummary, researchLiveItems, researchSummary, researchStep } from "@/thread/parts"
+import { NOTICE_READ_DWELL_MS } from "@/notify-cursor"
 import { t, useT } from "@/i18n"
 import { reducedMotion } from "@/lib/motion"
 
@@ -177,15 +179,16 @@ const ACTIVE_KIND = {
   steve: "steve",
   other: "other",
 } as const
-const PHASE_STAGE: Record<string, ThreadResearchStage> = {
-  route: "triage",
-  triage: "triage",
-  research: "preparing",
-  answer: "submitted",
-  supplement: "calling_tool",
-  config: "calling_tool",
-  item: "calling_tool",
-}
+const PHASE_KEY = {
+  start: "start",
+  route: "route",
+  triage: "route",
+  research: "research",
+  answer: "answer",
+  supplement: "supplement",
+  config: "config",
+  item: "item",
+} as const
 function LiveStepsView({ l, mid, t0, thinkingStartedAt, thinkingAt, thinkingStage, thought, reply, phase, rawPhase, memory, action }: {
   l: ReturnType<typeof useChatLive<import("@/thread/chat-progress").LiveRun | null>>
   mid?: string; t0?: number; thinkingStartedAt?: number; thinkingAt?: number; thinkingStage?: ThreadResearchStage
@@ -203,12 +206,17 @@ function LiveStepsView({ l, mid, t0, thinkingStartedAt, thinkingAt, thinkingStag
   }, [l, thought, reply, t0, t])
   const kind = down ? undefined : l?.now?.kind
   const actionKind = kind && Object.hasOwn(ACTIVE_KIND, kind) ? ACTIVE_KIND[kind as keyof typeof ACTIVE_KIND] : undefined
-  const stage = l?.stage ?? thinkingStage ?? (rawPhase && Object.hasOwn(PHASE_STAGE, rawPhase) ? PHASE_STAGE[rawPhase] : undefined)
+  const phaseKey = rawPhase && Object.hasOwn(PHASE_KEY, rawPhase)
+    ? PHASE_KEY[rawPhase as keyof typeof PHASE_KEY]
+    : undefined
   const label = down ? t("thread:progress.unavailable")
     : reply ? t("pages:chat.doing.reply")
     : actionKind ? t(`thread:progress.action.${actionKind}`)
-    : stage ? t(`thread:progress.stage.${stage}`)
-    : t("thread:thinking.working")
+    : l?.stage ? t(`thread:progress.stage.${l.stage}`)
+    : thinkingStage === "thinking" || thinkingStage === "writing" ? t(`thread:progress.stage.${thinkingStage}`)
+    : phaseKey ? t(`shell:chat.phase.${phaseKey}`)
+    : thinkingStage ? t(`thread:progress.stage.${thinkingStage}`)
+    : t("shell:chat.phase.start")
   const process = useProcess(memory, l ? "run:" + l.run : mid && t0 != null ? draftKeyOf(mid, t0) : "starting")
   const totalStartedAt = !down ? (l?.startedAt ?? thinkingStartedAt ?? t0) : undefined
   const lastActivity = !down ? maxDefined(l?.at, thinkingAt) : undefined
@@ -276,7 +284,7 @@ export function NoticeLine({ m, onOpen }: { m: Msg; onOpen: () => void }) {
     <div className="flex max-w-[88%] items-start gap-2.5 self-start px-1 type-callout anim-in" data-notice-line={m.notice?.ref ?? m.id}>
       <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" strokeWidth={1.75} />
       <div className="min-w-0 flex-1 wrap-anywhere"><span className="block text-foreground">{m.t}</span>
-        <span className="mt-1 flex flex-wrap gap-x-3 type-footnote text-muted-foreground">{m.item && <button type="button" className="hover:text-foreground hover:underline" onClick={() => go("#/items/" + m.item)}>{t("shell:chat.goItem", { item: m.item })}</button>}<button type="button" className="hover:text-foreground hover:underline" onClick={onOpen}>{t("shell:chat.allNotices")}</button></span></div>
+        <span className="mt-1 flex flex-wrap gap-x-3 type-footnote text-muted-foreground">{m.item && <button type="button" className="hover:text-foreground hover:underline" onClick={() => go("#/items/" + m.item)}>{t("shell:chat.goItem", { item: m.item })}</button>}<button type="button" className="hover:text-foreground hover:underline" onClick={onOpen} data-notice-open>{t("shell:chat.allNotices")}</button></span></div>
       <Tooltip>
         <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("shell:chat.dismissNotice")} className="-my-0.5 shrink-0 text-muted-foreground" onClick={() => dismissNotice(m.notice?.ref ?? m.id!)} data-notice-dismiss />}><XIcon /></TooltipTrigger>
         <TooltipContent>{t("shell:chat.dismissNoticeHint")}</TooltipContent>
@@ -288,12 +296,12 @@ export function NoticeLine({ m, onOpen }: { m: Msg; onOpen: () => void }) {
 /* ───────── right rail ───────── */
 const RAIL = "steve-chat-rail"
 const railPref = () => { const v = localStorage.getItem(RAIL); return v ? v === "1" : window.innerWidth >= 1280 }
-/* one panel beside the conversation at a time on wide screens: the rail (事项 and notices) or the history (ST-50); opening
+/* one panel beside the conversation at a time on wide screens: the Today/matter rail or the history (ST-50); opening
  * the history hides the rail without forgetting that you keep it open */
-let railOpen = railPref(), sheetOpen = false, historyOpen = false
+let railOpen = railPref(), sheetOpen = false, historyOpen = false, noticesOpenRequested = false
 const listeners = new Set<() => void>()
 const bump = () => listeners.forEach((f) => f())
-export function useRail() { const [, f] = useState(0); useEffect(() => { const h = () => f((x) => x + 1); listeners.add(h); return () => { listeners.delete(h) } }, []); return { railOpen: railOpen && !(historyOpen && wide()), sheetOpen, historyOpen } }
+export function useRail() { const [, f] = useState(0); useEffect(() => { const h = () => f((x) => x + 1); listeners.add(h); return () => { listeners.delete(h) } }, []); return { railOpen: railOpen && !(historyOpen && wide()), sheetOpen, historyOpen, noticesRequested: noticesOpenRequested } }
 export const wide = () => window.matchMedia("(min-width: 1024px)").matches
 export function useWide() {
   const [isWide, setWide] = useState(wide)
@@ -302,7 +310,17 @@ export function useWide() {
 }
 /** desktop: show or hide the rail (remembered); narrow screens: open the sheet */
 export function toggleRail() {
-  if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; localStorage.setItem(RAIL, railOpen ? "1" : "0") } else sheetOpen = !sheetOpen
+  if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; if (!railOpen) noticesOpenRequested = false; localStorage.setItem(RAIL, railOpen ? "1" : "0") } else { sheetOpen = !sheetOpen; if (!sheetOpen) noticesOpenRequested = false }
+  bump()
+}
+export function setRailSheetOpen(open: boolean) {
+  sheetOpen = open
+  if (!open) noticesOpenRequested = false
+  bump()
+}
+export function clearNoticesRequest() {
+  if (!noticesOpenRequested) return
+  noticesOpenRequested = false
   bump()
 }
 export function openRail() {
@@ -318,21 +336,17 @@ export function openRail() {
   bump()
 }
 export function setHistory(open: boolean) { historyOpen = open; if (open && !wide()) sheetOpen = false; bump() }
-export function openNoticeSheet() {
-  sheetOpen = true
-  bump()
+export function showNotices() {
+  noticesOpenRequested = true
+  if (wide()) {
+    historyOpen = false
+    railOpen = true
+    bump()
+  } else {
+    sheetOpen = true
+    bump()
+  }
   setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50)
-}
-export function showNotices() { if (wide()) { historyOpen = false; if (!railOpen) toggleRail(); else bump() } else { sheetOpen = true; bump() } setTimeout(() => document.querySelector("[data-rail-notices]")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }), 50) }
-export function ChatRailSheet() {
-  useRail()
-  const t = useT()
-  const head = <PanelHead title={t("shell:chat.items")} closeLabel={t("shell:chat.hideRail")} onClose={() => { sheetOpen = false; bump() }} closeTest="data-rail-close" data-rail-head />
-  return (
-    <Sheet open={sheetOpen} onOpenChange={(o) => { sheetOpen = o; bump() }}>
-      <SheetContent side="right" showCloseButton={false} className="w-[88vw] max-w-[360px]! gap-0 overflow-hidden p-0" data-rail="sheet"><SheetTitle className="sr-only">{t("shell:chat.railTitle")}</SheetTitle>{head}<div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 pb-8 pt-4"><RailBody /></div></SheetContent>
-    </Sheet>
-  )
 }
 
 /* the same notice again (a disk that keeps filling, the same release failing): one line, the latest, with the others under it */
@@ -350,31 +364,68 @@ function Similar({ n, more, notice }: { n: RNotice; more: RNotice[]; notice: (n:
   </Collapsible>}</>
 }
 
-/** 事项: what Steve is following for you (running items and notices) in the rail; waiting count lives solely in sidebar 待我决定 */
-export function RailToggle({ className }: { className?: string }) {
-  const { railOpen: open, sheetOpen } = useRail(), t = useT()
-  useNotices(open || sheetOpen)
-  useShellSelector(() => st.noticeSeen)
+export type RailToggleSpec = {
+  readonly labelKey: "pages:chatRight.today.title" | "shell:chat.items"
+  readonly hideKey: "pages:chatRight.hideRail" | "shell:chat.hideRail"
+  readonly showKey: "pages:chatRight.showRail" | "shell:chat.showRail"
+  readonly icon: ComponentType<{ className?: string }>
+  readonly labelVisible: boolean
+  readonly showRunningInAria: boolean
+  readonly showUnreadDot: boolean
+}
+
+/** Single source of truth for Chat view's Today right-rail toggle name, icon, and tooltips. */
+export const CHAT_RIGHT_RAIL_TRIGGER: RailToggleSpec = {
+  labelKey: "pages:chatRight.today.title",
+  hideKey: "pages:chatRight.hideRail",
+  showKey: "pages:chatRight.showRail",
+  icon: PanelRightIcon,
+  labelVisible: true,
+  showRunningInAria: false,
+  showUnreadDot: false,
+}
+
+/** IM page rail descriptor aligned with its "事项" items/notices panel. */
+export const IM_RAIL_TRIGGER: RailToggleSpec = {
+  labelKey: "shell:chat.items",
+  hideKey: "shell:chat.hideRail",
+  showKey: "shell:chat.showRail",
+  icon: ListTodoIcon,
+  labelVisible: true,
+  showRunningInAria: true,
+  showUnreadDot: true,
+}
+
+/** Right-rail toggle button shared by Chat (Today panel) and IM (Items panel) from a single descriptor. */
+export function RailToggle({ className, spec = CHAT_RIGHT_RAIL_TRIGGER }: { className?: string; spec?: RailToggleSpec }) {
+  const { railOpen: open } = useRail(), t = useT()
+  useNotices(spec.showUnreadDot)
+  useShellSelector(() => (spec.showUnreadDot ? st.noticeSeen : 0))
   useWorkSummary()
-  const n = unreadNotices().length, run = getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length
-  const label = [t("shell:chat.railLabel.running", { count: run }), n && t("shell:chat.railLabel.unread", { count: n })].filter(Boolean).join(t("shell:chat.railLabel.sep"))
+  const n = spec.showUnreadDot ? unreadNotices().length : 0
+  const run = spec.showRunningInAria ? getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length : 0
+  const label = [
+    spec.showRunningInAria ? t("shell:chat.railLabel.running", { count: run }) : t(spec.labelKey),
+    n && t("shell:chat.railLabel.unread", { count: n }),
+  ].filter(Boolean).join(t("shell:chat.railLabel.sep"))
+  const Icon = spec.icon
   return (
     <Tooltip>
       <TooltipTrigger render={<Button variant="ghost" size="sm" aria-label={label} aria-pressed={open && wide()} onClick={toggleRail} className={cn("gap-1.5 px-2 text-muted-foreground aria-pressed:bg-muted aria-pressed:text-foreground", className)} data-rail-toggle />}>
-        <ListTodoIcon /><span className="max-sm:sr-only">{t("shell:chat.items")}</span>
-        {n > 0 && <span className="size-1.5 rounded-full bg-blue" aria-hidden data-unread />}
+        <Icon /><span className={spec.labelVisible ? "max-sm:sr-only" : "sr-only"}>{t(spec.labelKey)}</span>
+        {spec.showUnreadDot && n > 0 && <span className="size-1.5 rounded-full bg-blue" aria-hidden data-unread />}
       </TooltipTrigger>
-      <TooltipContent>{open && wide() ? t("shell:chat.hideRail") : t("shell:chat.showRail")}</TooltipContent>
+      <TooltipContent>{open && wide() ? t(spec.hideKey) : t(spec.showKey)}</TooltipContent>
     </Tooltip>
   )
 }
 
-/** the rail beside the conversation: inline on wide screens, a sheet otherwise */
+/** the rail beside the conversation on IM pages: inline on wide screens, a sheet otherwise */
 export function ChatRail() {
   const { railOpen } = useRail(), t = useT()
   const isWide = useWide()
   /* the same head as 历史 beside it: one height with the conversation's bar, the name the toggle has, a close */
-  const head = <PanelHead title={t("shell:chat.items")} closeLabel={t("shell:chat.hideRail")} onClose={toggleRail} closeTest="data-rail-close" data-rail-head />
+  const head = <PanelHead title={t(IM_RAIL_TRIGGER.labelKey)} closeLabel={t(IM_RAIL_TRIGGER.hideKey)} onClose={toggleRail} closeTest="data-rail-close" data-rail-head />
   if (isWide) return <SidePanel open={railOpen} test={{ "data-rail": "aside" }}>{head}<div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 pb-6 pt-4" data-rail-scroll><RailBody /></div></SidePanel>
   return (
     <Sheet open={sheetOpen} onOpenChange={(o) => { sheetOpen = o; bump() }}>
@@ -391,7 +442,10 @@ const DAY = 86400_000
 
 function deliveredItems() {
   const cutoff = Date.now() - 7 * DAY
-  return getItems().filter((i) => i.st === "done" && !i.arch && i.updated > cutoff).sort((a, b) => b.updated - a.updated).slice(0, 5)
+  const closed = getItems().filter((i) => i.st === "done" && !i.arch && i.updated > cutoff)
+  return partitionDoneAndReports(closed, isClosedReportItem)
+    .done.sort((a, b) => b.updated - a.updated)
+    .slice(0, 5)
 }
 
 let deliveredCache: { ver: number; seq: number; items: Item[] } | undefined
@@ -417,19 +471,27 @@ function RecentDeliveries() {
   const items = deliveredCache?.items ?? deliveredItems()
   if (!items.length) return null
   return <section data-rail-done><SectionLabel>{t("shell:chat.recentDone")}</SectionLabel>
-    {items.map((i) => <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}><CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} /><ItemNo id={i.id} /><span className="min-w-0 flex-1 truncate type-callout">{i.t}</span><span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span></Line>)}
+    {items.map((i) => (
+      <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"done-" + i.id}>
+        <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} />
+        <span className="min-w-0 flex-1">
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <ItemNo id={i.id} />
+            <span className="min-w-0 flex-1 truncate type-callout" data-rail-item-title>{i.t}</span>
+            <span className="shrink-0 type-footnote tabular-nums text-tertiary">{i.up}</span>
+          </span>
+        </span>
+      </Line>
+    ))}
   </section>
 }
 
-function RailBody() {
-  useNotices()
+export function NoticesSection({ active = true }: { active?: boolean } = {}) {
+  useNotices(active)
   useShellStore()
   useWorkSummary()
   const [older, setOlder] = useState(false), t = useT()
   const unread = unreadNotices()
-  /* what is on screen counts as read, after a moment so the new ones are seen highlighted */
-  useEffect(() => { if (!unread.length) return; const h = setTimeout(readNotices, 2500); return () => clearTimeout(h) }, [unread.length])
-  const run = getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch)
   const waiting = (n: RNotice) => !!n.item_id && !!getItem(n.item_id)?.wait
   /* failures stay on top until they are read and their item no longer waits on you, or until they are closed */
   const rows = notices()
@@ -437,6 +499,21 @@ function RailBody() {
   const rest = rows.filter((n) => !pinned.includes(n)), fresh = rest.filter((n) => n.created > st.noticeSeen), seen = rest.filter((n) => n.created <= st.noticeSeen)
   /* read ones fold away once there is something new; with nothing new the latest few stay visible */
   const base = pinned.length || fresh.length ? 0 : 5
+  const attemptedSeenRef = useRef(0)
+  const latestUnreadAt = unread.reduce((max, n) => Math.max(max, n.created), 0)
+  /* what is on screen counts as read after a short pause (long enough for new notices to be seen highlighted); guard against retry loops if readNotices fails and rolls back */
+  useEffect(() => {
+    if (!active) {
+      attemptedSeenRef.current = 0
+      return
+    }
+    if (!latestUnreadAt || latestUnreadAt <= attemptedSeenRef.current) return
+    const h = setTimeout(() => {
+      attemptedSeenRef.current = latestUnreadAt
+      readNotices()
+    }, NOTICE_READ_DWELL_MS)
+    return () => clearTimeout(h)
+  }, [active, latestUnreadAt])
   const notice = (n: RNotice) => {
     const I = n.level === "fail" ? CircleAlertIcon : n.level === "success" ? CircleCheckIcon : NI[n.kind] ?? InfoIcon, isNew = n.created > st.noticeSeen
     return (
@@ -450,19 +527,28 @@ function RailBody() {
     )
   }
   return (
+    <section data-rail-notices><SectionLabel>{unread.length ? t("shell:chat.noticesUnread", { count: unread.length }) : t("shell:chat.notices")}</SectionLabel>
+      {!rows.length && <div className="type-callout text-tertiary">{t("shell:chat.noticesEmpty")}</div>}
+      {pinned.map(notice)}{similar(fresh).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}{similar(seen.slice(0, base)).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}
+      {/* the read ones fold like the similar ones: the same chevron under the text, the height easing open */}
+      {seen.length > base && <Collapsible open={older} onOpenChange={setOlder}>
+        <CollapsibleContent>{similar(seen.slice(base, 50)).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}</CollapsibleContent>
+        <button type="button" className="mt-1 ml-6 flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground" onClick={() => setOlder(!older)} aria-expanded={older} data-older>{older ? t("shell:chat.hideRead") : t("shell:chat.olderRead", { count: seen.length - base })}<ChevronDownIcon className={cn("size-3.5 transition-transform duration-260 ease-(--ease-out)", older && "rotate-180")} /></button>
+      </Collapsible>}
+    </section>
+  )
+}
+
+function RailBody() {
+  useWorkSummary()
+  const t = useT()
+  const run = getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch)
+  return (
     <div className="flex flex-col gap-7" data-rail-body>
       {/* what runs for you, then what happened; waiting decisions stay in 待我决定 */}
       {run.length > 0 && <section data-rail-run><SectionLabel>{t("shell:chat.runningHead", { count: run.length })}</SectionLabel>
         {run.slice(0, 5).map((i) => <Line key={i.id} onClick={() => go("#/items/" + i.id)} test={"run-" + i.id}><StatusDot s="run" /><ItemNo id={i.id} /><span className="min-w-0 flex-1 truncate type-callout">{i.t}</span>{i.rel?.tone === "fail" && <span className="shrink-0 type-footnote text-destructive" data-rel="fail">{i.rel.outcome === "not_released" ? t("shell:chat.notReleased") : t("shell:chat.releaseFailed")}</span>}</Line>)}</section>}
-      <section data-rail-notices><SectionLabel>{unread.length ? t("shell:chat.noticesUnread", { count: unread.length }) : t("shell:chat.notices")}</SectionLabel>
-        {!rows.length && <div className="type-callout text-tertiary">{t("shell:chat.noticesEmpty")}</div>}
-        {pinned.map(notice)}{similar(fresh).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}{similar(seen.slice(0, base)).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}
-        {/* the read ones fold like the similar ones: the same chevron under the text, the height easing open */}
-        {seen.length > base && <Collapsible open={older} onOpenChange={setOlder}>
-          <CollapsibleContent>{similar(seen.slice(base, 50)).map(([n, more]) => <Similar key={n.id} n={n} more={more} notice={notice} />)}</CollapsibleContent>
-          <button type="button" className="mt-1 ml-6 flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground" onClick={() => setOlder(!older)} aria-expanded={older} data-older>{older ? t("shell:chat.hideRead") : t("shell:chat.olderRead", { count: seen.length - base })}<ChevronDownIcon className={cn("size-3.5 transition-transform duration-260 ease-(--ease-out)", older && "rotate-180")} /></button>
-        </Collapsible>}
-      </section>
+      <NoticesSection />
       <RecentDeliveries />
     </div>
   )

@@ -38,6 +38,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             on: true,
             ws: ws.into(),
             space: None,
+            mid: None,
             phase: None,
             started_at: None,
             at: None,
@@ -170,6 +171,11 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             ws: ws.into(),
         })
         .into(),
+        "vault_config" => DomainEvent::from(VaultEvent::VaultConfig {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
         "signal" => DomainEvent::from(AutomationEvent::Signal {
             id: "entity".into(),
             ws: ws.into(),
@@ -189,6 +195,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         "space" => DomainEvent::from(ChannelsEvent::Space {
             id: "entity".into(),
             ws: ws.into(),
+            kind: steve_types::SpaceEventKind::Config,
         })
         .into(),
         "space_cleanup" => DomainEvent::from(ChannelsEvent::SpaceCleanup {
@@ -247,7 +254,17 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             ws: ws.into(),
         })
         .into(),
+        "gh_config" => DomainEvent::from(IntegrationsEvent::GhConfig {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
         "mail" => DomainEvent::from(IntegrationsEvent::Mail {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
+        "mail_config" => DomainEvent::from(IntegrationsEvent::MailConfig {
             id: "entity".into(),
             ws: ws.into(),
         })

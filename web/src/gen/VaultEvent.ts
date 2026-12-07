@@ -3,4 +3,4 @@
 import type { VaultItemId } from "./VaultItemId";
 import type { WorkspaceId } from "./WorkspaceId";
 
-export type VaultEvent = { "type": "vault", id: VaultItemId, ws: WorkspaceId, };
+export type VaultEvent = { "type": "vault", id: VaultItemId, ws: WorkspaceId, } | { "type": "vault_config", id: VaultItemId, ws: WorkspaceId, };

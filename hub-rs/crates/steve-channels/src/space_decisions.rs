@@ -109,7 +109,12 @@ fn set_flags(
         o.extend(w.clone());
     }
     steve_store::audit_repo::record(w, ws, actor, "space.patch", space, &detail)?;
-    steve_store::channel_spaces::registration::emit(w, ws, space);
+    steve_store::channel_spaces::registration::emit(
+        w,
+        ws,
+        space,
+        steve_types::SpaceEventKind::Config,
+    );
     Ok(true)
 }
 

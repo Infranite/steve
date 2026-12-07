@@ -1,14 +1,24 @@
 import { seedItems } from "./view-data"
 /* 设置的几个窗格（工作空间、数据、通知）：真实的 SettingsView，接口由浏览器测试拦截。?theme=dark 切深色。
  * window.__land(patch) stands in for the state refresh a save starts: it puts new Hub values into the store. */
-import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { StrictMode, useEffect, useState } from "react"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import type { RWorkspace } from "../../src/api"
+import { AccountsRoute } from "../../src/accounts/index"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
+import { GitHubView } from "../../src/github/index"
 import { SettingsView } from "../../src/manage"
-import { emit, st, useStore } from "../../src/store"
+import { ProfileSettingsPane } from "../../src/profile-settings"
+import { VaultRoute } from "../../src/vault/index"
+import { PasskeysSection } from "../../src/vault/settings"
+import { emit, hubSubs, st, useStore } from "../../src/store"
+
+window.addEventListener("fixture-hub-event", (e) => {
+  const ev = (e as CustomEvent<Record<string, unknown>>).detail
+  hubSubs.forEach((f) => f({ rev: 1, ws: st.workspace?.id ?? "default", ...ev } as never))
+})
 
 const params = new URLSearchParams(location.search)
 if (params.get("theme") === "dark") document.documentElement.classList.add("dark")
@@ -26,6 +36,21 @@ window.__land = (p) => {
 }
 function Fixture() {
   useStore()
-  return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}><SettingsView /></main></SidebarProvider>
+  const [hash, setHash] = useState(location.hash || "#/settings/workspace")
+  useEffect(() => {
+    const onHash = () => setHash(location.hash || "#/settings/workspace")
+    window.addEventListener("hashchange", onHash)
+    return () => window.removeEventListener("hashchange", onHash)
+  }, [])
+  const clean = hash.replace(/^#\/?/, "").split("?")[0]
+  const parts = clean.split("/")
+  const view =
+    parts[0] === "profile" ? <ProfileSettingsPane /> :
+    parts[0] === "accounts" ? <AccountsRoute route={hash} id={parts[1]} embedded /> :
+    parts[0] === "github" ? <GitHubView embedded /> :
+    parts[0] === "vault" ? <VaultRoute id={parts[1]} embedded /> :
+    parts[0] === "passkeys" ? <PasskeysSection /> :
+    <SettingsView />
+  return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}>{view}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)
+void mountFixture(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)

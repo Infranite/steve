@@ -40,8 +40,8 @@ pub struct Limiter {
 }
 const PER_CODE: RateLimit = RateLimit::Gcra {
     units: std::num::NonZeroU32::MIN,
-    per: Duration::from_secs(10),
-    burst: 5,
+    per: identity::UPGRADE_HTTP_RATE_LIMIT_PER,
+    burst: identity::UPGRADE_HTTP_RATE_LIMIT_BURST,
 };
 const GLOBAL: RateLimit = RateLimit::Gcra {
     units: std::num::NonZeroU32::MIN,
@@ -58,8 +58,12 @@ impl Default for Limiter {
 }
 impl Limiter {
     /// Global admission is consumed first, even when this particular code is exhausted.
+    pub fn check_wait(&self, code_hash: &str) -> Result<(), Duration> {
+        self.global.check(&()).map_err(|w| w.0)?;
+        self.buckets.check(&code_hash.to_owned()).map_err(|w| w.0)
+    }
     pub fn take(&self, code_hash: &str) -> bool {
-        self.global.check(&()).is_ok() && self.buckets.check(&code_hash.to_owned()).is_ok()
+        self.check_wait(code_hash).is_ok()
     }
     #[cfg(test)]
     fn with_clock(clock: Arc<dyn steve_runtime::Clock>) -> Self {
@@ -414,15 +418,35 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             {
                 rows.insert(0, local);
             }
+            let mut requester_names = std::collections::HashMap::<String, Option<String>>::new();
             let rows = rows
                 .into_iter()
                 .map(|n| {
                     let latest = steve_store::nodes::upgrade_latest(c, &n.node_id)?;
                     let removal = steve_store::nodes::removal_latest(c, &n.node_id)?;
+                    let requester = if let Some(run) = latest.as_ref()
+                        && run.requested_by != steve_types::devices::NODE_UPGRADE_REQUESTER_HUB
+                    {
+                        let is_self = run.requested_by == caller.me;
+                        let name = if let Some(cached) = requester_names.get(&run.requested_by) {
+                            cached.clone()
+                        } else {
+                            let resolved = steve_store::UserRows(c)
+                                .display_name(&caller.ws, &run.requested_by)?
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            requester_names.insert(run.requested_by.clone(), resolved.clone());
+                            resolved
+                        };
+                        Some(super::upgrade::UpgradeRequester { is_self, name })
+                    } else {
+                        None
+                    };
                     Ok((
                         steve_store::runtime::session_room(c, &n.node_id)?,
                         n,
                         latest,
+                        requester,
                         removal,
                     ))
                 })
@@ -443,7 +467,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
         crate::wire::local_service::running_version(&svc.fleet.data_dir().join("node"));
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(room, n, latest, removal)| {
+        .map(|(room, n, latest, requester, removal)| {
             let linked = svc.registry.current(&n.node_id).is_some();
             let mut v = serde_json::to_value(&n).unwrap_or(Value::Null);
             v["linked"] = json!(linked);
@@ -505,7 +529,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 }
             }
             if let Some(up) = &up {
-                v["upgrade"] = up.view(&n, &default, latest.as_ref());
+                v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref());
                 // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
                 if linked && !n.local && up.seen(&n.node_id).is_none() {
                     up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());

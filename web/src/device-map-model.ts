@@ -26,7 +26,9 @@ export function edgeOf(s: NodeStatus): EdgeKind {
     case "pending": return "pending"
     case "offline": case "revoked": return "off"
     case "upgrading": return "upgrading"
-    case "rolledBack": return "bad"
+    case "rolledBack":
+    case "upgradeFailed":
+      return "bad"
     case "paused": return "neutral"
     case "outdated": case "queued": return "warn"
     default: return "ok"

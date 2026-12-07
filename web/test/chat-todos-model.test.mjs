@@ -475,3 +475,277 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
     savedAt: null,
   })
 })
+
+test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+  const tzLA = "America/Los_Angeles"
+  const tzSH = "Asia/Shanghai"
+  // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
+  const crossDayNow = Date.UTC(2026, 11, 6, 20, 0, 0)
+  // 2026-12-06T15:00:00Z = 2026-12-06 23:00 in Asia/Shanghai, 2026-12-06 07:00 in America/Los_Angeles.
+  const dec6Utc15 = Date.UTC(2026, 11, 6, 15, 0, 0)
+
+  const items = [
+    item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
+    item({ id: "ST-MEETING-NOTE", t: "PR 评审会议纪要", st: "done", updated: NOW - 15 * MIN }),
+    item({
+      id: "ST-RPT-1",
+      t: "PR 评审 #1",
+      st: "done",
+      updated: NOW - 10 * MIN,
+      analysisReport: { kind: "pr_review", state: "available" },
+    }),
+    item({
+      id: "ST-RPT-2",
+      t: "PR 评审 #2",
+      st: "done",
+      updated: NOW - 5 * MIN,
+      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
+    }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions: [],
+    todos: [],
+  })
+  const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  assert.deepEqual(
+    built.doneToday.map((r) => r.entityId),
+    ["ST-MEETING-NOTE", "ST-DONE-1"],
+    "ordinary closed items including title-only meeting note must stay in doneToday",
+  )
+  assert.deepEqual(
+    built.reportsToday?.map((r) => r.entityId),
+    ["ST-RPT-2", "ST-RPT-1"],
+    "analysis reports must be separated into reportsToday reverse-chronologically",
+  )
+  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
+  assert.equal(snap.reportsToday?.length, 2, "snap.reportsToday must contain structured reports")
+  assert.equal(snap.doneTodayCount, 2)
+  assert.equal(snap.reportsTodayCount, 2)
+
+  // Timezone parity check across UTC midnight:
+  const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
+  const builtLA = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzLA,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  const builtSH = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  assert.deepEqual(builtLA.doneToday.map((r) => r.entityId), ["ST-TZ"])
+  assert.deepEqual(builtSH.doneToday.map((r) => r.entityId), [])
+})
+
+test("todos model dueDay, isOverdue, and dueWhen respect explicit IANA tz", async () => {
+  const { dueDay, isOverdue, dueWhen } = await import("../src/todos/model.ts")
+  const moment = Date.UTC(2026, 11, 6, 20, 0) // 20:00 UTC on Dec 6 = 04:00 CST on Dec 7
+  const timedTodo = { due: Date.UTC(2026, 11, 6, 23, 30), due_date: null }
+  assert.equal(dueDay(timedTodo, "UTC"), "2026-12-06")
+  assert.equal(dueDay(timedTodo, "Asia/Shanghai"), "2026-12-07")
+
+  const dateOnlyTodo = { due: null, due_date: "2026-12-06" }
+  assert.equal(isOverdue(dateOnlyTodo, moment, "UTC"), false)
+  assert.equal(isOverdue(dateOnlyTodo, moment, "Asia/Shanghai"), true)
+
+  const whenUtc = dueWhen(timedTodo, moment, "UTC")
+  const whenSh = dueWhen(timedTodo, moment, "Asia/Shanghai")
+  assert.deepEqual(whenUtc, { rel: "today", day: "2026-12-06", time: "23:30", overdue: false })
+  assert.deepEqual(whenSh, { rel: "today", day: "2026-12-07", time: "07:30", overdue: false })
+})
+
+test("buildChatTodoRows shows sendFailed instead of draftReady for fail-kind message decisions", () => {
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: { steve: { id: "steve", main: true, harness: "claude" } },
+    decisions: [
+      decision({
+        id: "d_fail_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_1",
+        space_id: "sp_readonly",
+        draft: "这是一条因为只读群没发出去的消息原文。",
+        question: { kind: "raw", text: "渠道服务不允许在这个会话里发送（-32006）" },
+        created: NOW - 3 * MIN,
+      }),
+      decision({
+        id: "d_fail_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_fail_1",
+        draft: "一封发送失败的邮件正文。",
+        question: { kind: "raw", text: "发送邮件失败" },
+        created: NOW - 4 * MIN,
+      }),
+      decision({
+        id: "d_approve_chat",
+        kind: "approve",
+        subject_type: "chan_message",
+        subject_id: "cm_draft_1",
+        space_id: "sp_ops",
+        draft: "已为你拟好的回复草稿。",
+        question: { kind: "raw", text: "确认发送到运维群" },
+        created: NOW - 5 * MIN,
+      }),
+      decision({
+        id: "d_ask_chat",
+        kind: "ask",
+        subject_type: "chan_message",
+        subject_id: "cm_ask_1",
+        space_id: "sp_ops",
+        draft: "候选回复建议。",
+        question: { kind: "raw", text: "李雷问今天什么时候发布" },
+        created: NOW - 6 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+    labels: {
+      draftReady: "回复已拟好",
+      sendFailed: "没有发出去",
+    },
+  })
+
+  const byId = new Map(built.decide.map((r) => [r.entityId, r]))
+  assert.equal(byId.get("d_fail_chat")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_fail_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_fail_mail")?.note, "没有发出去")
+  assert.equal(byId.get("d_approve_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_ask_chat")?.note, "")
+  assert.notEqual(byId.get("d_ask_chat")?.note, "回复已拟好")
+
+  // Default English fallback when sendFailed label is omitted.
+  const builtDefault = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [
+      decision({
+        id: "d_fail_default",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_2",
+        draft: "Proposed outbound body.",
+        question: { kind: "raw", text: "Channel rejected" },
+        created: NOW - 2 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(builtDefault.decide[0]?.note, "Not sent")
+})
+
+test("buildChatTodoRows shows sendUnknown instead of sendFailed for uncertain fail-kind message decisions", () => {
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: { steve: { id: "steve", main: true, harness: "claude" } },
+    decisions: [
+      decision({
+        id: "d_unknown_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_unk_1",
+        space_id: "sp_ops",
+        draft: "发送结果不明的消息正文。",
+        options: ["sent", "retry", "discard"],
+        question: { kind: "raw", text: "发送超时，结果未知" },
+        created: NOW - 3 * MIN,
+      }),
+      decision({
+        id: "d_unknown_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_unk_1",
+        draft: "发送结果不明的邮件正文。",
+        options: ["confirmed_not_sent", "discard"],
+        question: { kind: "raw", text: "邮件发送结果不明" },
+        created: NOW - 4 * MIN,
+      }),
+      decision({
+        id: "d_confirmed_fail_chat",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_fail_confirmed",
+        space_id: "sp_ops",
+        draft: "明确没发出去的消息正文。",
+        options: ["retry", "discard"],
+        question: { kind: "raw", text: "渠道发送失败" },
+        created: NOW - 5 * MIN,
+      }),
+      decision({
+        id: "d_confirmed_fail_mail",
+        kind: "fail",
+        subject_type: "mail_draft",
+        subject_id: "md_fail_confirmed",
+        draft: "明确没发出去的邮件正文。",
+        options: ["retry", "discard"],
+        question: { kind: "raw", text: "邮件发送失败" },
+        created: NOW - 6 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+    labels: {
+      draftReady: "回复已拟好",
+      sendFailed: "没有发出去",
+      sendUnknown: "可能已经发出，正在核对",
+    },
+  })
+
+  const byId = new Map(built.decide.map((r) => [r.entityId, r]))
+  assert.equal(byId.get("d_unknown_chat")?.note, "可能已经发出，正在核对")
+  assert.notEqual(byId.get("d_unknown_chat")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_unknown_chat")?.note, "回复已拟好")
+  assert.equal(byId.get("d_unknown_mail")?.note, "可能已经发出，正在核对")
+  assert.notEqual(byId.get("d_unknown_mail")?.note, "没有发出去")
+  assert.notEqual(byId.get("d_unknown_mail")?.note, "回复已拟好")
+  assert.equal(byId.get("d_confirmed_fail_chat")?.note, "没有发出去")
+  assert.equal(byId.get("d_confirmed_fail_mail")?.note, "没有发出去")
+
+  const builtDefault = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [
+      decision({
+        id: "d_unknown_default",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_unk_2",
+        draft: "Uncertain outbound body.",
+        options: ["sent", "retry", "discard"],
+        question: { kind: "raw", text: "Uncertain timeout" },
+        created: NOW - 2 * MIN,
+      }),
+    ],
+    items: [],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(builtDefault.decide[0]?.note, "May have been sent, checking")
+  assert.notEqual(builtDefault.decide[0]?.note, "Not sent")
+})

@@ -67,7 +67,7 @@ fn origin_href(kind: &str, id: Option<&str>) -> String {
     };
     match kind {
         "item" => format!("#/items/{id}"),
-        "mail" => format!("#/mail/t/{id}"),
+        "mail" => steve_types::routes::mail_thread_href(id),
         "space" => format!("#/channels/space/{id}"),
         _ => String::new(),
     }

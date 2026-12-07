@@ -359,7 +359,7 @@ async fn an_unlinked_item_gets_the_fixed_hint() {
             );
         }
     }
-    assert!(open_decision(&h, comment::COMMENT).is_none());
+    assert!(open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).is_none());
     assert!(open_decision(&h, accept::PR_OPEN).is_none());
     assert!(open_decision(&h, accept::ISSUE_OPEN).is_none());
     // argument errors come before the hint, in steve-mcp's wording
@@ -468,7 +468,8 @@ async fn a_comment_asks_first_then_grant_8h_lets_the_next_through() {
     );
     assert!(o.awaiting_approval);
     assert!(h.fake.comments(REPO, n).is_empty(), "nothing posted yet");
-    let (dec, question, draft) = open_decision(&h, comment::COMMENT).expect("asked");
+    let (dec, question, draft) =
+        open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).expect("asked");
     assert_eq!(question, format!("前端 Bot 想在 PR #{n} 评论"));
     assert!(
         draft.contains(FAKE_TOKEN),
@@ -520,7 +521,7 @@ async fn a_comment_asks_first_then_grant_8h_lets_the_next_through() {
         o.text
     );
     assert_eq!(h.fake.comments(REPO, n).len(), 2);
-    assert!(open_decision(&h, comment::COMMENT).is_none());
+    assert!(open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).is_none());
     assert_eq!(q(&h, Inspect::AuditCount, &[]), json!(2));
 
     // another bot is still asked; `no` posts nothing and tells its session
@@ -533,7 +534,8 @@ async fn a_comment_asks_first_then_grant_8h_lets_the_next_through() {
     .await
     .expect("comment");
     assert!(o.awaiting_approval);
-    let (dec, question, _) = open_decision(&h, comment::COMMENT).expect("asked");
+    let (dec, question, _) =
+        open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).expect("asked");
     assert_eq!(question, format!("后端 Bot 想在 PR #{n} 评论"));
     answer(&h, &dec, "no", "").await;
     assert_eq!(h.fake.comments(REPO, n).len(), 2);
@@ -862,7 +864,7 @@ async fn a_posted_comment_whose_answer_was_lost_is_found_not_posted_twice() {
     tool(&h, &c, mcp::COMMENT, json!({"body": "修好了"}))
         .await
         .expect("comment");
-    let (dec, _, _) = open_decision(&h, comment::COMMENT).expect("asked");
+    let (dec, _, _) = open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).expect("asked");
     h.fake
         .fail_next_on("/comments", steve_github::fake::Fault::LostAnswer);
     answer(&h, &dec, "yes", "").await;
@@ -885,7 +887,7 @@ async fn a_comment_not_found_after_a_failure_is_not_posted_again() {
     tool(&h, &c, mcp::COMMENT, json!({"body": "修好了"}))
         .await
         .expect("comment");
-    let (dec, _, _) = open_decision(&h, comment::COMMENT).expect("asked");
+    let (dec, _, _) = open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).expect("asked");
     h.fake.fail_next_on(
         "/comments",
         steve_github::fake::Fault::Status {
@@ -922,7 +924,8 @@ async fn a_comment_through_a_pat_says_it_posts_as_your_account() {
         .await
         .expect("comment");
     assert!(o.awaiting_approval);
-    let (_, question, _) = open_decision(&h, comment::COMMENT).expect("asked");
+    let (_, question, _) =
+        open_decision(&h, steve_store::github::COMMENT_SUBJECT_TYPE).expect("asked");
     assert!(
         question.starts_with(&format!("前端 Bot 想在 PR #{n} 评论（以你的 GitHub 账号")),
         "{question}"
@@ -2119,7 +2122,7 @@ async fn assert_revoked_pr_blocks_all_tools(
         "expected zero external GitHub API calls after connection revocation, got: {:?}",
         h.fake.calls()
     );
-    assert!(open_decision(h, comment::COMMENT).is_none());
+    assert!(open_decision(h, steve_store::github::COMMENT_SUBJECT_TYPE).is_none());
     assert!(open_decision(h, accept::PR_OPEN).is_none());
     assert!(open_decision(h, accept::ISSUE_OPEN).is_none());
 }
