@@ -43,7 +43,7 @@ pub const MANUAL_COMMAND: &str = r#"S=$(command -v steve || ls ~/.steve-node/rel
 #[async_trait]
 pub trait Fleet: Send + Sync {
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery>;
-    fn linked(&self, node: &str) -> bool;
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot;
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
     /// Unpair `node` for its owner `by`, as Devices' "Unpair" does; whether it was.
@@ -63,10 +63,12 @@ impl Fleet for LiveFleet {
             None => steve_node_wire::RemoteNode::new(node.clone()),
         }
     }
-    fn linked(&self, node: &str) -> bool {
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
         self.svc
             .upgrade()
-            .is_some_and(|svc| svc.registry.current(node).is_some())
+            .map_or_else(super::LinkSnapshot::offline, |svc| {
+                svc.fleet.link_snapshot(node)
+            })
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(svc) = self.svc.upgrade()
@@ -136,12 +138,18 @@ impl Timing {
 /// bounded well below the 30 s link dead_after window so hanging links fail fast.
 const REMOVAL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RemovalSeen {
+    generation: u64,
+    can: bool,
+}
+
 pub struct Removals {
     store: Store,
     fleet: Arc<dyn Fleet>,
     timing: Timing,
-    /// Whether each Node said it can remove itself, the last time it was asked.
-    seen: Mutex<HashMap<String, bool>>,
+    /// Whether each Node said it can remove itself on a specific link generation.
+    seen: Mutex<HashMap<String, RemovalSeen>>,
     /// Nodes with a background removal-capability probe currently in flight.
     in_flight: Mutex<HashSet<String>>,
 }
@@ -164,8 +172,13 @@ impl Removals {
         &self.timing
     }
 
-    pub fn seen(&self, node: &str) -> Option<bool> {
-        self.seen.lock().unwrap().get(node).copied()
+    pub fn seen_for_generation(&self, node: &str, generation: u64) -> Option<bool> {
+        self.seen
+            .lock()
+            .unwrap()
+            .get(node)
+            .filter(|s| s.generation == generation)
+            .map(|s| s.can)
     }
 
     /// Spawns a background removal-capability probe for `node` unless one is already in flight.
@@ -198,13 +211,11 @@ impl Removals {
         });
     }
 
-    /// Asks a linked Node whether it can remove itself (and remembers it); `None`: it is not
-    /// linked or did not answer.
+    /// Asks a linked Node whether it can remove itself on its current link generation;
+    /// `None`: it is not linked, reconnected before replying, or did not answer.
     pub async fn look(&self, node: &str) -> Option<bool> {
         let id = NodeId::new(node).ok()?;
-        if !self.fleet.linked(node) {
-            return None;
-        }
+        let expected_gen = self.fleet.link_snapshot(node).generation?;
         let started = std::time::Instant::now();
         let caps = match tokio::time::timeout(
             REMOVAL_PROBE_TIMEOUT,
@@ -240,25 +251,41 @@ impl Removals {
                 return None;
             }
         };
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
+            return None;
+        }
         let can = caps.features.iter().any(|f| f == FEATURE_NODE_REMOVE);
-        self.seen.lock().unwrap().insert(node.into(), can);
+        let mut seen = self.seen.lock().unwrap();
+        if seen
+            .get(node)
+            .is_some_and(|prev| prev.generation > expected_gen)
+        {
+            return None;
+        }
+        seen.insert(
+            node.into(),
+            RemovalSeen {
+                generation: expected_gen,
+                can,
+            },
+        );
         Some(can)
     }
 
     /// Whether the Hub could ask `node` to remove itself now, and why not: `ok`, `offline`,
-    /// `manual` (it cannot: run [`MANUAL_COMMAND`] there), `unknown` (not asked yet), `local` (the
-    /// Hub's own) or `unpaired`.
-    pub fn assess(&self, node: &NodeRow, linked: bool) -> &'static str {
+    /// `manual` (it cannot: run [`MANUAL_COMMAND`] there), `unknown` (not asked yet on this link
+    /// generation), `local` (the Hub's own) or `unpaired`.
+    pub fn assess(&self, node: &NodeRow, link: &super::LinkSnapshot) -> &'static str {
         if node.local {
             return "local";
         }
         if !matches!(node.state.as_str(), "active" | "paused") {
             return "unpaired";
         }
-        if !linked {
+        let Some(generation) = link.generation else {
             return "offline";
-        }
-        match self.seen(&node.node_id) {
+        };
+        match self.seen_for_generation(&node.node_id, generation) {
             None => "unknown",
             Some(false) => "manual",
             Some(true) => "ok",
@@ -268,7 +295,7 @@ impl Removals {
     /// Starts removing `node` from its machine for its owner `by`; the operation id. Refused with
     /// why (`offline`, `manual`, `busy`) when the Node cannot be asked.
     pub async fn start(self: &Arc<Self>, node: &str, by: &str) -> Result<String, &'static str> {
-        if !self.fleet.linked(node) {
+        if !self.fleet.link_snapshot(node).linked() {
             return Err("offline");
         }
         match self.look(node).await {
@@ -551,9 +578,14 @@ impl Removals {
 
     /// What Devices shows for a Node: whether it can be asked (`reason`, [`Removals::assess`]),
     /// its latest removal, and the command to run on its machine otherwise.
-    pub fn view(&self, node: &NodeRow, linked: bool, latest: Option<&RemovalRow>) -> Value {
+    pub fn view(
+        &self,
+        node: &NodeRow,
+        link: &super::LinkSnapshot,
+        latest: Option<&RemovalRow>,
+    ) -> Value {
         json!({
-            "reason": self.assess(node, linked),
+            "reason": self.assess(node, link),
             "latest": latest,
             "command": MANUAL_COMMAND,
             "grace_secs": self.timing.grace.as_secs(),
@@ -662,7 +694,7 @@ mod tests {
 
     struct TestFleet {
         node: Arc<FakeNode>,
-        linked: std::sync::atomic::AtomicBool,
+        generation: std::sync::atomic::AtomicU64,
         holds: Mutex<Vec<bool>>,
         unpaired: Mutex<Vec<(String, String)>>,
     }
@@ -672,8 +704,15 @@ mod tests {
         fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
             self.node.clone()
         }
-        fn linked(&self, _: &str) -> bool {
-            self.linked.load(std::sync::atomic::Ordering::SeqCst)
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            let g = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+            super::super::LinkSnapshot {
+                generation: (g > 0).then_some(g),
+                link_mode: steve_types::devices::NodeLinkMode::Normal,
+                protocol: (g > 0).then_some(PROTOCOL),
+                protocol_older: None,
+                link_failure: None,
+            }
         }
         fn hold(&self, _: &str, on: bool) {
             self.holds.lock().unwrap().push(on);
@@ -707,7 +746,7 @@ mod tests {
         }
         let fleet = Arc::new(TestFleet {
             node: node.clone(),
-            linked: true.into(),
+            generation: std::sync::atomic::AtomicU64::new(1),
             holds: Mutex::new(vec![]),
             unpaired: Mutex::new(vec![]),
         });
@@ -769,8 +808,8 @@ mod tests {
         let offline = fixture(true);
         offline
             .fleet
-            .linked
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+            .generation
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(offline.rm.start("n_a", "u").await.unwrap_err(), "offline");
         let old = fixture(false);
         assert_eq!(old.rm.start("n_a", "u").await.unwrap_err(), "manual");
@@ -782,7 +821,7 @@ mod tests {
                 .read(|c| store_nodes::get(c, "n_a"))
                 .unwrap()
                 .unwrap();
-            let v = f.rm.view(&n, f.fleet.linked("n_a"), None);
+            let v = f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None);
             assert_eq!(v["command"], MANUAL_COMMAND);
         }
         let n = old
@@ -790,8 +829,47 @@ mod tests {
             .read(|c| store_nodes::get(c, "n_a"))
             .unwrap()
             .unwrap();
-        assert_eq!(old.rm.view(&n, true, None)["reason"], "manual");
-        assert_eq!(offline.rm.view(&n, false, None)["reason"], "offline");
+        assert_eq!(
+            old.rm.view(&n, &old.fleet.link_snapshot("n_a"), None)["reason"],
+            "manual"
+        );
+        assert_eq!(
+            offline
+                .rm
+                .view(&n, &offline.fleet.link_snapshot("n_a"), None)["reason"],
+            "offline"
+        );
+    }
+
+    #[tokio::test]
+    async fn seen_is_scoped_to_link_generation() {
+        let f = fixture(true);
+        let n = f
+            .store
+            .read(|c| store_nodes::get(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.rm.look("n_a").await, Some(true));
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "ok"
+        );
+
+        f.fleet
+            .generation
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.rm.seen_for_generation("n_a", 2), None);
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "unknown"
+        );
+
+        f.node.set_features(vec![]);
+        assert_eq!(f.rm.look("n_a").await, Some(false));
+        assert_eq!(
+            f.rm.view(&n, &f.fleet.link_snapshot("n_a"), None)["reason"],
+            "manual"
+        );
     }
 
     #[tokio::test]

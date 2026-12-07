@@ -1108,13 +1108,12 @@ pub async fn run_auto_upgrade_pass(
     }
     if let Some(svc) = svc {
         for row in rows.into_iter().filter(|n| !n.local && n.state == "active") {
-            if svc.registry.current(&row.node_id).is_some()
+            let snap = svc.fleet.link_snapshot(&row.node_id);
+            if snap.linked()
+                && !snap.upgrade_only()
                 && let Ok(nid) = na::NodeId::new(row.node_id.clone())
             {
-                let remote = svc.fleet.remote(&nid);
-                if !remote.is_upgrade_only() {
-                    targets.push((row.node_id, remote));
-                }
+                targets.push((row.node_id, svc.fleet.remote(&nid)));
             }
         }
     }

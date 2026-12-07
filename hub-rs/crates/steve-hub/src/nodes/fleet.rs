@@ -47,8 +47,21 @@ impl LinkFailureDiscardReason {
     }
 }
 
-/// Atomic snapshot of a Node's live link state, negotiated protocol, and latest failure,
+/// Latest unrecovered handshake failure reported while a Node is offline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkFailure {
+    /// Unix timestamp in milliseconds when the failure occurred or was reported.
+    pub at: i64,
+    /// Raw diagnostic wire string (or local link-status error text).
+    pub reason: String,
+}
+
+/// Atomic snapshot of a remote Node's live link state, negotiated protocol, and latest failure,
 /// read in a single [`NodeFleet::nodes`] critical section so callers never mix two links.
+///
+/// Exception for the colocated `local` Node: while offline (`generation.is_none()`),
+/// `link_failure` is read from `data_dir/node/link-status.json` after releasing `nodes`
+/// (and is always `None` while linked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkSnapshot {
     /// Active (not yet closed) link generation on `RemoteNode`, if linked.
@@ -59,11 +72,21 @@ pub struct LinkSnapshot {
     pub protocol: Option<u32>,
     /// Which peer runs the older application protocol, populated only when `link_mode` is `UpgradeOnly`.
     pub protocol_older: Option<steve_types::devices::NodeProtocolOlder>,
-    /// Latest unrecovered handshake failure `(at_ms, raw_reason)`, populated only while offline.
-    pub link_failure: Option<(i64, String)>,
+    /// Latest unrecovered handshake failure, populated only while offline.
+    pub link_failure: Option<LinkFailure>,
 }
 
 impl LinkSnapshot {
+    pub fn offline() -> Self {
+        Self {
+            generation: None,
+            link_mode: steve_types::devices::NodeLinkMode::Normal,
+            protocol: None,
+            protocol_older: None,
+            link_failure: None,
+        }
+    }
+
     pub fn linked(&self) -> bool {
         self.generation.is_some()
     }
@@ -88,9 +111,8 @@ struct Entry {
     files: Option<Arc<dyn HubFiles>>,
     /// The protocol of the Node's latest link since the Hub started (`None`: not linked yet).
     proto: Option<u32>,
-    /// What a remote Node last reported it could not link with, and when (ms), since it last
-    /// linked (handshake `report`).
-    link_failure: Option<(i64, String)>,
+    /// What a remote Node last reported it could not link with since it last linked.
+    link_failure: Option<LinkFailure>,
     /// Highest attempt watermark from either [`NodeFleet::attach_link`] or an accepted
     /// [`NodeFleet::link_failed`] call.
     last_attempt: Option<LinkAttempt>,
@@ -294,33 +316,32 @@ impl NodeFleet {
         self.upgrade_transfers.clone()
     }
 
-    fn local_link_failure(&self) -> Option<(i64, String)> {
+    fn local_link_failure(&self) -> Option<LinkFailure> {
         let bytes = std::fs::read(
             self.data_dir
                 .join("node")
                 .join(steve_node_wire::LINK_STATUS),
         )
         .ok()?;
-        steve_node_wire::parse_link_status(&bytes)
+        steve_node_wire::parse_link_status(&bytes).map(|(at, reason)| LinkFailure { at, reason })
     }
 
-    /// Reads live link state, mode, protocol, and any unrecovered failure from a single
+    /// Reads live link state, mode, protocol, and any unrecovered remote failure from a single
     /// [`NodeFleet::nodes`] critical section so views never combine two connections.
+    ///
+    /// Exception for the colocated `local` Node: while offline (`generation.is_none()`),
+    /// `link_failure` is read from disk after dropping the `nodes` lock so file I/O stays off the
+    /// fleet mutex (and is still suppressed when `linked()`).
     pub fn link_snapshot(&self, node: &str) -> LinkSnapshot {
-        let (generation, link_mode, protocol, protocol_older, remote_failure) = {
+        let mut snap = {
             let nodes = self.nodes.lock().unwrap();
             match nodes.get(node) {
                 Some(entry) => {
                     let live = entry.remote.live_link();
                     let generation = live.map(|(g, _)| g);
                     let protocol = entry.proto;
-                    let upgrade_only = match (live, protocol) {
-                        (Some(_), Some(proto)) => proto != steve_node_api::PROTOCOL,
-                        (Some((_, mode)), None) => {
-                            mode == steve_node_api::upgrade_v1::Mode::Upgrade
-                        }
-                        (None, _) => false,
-                    };
+                    let upgrade_only =
+                        matches!(live, Some((_, steve_node_api::upgrade_v1::Mode::Upgrade)));
                     let link_mode = if upgrade_only {
                         steve_types::devices::NodeLinkMode::UpgradeOnly
                     } else {
@@ -331,40 +352,26 @@ impl NodeFleet {
                     } else {
                         None
                     };
-                    let failure = if generation.is_some() {
+                    let link_failure = if generation.is_some() {
                         None
                     } else {
                         entry.link_failure.clone()
                     };
-                    (generation, link_mode, protocol, protocol_older, failure)
+                    LinkSnapshot {
+                        generation,
+                        link_mode,
+                        protocol,
+                        protocol_older,
+                        link_failure,
+                    }
                 }
-                None => (
-                    None,
-                    steve_types::devices::NodeLinkMode::Normal,
-                    None,
-                    None,
-                    None,
-                ),
+                None => LinkSnapshot::offline(),
             }
         };
-        let link_failure = if generation.is_some() {
-            None
-        } else if node == crate::wire::local_service::NODE_ID {
-            self.local_link_failure()
-        } else {
-            remote_failure
-        };
-        LinkSnapshot {
-            generation,
-            link_mode,
-            protocol,
-            protocol_older,
-            link_failure,
+        if !snap.linked() && node == crate::wire::local_service::NODE_ID {
+            snap.link_failure = self.local_link_failure();
         }
-    }
-
-    pub fn protocol(&self, node: &str) -> Option<u32> {
-        self.link_snapshot(node).protocol
+        snap
     }
 
     /// A remote Node said why it could not link (a handshake `report`): shown until it links.
@@ -386,7 +393,7 @@ impl NodeFleet {
                 return Err(LinkFailureDiscardReason::StaleAttempt);
             }
             e.last_attempt = Some(attempt);
-            e.link_failure = Some((at, why));
+            e.link_failure = Some(LinkFailure { at, reason: why });
             Ok(())
         });
         let outcome_label = match outcome {
@@ -454,13 +461,6 @@ impl NodeFleet {
             .and_then(|e| e.runtime.clone())
     }
 
-    /// Why `node` could not link last, and when (ms), while it is not linked: the Hub's own Node
-    /// notes it in its home, a remote Node reports it in place of a hello ([`Self::link_failed`];
-    /// kept in memory, so a Hub restart forgets it until the Node reports again).
-    pub fn link_failure(&self, node: &str) -> Option<(i64, String)> {
-        self.link_snapshot(node).link_failure
-    }
-
     // Older clients and turn errors still expect the display text. Keep the
     // wire report intact so the Devices API can classify it independently.
     pub(super) fn link_failure_diagnostic(why: &str) -> &str {
@@ -478,7 +478,7 @@ impl NodeFleet {
             return None;
         }
         Some(match snap.link_failure {
-            Some((_, why)) => Self::link_failure_diagnostic(&why).into(),
+            Some(failure) => Self::link_failure_diagnostic(&failure.reason).into(),
             None => "未连接".into(),
         })
     }
@@ -605,11 +605,13 @@ mod tests {
         let (conn10_h, conn10_n) = spawn_conn(10);
         let (conn5_h, conn5_n) = spawn_conn(5);
         assert!(fleet.attach_link(&node, conn10_h.clone(), false, PROTOCOL));
-        assert_eq!(fleet.protocol(node.as_str()), Some(PROTOCOL));
-        assert_eq!(fleet.link_failure(node.as_str()), None);
+        let snap10 = fleet.link_snapshot(node.as_str());
+        assert_eq!(snap10.protocol, Some(PROTOCOL));
+        assert_eq!(snap10.link_failure, None);
         assert!(!fleet.attach_link(&node, conn5_h.clone(), false, PROTOCOL - 1));
-        assert_eq!(fleet.protocol(node.as_str()), Some(PROTOCOL));
-        assert_eq!(fleet.link_failure(node.as_str()), None);
+        let snap_after = fleet.link_snapshot(node.as_str());
+        assert_eq!(snap_after.protocol, Some(PROTOCOL));
+        assert_eq!(snap_after.link_failure, None);
         fleet.remote(&node).detach(10);
         conn5_h.close(None, close::GOODBYE, "done");
         conn5_n.close(None, close::GOODBYE, "done");
@@ -674,7 +676,8 @@ mod tests {
                         std::thread::yield_now();
                     }
                     if !round_aborted_r.load(Ordering::Acquire) && !timed_out {
-                        if let Some(failure) = fleet_r.link_failure(node_r.as_str()) {
+                        let snap = fleet_r.link_snapshot(node_r.as_str());
+                        if let Some(failure) = snap.link_failure {
                             failures_r.lock().unwrap().push(format!(
                                 "generation {want_gen}: expected link_failure None, got {failure:?}"
                             ));
@@ -684,10 +687,10 @@ mod tests {
                                 "generation {want_gen}: expected offline None, got {offline:?}"
                             ));
                         }
-                        if fleet_r.protocol(node_r.as_str()) != Some(want_proto) {
+                        if snap.protocol != Some(want_proto) {
                             failures_r.lock().unwrap().push(format!(
                                 "generation {want_gen}: expected protocol {want_proto}, got {:?}",
-                                fleet_r.protocol(node_r.as_str())
+                                snap.protocol
                             ));
                         }
                     }
@@ -760,8 +763,11 @@ mod tests {
                 Err(LinkFailureDiscardReason::StaleAttempt)
             );
             assert_eq!(
-                fleet.link_failure(node.as_str()),
-                Some((20, "newer failure".into()))
+                fleet.link_snapshot(node.as_str()).link_failure,
+                Some(LinkFailure {
+                    at: 20,
+                    reason: "newer failure".into(),
+                })
             );
         });
 
@@ -775,7 +781,7 @@ mod tests {
                 fleet.link_failed(&node, 30, "arrived while linked", a_while_live),
                 Err(LinkFailureDiscardReason::LiveLink)
             );
-            assert_eq!(fleet.link_failure(node.as_str()), None);
+            assert_eq!(fleet.link_snapshot(node.as_str()).link_failure, None);
         });
 
         fleet.remote(&node).detach(1);
@@ -787,15 +793,18 @@ mod tests {
                 fleet.link_failed(&node, 40, "stale after disconnect", a_pre_link),
                 Err(LinkFailureDiscardReason::StaleAttempt)
             );
-            assert_eq!(fleet.link_failure(node.as_str()), None);
+            assert_eq!(fleet.link_snapshot(node.as_str()).link_failure, None);
             let a_after = fleet.begin_link_attempt();
             assert_eq!(
                 fleet.link_failed(&node, 50, "fresh after disconnect", a_after),
                 Ok(())
             );
             assert_eq!(
-                fleet.link_failure(node.as_str()),
-                Some((50, "fresh after disconnect".into()))
+                fleet.link_snapshot(node.as_str()).link_failure,
+                Some(LinkFailure {
+                    at: 50,
+                    reason: "fresh after disconnect".into(),
+                })
             );
         });
 
@@ -816,14 +825,21 @@ mod tests {
         assert_eq!(count_for("live_link"), 1, "\n{text}");
     }
 
+    /// Barrier stress test probabilistically exercising concurrent `link_snapshot` reads against
+    /// `attach_link` and `link_failed`. The deterministic proof of no mid-install state mixing
+    /// lives in `tests/node_devices.rs` (`devices_list_never_mixes_new_link_with_old_protocol_during_reconnect`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn link_snapshot_is_atomic_across_concurrent_reconnects() {
         use steve_node_api::upgrade_v1::Mode;
         use steve_types::devices::{NodeLinkMode, NodeProtocolOlder};
 
+        // 16 full cycles across the three protocol offsets [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1],
+        // alternating detached failures and live takeovers.
         const CONCURRENT_SNAPSHOT_ROUNDS: u64 = 48;
         // Bounded spin budget so a missing generation update fails cleanly instead of hanging.
         const READER_SPIN_LIMIT: usize = 1_000_000;
+        // Start well above default initial generations (0/1) so earlier fixtures cannot collide.
+        const INITIAL_SNAPSHOT_GENERATION: u64 = 100;
 
         fn expected_mode_and_older(proto: u32) -> (NodeLinkMode, Option<NodeProtocolOlder>) {
             match proto.cmp(&PROTOCOL) {
@@ -842,7 +858,7 @@ mod tests {
         let protos = [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1];
         let conns: Vec<_> = (0..CONCURRENT_SNAPSHOT_ROUNDS)
             .map(|i| {
-                let generation = 100 + i;
+                let generation = INITIAL_SNAPSHOT_GENERATION + i;
                 let proto = protos[(i as usize) % protos.len()];
                 let (hc, nc) = spawn_conn_mode(generation, Mode::between(PROTOCOL, proto));
                 (generation, proto, hc, nc)
@@ -884,13 +900,6 @@ mod tests {
                     let mut spins = 0usize;
                     loop {
                         let snap = fleet_r.link_snapshot(node_r.as_str());
-                        if snap.linked() && snap.link_failure.is_some() {
-                            failures_r.lock().unwrap().push(format!(
-                                "round gen={new_gen}: snapshot linked while holding link_failure={:?}",
-                                snap.link_failure
-                            ));
-                            break;
-                        }
                         if snap.generation == Some(new_gen) {
                             let (exp_mode, exp_older) = expected_mode_and_older(new_proto);
                             if snap.protocol != Some(new_proto)

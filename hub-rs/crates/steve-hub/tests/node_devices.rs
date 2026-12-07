@@ -37,6 +37,57 @@ async fn row(h: &Hub, node: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn spawn_test_pair(
+    generation: u64,
+    proto: u32,
+    fake: FakeNode,
+) -> (Arc<steve_node_wire::Conn>, Arc<steve_node_wire::Conn>) {
+    use steve_node_api::PROTOCOL;
+    use steve_node_api::upgrade_v1::Mode;
+    use steve_node_wire::{Conn, ConnOptions, NodeServer};
+
+    let (h_end, n_end) = steve_node_wire::testkit::pair();
+    let opts = |side| ConnOptions {
+        side,
+        mode: Mode::between(PROTOCOL, proto),
+        ..Default::default()
+    };
+    let node_conn = Conn::spawn(
+        n_end.sink,
+        n_end.stream,
+        generation,
+        NodeServer::new(fake),
+        opts("n"),
+    );
+    let hub_conn = Conn::spawn(
+        h_end.sink,
+        h_end.stream,
+        generation,
+        NodeServer::new(FakeNode::new("hub")),
+        opts("h"),
+    );
+    (hub_conn, node_conn)
+}
+
+fn install_test_upgrades(h: &Hub) -> Arc<nodes::upgrade::Upgrades> {
+    let up = nodes::upgrade::Upgrades::with(
+        h.store.clone(),
+        h.fleet.data_dir().to_path_buf(),
+        Arc::new(nodes::upgrade::LiveFleet {
+            fleet: h.fleet.clone(),
+        }),
+        nodes::upgrade::Timing::from_vars(|_| None),
+        Some(steve_node_api::BuildIdentity {
+            version: "2.0.0".into(),
+            commit: "b".repeat(40),
+            target: env!("STEVE_BUILD_TARGET").into(),
+        }),
+        None,
+    );
+    assert!(h.svc.upgrades.set(up.clone()).is_ok());
+    up
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_incompatible_node_stays_linked_and_devices_explain_the_required_upgrade() {
     use steve_node_api::{Discovery, PROTOCOL};
@@ -55,8 +106,8 @@ async fn an_incompatible_node_stays_linked_and_devices_explain_the_required_upgr
         .await
         .unwrap();
         eventually_sync("upgrade link installed", || {
-            h.svc.registry.current(node.as_str()).is_some()
-                && h.svc.fleet.protocol(node.as_str()) == Some(protocol)
+            let snap = h.svc.fleet.link_snapshot(node.as_str());
+            snap.linked() && snap.protocol == Some(protocol)
         })
         .await;
         assert!(linked.conn.is_upgrade());
@@ -435,36 +486,16 @@ async fn every_change_of_a_node_tells_its_owner() {
 async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use steve_node_api::PROTOCOL;
-    use steve_node_api::upgrade_v1::Mode;
-    use steve_node_wire::{Conn, ConnOptions, NodeServer, close};
+    use steve_node_wire::close;
     use tokio::sync::Barrier;
 
+    // 4 full cycles across [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1] over real loopback HTTP to keep
+    // integration runtime bounded while exercising every protocol offset.
     const DEVICES_INTERLEAVE_ROUNDS: u64 = 12;
+    // Bounded loopback GET budget so a missing generation update fails cleanly instead of hanging.
     const MAX_HTTP_POLLS_PER_ROUND: usize = 256;
-
-    fn spawn_pair(node_name: &str, generation: u64, proto: u32) -> (Arc<Conn>, Arc<Conn>) {
-        let (h_end, n_end) = steve_node_wire::testkit::pair();
-        let opts = |side| ConnOptions {
-            side,
-            mode: Mode::between(PROTOCOL, proto),
-            ..Default::default()
-        };
-        let node_conn = Conn::spawn(
-            n_end.sink,
-            n_end.stream,
-            generation,
-            NodeServer::new(FakeNode::new(node_name)),
-            opts("n"),
-        );
-        let hub_conn = Conn::spawn(
-            h_end.sink,
-            h_end.stream,
-            generation,
-            NodeServer::new(FakeNode::new("hub")),
-            opts("h"),
-        );
-        (hub_conn, node_conn)
-    }
+    // Stays cleanly above generations 1..=3 used by the deterministic window assertions above.
+    const INTERLEAVE_START_GENERATION: u64 = 10;
 
     fn device_inconsistency(device: &Value, expected_if_linked: Option<u32>) -> Option<String> {
         let Some(linked) = device["linked"].as_bool() else {
@@ -499,9 +530,11 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
                 "offline device exposed upgrade mode/protocol_older: {device}"
             ));
         }
-        if device["upgrade"].is_object()
-            && (device["upgrade"]["link_mode"] != device["link_mode"]
-                || device["upgrade"]["protocol_older"] != device["protocol_older"])
+        if !device["upgrade"].is_object() {
+            return Some(format!("missing upgrade view on device: {device}"));
+        }
+        if device["upgrade"]["link_mode"] != device["link_mode"]
+            || device["upgrade"]["protocol_older"] != device["protocol_older"]
         {
             return Some(format!(
                 "upgrade view disagreed with top-level device link state: {device}"
@@ -517,13 +550,15 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
     }
 
     let h = Hub::start().await;
+    install_test_upgrades(&h);
+
     let (_, node) = h.paired("u1").await;
     let n = node.as_str();
     let mut conns = Vec::new();
 
     // 1. Explicit window between `registry.install` and `fleet.attach_link` during replacement:
     // old conn is closed by registry.install, so GET /api/nodes must NOT report linked=true with old proto.
-    let (c1_h, c1_n) = spawn_pair(n, 1, PROTOCOL - 1);
+    let (c1_h, c1_n) = spawn_test_pair(1, PROTOCOL - 1, FakeNode::new(n));
     assert!(h.svc.registry.install(n, 1, c1_h.clone()));
     assert!(
         h.svc
@@ -536,7 +571,7 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
     assert_eq!(d1["linked"], true);
     assert_device_consistent(&d1, Some(PROTOCOL - 1));
 
-    let (c2_h, c2_n) = spawn_pair(n, 2, PROTOCOL);
+    let (c2_h, c2_n) = spawn_test_pair(2, PROTOCOL, FakeNode::new(n));
     assert!(h.svc.registry.install(n, 2, c2_h.clone()));
     conns.push((c2_h.clone(), c2_n));
 
@@ -568,7 +603,7 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
             .link_failed(&node, 20, "invalid: handshake retry", attempt),
         Ok(())
     );
-    let (c3_h, c3_n) = spawn_pair(n, 3, PROTOCOL + 1);
+    let (c3_h, c3_n) = spawn_test_pair(3, PROTOCOL + 1, FakeNode::new(n));
     assert!(h.svc.registry.install(n, 3, c3_h.clone()));
     conns.push((c3_h.clone(), c3_n));
 
@@ -595,9 +630,9 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
     let protos = [PROTOCOL - 1, PROTOCOL, PROTOCOL + 1];
     let round_conns: Vec<_> = (0..DEVICES_INTERLEAVE_ROUNDS)
         .map(|i| {
-            let generation = 10 + i;
+            let generation = INTERLEAVE_START_GENERATION + i;
             let proto = protos[(i as usize) % protos.len()];
-            let (hc, nc) = spawn_pair(n, generation, proto);
+            let (hc, nc) = spawn_test_pair(generation, proto, FakeNode::new(n));
             (generation, proto, hc, nc)
         })
         .collect();
@@ -665,7 +700,7 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
     });
 
     for (generation, proto, hc, _) in &round_conns {
-        if *generation > 10 {
+        if *generation > INTERLEAVE_START_GENERATION {
             h.svc.registry.remove(n, generation - 1);
             h.svc.fleet.remote(&node).detach(generation - 1);
         }
@@ -701,4 +736,85 @@ async fn devices_list_never_mixes_new_link_with_old_protocol_during_reconnect() 
         hc.close(None, close::GOODBYE, "done");
         nc.close(None, close::GOODBYE, "done");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_list_hides_old_node_version_and_marks_upgrade_stale_on_new_generation() {
+    use steve_node_api::{BuildIdentity, PROTOCOL};
+    use steve_node_wire::close;
+
+    let h = Hub::start().await;
+    let up = install_test_upgrades(&h);
+    let rm = nodes::removal::Removals::new(
+        h.store.clone(),
+        Arc::new(nodes::removal::LiveFleet {
+            svc: Arc::downgrade(&h.svc),
+        }),
+        nodes::removal::Timing::from_vars(|_| None),
+    );
+    assert!(h.svc.removals.set(rm).is_ok());
+
+    let (_, node) = h.paired("u1").await;
+    let n = node.as_str();
+
+    // Generation 1 connects on older protocol and reports build 0.29.0 (upgradable).
+    let fake1 = FakeNode::new(n);
+    fake1.set_upgradable(true);
+    fake1.set_build(Some(BuildIdentity {
+        version: "0.29.0".into(),
+        commit: "a".repeat(40),
+        target: env!("STEVE_BUILD_TARGET").into(),
+    }));
+    let (c1_h, c1_n) = spawn_test_pair(1, PROTOCOL - 1, fake1);
+    assert!(h.svc.registry.install(n, 1, c1_h.clone()));
+    assert!(
+        h.svc
+            .fleet
+            .attach_link(&node, c1_h.clone(), false, PROTOCOL - 1)
+    );
+    assert_eq!(up.look(n).await.unwrap().generation, 1);
+
+    let d1 = row(&h, n).await;
+    assert_eq!(d1["linked"], true);
+    assert_eq!(d1["link_mode"], "upgrade_only");
+    assert_eq!(d1["node_version"], "0.29.0");
+    assert_eq!(d1["upgrade"]["stale"], false);
+    assert_eq!(d1["upgrade"]["can"], true);
+    assert_eq!(d1["upgrade"]["reason"], "outdated");
+
+    // Generation 2 installs in registry before attach_link: both upgrade and removal see offline.
+    let fake2 = FakeNode::new(n);
+    fake2.set_upgradable(true);
+    fake2.set_build(Some(BuildIdentity {
+        version: "2.0.0".into(),
+        commit: "b".repeat(40),
+        target: env!("STEVE_BUILD_TARGET").into(),
+    }));
+    let (c2_h, c2_n) = spawn_test_pair(2, PROTOCOL, fake2);
+    assert!(h.svc.registry.install(n, 2, c2_h.clone()));
+    let d_mid = row(&h, n).await;
+    assert_eq!(d_mid["linked"], false);
+    assert_eq!(d_mid["removal"]["reason"], "offline");
+
+    // Once generation 2 attaches (normal mode) before gen-2 build probe finishes, GET /api/nodes
+    // must NOT combine gen-2 `normal` link_mode with gen-1 `node_version` or `can=true`.
+    assert!(
+        h.svc
+            .fleet
+            .attach_link(&node, c2_h.clone(), false, PROTOCOL)
+    );
+    let d2 = row(&h, n).await;
+    assert_eq!(d2["linked"], true);
+    assert_eq!(d2["link_mode"], "normal");
+    assert_eq!(d2["protocol"], PROTOCOL);
+    assert!(d2["node_version"].is_null());
+    assert_eq!(d2["upgrade"]["stale"], true);
+    assert_eq!(d2["upgrade"]["can"], false);
+    assert_eq!(d2["upgrade"]["reason"], "unknown");
+    assert_eq!(d2["upgrade"]["build"]["version"], "0.29.0");
+
+    c1_h.close(None, close::GOODBYE, "done");
+    c1_n.close(None, close::GOODBYE, "done");
+    c2_h.close(None, close::GOODBYE, "done");
+    c2_n.close(None, close::GOODBYE, "done");
 }

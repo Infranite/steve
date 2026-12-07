@@ -157,35 +157,7 @@ fn classify_node_failure(
 /// What the orchestration needs of the fleet, so tests can stand in.
 pub trait Fleet: Send + Sync {
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery>;
-    fn linked(&self, node: &str) -> bool;
-    /// Generation of the currently installed live link, if any; used to fence stale
-    /// `probe_build` outcomes across reconnects.
-    fn link_generation(&self, node: &str) -> Option<u64> {
-        self.linked(node).then_some(0)
-    }
-    fn upgrade_only(&self, _node: &str) -> bool {
-        false
-    }
-    fn protocol_older(&self, _node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        None
-    }
-    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
-        let generation = self.link_generation(node);
-        let upgrade_only = generation.is_some() && self.upgrade_only(node);
-        let link_mode = if upgrade_only {
-            steve_types::devices::NodeLinkMode::UpgradeOnly
-        } else {
-            steve_types::devices::NodeLinkMode::Normal
-        };
-        let protocol_older = upgrade_only.then(|| self.protocol_older(node)).flatten();
-        super::LinkSnapshot {
-            generation,
-            link_mode,
-            protocol: None,
-            protocol_older,
-            link_failure: None,
-        }
-    }
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot;
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
     /// Shared transfer progress & HTTP stream cancellation board (when backed by [`LiveFleet`]).
@@ -203,20 +175,8 @@ impl Fleet for LiveFleet {
     fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
         self.fleet.link_snapshot(node)
     }
-    fn upgrade_only(&self, node: &str) -> bool {
-        self.fleet.link_snapshot(node).upgrade_only()
-    }
-    fn protocol_older(&self, node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        self.fleet.link_snapshot(node).protocol_older
-    }
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery> {
         self.fleet.remote(node)
-    }
-    fn linked(&self, node: &str) -> bool {
-        self.fleet.link_snapshot(node).linked()
-    }
-    fn link_generation(&self, node: &str) -> Option<u64> {
-        self.fleet.link_snapshot(node).generation
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(rt) = self.fleet.runtime_for(node) {
@@ -261,9 +221,10 @@ impl Timing {
     }
 }
 
-/// What a Node told the Hub about itself the last time it was asked.
+/// What a Node told the Hub about itself on a specific link generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
+    pub generation: u64,
     pub build: Option<BuildIdentity>,
     pub upgradable: bool,
     pub at: i64,
@@ -379,12 +340,16 @@ impl Upgrades {
         self.seen.lock().unwrap().get(node).cloned()
     }
 
+    pub fn seen_for_generation(&self, node: &str, generation: u64) -> Option<Seen> {
+        self.seen(node).filter(|s| s.generation == generation)
+    }
+
     /// Spawns a background `probe_build` for `node` unless one is already in flight for the
     /// current link generation, preventing repeated `GET /api/nodes` polls from stacking
     /// concurrent probes on a hanging link while allowing a reconnect (higher generation) to
     /// probe immediately without being dropped behind an older connection's hanging probe.
     pub fn spawn_look_if_idle(self: &Arc<Self>, store: Store, node: String) {
-        let Some(generation) = self.fleet.link_generation(&node) else {
+        let Some(generation) = self.fleet.link_snapshot(&node).generation else {
             return;
         };
         {
@@ -425,7 +390,7 @@ impl Upgrades {
 
     /// Asks a linked Node what it runs (and remembers it).
     pub async fn look(&self, node: &str) -> Option<Seen> {
-        let Some(generation) = self.fleet.link_generation(node) else {
+        let Some(generation) = self.fleet.link_snapshot(node).generation else {
             return self.seen(node);
         };
         self.look_for_generation(node, generation).await
@@ -448,14 +413,14 @@ impl Upgrades {
 
     async fn look_for_generation(&self, node: &str, expected_gen: u64) -> Option<Seen> {
         let id = NodeId::new(node).ok()?;
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
             return None;
         }
         let started = std::time::Instant::now();
         let timeout = self.probe_timeout();
         let res = tokio::time::timeout(timeout, self.fleet.discovery(&id).probe_build()).await;
         let elapsed = started.elapsed();
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
             crate::metrics::record_node_probe(
                 node,
                 crate::metrics::NodeProbeKind::Build,
@@ -507,15 +472,25 @@ impl Upgrades {
             }
         };
         let s = Seen {
+            generation: expected_gen,
             upgradable: probe.upgradable,
             build: probe.build.map(Into::into),
             at: now(),
         };
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
             return None;
         }
+        {
+            let mut seen_map = self.seen.lock().unwrap();
+            if seen_map
+                .get(node)
+                .is_some_and(|prev| prev.generation > expected_gen)
+            {
+                return None;
+            }
+            seen_map.insert(node.into(), s.clone());
+        }
         self.clear_stale(node, expected_gen);
-        self.seen.lock().unwrap().insert(node.into(), s.clone());
         if let Some(build) = &s.build {
             self.reconcile_observed(node, build).await;
         }
@@ -711,7 +686,7 @@ impl Upgrades {
     }
 
     async fn running(&self, node: &str) -> i64 {
-        if self.fleet.upgrade_only(node) {
+        if self.fleet.link_snapshot(node).upgrade_only() {
             let Ok(id) = NodeId::new(node) else {
                 return i64::MAX;
             };
@@ -1370,7 +1345,7 @@ impl Upgrades {
         .unwrap_or_default();
         let tasks = rows
             .into_iter()
-            .filter(|(n, _)| self.fleet.linked(&n.node_id))
+            .filter(|(n, _)| self.fleet.link_snapshot(&n.node_id).linked())
             .map(|(n, policy)| {
                 let me = self.clone();
                 let hub = hub.clone();
@@ -1462,10 +1437,14 @@ impl Upgrades {
                 .get(&node.node_id)
                 == Some(&g)
         });
+        let generation_matches = |s: &Seen| current_gen == Some(s.generation);
         let stale = seen.as_ref().is_some_and(|s| {
-            !linked || probe_failed || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
+            !linked
+                || !generation_matches(s)
+                || probe_failed
+                || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
         });
-        let (can, why) = self.assess(seen.as_ref());
+        let (can, why) = self.assess(seen.as_ref().filter(|s| generation_matches(s)));
         let link_mode = link.link_mode;
         let protocol_older = link.protocol_older;
         let transfer = latest
@@ -2420,6 +2399,19 @@ mod tests {
         }
     }
 
+    // Fixed active link generation used by single-link upgrade unit test doubles.
+    const TEST_LINK_GENERATION: u64 = 1;
+
+    fn test_normal_snapshot(generation: Option<u64>) -> super::super::LinkSnapshot {
+        super::super::LinkSnapshot {
+            generation,
+            link_mode: steve_types::devices::NodeLinkMode::Normal,
+            protocol: generation.map(|_| PROTOCOL),
+            protocol_older: None,
+            link_failure: None,
+        }
+    }
+
     struct TestFleet {
         node: Arc<FakeNode>,
         remote: Mutex<Option<Arc<steve_node_wire::RemoteNode>>>,
@@ -2434,24 +2426,34 @@ mod tests {
             }
             self.node.clone()
         }
-        fn upgrade_only(&self, _: &str) -> bool {
-            if self.protocol_older.lock().unwrap().is_some() {
-                return true;
-            }
-            self.remote
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            let protocol_older_override = *self.protocol_older.lock().unwrap();
+            let remote_upgrade = self
+                .remote
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|r| r.is_upgrade())
-        }
-        fn protocol_older(&self, _: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-            Some(
-                (*self.protocol_older.lock().unwrap())
-                    .unwrap_or(steve_types::devices::NodeProtocolOlder::Node),
-            )
-        }
-        fn linked(&self, _: &str) -> bool {
-            true
+                .is_some_and(|r| r.is_upgrade());
+            let protocol_older = protocol_older_override.or_else(|| {
+                remote_upgrade.then_some(steve_types::devices::NodeProtocolOlder::Node)
+            });
+            let link_mode = if protocol_older.is_some() {
+                steve_types::devices::NodeLinkMode::UpgradeOnly
+            } else {
+                steve_types::devices::NodeLinkMode::Normal
+            };
+            let protocol = match protocol_older {
+                Some(steve_types::devices::NodeProtocolOlder::Node) => Some(PROTOCOL - 1),
+                Some(steve_types::devices::NodeProtocolOlder::Hub) => Some(PROTOCOL + 1),
+                None => Some(PROTOCOL),
+            };
+            super::super::LinkSnapshot {
+                generation: Some(TEST_LINK_GENERATION),
+                link_mode,
+                protocol,
+                protocol_older,
+                link_failure: None,
+            }
         }
         fn hold(&self, _: &str, on: bool) {
             self.holds.lock().unwrap().push(on);
@@ -3586,12 +3588,9 @@ mod tests {
             fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
                 self.discovery.clone()
             }
-            fn linked(&self, _: &str) -> bool {
-                self.generation.load(Ordering::SeqCst) > 0
-            }
-            fn link_generation(&self, _: &str) -> Option<u64> {
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
                 let g = self.generation.load(Ordering::SeqCst);
-                (g > 0).then_some(g)
+                test_normal_snapshot((g > 0).then_some(g))
             }
             fn hold(&self, _: &str, _: bool) {}
         }
@@ -3729,6 +3728,116 @@ mod tests {
         );
         assert_eq!(view_after_late_ok["stale"], false);
         assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
+    }
+
+    #[tokio::test]
+    async fn view_marks_prior_generation_seen_stale_and_unknown_until_reprobed() {
+        use steve_types::devices::{NodeLinkMode, NodeProtocolOlder};
+
+        struct SnapshotFleet {
+            node: Arc<FakeNode>,
+            snap: Mutex<super::super::LinkSnapshot>,
+        }
+
+        impl Fleet for SnapshotFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.node.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                self.snap.lock().unwrap().clone()
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+        let node_row = store
+            .read(|c| store_nodes::list_live(c))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_id == "n_a")
+            .expect("node row");
+
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("0.29.0", 'a')));
+
+        let fleet = Arc::new(SnapshotFleet {
+            node: base.clone(),
+            snap: Mutex::new(super::super::LinkSnapshot {
+                generation: Some(1),
+                link_mode: NodeLinkMode::UpgradeOnly,
+                protocol: Some(PROTOCOL - 1),
+                protocol_older: Some(NodeProtocolOlder::Node),
+                link_failure: None,
+            }),
+        });
+        let up = Upgrades::with(
+            store,
+            dir.path().to_path_buf(),
+            fleet.clone(),
+            Timing::from_vars(|_| None),
+            Some(build("2.0.0", 'b')),
+            None,
+        );
+
+        let s1 = up.look("n_a").await.expect("gen-1 probe");
+        assert_eq!(s1.generation, 1);
+        let v1 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v1["stale"], false);
+        assert_eq!(v1["can"], true);
+        assert_eq!(v1["reason"], "outdated");
+        assert_eq!(v1["link_mode"], "upgrade_only");
+        assert_eq!(v1["build"]["version"], "0.29.0");
+
+        // Node upgrades locally and reconnects on generation 2 (normal mode) before gen-2 probe returns.
+        *fleet.snap.lock().unwrap() = super::super::LinkSnapshot {
+            generation: Some(2),
+            link_mode: NodeLinkMode::Normal,
+            protocol: Some(PROTOCOL),
+            protocol_older: None,
+            link_failure: None,
+        };
+        assert!(up.seen_for_generation("n_a", 2).is_none());
+        let v2 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v2["link_mode"], "normal");
+        assert!(v2["protocol_older"].is_null());
+        assert_eq!(v2["stale"], true);
+        assert_eq!(v2["can"], false);
+        assert_eq!(v2["reason"], "unknown");
+        assert_eq!(v2["build"]["version"], "0.29.0");
+        assert_eq!(v2["checked_at"], s1.at);
+
+        base.set_build(Some(build("2.0.0", 'b')));
+        let s2 = up.look("n_a").await.expect("gen-2 probe");
+        assert_eq!(s2.generation, 2);
+        let v2_after = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v2_after["stale"], false);
+        assert_eq!(v2_after["can"], false);
+        assert_eq!(v2_after["reason"], "current");
+        assert_eq!(v2_after["build"]["version"], "2.0.0");
+        assert_eq!(v2_after["checked_at"], s2.at);
     }
 
     #[tokio::test]
@@ -4039,8 +4148,8 @@ mod tests {
             fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
                 self.0.clone()
             }
-            fn linked(&self, _: &str) -> bool {
-                true
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                test_normal_snapshot(Some(TEST_LINK_GENERATION))
             }
             fn hold(&self, _: &str, _: bool) {}
         }
@@ -4301,8 +4410,8 @@ mod tests {
         fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
             self.disc.clone()
         }
-        fn linked(&self, _: &str) -> bool {
-            true
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            test_normal_snapshot(Some(TEST_LINK_GENERATION))
         }
         fn hold(&self, _: &str, _: bool) {}
         fn upgrade_transfers(&self) -> Option<Arc<super::super::transfer::TransferBoard>> {

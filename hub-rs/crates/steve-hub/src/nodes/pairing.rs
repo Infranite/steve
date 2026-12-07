@@ -477,10 +477,10 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             }));
             let failure = snap.link_failure.as_ref();
             v["offline"] =
-                json!((!linked).then(|| offline(&n, failure.map(|(_, why)| why.as_str()), now())));
-            if let Some((at, why)) = failure {
-                let error = super::NodeFleet::link_failure_diagnostic(why);
-                v["link_error"] = json!({ "at": at, "error": error });
+                json!((!linked).then(|| offline(&n, failure.map(|f| f.reason.as_str()), now())));
+            if let Some(failure) = failure {
+                let error = super::NodeFleet::link_failure_diagnostic(&failure.reason);
+                v["link_error"] = json!({ "at": failure.at, "error": error });
             }
             let upgrade_only = protocol_view(&snap, &mut v);
             let node_version = if n.local {
@@ -488,8 +488,8 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                     .clone()
                     .or_else(|| Some(current_hub_version.clone()))
             } else {
-                up.as_ref()
-                    .and_then(|u| u.seen(&n.node_id))
+                snap.generation
+                    .and_then(|g| up.as_ref()?.seen_for_generation(&n.node_id, g))
                     .and_then(|s| s.build)
                     .map(|b| b.version)
             };
@@ -503,16 +503,23 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 v["fingerprint"] = json!(identity::fingerprint(&k));
             }
             if let Some(rm) = &rm {
-                v["removal"] = rm.view(&n, linked, removal.as_ref());
+                v["removal"] = rm.view(&n, &snap, removal.as_ref());
                 // asked in the background (deduplicated per Node): the next list shows whether it can remove itself
-                if linked && !upgrade_only && !n.local && rm.seen(&n.node_id).is_none() {
+                if let Some(generation) = snap.generation
+                    && !upgrade_only
+                    && !n.local
+                    && rm.seen_for_generation(&n.node_id, generation).is_none()
+                {
                     rm.spawn_look_if_idle(n.node_id.clone());
                 }
             }
             if let Some(up) = &up {
                 v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref(), &snap);
                 // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
-                if linked && !n.local && up.seen(&n.node_id).is_none() {
+                if let Some(generation) = snap.generation
+                    && !n.local
+                    && up.seen_for_generation(&n.node_id, generation).is_none()
+                {
                     up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());
                 }
             }

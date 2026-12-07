@@ -163,14 +163,7 @@ impl RemoteNode {
             .link
             .as_ref()
             .filter(|l| !l.conn.is_closed())
-            .map(|l| {
-                let mode = if l.conn.is_upgrade() {
-                    steve_node_api::upgrade_v1::Mode::Upgrade
-                } else {
-                    steve_node_api::upgrade_v1::Mode::Normal
-                };
-                (l.conn.generation(), mode)
-            })
+            .map(|l| (l.conn.generation(), l.conn.mode()))
     }
 
     fn live_conn(&self) -> ApiResult<Arc<Conn>> {
