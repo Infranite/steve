@@ -333,12 +333,15 @@ export function NoticeLine({
 const RAIL = "steve-chat-rail"
 /** Duration (ms) a focused notice row/section stays highlighted after clicking a notice in conversation. */
 const NOTICE_HIGHLIGHT_MS = 2_400
+/** Maximum older read notices rendered per section expansion. */
+const MAX_RENDERED_SEEN_NOTICES = 50
 const SECTION_HIGHLIGHT = "__section__"
 const railPref = () => { const v = localStorage.getItem(RAIL); return v ? v === "1" : window.innerWidth >= 1280 }
 /* one panel beside the conversation at a time on wide screens: the Today/matter rail or the history (ST-50); opening
  * the history hides the rail without forgetting that you keep it open */
 let railOpen = railPref(), sheetOpen = false, historyOpen = false, noticesOpenRequested = false
 let focusNoticeId: string | null = null, focusNoticeSeq = 0
+let consumedHighlightSeq = 0, consumedSectionScrollSeq = 0, consumedRowScrollSeq = 0
 const listeners = new Set<() => void>()
 const bump = () => listeners.forEach((f) => f())
 export function useRail() {
@@ -446,13 +449,10 @@ export function NoticesSection({ active = true, onOpenItem }: { active?: boolean
   useNotices(active)
   useShellStore()
   useWorkSummary()
-  const { focusNoticeId: requestedNoticeId, focusNoticeSeq } = useRail()
+  const { noticesRequested, focusNoticeId: requestedNoticeId, focusNoticeSeq } = useRail()
   const [older, setOlder] = useState(false), t = useT()
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const sectionRef = useRef<HTMLElement>(null)
-  const matchedHighlightSeqRef = useRef(0)
-  const scrolledSectionSeqRef = useRef(0)
-  const scrolledRowSeqRef = useRef(0)
   const unread = unreadNotices()
   const waiting = (n: RNotice) => !!n.item_id && !!getItem(n.item_id)?.wait
   /* failures stay on top until they are read and their item no longer waits on you, or until they are closed */
@@ -477,27 +477,31 @@ export function NoticesSection({ active = true, onOpenItem }: { active?: boolean
     return () => clearTimeout(h)
   }, [active, latestUnreadAt])
 
-  const hasRequestedRow = !!requestedNoticeId && rows.some((r) => r.id === requestedNoticeId)
-  const requestedInOlder = !!requestedNoticeId && seen.slice(base, 50).some((r) => r.id === requestedNoticeId)
+  const hasRequestedRow = !!requestedNoticeId && (
+    pinned.some((r) => r.id === requestedNoticeId)
+    || fresh.some((r) => r.id === requestedNoticeId)
+    || seen.slice(0, MAX_RENDERED_SEEN_NOTICES).some((r) => r.id === requestedNoticeId)
+  )
+  const requestedInOlder = !!requestedNoticeId && seen.slice(base, MAX_RENDERED_SEEN_NOTICES).some((r) => r.id === requestedNoticeId)
   useEffect(() => {
-    if (!active) {
+    if (!active || !noticesRequested) {
       setHighlightedId(null)
       return
     }
     if (focusNoticeSeq === 0) return
     if (hasRequestedRow && requestedNoticeId) {
-      if (matchedHighlightSeqRef.current !== focusNoticeSeq) {
-        matchedHighlightSeqRef.current = focusNoticeSeq
+      if (consumedHighlightSeq !== focusNoticeSeq) {
+        consumedHighlightSeq = focusNoticeSeq
         if (requestedInOlder) setOlder(true)
         setHighlightedId(requestedNoticeId)
       }
-    } else if (scrolledSectionSeqRef.current !== focusNoticeSeq) {
+    } else if (consumedSectionScrollSeq !== focusNoticeSeq) {
       setHighlightedId(SECTION_HIGHLIGHT)
     }
-  }, [active, focusNoticeSeq, hasRequestedRow, requestedNoticeId, requestedInOlder])
+  }, [active, noticesRequested, focusNoticeSeq, hasRequestedRow, requestedNoticeId, requestedInOlder])
 
   useEffect(() => {
-    if (!active || focusNoticeSeq === 0) return
+    if (!active || !noticesRequested || focusNoticeSeq === 0) return
     const behavior = reducedMotion() ? "auto" : "smooth"
     let raf1 = 0
     let raf2 = 0
@@ -505,26 +509,26 @@ export function NoticesSection({ active = true, onOpenItem }: { active?: boolean
       if (!requestedNoticeId) return false
       const rowEl = sectionRef.current?.querySelector<HTMLElement>(`[data-rail-row="notice-${CSS.escape(requestedNoticeId)}"]`)
       if (!rowEl) return false
-      scrolledRowSeqRef.current = focusNoticeSeq
-      scrolledSectionSeqRef.current = focusNoticeSeq
+      consumedRowScrollSeq = focusNoticeSeq
+      consumedSectionScrollSeq = focusNoticeSeq
       rowEl.scrollIntoView({ behavior, block: "nearest" })
       return true
     }
     if (hasRequestedRow && requestedNoticeId) {
-      if (scrolledRowSeqRef.current === focusNoticeSeq) return
+      if (consumedRowScrollSeq === focusNoticeSeq) return
       raf1 = requestAnimationFrame(() => {
         if (tryScrollRow()) return
         raf2 = requestAnimationFrame(() => {
           if (tryScrollRow()) return
-          if (scrolledSectionSeqRef.current !== focusNoticeSeq) {
-            scrolledSectionSeqRef.current = focusNoticeSeq
+          if (consumedSectionScrollSeq !== focusNoticeSeq) {
+            consumedSectionScrollSeq = focusNoticeSeq
             sectionRef.current?.scrollIntoView({ behavior, block: "start" })
           }
         })
       })
-    } else if (scrolledSectionSeqRef.current !== focusNoticeSeq) {
-      scrolledSectionSeqRef.current = focusNoticeSeq
+    } else if (consumedSectionScrollSeq !== focusNoticeSeq) {
       raf1 = requestAnimationFrame(() => {
+        consumedSectionScrollSeq = focusNoticeSeq
         sectionRef.current?.scrollIntoView({ behavior, block: "start" })
       })
     }
@@ -532,7 +536,7 @@ export function NoticesSection({ active = true, onOpenItem }: { active?: boolean
       if (raf1) cancelAnimationFrame(raf1)
       if (raf2) cancelAnimationFrame(raf2)
     }
-  }, [active, focusNoticeSeq, hasRequestedRow, requestedNoticeId, older, highlightedId, rows.length])
+  }, [active, noticesRequested, focusNoticeSeq, hasRequestedRow, requestedNoticeId, older, highlightedId, rows.length])
 
   useEffect(() => {
     if (!active || !highlightedId) return
@@ -577,7 +581,7 @@ export function NoticesSection({ active = true, onOpenItem }: { active?: boolean
       {/* the read ones fold like the similar ones: the same chevron under the text, the height easing open */}
       {seen.length > base && <Collapsible open={older} onOpenChange={setOlder}>
         <CollapsibleContent>
-          {similar(seen.slice(base, 50)).map(([n, more]) => (
+          {similar(seen.slice(base, MAX_RENDERED_SEEN_NOTICES)).map(([n, more]) => (
             <Similar key={n.id} n={n} more={more} notice={notice} forceOpen={!!highlightedId && more.some((m) => m.id === highlightedId)} />
           ))}
         </CollapsibleContent>

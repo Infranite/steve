@@ -22,7 +22,7 @@ import {
   type SelectedChatTarget,
 } from "@/thread/chat-right-model"
 import { ChatTodosPane, safeSessionStorage, type ChatTodosSummary } from "@/thread/chat-todos"
-import type { ChatTodoRow } from "@/thread/chat-todos-model"
+import { isMemDecision, type ChatTodoRow } from "@/thread/chat-todos-model"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
 import { Markdown, preloadMarkdown } from "@/components/markdown"
@@ -416,6 +416,7 @@ export const ChatView = memo(function ChatView() {
 
   useEffect(() => {
     clearNoticesRequest()
+    return () => clearNoticesRequest()
   }, [wsId])
 
   useEffect(() => {
@@ -463,7 +464,7 @@ export const ChatView = memo(function ChatView() {
         d.item_id === itemId &&
         d.status === "open" &&
         d.tier === "decide" &&
-        !(d.kind === "confirm" && d.subject_type === "mem"),
+        !isMemDecision(d),
     )
     const at = Date.now()
     selectedTargetSetAtRef.current = at
@@ -489,6 +490,7 @@ export const ChatView = memo(function ChatView() {
     (row: ChatTodoRow) => {
       const at = Date.now()
       selectedTargetSetAtRef.current = at
+      clearNoticesRequest()
       setSelectedTarget((prev) => {
         const next = targetFromTodoRow(row, prev)
         writeStoredChatTarget(storage, wsId, next, at)

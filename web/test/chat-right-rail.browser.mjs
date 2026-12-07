@@ -1525,6 +1525,17 @@ try {
         pNotices.on("pageerror", (e) => errors.push(`dense-notices: ${e.message}`))
         await pNotices.addInitScript(() => {
           localStorage.setItem("steve-chat-rail", "0")
+          const origScrollIntoView = Element.prototype.scrollIntoView
+          window.__scrollIntoViewCalls = []
+          Element.prototype.scrollIntoView = function (arg) {
+            window.__scrollIntoViewCalls.push({
+              target: this.hasAttribute?.("data-rail-notices")
+                ? "section"
+                : this.getAttribute?.("data-rail-row") || "other",
+              block: typeof arg === "object" && arg ? arg.block ?? null : null,
+            })
+            return origScrollIntoView.apply(this, arguments)
+          }
         })
         denseNotificationsOverride = [
           ...denseNotifications,
@@ -1534,6 +1545,7 @@ try {
         denseMessagesOverride = [
           ...denseMessages,
           { id: "m_notice_older_1", ws: "ws_c2", author: "steve", text: "旧通知：归档清理已完成", item_id: null, created: denseNow - 40 * 60_000, meta: { notice: { kind: "archive", level: "info", ref: "n_older_1" } } },
+          { id: "m_notice_missing", ws: "ws_c2", author: "steve", text: "已过期的系统摘要通知", item_id: null, created: denseNow - 25 * 60_000, meta: { notice: { kind: "archive", level: "info", ref: "n_missing" } } },
           { id: "m_notice_item_419", ws: "ws_c2", author: "steve", text: "ST-419 PR 自动评审评论发送失败", item_id: "ST-419", created: denseNow - 10 * 60_000, meta: { notice: { kind: "release", level: "fail", ref: "n_item_419" } } },
         ]
         readNoticeStatus = 500
@@ -1557,11 +1569,44 @@ try {
         await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
         assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
 
+        // Unmatched itemless notice: section highlights and actually runs fallback scrollIntoView inside raf1 after same-frame rerender
+        await pNotices.locator('[data-rail-close]').click()
+        await pNotices.evaluate(() => { window.__scrollIntoViewCalls = [] })
+        await pNotices.locator('[data-notice-line="n_missing"] [data-notice-trigger]').click()
+        await pNotices.locator('[data-rail="aside"] [data-rail-notices][data-notice-highlight="true"]').waitFor()
+        await pNotices.waitForFunction(
+          () => window.__scrollIntoViewCalls.some((c) => c.target === "section" && c.block === "start"),
+        )
+
+        // Selecting a left-pane todo clears noticesRequested so returning to Today never replays notice highlight/scroll
+        await pNotices.locator('[data-chat-todo-row="item:ST-419"]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
+        await pNotices.evaluate(() => { window.__scrollIntoViewCalls = [] })
+        await pNotices.locator('[data-chat-right-clear]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="today"]').waitFor()
+        await pNotices.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 0, "returning to Today after selecting a todo must not replay notices section")
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-notice-highlight="true"]').count(), 0)
+        assert.equal(await pNotices.evaluate(() => window.__scrollIntoViewCalls.filter((c) => c.target === "section").length), 0)
+
         // Folded older read itemless notice: clicking notice trigger auto-expands [data-older] and highlights the matching row
         await pNotices.locator('[data-rail-close]').click()
         await pNotices.locator('[data-notice-line="n_older_1"] [data-notice-trigger]').click()
         await pNotices.locator('[data-rail="aside"] [data-rail-notices] [data-older][aria-expanded="true"]').waitFor()
         await pNotices.locator('[data-rail-row="notice-n_older_1"][data-notice-highlight="true"]').waitFor()
+
+        // Navigating away from #/ into #/im unmounts ChatView and clears noticesRequested so IM Today rail does not replay notice highlight
+        await pNotices.evaluate(() => {
+          window.__scrollIntoViewCalls = []
+          window.location.hash = "#/im"
+        })
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="today"]').waitFor()
+        await pNotices.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 0, "navigating to #/im must not leak notice highlight/section from #/")
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-notice-highlight="true"]').count(), 0)
+        assert.equal(await pNotices.evaluate(() => window.__scrollIntoViewCalls.filter((c) => c.target === "section").length), 0)
+        await pNotices.evaluate(() => { window.location.hash = "#/" })
+        await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').waitFor()
 
         // Item-linked notice: clicking text trigger opens ST-419 in right rail on #/ and highlights left pane row
         await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').click()

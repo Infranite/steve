@@ -325,7 +325,7 @@ function visibleHarness(
   return bot.harness?.trim() || null
 }
 
-function isMemDecision(d: DecisionView): boolean {
+export function isMemDecision(d: DecisionView): boolean {
   return d.kind === "confirm" && d.subject_type === "mem"
 }
 
