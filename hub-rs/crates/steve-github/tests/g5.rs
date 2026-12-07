@@ -573,7 +573,10 @@ async fn an_issue_becomes_an_item_once_with_a_from_link() {
     assert_eq!(r.title, "登录后跳回首页");
     assert_eq!(r.bot, None);
     assert_eq!(r.project.as_deref(), Some(PROJECT));
-    assert_eq!(r.source, ("GitHub".to_string(), "sig".to_string()));
+    assert_eq!(
+        r.source,
+        ("GitHub".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert!(!r.propose);
     assert!(
         r.goal.starts_with(&format!(

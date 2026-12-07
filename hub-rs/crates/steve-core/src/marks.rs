@@ -39,13 +39,15 @@ use crate::release::NO_RESULT;
 /// version is `rolled_back`; one nobody reported (`NO_RESULT`) is `unknown`.
 pub(crate) fn release_value(outcome: &str, result: &Map<String, Value>) -> Option<&'static str> {
     let text = |k: &str| result.get(k).and_then(Value::as_str).unwrap_or_default();
-    match outcome {
-        "released" => Some("released"),
-        "not_released" => Some("not_released"),
-        "failed" if text("reason") == NO_RESULT => Some("unknown"),
-        "failed" if text("note").starts_with("已回到") => Some("rolled_back"),
-        "failed" => Some("failed"),
-        _ => None,
+    match outcome.parse::<steve_types::ReleaseOutcome>().ok() {
+        Some(steve_types::ReleaseOutcome::Released) => Some("released"),
+        Some(steve_types::ReleaseOutcome::NotReleased) => Some("not_released"),
+        Some(steve_types::ReleaseOutcome::Failed) if text("reason") == NO_RESULT => Some("unknown"),
+        Some(steve_types::ReleaseOutcome::Failed) if text("note").starts_with("已回到") => {
+            Some("rolled_back")
+        }
+        Some(steve_types::ReleaseOutcome::Failed) => Some("failed"),
+        Some(steve_types::ReleaseOutcome::Releasing) | None => None,
     }
 }
 
@@ -188,6 +190,9 @@ mod tests {
 
     #[test]
     fn release_values() {
+        use steve_store::views::decode_release_status;
+        use steve_types::ReleaseOutcome;
+
         let none = Map::new();
         assert_eq!(release_value("released", &none), Some("released"));
         assert_eq!(release_value("not_released", &none), Some("not_released"));
@@ -207,5 +212,32 @@ mod tests {
             ),
             Some("failed")
         );
+
+        // Parity between `steve_types::ReleaseOutcome` and `decode_release_status` / `release_value`.
+        for outcome in [
+            ReleaseOutcome::Releasing,
+            ReleaseOutcome::Released,
+            ReleaseOutcome::NotReleased,
+            ReleaseOutcome::Failed,
+        ] {
+            let code = outcome.as_ref();
+            let result = json!({ "approved": true, "outcome": code, "kind": "hub+web" });
+            let decoded = decode_release_status("dec_1", "resolved", Some(&result))
+                .expect("valid ReleaseOutcome decodes in ItemReleaseStatus");
+            assert_eq!(decoded.outcome, outcome);
+            let mark = release_value(code, &none);
+            match outcome {
+                ReleaseOutcome::Releasing => assert_eq!(mark, None),
+                ReleaseOutcome::Released => assert_eq!(mark, Some("released")),
+                ReleaseOutcome::NotReleased => assert_eq!(mark, Some("not_released")),
+                ReleaseOutcome::Failed => assert_eq!(mark, Some("failed")),
+            }
+        }
+        let unknown = json!({ "approved": true, "outcome": "unknown", "kind": "hub" });
+        assert_eq!(
+            decode_release_status("dec_u", "resolved", Some(&unknown)),
+            None
+        );
+        assert_eq!(release_value("unknown", &none), None);
     }
 }

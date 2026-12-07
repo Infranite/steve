@@ -172,6 +172,32 @@ impl Run {
                     w.dirty.insert((kind, id.to_owned()));
                     w
                 }),
+                Dirty::WithItem(ws, kind, id, item_id) => self.touch(ws).map(|w| {
+                    w.dirty.insert((kind, id.to_owned()));
+                    if let Some(iid) = item_id {
+                        w.dirty.insert((ViewKind::Item, iid.to_owned()));
+                    }
+                    match w.hot.get(&(kind, id.to_owned())) {
+                        Some(Entry {
+                            view: View::Decision(prev),
+                            ..
+                        }) => {
+                            if let Some(iid) = &prev.item_id {
+                                w.dirty.insert((ViewKind::Item, iid.to_string()));
+                            }
+                        }
+                        Some(Entry {
+                            view: View::Session(prev),
+                            ..
+                        }) => {
+                            if let Some(iid) = &prev.item_id {
+                                w.dirty.insert((ViewKind::Item, iid.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                    w
+                }),
                 Dirty::Chat(ws, space) => self.touch(ws).map(|w| {
                     w.chats.insert(space.to_owned());
                     w
@@ -364,9 +390,39 @@ impl Run {
                 } else {
                     None
                 };
+                let seen_item_ids: BTreeSet<String> = batches
+                    .get(&ViewKind::Item)
+                    .map(|ids| ids.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut extra_item_ids: BTreeSet<String> = BTreeSet::new();
                 for (kind, ids) in batches {
                     let views = kinds::of(r, &routes, kind, &name, &ids)?;
+                    for view in &views {
+                        let parent_item_id = match view {
+                            View::Decision(d) => d.item_id.as_ref().map(|id| id.as_str()),
+                            View::Session(s) => s.item_id.as_ref().map(|id| id.as_str()),
+                            View::Item(_) | View::Message(_) => None,
+                        };
+                        if let Some(iid) = parent_item_id
+                            && !seen_item_ids.contains(iid)
+                        {
+                            extra_item_ids.insert(iid.to_owned());
+                        }
+                    }
                     reads.push((kind, ids, views));
+                }
+                if !extra_item_ids.is_empty() {
+                    let extra_ids: Vec<String> = extra_item_ids.into_iter().collect();
+                    let extra_views = kinds::of(r, &routes, ViewKind::Item, &name, &extra_ids)?;
+                    if let Some((_, item_ids, item_views)) = reads
+                        .iter_mut()
+                        .find(|(kind, _, _)| *kind == ViewKind::Item)
+                    {
+                        item_ids.extend(extra_ids);
+                        item_views.extend(extra_views);
+                    } else {
+                        reads.push((ViewKind::Item, extra_ids, extra_views));
+                    }
                 }
                 Ok::<_, steve_store::StoreError>((reads, tail))
             })

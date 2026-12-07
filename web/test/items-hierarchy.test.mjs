@@ -13,7 +13,7 @@ const mod = {}
 runInNewContext(compiled, { exports: mod })
 const { MAX_ITEM_HIERARCHY_DEPTH, buildItemHierarchy, isWorkflowChildItem, parentSubscriptionId } = mod
 
-const makeItem = (id, parentId = null, src = ["", ""]) => ({
+const makeItem = (id, parentId = null, src = ["", "chat"]) => ({
   id,
   t: `Item ${id}`,
   b: "dev",
@@ -148,9 +148,10 @@ test("buildItemHierarchy breaks self, 2-node, and 3-node cycles deterministicall
 test("isWorkflowChildItem distinguishes workflow subtasks from manual forks", () => {
   assert.equal(isWorkflowChildItem({ src: ["workflow", "script"] }), true)
   assert.equal(isWorkflowChildItem({ src: ["script", "script"] }), true)
-  assert.equal(isWorkflowChildItem({ src: ["workflow", ""] }), true)
+  assert.equal(isWorkflowChildItem({ src: ["", "workflow"] }), true)
+  assert.equal(isWorkflowChildItem({ src: ["workflow", "chat"] }), false)
   assert.equal(isWorkflowChildItem({ src: ["", "fork"] }), false)
-  assert.equal(isWorkflowChildItem({ src: ["", ""] }), false)
+  assert.equal(isWorkflowChildItem({ src: ["", "chat"] }), false)
 })
 
 test("parentSubscriptionId returns parent ID only when parent link can render", () => {

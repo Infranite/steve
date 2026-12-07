@@ -19,7 +19,16 @@ export type DisplayStatus = "prop" | "run" | "wait" | "pause" | "done" | "drop" 
 export type ItemState = { kind: StateKind; tone: Tone; /** whose move: you, Steve, the agents, or nobody (closed) */ move: "you" | "steve" | "agents" | "none"; detail?: string }
 
 /** the fields of a store `Item` this reads */
-export type StateItem = { st: string; phase?: ItemView["state"]["kind"]; dispatching?: boolean; waitingSubtasks?: boolean; progress?: string; waits?: { q: string }[]; queued?: number; q?: unknown[] | null }
+export type StateItem = {
+  st: string
+  phase?: ItemView["state"]["kind"]
+  awaitingDecision?: boolean
+  dispatching?: boolean
+  hasQueued?: boolean
+  waitingSubtasks?: boolean
+  progress?: string
+  waits?: { q: string }[]
+}
 
 const TONE: Record<StateKind, Tone> = {
   done: "done", dropped: "neutral", failed: "fail", proposed: "wait", asking: "wait", dispatching: "run",
@@ -55,19 +64,26 @@ const SUBLABEL: Record<StateKind, StateSublabel | null> = {
 const make = (kind: StateKind, detail?: string): ItemState =>
   ({ kind, tone: TONE[kind], move: CLOSED_SET.has(kind) ? "none" : YOURS.includes(kind) ? "you" : "agents", detail: detail || undefined })
 
-/** `running`: one of the item's sessions is in a turn now */
+/**
+ * Maps the Hub's typed item lifecycle and wait facts into a single headline state for compact UI
+ * surfaces. The Hub owns the underlying classifications (`st`, `phase`, `awaitingDecision`,
+ * `dispatching`, `hasQueued`, `waitingSubtasks`); choosing which headline wins when multiple facts
+ * hold simultaneously (plus `tone`, `move`, and `sublabel`) is pure display logic.
+ *
+ * `running`: one of the item's sessions is in a turn now
+ */
 export function itemState(i: StateItem, running: boolean): ItemState {
   if (i.st === "done") return make("done")
   if (i.st === "drop") return make("dropped")
   if (i.st === "fail") return make("failed", i.progress)
   if (i.st === "prop") return make("proposed")
-  if (i.waits?.length) return make("asking", i.waits[0].q)
+  if (i.awaitingDecision || i.st === "wait") return make("asking", i.waits?.[0]?.q)
   if (i.phase === "closing") return { ...make("closing"), move: "steve" }
   if (i.dispatching) return { ...make("dispatching"), move: "steve" }
   if (running) return make("working", i.progress)
   if (i.st === "pause") return make("paused")
   if (i.st === "block") return make("blocked", i.progress)
-  if (i.queued ?? i.q?.length) return make("queued")
+  if (i.hasQueued) return make("queued")
   if (i.waitingSubtasks) return make("waitingSubtasks")
   return make("idle", i.progress)
 }

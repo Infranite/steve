@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import {
+  ANALYSIS_REPORT_UNREADABLE_KEY,
   analysisReportDotStatus,
   analysisReportLabelKey,
   analysisReportShortKey,
@@ -51,6 +52,30 @@ export function AnalysisReportBadge({
     >
       <StatusDot s={analysisReportDotStatus(report.state)} />
       {label}
+    </span>
+  )
+}
+
+export function AnalysisReportUnreadableBadge({
+  pill = false,
+  className,
+}: {
+  pill?: boolean
+  className?: string
+}) {
+  const t = useT()
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote",
+        pill ? cn("h-6 rounded-full px-2.5 font-medium", PILL_TONE.neutral) : "text-muted-foreground",
+        className,
+      )}
+      data-analysis-report-status="unreadable"
+      title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+    >
+      <StatusDot s="idle" />
+      {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
     </span>
   )
 }

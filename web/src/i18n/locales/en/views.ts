@@ -300,6 +300,7 @@ export default {
       closed: "Approval closed",
       stale: "Stale report",
     },
+    unreadable: "Report unreadable",
   },
   /* the items board (affectUI Agent Inbox): four columns from each item's one state – whose move it is */
   board: {

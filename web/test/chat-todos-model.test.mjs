@@ -13,6 +13,7 @@ import {
   readStoredProjectFilterEntry,
   reconcileProjectFilter,
   runningTime,
+  sourceKindForItem,
   sourceKindForTodo,
   writeStoredProjectFilter,
 } from "../src/thread/chat-todos-model.ts"
@@ -50,9 +51,11 @@ const item = (extra = {}) => ({
   b: "steve",
   st: "run",
   phase: "active",
+  source: "chat",
   src: ["chat", "chat"],
   project: null,
   progress: "",
+  isAnalysisReport: false,
   created: NOW - 30 * MIN,
   updated: NOW - 5 * MIN,
   ...extra,
@@ -329,7 +332,7 @@ test("buildChatTodoRows separates idle items into idle group and matches countAc
     item({ id: "ST-IDLE", t: "无人推进事项", st: "run", project: "p_bill", created: NOW - 90 * MIN, updated: NOW - 45 * MIN }),
     item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
     item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
-    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
+    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", hasQueued: true, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
     item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, created: NOW - 7 * MIN, updated: NOW - 7 * MIN }),
     item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", created: NOW - 8 * MIN, updated: NOW - 8 * MIN }),
     item({ id: "ST-SNOOZE", t: "暂缓事项", st: "run", project: "p_web", snoozeUntil: NOW + 60 * MIN, created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
@@ -843,4 +846,44 @@ test("buildChatTodoRows shows sendUnknown instead of sendFailed for uncertain fa
   })
   assert.equal(builtDefault.decide[0]?.note, "May have been sent, checking")
   assert.notEqual(builtDefault.decide[0]?.note, "Not sent")
+})
+
+test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejects unknown values", () => {
+  const expected = {
+    chat: "chat",
+    chat_proposal: "chat",
+    chan: "chat",
+    mail: "mail",
+    sched: "calendar",
+    manual: "personal",
+    fork: "session",
+    script: "session",
+    workflow: "session",
+    sig: "signal",
+    mcp: "integration",
+    a2a: "integration",
+  }
+  for (const [hubCode, bucket] of Object.entries(expected)) {
+    assert.equal(sourceKindForItem(hubCode), bucket, `${hubCode} -> ${bucket}`)
+  }
+  assert.throws(() => sourceKindForItem("bogus"), /Unknown item source kind: bogus/)
+
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: "Asia/Shanghai",
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: [
+      // Localized label in src[0] says "对话", while canonical Hub code is "sig" -> must map to "signal".
+      item({ id: "ST-SIG", t: "Signal item", st: "done", source: "sig", src: ["对话", "sig"], updated: NOW - 5 * MIN }),
+      item({ id: "ST-MCP", t: "MCP item", st: "run", source: "mcp", src: ["MCP · external", "mcp"], dispatching: true, updated: NOW - 2 * MIN }),
+      item({ id: "ST-PROP", t: "Chat proposal", st: "run", source: "chat_proposal", src: ["对话里别人的提议", "chat_proposal"], dispatching: true, updated: NOW - 1 * MIN }),
+    ],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(built.doneToday.find((r) => r.entityId === "ST-SIG")?.sourceKind, "signal")
+  assert.equal(built.running.find((r) => r.entityId === "ST-MCP")?.sourceKind, "integration")
+  assert.equal(built.running.find((r) => r.entityId === "ST-PROP")?.sourceKind, "chat")
 })

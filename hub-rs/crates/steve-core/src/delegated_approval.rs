@@ -1272,7 +1272,7 @@ mod tests {
             star: false,
             due: None,
             snooze: None,
-            source: ("web".into(), "manual".into()),
+            source: ("web".into(), steve_types::ItemSourceKind::Manual),
             parent: None,
             design_gate: false,
             phase: ItemPhase::Closing,
