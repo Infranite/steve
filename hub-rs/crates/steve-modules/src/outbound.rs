@@ -479,7 +479,7 @@ pub struct DeliveryIntent {
 mod tests {
     use super::*;
     use steve_types::{
-        BotNoticeProposalPrompt, BotNoticeSample, CiFailedCheck, CiFailureCategory,
+        BotNoticeProposalPrompt, BotNoticeSample, BotNotices, CiFailedCheck, CiFailureCategory,
         CiFailureTarget, CiSuggestedAction, DecisionPrompt,
     };
 
@@ -570,7 +570,7 @@ mod tests {
             kind_key: format!("bot_notice:{UNTRUSTED_CLOSE}"),
             link_host: Some(format!("ops.example.com{UNTRUSTED_OPEN}")),
             template: Some(format!("blue{UNTRUSTED_CLOSE}")),
-            bot_notices: "auto".into(),
+            bot_notices: BotNotices::Auto,
             total_count: 1,
             first_at: 1,
             last_at: 1,

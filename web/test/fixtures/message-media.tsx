@@ -1,5 +1,5 @@
 import { StrictMode, useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { MessageResource } from "../../src/channels/message-resource"
 import CardMarkdown from "../../src/channels/card-markdown"
@@ -20,4 +20,4 @@ function Fixture() {
     <CardMarkdown text={'**加粗文本**\n\n[安全链接](https://example.com/path) [危险链接](javascript:alert(1))\n\n![外部图片](https://tracking.example.test/image.png)\n\n<script>window.cardScriptExecuted=true</script>\n\n```html\n<img src="https://tracking.example.test/html.png">\n```'} />
   </main>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

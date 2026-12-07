@@ -27,8 +27,6 @@ pub const PR_OPEN: &str = "gh_pr_open";
 pub const ISSUE_OPEN: &str = "gh_issue_open";
 /// `subject_type` of “merge this PR” (subject = the `ghp_…`).
 pub const PR_MERGE: &str = "gh_pr_merge";
-/// `subject_type` of “re-run failed GitHub Actions jobs” (subject = CI failure dedupe key).
-pub const CI_RERUN: &str = crate::ci_triage::CI_RERUN_SUBJECT;
 pub const OPTIONS: [&str; 2] = ["yes", "no"];
 /// The message to an agent's session after you said no to its PR, verbatim.
 pub const PR_DENIED: &str =
@@ -65,9 +63,12 @@ pub fn register(r: &mut Registry) -> Slot {
     r.decision(PR_OPEN, Box::new(PrOpenDecisions(slot.clone())));
     r.decision(ISSUE_OPEN, Box::new(IssueOpenDecisions(slot.clone())));
     r.decision(PR_MERGE, Box::new(PrMergeDecisions(slot.clone())));
-    r.decision(CI_RERUN, Box::new(CiRerunDecisions(slot.clone())));
     r.decision(
-        crate::comment::COMMENT,
+        steve_types::GH_CI_RERUN,
+        Box::new(CiRerunDecisions(slot.clone())),
+    );
+    r.decision(
+        steve_store::github::COMMENT_SUBJECT_TYPE,
         Box::new(crate::comment::CommentDecisions(slot.clone())),
     );
     r.item_panel(Box::new(crate::panel::GhPanels(slot.clone())));
@@ -1201,7 +1202,7 @@ impl GitHub {
             .or_else(|| d.result["decided_by"].as_str())
             .unwrap_or("owner")
             .to_owned();
-        let _ = self.store().write(|tx| {
+        match self.store().write(|tx| {
             tx.audit(
                 &ws,
                 &actor,
@@ -1209,11 +1210,42 @@ impl GitHub {
                 &d.id,
                 &json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),
             )
-            .map_err(ApiError::from)
-        });
-        if let Some(flow) = self.flow() {
+            .map_err(ApiError::from)?;
             let msg = steve_i18n::t!("github.ci.rerun_done", repo = repo.full_name, n = done);
-            let _ = flow.core.post_steve_message(&ws, &msg, json!({})).await;
+            let notice_params = json!({
+                "repo": repo.full_name,
+                "n": done,
+                "decision_id": d.id,
+                "runs": done_list,
+            });
+            steve_store::notify::post_coded_in(
+                tx,
+                &ws,
+                "system",
+                steve_store::notify::NoticeClass::success(d.item_id.as_deref()),
+                &msg,
+                crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
+                &notice_params,
+            )
+            .map_err(ApiError::from)?;
+            Ok::<_, ApiError>(())
+        }) {
+            Ok(()) => crate::ci_triage::NoticeMetric::emitted(
+                crate::ci_triage::GithubNoticeCode::CiRerunDone,
+            )
+            .record(),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws,
+                    repo = %repo.full_name,
+                    error = %err,
+                    "failed to record github ci rerun audit and notice"
+                );
+                crate::ci_triage::NoticeMetric::write_failed(
+                    crate::ci_triage::GithubNoticeCode::CiRerunDone,
+                )
+                .record();
+            }
         }
         Ran::Done(
             json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),

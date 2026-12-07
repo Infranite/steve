@@ -1,21 +1,84 @@
--- Drop pre-typed open merge proposals and schedule open pre-typed party_merge decisions
--- for normal wait-deadline expiry (preserving decision rows and ON DELETE CASCADE receipts).
--- Only rejected proposal rows are retained for pair-dedupe history; historical merged and
--- expired rows are left unread (strict reason decoding runs only on open rows).
-UPDATE decisions
-   SET wait_deadline = wait_started_at
- WHERE subject_type = 'party_merge'
-   AND status = 'open'
-   AND question_template IS NULL;
+-- 174: backfill `github_analysis_target` and `github_analysis_repo` index links from
+-- existing `github_analysis` report rows so event invalidation uses a single indexed path
+-- without legacy PR carrier fallback or prefix range scans.
 
--- Clear undo on already-settled party_merge decisions: undoing would reopen the proposal row
--- (PartyMerge::before_undo), whose pre-typed plain-text `reason` would fail strict JSON
--- decoding and break pending-contact reads and contact merges with HTTP 500.
-UPDATE decisions
-   SET undo = NULL
- WHERE subject_type = 'party_merge'
-   AND status <> 'open'
-   AND undo IS NOT NULL;
+INSERT INTO links (
+    workspace_id,
+    subject_type,
+    subject_id,
+    predicate,
+    object_type,
+    object_id,
+    props,
+    source,
+    confidence,
+    created
+)
+SELECT
+    workspace_id,
+    'item',
+    subject_id,
+    'github_analysis_target',
+    CASE json_extract(props, '$.subject.kind')
+        WHEN 'pr_review' THEN 'gh_pr_review'
+        WHEN 'issue_triage' THEN 'gh_issue_triage'
+    END AS object_type,
+    json_extract(props, '$.subject.repo_id') || ':' || CAST(json_extract(props, '$.subject.number') AS TEXT) AS object_id,
+    '{}',
+    'github',
+    1.0,
+    MIN(created)
+FROM (
+    SELECT workspace_id, subject_id, props, created
+    FROM links
+    WHERE subject_type = 'item'
+      AND predicate = 'github_analysis'
+      AND json_valid(props)
+) AS valid_links
+WHERE CASE WHEN json_valid(props) THEN json_type(props, '$.subject') END = 'object'
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.kind') END = 'text'
+  AND CASE WHEN json_valid(props) THEN json_extract(props, '$.subject.kind') END IN ('pr_review', 'issue_triage')
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.repo_id') END = 'text'
+  AND CASE WHEN json_valid(props) THEN json_extract(props, '$.subject.repo_id') END <> ''
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.number') END = 'integer'
+GROUP BY workspace_id, subject_id, object_type, object_id
+ON CONFLICT (workspace_id, subject_type, subject_id, predicate, object_type, object_id) DO NOTHING;
 
-DELETE FROM merge_proposals
- WHERE status = 'open';
+INSERT INTO links (
+    workspace_id,
+    subject_type,
+    subject_id,
+    predicate,
+    object_type,
+    object_id,
+    props,
+    source,
+    confidence,
+    created
+)
+SELECT
+    workspace_id,
+    'item',
+    subject_id,
+    'github_analysis_repo',
+    'gh_repo',
+    json_extract(props, '$.subject.repo_id') AS object_id,
+    '{}',
+    'github',
+    1.0,
+    MIN(created)
+FROM (
+    SELECT workspace_id, subject_id, props, created
+    FROM links
+    WHERE subject_type = 'item'
+      AND predicate = 'github_analysis'
+      AND json_valid(props)
+) AS valid_links
+WHERE CASE WHEN json_valid(props) THEN json_type(props, '$.subject') END = 'object'
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.kind') END = 'text'
+  AND CASE WHEN json_valid(props) THEN json_extract(props, '$.subject.kind') END IN ('pr_review', 'issue_triage')
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.repo_id') END = 'text'
+  AND CASE WHEN json_valid(props) THEN json_extract(props, '$.subject.repo_id') END <> ''
+  AND CASE WHEN json_valid(props) THEN json_type(props, '$.subject.number') END = 'integer'
+GROUP BY workspace_id, subject_id, object_id
+ON CONFLICT (workspace_id, subject_type, subject_id, predicate, object_type, object_id) DO NOTHING;

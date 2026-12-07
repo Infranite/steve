@@ -19,8 +19,8 @@ use crate::prices::{Price, PriceBook, PriceSource, default_prices};
 use crate::refresh::{add_turn, add_usage, timezone as tz_of};
 use steve_store::statistics::{
     Catalog, CompletedItem, DailyFilter, DailyKey, DailyRows, DecisionReads, ItemHistory,
-    ItemStats, MarkReads, Measures, ReportScope, SessionReads, StatsSettings, TimelineReads,
-    TurnFacts, TurnReads, UsageFacts, UsageReads,
+    ItemStats, MarkChange, MarkReads, Measures, ReportScope, SessionReads, StatsSettings,
+    TimelineReads, TurnFacts, TurnReads, UsageFacts, UsageReads,
 };
 use steve_store::{ItemReads, Read};
 
@@ -729,15 +729,16 @@ pub struct Throughput {
     pub created: i64,
     /// T1 by `items.source[1]` (chat, manual, signal…).
     pub created_by_source: BTreeMap<String, i64>,
+    /// Distinct items with a status mark to completed in the range, excluding GitHub analysis report items.
     pub done: i64,
     pub dropped: i64,
-    /// T3 rate: dropped ÷ (done + dropped).
+    /// T3 rate: dropped ÷ (done + dropped), excluding GitHub analysis report items on both sides.
     pub drop_rate: Option<f64>,
     pub wip: i64,
     pub delivered: i64,
     pub delivered_auto: i64,
     pub delivered_manual: i64,
-    /// T6: created − done − dropped.
+    /// T6: created − all completed (including GitHub analysis reports, matching `created`) − dropped.
     pub net: i64,
 }
 
@@ -768,17 +769,20 @@ pub struct Quality {
     pub first_pass_n: i64,
     /// Q2: rework verdicts given in the range ("验收返工").
     pub reworks: i64,
+    /// Q2 rate: rework verdicts ÷ done items, excluding GitHub analysis report items on both sides.
     pub reworks_per_done: Option<f64>,
     /// Q3 by reason.
     pub fails: BTreeMap<String, i64>,
-    /// Q4: items with a stall in the range that are done now ÷ those items.
+    /// Q3 rate: failure marks ÷ done items, excluding GitHub analysis report items on both sides.
+    pub fails_per_done: Option<f64>,
+    /// Q4: items with a stall in the range that are done now ÷ those items, excluding GitHub analysis reports.
     pub stalled_then_done: Option<f64>,
     /// Q6.
     pub rollbacks: i64,
     pub release_unknown: i64,
     /// Q5: error turns ÷ turns (retried transient errors excluded).
     pub turn_error_rate: Option<f64>,
-    /// Q7: `done→run` / `drop→run` (any reopening status change out of done or drop).
+    /// Q7: `done→run` / `drop→run` (any reopening status change out of done or drop), excluding GitHub analysis reports.
     pub reopened: i64,
 }
 
@@ -796,7 +800,7 @@ pub struct Human {
     pub expired: i64,
     /// H5: messages the user added to items.
     pub messages: i64,
-    /// H6: (person-resolved decisions + messages) ÷ done items.
+    /// H6: (person-resolved decisions + messages, excluding GitHub analysis report items) ÷ done items.
     pub per_done: Option<f64>,
 }
 
@@ -968,8 +972,9 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         *th.created_by_source.entry(key).or_default() += 1;
     }
     let status = MarkReads(c).changes(scope, "status")?;
-    let distinct = |to: &str| {
-        let mut ids: Vec<&str> = status
+    let work_status = MarkReads(c).work_changes(scope, "status")?;
+    let distinct_status = |rows: &[MarkChange], to: &str| {
+        let mut ids: Vec<&str> = rows
             .iter()
             .filter(|m| m.3.as_deref() == Some(to))
             .map(|m| m.0.as_str())
@@ -978,10 +983,12 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         ids.dedup();
         ids.len() as i64
     };
-    th.done = distinct("completed");
-    th.dropped = distinct("cancelled");
-    th.drop_rate = ratio(th.dropped, th.done + th.dropped);
-    th.net = th.created - th.done - th.dropped;
+    let all_done = distinct_status(&status, "completed");
+    th.done = distinct_status(&work_status, "completed");
+    th.dropped = distinct_status(&status, "cancelled");
+    let work_dropped = distinct_status(&work_status, "cancelled");
+    th.drop_rate = ratio(work_dropped, th.done + work_dropped);
+    th.net = th.created - all_done - th.dropped;
     th.wip = ItemHistory(c).open_tasks(scope, WIP)?;
     let delivers = MarkReads(c).changes(scope, "deliver")?;
     th.delivered = delivers.len() as i64;
@@ -1063,7 +1070,8 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
     );
     let decisions = DecisionReads(c).created(scope)?;
     qu.reworks = DecisionReads(c).reworks(scope)?;
-    qu.reworks_per_done = ratio(qu.reworks, s.throughput.done);
+    let work_reworks = DecisionReads(c).work_reworks(scope)?;
+    qu.reworks_per_done = ratio(work_reworks, s.throughput.done);
     s.delivery = crate::delivery::of(c, q, lo, hi)?;
     let qu = &mut s.quality;
     let fails = MarkReads(c).changes(scope, "fail")?;
@@ -1075,7 +1083,9 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
             .entry(m.3.clone().unwrap_or_else(|| "other".into()))
             .or_default() += 1;
     }
-    let mut stalled: Vec<&str> = fails
+    let work_fails = MarkReads(c).work_changes(scope, "fail")?;
+    qu.fails_per_done = ratio(work_fails.len() as i64, s.throughput.done);
+    let mut stalled: Vec<&str> = work_fails
         .iter()
         .filter(|m| m.3.as_deref() == Some("stall"))
         .map(|m| m.0.as_str())
@@ -1094,7 +1104,7 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
     qu.rollbacks = rel("rolled_back");
     qu.release_unknown = rel("unknown");
     qu.turn_error_rate = ratio(s.usage.turn_errors, s.usage.turns);
-    qu.reopened = status
+    qu.reopened = work_status
         .iter()
         .filter(|m| {
             matches!(m.2.as_deref(), Some("completed" | "cancelled" | "failed"))
@@ -1107,8 +1117,8 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
     hu.decisions = decisions.len() as i64;
     let mut response = Vec::new();
     let mut by_kind_resp: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    let mut by_person = 0;
-    for (d, subject) in &decisions {
+    let mut by_person_work = 0;
+    for (d, subject, is_analysis_report) in &decisions {
         *hu.by_kind
             .entry(format!("{}/{subject}", d.kind))
             .or_default() += 1;
@@ -1119,7 +1129,9 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
             && !d.by_steve()
             && let Some(r) = d.resolved
         {
-            by_person += 1;
+            if !*is_analysis_report {
+                by_person_work += 1;
+            }
             response.push(r - d.created);
             by_kind_resp
                 .entry(d.kind.clone())
@@ -1134,7 +1146,8 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         .collect();
     hu.approval = steve_store::statistics::approval::report(c, scope)?;
     hu.messages = TimelineReads(c).owner_messages(scope)?;
-    hu.per_done = ratio(by_person + hu.messages, s.throughput.done);
+    let work_messages = TimelineReads(c).work_owner_messages(scope)?;
+    hu.per_done = ratio(by_person_work + work_messages, s.throughput.done);
 
     /* agents */
     let ag = &mut s.agents;

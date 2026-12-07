@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
@@ -11,6 +11,11 @@ import { hubSubs, orphans, st, useStore } from "../../src/store"
 import { seedDecisionViews } from "./view-data"
 import { decisionView } from "./wire-views"
 
+const params = new URLSearchParams(location.search)
+const mePartyId = params.get("mePartyId")
+if (mePartyId) {
+  st.me = { user_id: "usr_me", party_id: mePartyId, name: "Morgan", login: "morgan", role: "owner" }
+}
 window.addEventListener("fixture-hub-event", (e) => {
   const ev = (e as CustomEvent<Record<string, unknown>>).detail
   hubSubs.forEach((f) => f({ rev: 1, ws: st.workspace?.id ?? "default", ...ev } as never))
@@ -55,7 +60,7 @@ function MergeDecisionView() {
   const current = orphans()[0]
   return current ? <div className="p-4"><DecisionCard i={current.i} showItem={false} /></div> : null
 }
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   <TooltipProvider delay={0}>
     <SidebarProvider>
       <main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">

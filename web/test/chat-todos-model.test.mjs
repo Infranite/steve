@@ -476,6 +476,196 @@ test("stored project filter entry & expiry tolerate missing or quota-failing ses
   })
 })
 
+test("buildChatTodoRows excludes folded bot notices and expired channel fail decisions from decide", () => {
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [
+      decision({
+        id: "dec_bot_auto",
+        kind: "propose",
+        subject_type: "item",
+        subject_id: "ST-AUTO",
+        item_id: "ST-AUTO",
+        tier: "folded",
+        folded: "low_priority",
+        question: {
+          kind: "key",
+          template: {
+            code: "bot_notice_proposal",
+            space_id: "sp_1",
+            space_name: "Ops Alerts",
+            sender_id: "bot_alerts",
+            sender_name: "AlertBot",
+            kind_key: "alarm",
+            bot_notices: "auto",
+            total_count: 2,
+            first_at: NOW - 10 * MIN,
+            last_at: NOW - 5 * MIN,
+            recent: [],
+          },
+        },
+      }),
+      decision({
+        id: "dec_fail_expired",
+        kind: "fail",
+        subject_type: "chan_message",
+        subject_id: "cm_1",
+        status: "expired",
+        tier: "folded",
+        folded: "expired",
+        draft: "已发送的回复",
+        question: { kind: "raw", text: "发往群里的消息失败" },
+      }),
+      decision({
+        id: "dec_bot_item",
+        kind: "propose",
+        subject_type: "item",
+        subject_id: "ST-BOT-ITEM",
+        item_id: "ST-BOT-ITEM",
+        tier: "decide",
+        folded: null,
+        question: {
+          kind: "key",
+          template: {
+            code: "bot_notice_proposal",
+            space_id: "sp_2",
+            space_name: "核心告警",
+            sender_id: "bot_oncall",
+            sender_name: "OncallBot",
+            kind_key: "alarm",
+            bot_notices: "item",
+            total_count: 1,
+            first_at: NOW - 3 * MIN,
+            last_at: NOW - 3 * MIN,
+            recent: [],
+          },
+        },
+      }),
+    ],
+    items: [
+      item({ id: "ST-AUTO", t: "[warning] Function latency ...", phase: "active" }),
+      item({ id: "ST-BOT-ITEM", t: "处理核心告警", phase: "active" }),
+    ],
+    sessions: [],
+    todos: [],
+  })
+
+  assert.deepEqual(built.decide.map((r) => r.entityId), ["dec_bot_item"])
+})
+
+test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+  const tzLA = "America/Los_Angeles"
+  const tzSH = "Asia/Shanghai"
+  // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
+  const crossDayNow = Date.UTC(2026, 11, 6, 20, 0, 0)
+  // 2026-12-06T15:00:00Z = 2026-12-06 23:00 in Asia/Shanghai, 2026-12-06 07:00 in America/Los_Angeles.
+  const dec6Utc15 = Date.UTC(2026, 11, 6, 15, 0, 0)
+
+  const items = [
+    item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
+    item({
+      id: "ST-MEETING-NOTE",
+      t: "PR 评审会议纪要",
+      st: "done",
+      updated: NOW - 15 * MIN,
+      isAnalysisReport: false,
+      analysisReport: { kind: "pr_review", state: "done" },
+    }),
+    item({
+      id: "ST-RPT-1",
+      t: "PR 评审 #1",
+      st: "done",
+      updated: NOW - 10 * MIN,
+      isAnalysisReport: true,
+      analysisReport: { kind: "pr_review", state: "available" },
+    }),
+    item({
+      id: "ST-RPT-2",
+      t: "PR 评审 #2",
+      st: "done",
+      updated: NOW - 5 * MIN,
+      isAnalysisReport: true,
+      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
+    }),
+    item({
+      id: "ST-RPT-CORRUPT",
+      t: "PR 评审损坏元数据 #3",
+      st: "done",
+      updated: NOW - 2 * MIN,
+      isAnalysisReport: true,
+    }),
+  ]
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions: [],
+    todos: [],
+  })
+  const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  assert.deepEqual(
+    built.doneToday.map((r) => r.entityId),
+    ["ST-MEETING-NOTE", "ST-DONE-1"],
+    "ordinary closed items including items with stray metadata must stay in doneToday when isAnalysisReport is false",
+  )
+  assert.deepEqual(
+    built.reportsToday?.map((r) => r.entityId),
+    ["ST-RPT-CORRUPT", "ST-RPT-2", "ST-RPT-1"],
+    "analysis reports including links without decoded analysisReport must be separated into reportsToday",
+  )
+  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
+  assert.equal(snap.reportsToday?.length, 3, "snap.reportsToday must contain all Hub-classified reports")
+  assert.equal(snap.doneTodayCount, 2)
+  assert.equal(snap.reportsTodayCount, 3)
+
+  // Timezone parity check across UTC midnight:
+  const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
+  const builtLA = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzLA,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  const builtSH = buildChatTodoRows({
+    now: crossDayNow,
+    tz: tzSH,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: crossItems,
+    sessions: [],
+    todos: [],
+  })
+  assert.deepEqual(builtLA.doneToday.map((r) => r.entityId), ["ST-TZ"])
+  assert.deepEqual(builtSH.doneToday.map((r) => r.entityId), [])
+})
+
+test("todos model dueDay, isOverdue, and dueWhen respect explicit IANA tz", async () => {
+  const { dueDay, isOverdue, dueWhen } = await import("../src/todos/model.ts")
+  const moment = Date.UTC(2026, 11, 6, 20, 0) // 20:00 UTC on Dec 6 = 04:00 CST on Dec 7
+  const timedTodo = { due: Date.UTC(2026, 11, 6, 23, 30), due_date: null }
+  assert.equal(dueDay(timedTodo, "UTC"), "2026-12-06")
+  assert.equal(dueDay(timedTodo, "Asia/Shanghai"), "2026-12-07")
+
+  const dateOnlyTodo = { due: null, due_date: "2026-12-06" }
+  assert.equal(isOverdue(dateOnlyTodo, moment, "UTC"), false)
+  assert.equal(isOverdue(dateOnlyTodo, moment, "Asia/Shanghai"), true)
+
+  const whenUtc = dueWhen(timedTodo, moment, "UTC")
+  const whenSh = dueWhen(timedTodo, moment, "Asia/Shanghai")
+  assert.deepEqual(whenUtc, { rel: "today", day: "2026-12-06", time: "23:30", overdue: false })
+  assert.deepEqual(whenSh, { rel: "today", day: "2026-12-07", time: "07:30", overdue: false })
+})
+
 test("buildChatTodoRows shows sendFailed instead of draftReady for fail-kind message decisions", () => {
   const built = buildChatTodoRows({
     now: NOW,

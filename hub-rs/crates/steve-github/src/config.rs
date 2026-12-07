@@ -510,9 +510,18 @@ impl ChangeOp for RepoPatchOp {
         let p = RepoPatch::parse_with(op, &["op", "id"])?;
         let id = op["id"].as_str().unwrap_or("");
         let before = repo_snapshot(&own_repo(tx, cx.ws, id)?);
-        let (_, changed) = patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
+        let (_, changed, closed) = patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
         if changed {
             crate::events::emit_config(tx, cx.ws, id);
+        }
+        if closed > 0 {
+            cx.after_commit(move || {
+                crate::ci_triage::NoticeMetric::closed_infra(
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    closed,
+                )
+                .record();
+            });
         }
         Ok(before)
     }
@@ -542,6 +551,7 @@ impl ChangeOp for RepoPatchOp {
         if !r.settings.is_object() {
             r.settings = json!({});
         }
+        let was_enabled = r.enabled;
         if let Some(e) = before["enabled"].as_bool() {
             if e && !r.enabled && conn.status == "revoked" {
                 return Err(ApiError::conflict(steve_i18n::t!(
@@ -554,7 +564,31 @@ impl ChangeOp for RepoPatchOp {
         if after != was {
             r.revision += 1;
             r.updated = now_of(&self.0);
+            if was_enabled && !r.enabled {
+                crate::ci_triage::clear_default_branch_infra_streak(
+                    &mut r.poll_state,
+                    &r.default_branch,
+                );
+            }
             steve_store::github::update_repo(tx, &r)?;
+            if was_enabled && !r.enabled {
+                let closed = crate::ci_triage::close_repo_infra_streak_notices(
+                    tx,
+                    cx.ws,
+                    &r.id,
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    r.updated,
+                )?;
+                if closed > 0 {
+                    cx.after_commit(move || {
+                        crate::ci_triage::NoticeMetric::closed_infra(
+                            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                            closed,
+                        )
+                        .record();
+                    });
+                }
+            }
             steve_store::audit_repo::revise(
                 tx, cx.ws, "gh_repo", &r.id, r.revision, &was, &after, cx.actor,
             )?;

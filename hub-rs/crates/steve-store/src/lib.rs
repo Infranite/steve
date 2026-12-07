@@ -46,6 +46,7 @@ pub use contract::feishu_registration;
 pub use contract::health_watch;
 pub use contract::notifications as notification_repo;
 pub use contract::notify;
+pub use contract::notify::NoticeContractError;
 pub use contract::reply_basis;
 pub use contract::{
     Accounts, AuthSessions, ConnRow, ConnectionBrief, HealthState, MatchRule, MatchRules, NewParty,
@@ -139,6 +140,8 @@ pub use contract::{
     projects, sessions as session_repo, settings, sources,
 };
 pub use ingest::*;
+#[cfg(feature = "testkit")]
+pub use instrumentation::count_queries;
 pub use repo::*;
 pub use steve_types::BusEvent;
 pub use types::*;
@@ -197,6 +200,9 @@ pub enum StoreError {
     /// Typed store-level conflicts rendered in the caller's language at the Hub boundary.
     #[error("{0}")]
     TypedConflict(StoreConflict),
+    /// A notice payload violated the `thread_notices` causal-key contract.
+    #[error(transparent)]
+    InvalidNotice(#[from] NoticeContractError),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]
@@ -209,6 +215,10 @@ pub enum StoreError {
     /// storage contract: the same write fails again.
     #[error("{0}")]
     Rejected(String),
+    /// A Steve-authored message in the main conversation (`space = 'steve'`) without an item
+    /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
+    #[error("Steve message in main thread without item_id requires a non-empty metadata object")]
+    UntypedSteveMessage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,6 +811,26 @@ pub mod instrumentation {
     pub fn enable_lock_metrics() {
         // Publish the already-installed recorder before any worker caches its first handle.
         LOCK_METRICS.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "testkit")]
+    thread_local! {
+        static TEST_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "testkit")]
+    #[inline]
+    pub(crate) fn record_query_for_test() {
+        TEST_QUERY_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    /// Count executed `Backend::query` statements on the current thread during `f`.
+    #[cfg(feature = "testkit")]
+    pub fn count_queries<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        let result = f();
+        let after = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        (result, after.wrapping_sub(before))
     }
 
     tokio::task_local! {

@@ -354,6 +354,7 @@ class WorkflowArchiveTests(unittest.TestCase):
         "browser-extended",
         "rust-plan",
         "rust-build-linux",
+        "rust-lint",
         "rust-build-macos",
         "rust-test-linux",
         "rust-test-macos",
@@ -507,6 +508,7 @@ class WorkflowArchiveTests(unittest.TestCase):
             "push",
             {
                 "rust-build-linux": "skipped",
+                "rust-lint": "skipped",
                 "rust-build-macos": "skipped",
                 "rust-test-linux": "skipped",
                 "rust-test-macos": "skipped",
@@ -525,6 +527,7 @@ class WorkflowArchiveTests(unittest.TestCase):
         # Fail-closed cases:
         failing = [
             ("pr_linux_build_failed", "pull_request", {"rust-build-linux": "failure", "rust-test-linux": "skipped", "rust-linux": "skipped", "rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+            ("pr_linux_lint_failed", "pull_request", {"rust-lint": "failure", "rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
             ("pr_linux_verify_failed", "pull_request", {"rust-linux": "failure", "rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
             ("main_macos_build_unacquired", "push", {"rust-build-macos": "cancelled", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
             ("main_macos_test_failed", "push", {"rust-test-macos": "failure", "rust-macos": "skipped"}),

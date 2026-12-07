@@ -154,6 +154,7 @@ fn bindings_match() {
         devices::NodeUpgradeTransferPath,
         devices::NodeUpgradeStep,
         devices::NodeUpgradeFailureCode,
+        devices::NodeUpgradeTransientError,
         devices::NodeUpgradeFailure,
         devices::NodeOffline,
         devices::NodeOfflineReason,
@@ -252,6 +253,7 @@ fn bindings_match() {
         DecisionStatus,
         DecisionPrompt,
         MergeProposalReason,
+        BotNotices,
         BotNoticeSample,
         BotNoticeProposalPrompt,
         CiFailureTarget,
@@ -263,6 +265,9 @@ fn bindings_match() {
         StallBlockerKind,
         WfBudgetScope,
         Said,
+        AnalysisReportKind,
+        AnalysisPublishState,
+        ItemAnalysisReport,
         ItemView,
         MessageView,
         ItemParent,
@@ -394,8 +399,8 @@ fn reasons_binding(all: &[&[ReasonSet]]) -> String {
 
 fn settings_schema_binding() -> String {
     let schema = crate::settings::schema();
-    // Web renders all labels via i18n (`t()`), so the generated TS binding carries only
-    // categories, keys, allowed stored values, defaults, and `live` flags.
+    // Web renders all labels via i18n (`t()`), so the generated TS binding carries categories,
+    // keys, allowed stored values, defaults, `live` flags, storage scope, editor role, and the `quiet` off code.
     let mut categories = String::from("{\n");
     for (cat, specs) in [
         ("general", &schema.general),
@@ -411,8 +416,9 @@ fn settings_schema_binding() -> String {
             let def = serde_json::to_string(&spec.def).unwrap();
             let live = spec.live;
             let scope = serde_json::to_string(&spec.scope).unwrap();
+            let editor = serde_json::to_string(&spec.editor).unwrap();
             categories.push_str(&format!(
-                "    {{ key: {key}, values: {vals}, def: {def}, live: {live}, scope: {scope} }},\n"
+                "    {{ key: {key}, values: {vals}, def: {def}, live: {live}, scope: {scope}, editor: {editor} }},\n"
             ));
         }
         categories.push_str("  ],\n");
@@ -429,8 +435,10 @@ fn settings_schema_binding() -> String {
     }
     defaults.push_str("} as const");
     values.push_str("} as const");
+    let quiet_off = serde_json::to_string(crate::settings::QUIET_HOURS_OFF).unwrap();
     format!(
         "{HEADER}export const WORKSPACE_SETTINGS_SCHEMA = {categories}\n\n\
+export const QUIET_HOURS_OFF = {quiet_off} as const\n\n\
 export const WORKSPACE_SETTING_DEFAULTS = {defaults}\n\n\
 export const WORKSPACE_SETTING_VALUES = {values}\n\n\
 export type WorkspaceSettingCategory = keyof typeof WORKSPACE_SETTINGS_SCHEMA\n\

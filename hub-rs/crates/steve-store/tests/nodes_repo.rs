@@ -212,3 +212,104 @@ fn multi_tag_node_matching_and_active_session_count() {
         .unwrap();
     assert_eq!(active, 1);
 }
+
+#[test]
+fn takeover_notice_closes_on_resume_or_revoke_not_rotate() {
+    use serde_json::json;
+    use steve_store::notify::{NoticeCause, NoticeClass, post_coded_in};
+    use steve_store::thread::list_notices;
+    use steve_store::{WS, node_directory};
+
+    let t = fresh();
+    let s = &t.store;
+
+    let keys = [
+        ("n1", [1u8; 32], "fp1"),
+        ("n2", [2u8; 32], "fp2"),
+        ("n3", [3u8; 32], "fp3"),
+    ];
+    s.write::<_, StoreError>(|tx| {
+        for (id, pk, fp) in keys {
+            let code_hash = format!("h_{id}");
+            create_pairing(tx, &code_hash, "u1", 1, 1000)?;
+            claim_pairing(tx, &code_hash, &node(id, &pk, fp), 2)?;
+            assert!(set_state(tx, id, "u1", "pending", "active")?);
+            assert!(set_state(tx, id, "u1", "active", "paused")?);
+            post_coded_in(
+                tx,
+                WS,
+                "system",
+                NoticeClass::itemless_fail(NoticeCause::NodeTakeoverSuspected { node_id: id }),
+                &format!("takeover {id}"),
+                "hub.node.takeover_suspected",
+                &json!({"name": id}),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Bare reconnect / admit_link while paused must NOT close takeover notices (takeovers ARE reconnects).
+    s.write::<_, StoreError>(|tx| {
+        assert!(node_directory::admit_link(tx, "n1", "direct", 5)?.is_some());
+        Ok(())
+    })
+    .unwrap();
+
+    let closed_by_for = |node_id: &str| -> (bool, Option<String>) {
+        let target_text = format!("takeover {node_id}");
+        let row = s
+            .read(|r| list_notices(r, WS, 20))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.text == target_text)
+            .unwrap();
+        (row.closed_at.is_some(), row.closed_by)
+    };
+    assert_eq!(closed_by_for("n1"), (false, None));
+    assert_eq!(closed_by_for("n2"), (false, None));
+    assert_eq!(closed_by_for("n3"), (false, None));
+
+    // 1. Key rotation leaves n1 paused, so its takeover notice must stay open until resumed.
+    s.write::<_, StoreError>(|tx| {
+        assert!(node_directory::rotate_key(
+            tx,
+            "n1",
+            &[1u8; 32],
+            &[11u8; 32],
+            "fp1_new"
+        )?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n1"), (false, None));
+    assert_eq!(closed_by_for("n2"), (false, None));
+    assert_eq!(closed_by_for("n3"), (false, None));
+
+    // 1b. Resuming n1 after key rotation closes n1's notice (while n2 and n3 remain open).
+    s.write::<_, StoreError>(|tx| {
+        assert!(set_state(tx, "n1", "u1", "paused", "active")?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n1"), (true, Some("recovered".into())));
+    assert_eq!(closed_by_for("n2"), (false, None));
+    assert_eq!(closed_by_for("n3"), (false, None));
+
+    // 2. Owner resume closes n2's notice.
+    s.write::<_, StoreError>(|tx| {
+        assert!(set_state(tx, "n2", "u1", "paused", "active")?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n2"), (true, Some("recovered".into())));
+    assert_eq!(closed_by_for("n3"), (false, None));
+
+    // 3. Owner/machine revoke closes n3's notice.
+    s.write::<_, StoreError>(|tx| {
+        assert!(revoke(tx, "n3", "u1", 20)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n3"), (true, Some("recovered".into())));
+}

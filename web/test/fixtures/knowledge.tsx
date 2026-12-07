@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { KnowledgeView } from "../../src/knowledge"
@@ -33,7 +33,7 @@ if (location.search.includes("project")) {
     updated: 1,
   }]
 }
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   location.search.includes("inbox")
     ? <main className="mx-auto max-w-[640px] px-4 py-6"><Inbox /></main>
     : location.search.includes("project")

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { TriggerSection } from "../../src/channels/account"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -18,4 +18,4 @@ function Fixture() {
   const query = new URLSearchParams(location.search)
   return <SidebarProvider><main className="w-full min-w-0"><Settings id={query.get("account") ?? "missing"} /></main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

@@ -2607,7 +2607,11 @@ async fn main_replies_without_a_web_source_do_not_touch_channel_reactions() {
             .unwrap();
         assert!(h.ch.conv_deliver(WS, &reply).await.unwrap().is_none());
     }
-    for meta in [json!({}), json!({"origin": "missing"})] {
+    for meta in [
+        json!({"onboard": true}),
+        json!({"notice": {"kind": "system", "level": "info", "ref": "ntc_test"}}),
+        json!({"origin": "missing"}),
+    ] {
         let reply = msgs
             .add(
                 WS,

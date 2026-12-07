@@ -658,10 +658,20 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Repeated permission requests suppressed by their existing attempt and request identity.",
     ),
+    MetricSpec::counter(
+        "steve_decision_fact_expired_total",
+        Count,
+        "Decisions expired or scheduled for immediate expiry because their underlying domain fact became false. Labels: subject_type, reason.",
+    ),
     MetricSpec::gauge(
         "steve_decision_open",
         Count,
         "Open decisions in the Hub projection. Label: tier (decide, draft, or folded).",
+    ),
+    MetricSpec::counter(
+        "steve_decision_propose_settled_total",
+        Count,
+        "Propose item decisions settled by dismissal or expiry. Labels: change (dismiss, expire), outcome (cancelled, card_only).",
     ),
     MetricSpec::histogram(
         "steve_decision_transition_seconds",
@@ -771,6 +781,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Feishu inbound events handled. Labels: kind.",
     ),
+    MetricSpec::counter(
+        "steve_feishu_quiet_setting_invalid_total",
+        Count,
+        "Unrecognized workspace quiet-hours setting values that fell back to the default window.",
+    ),
     MetricSpec::histogram(
         "steve_feishu_send_duration_seconds",
         Seconds,
@@ -830,12 +845,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
-        "GitHub owned-PR CI-failure chat notice decisions posted to the Steve thread. Labels: outcome (posted, suppressed_owned, suppressed_assigned, suppressed_draft, suppressed_duplicate).",
+        "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
     ),
     MetricSpec::counter(
         "steve_github_delivery_outcome_total",
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_github_notices_total",
+        Count,
+        "Typed GitHub thread notice lifecycle events. Labels: code (github.ci.consecutive_infra_alert, github.ci.rerun_done, github.pr.comment_not_delivered), action (emitted, closed, write_failed), reason (none, recovered, reset, repo_disabled, repo_unlinked, storage_error).",
     ),
     MetricSpec::counter(
         "steve_github_pr_link_total",
@@ -972,6 +992,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_http_rate_limited_total",
+        Count,
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_upgrade_http_requests_total",
         Count,
         "Requests handled by GET /node/upgrades/{operation}. Labels: status (200, 206, 403, 409, 416, 429), reason.",
@@ -981,6 +1006,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Seconds,
         Buckets::Long,
         "Wall-clock duration of Node upgrade HTTP archive response streams. Label: outcome (ok, cancelled, io_error, truncated).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_progress_reports_total",
+        Count,
+        "Requests handled by POST /node/upgrades/{operation}/progress. Labels: status (204, 400, 403, 409, 429), reason.",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_stage_failures_total",
@@ -1321,6 +1351,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_link_disconnects_total",
         Count,
         "Links lost or replaced. Labels: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_link_failure_reports_total",
+        Count,
+        "Node handshake failure reports processed by outcome. Labels: node, outcome (recorded, live_link, stale_attempt).",
     ),
     MetricSpec::gauge(
         "steve_node_link_mode",
@@ -1987,6 +2022,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Write transactions begun.",
     ),
     MetricSpec::counter(
+        "steve_store_untyped_message_rejections_total",
+        Count,
+        "Untyped main-thread Steve message writes rejected by the storage guard. Labels: op (insert, patch).",
+    ),
+    MetricSpec::counter(
         "steve_subtask_cancels_total",
         Count,
         "Subtask cancel requests sent to Nodes. Labels: node, outcome (cancelled, noop, error).",
@@ -2011,6 +2051,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_live_hydrations_total",
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_notices_total",
+        Count,
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered).",
     ),
     MetricSpec::counter(
         "steve_thread_persisted_steps_total",

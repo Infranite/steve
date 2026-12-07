@@ -1,12 +1,11 @@
 //! What the flow module needs from steve-core, as a small trait the integrator implements:
-//! [`Core`] = `createItem`, `itemAction(pause|resume)`, `post_steve_message`, `digestText` and
-//! `supplement` (the `item.link` action). Async
+//! [`Core`] = `createItem`, `itemAction(pause|resume)`, `digestText` and `supplement` (the
+//! `item.link` action). Async
 //! so the integrator can wrap the synchronous orchestrator in `spawn_blocking`; never called while a
 //! store transaction is open. Time and the model gateway come from B1 (`Modules::clock`,
 //! `Modules::gateway`).
 
 use async_trait::async_trait;
-use serde_json::Value;
 
 /// An item a schedule creates (steve-core `CreateItem`).
 #[derive(Debug, Clone, PartialEq)]
@@ -58,8 +57,6 @@ pub trait Core: Send + Sync {
     async fn pause_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
     /// `itemAction(id, "resume", "steve")`.
     async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
-    /// Steve posts `text` in the main thread with `meta` (`post_steve_message`).
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String>;
     /// The `/汇报` text (`digestText`).
     async fn digest_text(&self, ws: &str) -> Result<String, String>;
     /// Whether a schedule's item could run at all: its principal (`requester` while a member,

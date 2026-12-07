@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { AccountsRoute } from "../../src/accounts"
@@ -19,4 +19,4 @@ function Fixture() {
     {isIntegrations ? <IntegrationsRoute id={parts[1]} /> : <AccountsRoute route="accounts" id={accountId} />}
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

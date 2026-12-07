@@ -12,6 +12,7 @@ import { TextField } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { stats, type Price, type Prices, type Quote } from "@/api/stats"
 import { isWorkspaceOwner, st, toast, useShellStore } from "@/store"
+import { ScopeHint } from "@/settings-shell"
 import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { t, useT } from "@/i18n"
 import { num } from "@/i18n/format"
@@ -61,10 +62,29 @@ function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
       <SectionLabel right={<a href="https://models.dev" target="_blank" rel="noreferrer" className="type-footnote steve-link">models.dev</a>}>{t("stats:prices.catalog")}</SectionLabel>
       <p className="mb-2 type-callout text-muted-foreground">{t("stats:prices.catalogIntro")}</p>
       <Group>
-        <Row title={t("stats:prices.syncStatus")} sub={<span data-catalog-status>{status}</span>}>
-          {c.enabled && (st.owner
-            ? <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-catalog-sync>{busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}</Button>
-            : <span className="type-footnote text-muted-foreground" data-catalog-sync-owner-only>{t("stats:prices.syncOwnerOnly")}</span>)}
+        <Row
+          title={t("stats:prices.syncStatus")}
+          sub={
+            <span className="flex flex-col gap-1">
+              <span data-catalog-status>{status}</span>
+              {c.enabled && !st.owner && (
+                <ScopeHint kind="hub" data-catalog-sync-owner-only>{t("stats:prices.syncOwnerOnly")}</ScopeHint>
+              )}
+            </span>
+          }
+        >
+          {c.enabled && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!st.owner || busy}
+              onClick={st.owner ? () => void sync() : undefined}
+              title={!st.owner ? t("stats:prices.syncOwnerOnly") : undefined}
+              data-catalog-sync
+            >
+              {busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}
+            </Button>
+          )}
         </Row>
       </Group>
       {c.enabled && c.error && (
@@ -123,7 +143,12 @@ function StatsTimezoneSection({ v, reload, wsOwner }: { v: Prices; reload: () =>
           <Row
             className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2"
             title={t("stats:prices.tz")}
-            sub={t(canEdit ? "stats:prices.tzSub" : "stats:prices.tzSubMember")}
+            sub={canEdit ? t("stats:prices.tzSub") : (
+              <span className="flex flex-col gap-1">
+                <span>{t("stats:prices.tzSubMember")}</span>
+                <ScopeHint kind="owner">{t("manage:settings.scopeWsOwnerOnly")}</ScopeHint>
+              </span>
+            )}
           >
             {canEdit ? (
               <div className="flex flex-wrap items-center gap-2 sm:justify-end">
@@ -219,10 +244,25 @@ function StatsTimezoneSection({ v, reload, wsOwner }: { v: Prices; reload: () =>
             </p>
           )}
         </div>
-        <Row title={t("stats:prices.rebuild")} sub={t("stats:prices.rebuildSub")}>
-          {wsOwner
-            ? <Button size="sm" variant="outline" onClick={() => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e)))} data-stats-rebuild>{t("stats:prices.rebuildButton")}</Button>
-            : <span className="type-footnote text-muted-foreground" data-stats-rebuild-owner-only>{t("stats:prices.rebuildOwnerOnly")}</span>}
+        <Row
+          title={t("stats:prices.rebuild")}
+          sub={
+            <span className="flex flex-col gap-1">
+              <span>{t("stats:prices.rebuildSub")}</span>
+              {!wsOwner && <ScopeHint kind="owner" data-stats-rebuild-owner-only>{t("stats:prices.rebuildOwnerOnly")}</ScopeHint>}
+            </span>
+          }
+        >
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!wsOwner}
+            onClick={wsOwner ? () => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e))) : undefined}
+            title={!wsOwner ? t("stats:prices.rebuildOwnerOnly") : undefined}
+            data-stats-rebuild
+          >
+            {t("stats:prices.rebuildButton")}
+          </Button>
         </Row>
       </Group>
     </section>
@@ -305,7 +345,7 @@ export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) 
       <section>
         <SectionLabel right={v.custom ? <span className="type-footnote">{t("stats:prices.custom")}</span> : <span className="type-footnote">{t("stats:prices.default")}</span>}>{t("stats:prices.table")} <span className="font-normal">{t("stats:prices.tableSub")}</span></SectionLabel>
         <p className="mb-3 type-callout text-muted-foreground">{t("stats:prices.tableIntro")}</p>
-        {!wsOwner && <Notice tone="neutral" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</Notice>}
+        {!wsOwner && <ScopeHint kind="owner" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</ScopeHint>}
         <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
           <table className="w-full min-w-[620px] type-callout" aria-label={t("stats:prices.table")}>
             <thead className="border-b text-left type-footnote text-muted-foreground"><tr><th className="py-2 font-medium">{t("stats:col.model")}</th>{cols.map(([, l]) => <th key={l} className="w-20 py-2 pl-2 font-medium">{l}</th>)}<th className="py-2 pl-2 font-medium">{t("stats:col.note")}</th><th className="w-8" /></tr></thead>

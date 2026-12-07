@@ -1239,13 +1239,12 @@ async fn r4_an_item_from_the_conversation_reports_back() {
 
     /* a release failure is a notification, not a line in the conversation */
     let n0 = k.db().messages(WS).unwrap().len();
-    steve_store::notify::notify(
+    steve_store::notify::post(
         k.db().store(),
         WS,
         "release",
-        "fail",
+        steve_store::notify::NoticeClass::item_fail(&id),
         "发布失败了",
-        Some(&id),
     )
     .unwrap();
     assert_eq!(k.db().messages(WS).unwrap().len(), n0);
@@ -1367,7 +1366,13 @@ async fn a_follow_up_resumes_the_research_session() {
     );
     /* something else in between: a fresh run */
     k.db()
-        .message_add(WS, "steve", "已发布新版本", None, None)
+        .message_add(
+            WS,
+            "steve",
+            "已发布新版本",
+            None,
+            Some(&json!({"notice": {"kind": "release", "level": "ok", "ref": "ntc_test"}})),
+        )
         .unwrap();
     k.core.say(WS, "再问一个", &[]).unwrap();
     settle(&k, 7).await;
@@ -1584,7 +1589,17 @@ fn a_notice_written_in_a_transaction_stays_or_goes_with_it() {
     let k = Kit::new();
     let told = |text: &str, keep: bool| {
         k.db().store().write(|w| {
-            steve_store::notify::notify_in(w, WS, "system", "fail", text, None)?;
+            steve_store::notify::post_in(
+                w,
+                WS,
+                "system",
+                steve_store::notify::NoticeClass::itemless_fail(
+                    steve_store::notify::NoticeCause::OutboxDead {
+                        consumer_id: "test_tx_notice",
+                    },
+                ),
+                text,
+            )?;
             if keep {
                 Ok(())
             } else {

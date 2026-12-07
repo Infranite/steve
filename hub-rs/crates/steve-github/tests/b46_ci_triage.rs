@@ -66,6 +66,22 @@ fn q(h: &H, field: Inspect, p: &[&dyn FixtureValue]) -> Value {
     field.read(h.env.store(), p).expect("fixture assertion")
 }
 
+fn steve_main_messages(store: &steve_store::Store) -> Vec<steve_store::Message> {
+    store
+        .messages()
+        .list(WS, steve_store::thread::MAIN_SPACE, 200)
+        .expect("list main messages")
+        .into_iter()
+        .filter(|m| m.author == "steve")
+        .collect()
+}
+
+fn all_notices(store: &steve_store::Store) -> Vec<steve_store::thread::ThreadNotice> {
+    store
+        .read(|r| steve_store::thread::list_notices(r, WS, 200))
+        .expect("list thread_notices")
+}
+
 async fn setup() -> H {
     let fake = FakeGitHub::start().await.expect("fake github");
     let flow_core = Arc::new(FakeCore::default());
@@ -311,7 +327,7 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     );
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     assert_eq!(open[0].revision, 1);
 
     // 2) Second failing run on the SAME (repo, sha1, ["macos-1"]) (e.g. second run/attempt) merges into the SAME card.
@@ -389,8 +405,22 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
         1,
         "must invoke GitHub rerun-failed-jobs on run2"
     );
+    assert!(
+        steve_main_messages(h.env.store()).is_empty(),
+        "rerun_done must not post an untyped message into main thread: {:?}",
+        steve_main_messages(h.env.store())
+    );
+    let notices = all_notices(h.env.store());
+    let rerun_notices: Vec<_> = notices
+        .iter()
+        .filter(|n| n.code.as_deref() == Some("github.ci.rerun_done"))
+        .collect();
+    assert_eq!(rerun_notices.len(), 1, "{notices:?}");
+    assert_eq!(rerun_notices[0].kind, "system");
+    assert_eq!(rerun_notices[0].level, "success");
+    assert!(rerun_notices[0].host_message_id.is_none());
 
-    // 4) Second consecutive default-branch infra failure (GitHub 618) alerts maintainer.
+    // 4) Second consecutive default-branch infra failure (GitHub 618) alerts maintainer via typed notice.
     let sha2 = "3333333333333333333333333333333333333333";
     h.fake.with(|w| {
         if let Some(r) = w.repos.get_mut(REPO) {
@@ -408,13 +438,121 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
         })],
     );
     emit_suite_completed(&h, sha2, "main").await;
-    let posts = h.flow_core.posts();
     assert!(
-        posts
-            .iter()
-            .any(|(t, _)| t.contains("连续 2 次") || t.contains("2 consecutive")),
-        "expected consecutive infra maintainer alert, got: {posts:?}"
+        steve_main_messages(h.env.store()).is_empty(),
+        "consecutive infra alert must not post an untyped message into main thread: {:?}",
+        steve_main_messages(h.env.store())
     );
+    let expected_key = ci_triage::default_branch_infra_streak_causal_key(&h.repo);
+    let notices = all_notices(h.env.store());
+    let infra_notice = notices
+        .iter()
+        .find(|n| n.code.as_deref() == Some(ci_triage::CI_INFRA_STREAK_NOTICE_CODE))
+        .expect("expected consecutive infra alert notice");
+    assert_eq!(
+        infra_notice.causal_key.as_deref(),
+        Some(expected_key.as_str())
+    );
+    assert_eq!(infra_notice.kind, "system");
+    assert_eq!(infra_notice.level, "warn");
+    assert!(infra_notice.host_message_id.is_none());
+    assert!(infra_notice.closed_at.is_none());
+    assert_eq!(
+        infra_notice.params.as_ref().and_then(|p| p.get("count")),
+        Some(&json!(3))
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(
+                |n| n.causal_key.as_deref() == Some(expected_key.as_str()) && n.closed_at.is_none()
+            )
+            .count(),
+        1,
+        "consecutive infra failures must dedupe into one open notice per branch: {notices:?}"
+    );
+
+    // 5) Passing check run on default branch auto-closes the open infra-streak notice (`closed_by = "recovered"`).
+    let sha3 = "4444444444444444444444444444444444444444";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    h.fake.set_check(REPO, sha3, "build", Some("success"));
+    let ok_payload = json!({
+        "action": "completed",
+        "check_suite": {
+            "id": 9002,
+            "head_branch": "main",
+            "head_sha": sha3,
+            "status": "completed",
+            "conclusion": "success",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h.fake.emit("check_suite", &ok_payload).await.expect("emit");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+    let closed_notice = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.id == infra_notice.id)
+        .expect("infra notice still present as closed row");
+    assert!(closed_notice.closed_at.is_some());
+    assert_eq!(closed_notice.closed_by.as_deref(), Some("recovered"));
+
+    // 6) Re-trigger consecutive infra alerts, then reset via non-rerun code failure -> also auto-closes.
+    for sha_n in [
+        "5555555555555555555555555555555555555555",
+        "6666666666666666666666666666666666666666",
+    ] {
+        h.fake.with(|w| {
+            if let Some(r) = w.repos.get_mut(REPO) {
+                r.branches.insert("main".into(), sha_n.into());
+            }
+        });
+        let j = h.fake.set_check(REPO, sha_n, "build", Some("failure"));
+        h.fake.set_check_annotations(
+            j,
+            vec![json!({
+                "path": ".github",
+                "annotation_level": "failure",
+                "title": "",
+                "message": "Artifact service responded with 503"
+            })],
+        );
+        emit_suite_completed(&h, sha_n, "main").await;
+    }
+    let reopened = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.causal_key.as_deref() == Some(expected_key.as_str()) && n.closed_at.is_none())
+        .expect("reopened infra streak notice");
+    let sha_code = "7777777777777777777777777777777777777777";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_code.into());
+        }
+    });
+    let j_code = h.fake.set_check(REPO, sha_code, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        j_code,
+        vec![json!({
+            "path": "src/main.rs",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "assertion failed in unit test"
+        })],
+    );
+    emit_suite_completed(&h, sha_code, "main").await;
+    let closed_by_code = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.id == reopened.id)
+        .expect("closed notice");
+    assert!(closed_by_code.closed_at.is_some());
+    assert_eq!(closed_by_code.closed_by.as_deref(), Some("reset"));
+    assert!(steve_main_messages(h.env.store()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -465,9 +603,14 @@ async fn b46_rule4_owned_pr_forwards_summary_and_never_opens_new_item() {
         "owned external-lane PR must never open a new proposal item"
     );
     assert!(
-        h.flow_core.posts().is_empty(),
-        "owned external-lane PR code failure must suppress external_owner_notice chat posts: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store()).is_empty(),
+        "owned external-lane PR code failure must stay out of main thread: {:?}",
+        steve_main_messages(h.env.store())
+    );
+    assert!(
+        all_notices(h.env.store()).is_empty(),
+        "owned external-lane PR code failure must suppress notice: {:?}",
+        all_notices(h.env.store())
     );
     assert!(
         !h.flow_core
@@ -476,7 +619,6 @@ async fn b46_rule4_owned_pr_forwards_summary_and_never_opens_new_item() {
             .any(|c| matches!(c, FlowCall::Create(_)))
     );
     let persisted = persisted_poll_state(h.env.store(), &h.repo);
-    assert!(persisted.get("pr_ci_notices").is_none());
     let pr = h
         .env
         .store()
@@ -754,7 +896,7 @@ async fn b46_multi_run_rerun_recovers_from_lost_answer_and_partial_failure_witho
 
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     // Lock Blocker 1 end-to-end: gh_ci_rerun must surface in DecisionTier::Decide (not Folded).
     let views = {
         use steve_store::Views;
@@ -1456,7 +1598,7 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
         1,
         "step-running timeout-minutes cancelled job with failing CI gate must open 1 gh_ci_rerun card"
     );
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -1619,7 +1761,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert!(h.flow_core.created().is_empty());
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -1927,7 +2069,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     assert!(h.flow_core.created().is_empty());
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -2006,7 +2148,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
             )
         })
         .expect("workflow_run cancelled timeout card");
-    assert_eq!(card_wc.subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(card_wc.subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed: failed_wc,
         category: cat_wc,
@@ -2459,7 +2601,7 @@ jobs:
     let open4 = h.env.store().decisions().open(WS).unwrap();
     let open4_reruns: Vec<_> = open4
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open4_items: Vec<_> = open4
         .iter()
@@ -2507,7 +2649,7 @@ jobs:
     let open5 = h.env.store().decisions().open(WS).unwrap();
     let open5_reruns: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
@@ -2845,30 +2987,25 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
         },
     )
     .await;
-    let pr_id = h
-        .env
-        .store()
-        .read(|r| steve_store::github::pr_by_number(r, &h.repo, pr_no as i64))
-        .expect("read pr")
-        .expect("pr stored")
-        .id;
 
-    // 1) First failing run (`PR description`) on owned PR -> suppressed (0 posts), no `pr_ci_notices`.
+    // 1) First failing run (`PR description`) on owned PR -> suppressed (0 main messages, 0 notices).
     let (suite1, _) =
         push_pr_check_run_batch(&h.fake, sha1, &[("PR description", "failure")], false);
     emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite1, "failure").await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
-        "owned PR failure must not post external_owner_notice: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store()).is_empty(),
+        "owned PR failure must not post to main thread: {:?}",
+        steve_main_messages(h.env.store())
     );
+    assert!(all_notices(h.env.store()).is_empty());
 
     // 2) Rerun on the SAME commit with a new run ID -> still quiet.
     let (_, run2) = push_pr_check_run_batch(&h.fake, sha1, &[("PR description", "failure")], false);
     emit_pr_workflow_run(&h.fake, pr_no, branch, sha1, run2, "failure").await;
     settle_all(&h).await;
-    assert!(h.flow_core.posts().is_empty());
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
 
     // 3) New commit push (`sha2`) failing the same check -> still quiet.
     let sha2 = "b222222222222222222222222222222222222222";
@@ -2889,16 +3026,11 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
         push_pr_check_run_batch(&h.fake, sha2, &[("PR description", "failure")], false);
     emit_pr_check_suite(&h.fake, pr_no, branch, sha2, suite3, "failure").await;
     settle_all(&h).await;
-    assert!(h.flow_core.posts().is_empty());
-    assert!(
-        persisted_poll_state(h.env.store(), &h.repo)
-            .get("pr_ci_notices")
-            .is_none(),
-        "suppressed owned PR notice must not write pr_ci_notices state"
-    );
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
 
     // 4) Simulate Hub restart and fail additional checks on new commits -> still 0 chat notices,
-    //    0 created items, 0 decisions, and legacy `pr_ci_notices` for `pr_id` if present is cleared.
+    //    0 created items, 0 decisions.
     let restarted = restart_pr_harness(&h).await;
     let store2 = restarted.store;
     let flow_core2 = restarted.flow_core;
@@ -2928,20 +3060,13 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
     emit_pr_check_suite(&h.fake, pr_no, branch, sha3, suite5, "failure").await;
     settle_gh(&gh2, &flow2).await;
     assert!(
-        flow_core2.posts().is_empty(),
-        "new failing check names on owned PR must also suppress chat notice: {:?}",
-        flow_core2.posts()
+        steve_main_messages(&store2).is_empty(),
+        "new failing check names on owned PR must also suppress main-thread messages: {:?}",
+        steve_main_messages(&store2)
     );
+    assert!(all_notices(&store2).is_empty());
 
-    // Passing checks keep chat quiet and clear any legacy pr_ci_notices entry on close.
-    store2
-        .write(|w| {
-            let mut repos = steve_store::github::Repositories::new(w);
-            let mut st = repos.poll_state(&h.repo)?.unwrap_or_else(|| json!({}));
-            st["pr_ci_notices"][&pr_id] = json!({ "checks": ["rust-test"], "updated_at": 1 });
-            repos.set_poll_state(&h.repo, &st)
-        })
-        .expect("seed legacy notice");
+    // Closing the PR keeps chat quiet and leaves 0 notices/decisions.
     sync_fake_pr_webhook(
         &h.fake,
         &gh2,
@@ -2955,8 +3080,8 @@ async fn b46_owner_notice_dedupes_across_runs_pushes_and_restart_and_resets_on_p
         },
     )
     .await;
-    let after_close = persisted_poll_state(&store2, &h.repo);
-    assert!(after_close.get("pr_ci_notices").is_none());
+    assert!(steve_main_messages(&store2).is_empty());
+    assert!(all_notices(&store2).is_empty());
 
     assert!(h.flow_core.created().is_empty());
     assert!(flow_core2.created().is_empty());
@@ -2999,10 +3124,11 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     emit_pr_check_suite(&h.fake, pr_a, "feat/assigned-me", sha_a, suite_a, "failure").await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
-        "assigned PR opened by me must not post chat notice: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store()).is_empty(),
+        "assigned PR opened by me must not post main-thread message: {:?}",
+        steve_main_messages(h.env.store())
     );
+    assert!(all_notices(h.env.store()).is_empty());
     assert!(h.flow_core.created().is_empty());
 
     // B) External contributor PR explicitly assigned to the workspace owner -> 0 chat messages, 0 items.
@@ -3044,10 +3170,11 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     .await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
+        steve_main_messages(h.env.store()).is_empty(),
         "PR explicitly assigned to workspace owner must stay quiet: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store())
     );
+    assert!(all_notices(h.env.store()).is_empty());
     assert!(h.flow_core.created().is_empty());
 
     // C) Same assigned PR suffers an infrastructure failure -> gh_ci_rerun decision IS still opened!
@@ -3078,7 +3205,7 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     .await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
+        steve_main_messages(h.env.store()).is_empty(),
         "infra rerun on assigned PR should open decision card without spamming chat"
     );
     let open_decisions = h.env.store().decisions().open(WS).unwrap();
@@ -3087,7 +3214,7 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
         1,
         "assigned PR infra failure must keep gh_ci_rerun decision card intact"
     );
-    assert_eq!(open_decisions[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open_decisions[0].subject_type, steve_types::GH_CI_RERUN);
 
     // D) Draft WIP PR opened by workspace owner (`assignees: []`, matching #1010) AND once marked
     //    ready for review both stay quiet in chat, while infra failures still open `gh_ci_rerun`.
@@ -3121,10 +3248,11 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     emit_pr_check_suite(&h.fake, pr_d, "pre-online", sha_d, suite_d1, "failure").await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
+        steve_main_messages(h.env.store()).is_empty(),
         "draft PR must not post check-failure notice: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store())
     );
+    assert!(all_notices(h.env.store()).is_empty());
 
     sync_fake_pr_webhook(
         &h.fake,
@@ -3144,10 +3272,11 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     emit_pr_check_suite(&h.fake, pr_d, "pre-online", sha_d, suite_d2, "failure").await;
     settle_all(&h).await;
     assert!(
-        h.flow_core.posts().is_empty(),
-        "ready unassigned owned PR must suppress external_owner_notice in chat: {:?}",
-        h.flow_core.posts()
+        steve_main_messages(h.env.store()).is_empty(),
+        "ready unassigned owned PR must suppress chat notices: {:?}",
+        steve_main_messages(h.env.store())
     );
+    assert!(all_notices(h.env.store()).is_empty());
 
     // E) Infra failure on the unassigned non-draft owned PR still opens a `gh_ci_rerun` decision card.
     let sha_e = "2000000000000000000000000000000000000005";
@@ -3168,16 +3297,16 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
     let (suite_e, _) = push_pr_check_run_batch(&h.fake, sha_e, &[("macos-build", "failure")], true);
     emit_pr_check_suite(&h.fake, pr_d, "pre-online", sha_e, suite_e, "failure").await;
     settle_all(&h).await;
-    assert!(h.flow_core.posts().is_empty());
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
     assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 2);
     assert!(h.flow_core.created().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn b46_owner_notice_handles_partial_pass_subset_expansion_required_checks_and_orphan_prune() {
-    // Unprotected branch + required gate checks on an owned PR stay quiet in chat across partial
-    // passes, restarts, and expansions, while orphan/closed entries in legacy `pr_ci_notices` are
-    // still reconciled/pruned on webhook and `poll_repo`.
+async fn b46_owner_notice_stays_quiet_across_partial_runs_and_required_checks() {
+    // Owned PRs stay quiet in chat across single checks, reruns, poll_repo, and required gate checks
+    // without writing main-thread messages or notifications.
     let h = setup().await;
     connect_pat_for_owner(&h).await;
 
@@ -3199,96 +3328,23 @@ async fn b46_owner_notice_handles_partial_pass_subset_expansion_required_checks_
         },
     )
     .await;
-    let pr_id = h
-        .env
-        .store()
-        .read(|r| steve_store::github::pr_by_number(r, &h.repo, pr_no as i64))
-        .expect("read pr")
-        .expect("pr stored")
-        .id;
 
     let (suite1, _) = push_pr_check_run_batch(&h.fake, sha1, &[("rust-test", "failure")], false);
     emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite1, "failure").await;
     settle_all(&h).await;
-    assert!(h.flow_core.posts().is_empty());
-
-    // Pre-existing legacy `pr_ci_notices` entries reconcile passes and prune closed/deleted/corrupt
-    // rows during webhook check sync and `poll_repo`, without posting new chat notices.
-    let closed_sha = "3000000000000000000000000000000000000009";
-    let closed_no = h
-        .fake
-        .open_pr(
-            REPO,
-            "feat/closed-pr",
-            closed_sha,
-            "chore: closed",
-            "",
-            defaults::USER,
-        )
-        .expect("open closed PR");
-    sync_fake_pr_webhook(
-        &h.fake,
-        &h.gh,
-        &h.flow,
-        closed_no,
-        "closed",
-        PrWebhookPatch {
-            closed: Some(true),
-            assignees: Some(&[]),
-            ..Default::default()
-        },
-    )
-    .await;
-    let closed_id = h
-        .env
-        .store()
-        .read(|r| steve_store::github::pr_by_number(r, &h.repo, closed_no as i64))
-        .expect("read closed pr")
-        .expect("closed pr row")
-        .id;
-    h.env
-        .store()
-        .write(|w| {
-            let mut repos = steve_store::github::Repositories::new(w);
-            let mut st = repos.poll_state(&h.repo)?.expect("poll_state");
-            st["pr_ci_notices"][&pr_id] = json!({ "checks": ["rust-test"], "updated_at": 1 });
-            st["pr_ci_notices"][&closed_id] = json!({ "checks": ["rust-test"], "updated_at": 1 });
-            st["pr_ci_notices"]["ghp_deleted_orphan"] =
-                json!({ "checks": ["rust-test"], "updated_at": 1 });
-            st["pr_ci_notices"]["ghp_corrupt"] = json!("bad");
-            repos.set_poll_state(&h.repo, &st)
-        })
-        .expect("seed orphan notices");
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
 
     let (_, run1_rerun) =
         push_pr_check_run_batch(&h.fake, sha1, &[("rust-test", "failure")], false);
     emit_pr_workflow_run(&h.fake, pr_no, branch, sha1, run1_rerun, "failure").await;
     settle_all(&h).await;
-    let pruned_after_hook = persisted_poll_state(h.env.store(), &h.repo)["pr_ci_notices"]
-        .as_object()
-        .expect("pr_ci_notices map")
-        .clone();
-    assert_eq!(pruned_after_hook.len(), 1);
-    assert!(pruned_after_hook.contains_key(&pr_id));
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
 
-    h.env
-        .store()
-        .write(|w| {
-            let mut repos = steve_store::github::Repositories::new(w);
-            let mut st = repos.poll_state(&h.repo)?.expect("poll_state");
-            st["pr_ci_notices"]["ghp_poll_orphan"] =
-                json!({ "checks": ["rust-test"], "updated_at": 1 });
-            repos.set_poll_state(&h.repo, &st)
-        })
-        .expect("seed poll orphan");
     h.gh.poll_repo(&h.repo).await.expect("poll_repo");
-    let pruned_after_poll = persisted_poll_state(h.env.store(), &h.repo)["pr_ci_notices"]
-        .as_object()
-        .expect("pr_ci_notices map")
-        .clone();
-    assert_eq!(pruned_after_poll.len(), 1);
-    assert!(pruned_after_poll.contains_key(&pr_id));
-    assert!(h.flow_core.posts().is_empty());
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
 
     // Required-checks failure on owned PR also stays quiet in chat without creating items.
     h.fake
@@ -3315,7 +3371,8 @@ async fn b46_owner_notice_handles_partial_pass_subset_expansion_required_checks_
     );
     emit_pr_check_suite(&h.fake, pr_no, branch, sha2, suite2, "failure").await;
     settle_all(&h).await;
-    assert!(h.flow_core.posts().is_empty());
+    assert!(steve_main_messages(h.env.store()).is_empty());
+    assert!(all_notices(h.env.store()).is_empty());
     assert!(h.flow_core.created().is_empty());
 }
 
@@ -3526,7 +3583,7 @@ jobs:
     let open5 = h.env.store().decisions().open(WS).unwrap();
     let open5_reruns: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
@@ -3539,4 +3596,301 @@ jobs:
         "failing gate items on YAML 404 and YAML 500 must open propose item decisions"
     );
     assert_eq!(open5.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_closed_pr_webhook_does_not_expire_live_ci_rerun_card() {
+    let h = setup().await;
+    connect_pat_for_owner(&h).await;
+
+    let branch = "feat/stale-close-guard";
+    let sha = "4000000000000000000000000000000000000001";
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha,
+            "fix: stale close guard",
+            "",
+            defaults::USER,
+        )
+        .expect("open PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (suite_id, _) = push_pr_check_run_batch(&h.fake, sha, &[("macos-build", "failure")], true);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha, suite_id, "failure").await;
+    settle_all(&h).await;
+
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
+    let rerun_id = open[0].id.clone();
+
+    let closed_json = h.fake.with(|w| {
+        let mut stale = w
+            .pulls
+            .iter()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake")
+            .clone();
+        // Send a stale "closed" payload whose `updated_at` predates the stored PR row (`fx.late = false`).
+        stale.state = "closed".into();
+        stale.updated -= 120;
+        stale.closed_at = Some(stale.updated);
+        w.pull_json(&stale)
+    });
+    let stale_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": closed_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit stale pull_request");
+    assert_eq!(stale_res.status, 202);
+    settle_all(&h).await;
+
+    let after_stale = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(
+        after_stale.status,
+        DecisionStatus::Open,
+        "stale closed PR payload must not expire a newer PR CI rerun card"
+    );
+
+    // A closed PR payload omitting `updated_at` also fails closed for known PRs.
+    let mut missing_updated_json = closed_json;
+    missing_updated_json
+        .as_object_mut()
+        .expect("pull object")
+        .remove("updated_at");
+    let missing_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": missing_updated_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit missing updated_at pull_request");
+    assert_eq!(missing_res.status, 202);
+    settle_all(&h).await;
+
+    let after_missing = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(
+        after_missing.status,
+        DecisionStatus::Open,
+        "closed PR payload omitting updated_at must not expire a known PR CI rerun card"
+    );
+
+    // Advance the fake PR's updated timestamp past Hub `now` (the missing-timestamp webhook wrote
+    // Hub `now` into `gh_prs.updated`), then send a fresh "closed" payload (`updated_at >= prev.updated`).
+    h.fake.with(|w| {
+        let pull = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake");
+        pull.updated = pull.updated.max(steve_store::now() / 1_000 + 5);
+    });
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "closed",
+        PrWebhookPatch {
+            closed: Some(true),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let after_fresh = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(after_fresh.status, DecisionStatus::Expired);
+    assert_eq!(
+        after_fresh
+            .result
+            .get("expire_reason")
+            .and_then(Value::as_str),
+        Some("ci_pr_closed")
+    );
+}
+
+async fn emit_two_infra_failures(h: &H, branch: &str, sha_a: &str, sha_b: &str) {
+    for sha in [sha_a, sha_b] {
+        h.fake.with(|w| {
+            if let Some(r) = w.repos.get_mut(REPO) {
+                r.branches.insert(branch.into(), sha.into());
+            }
+        });
+        let job = h.fake.set_check(REPO, sha, "build", Some("failure"));
+        h.fake.set_check_annotations(
+            job,
+            vec![json!({
+                "path": ".github",
+                "annotation_level": "failure",
+                "title": "",
+                "message": "Failed to download action: HTTP status 503"
+            })],
+        );
+        emit_suite_completed(h, sha, branch).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_infra_streak_closes_on_repo_disable_and_unlink() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    let key = ci_triage::default_branch_infra_streak_causal_key(&h.repo);
+
+    emit_two_infra_failures(
+        &h,
+        "main",
+        "bbbb111111111111111111111111111111111111",
+        "bbbb222222222222222222222222222222222222",
+    )
+    .await;
+    let first = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.causal_key.as_deref() == Some(key.as_str()) && n.closed_at.is_none())
+        .expect("open notice before disable");
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo),
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let after_disable = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.id == first.id)
+        .expect("disabled notice row");
+    assert!(after_disable.closed_at.is_some());
+    assert_eq!(after_disable.closed_by.as_deref(), Some("repo_disabled"));
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo),
+        Some(&json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    // Disabling must clear the consecutive-failure streak counter so a single post-enable infra
+    // failure does not alert immediately; a second consecutive failure re-opens the alert.
+    let sha_single = "bbbb333333333333333333333333333333333333";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_single.into());
+        }
+    });
+    let job_single = h.fake.set_check(REPO, sha_single, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        job_single,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Failed to download action: HTTP status 503"
+        })],
+    );
+    emit_suite_completed(&h, sha_single, "main").await;
+    assert!(
+        all_notices(h.env.store())
+            .into_iter()
+            .all(|n| n.causal_key.as_deref() != Some(key.as_str()) || n.closed_at.is_some()),
+        "single infra failure after re-enabling must not trigger consecutive infra alert"
+    );
+
+    let sha_second = "bbbb444444444444444444444444444444444444";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha_second.into());
+        }
+    });
+    let job_second = h.fake.set_check(REPO, sha_second, "build", Some("failure"));
+    h.fake.set_check_annotations(
+        job_second,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Failed to download action: HTTP status 503"
+        })],
+    );
+    emit_suite_completed(&h, sha_second, "main").await;
+    let second = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.causal_key.as_deref() == Some(key.as_str()) && n.closed_at.is_none())
+        .expect("reopened notice before unlink");
+    assert_ne!(second.id, first.id);
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/github/repos/{}", h.repo),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let after_unlink = all_notices(h.env.store())
+        .into_iter()
+        .find(|n| n.id == second.id)
+        .expect("unlinked notice row");
+    assert!(after_unlink.closed_at.is_some());
+    assert_eq!(after_unlink.closed_by.as_deref(), Some("repo_unlinked"));
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_store::github::repo_get(r, &h.repo))
+            .expect("read repo")
+            .is_none()
+    );
 }

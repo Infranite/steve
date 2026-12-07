@@ -70,15 +70,18 @@ async fn notice_dead(store: &Store, groups: &[outbox::DeadGroup]) {
                 "topic": g.topic,
                 "why": dead_why(g),
             });
-            if let Err(e) = steve_store::notify::notify_with_code(
+            if let Err(e) = steve_store::notify::post_coded(
                 &store,
                 ws,
                 "system",
-                "fail",
+                steve_store::notify::NoticeClass::itemless_fail(
+                    steve_store::notify::NoticeCause::OutboxDead {
+                        consumer_id: &g.consumer,
+                    },
+                ),
                 &dead_notice(g),
                 "hub.notice.outbox_dead",
                 &params,
-                None,
             ) {
                 tracing::error!(consumer = %g.consumer, "outbox dead notice: {e}");
             }

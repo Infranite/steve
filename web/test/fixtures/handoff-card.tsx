@@ -1,15 +1,13 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api } from "../../src/api"
 import type { SendRecoveryInfo } from "../../src/api/channels"
-import i18n from "../../src/i18n"
 import { st, orphans, useStore, hubSubs, type Wait } from "../../src/store"
 import { readViews } from "../../src/data/sync"
 import { DecisionCard } from "../../src/thread/decision-card"
 import { decisionFixture, fixtureDecisionAnswer, seedDecisions } from "./view-data"
 /* Mocked API fixture, not live send acceptance. `?blocked-legacy` also covers an older Hub without a decision draft. */
-if (location.search.includes("en")) void i18n.changeLanguage("en")
 const q = location.search
 const body = "第一段：这是拟发送的完整正文。\n第二行保持换行。\n\n" + Array.from({ length: 18 }, (_, n) => `${n + 1}. 逐项审阅发送内容，修改不会立即发出。\nhttps://example.invalid/` + "long-segment".repeat(15)).join("\n\n") + "\n\n最后一行：完整正文结束。\n<script>window.__injected = true</script>"
 window.__body = body
@@ -78,4 +76,4 @@ window.__reload = () => hubSubs.forEach((f) => f({ rev: ++rev, type: "chan_messa
 window.__refresh = refresh
 window.__preview = (question: string, draft: string) => { w.q = question; w.draft = draft; return refresh() }
 function App() { useStore(); const current = orphans()[0]; return <main className="mx-auto max-w-[640px] px-4 py-6">{current ? <DecisionCard i={current.i} showItem={false} /> : <p data-closed>这条处理已关闭</p>}<Toaster /></main> }
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />, { lang: new URLSearchParams(location.search).has("en") ? "en" : undefined })

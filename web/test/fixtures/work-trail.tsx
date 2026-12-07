@@ -1,7 +1,7 @@
 import { updateChat } from "../../src/data/live"
 import { fixtureRawBot, fixtureShell, seedMessages, seedSessions } from "./view-data"
 import { useEffect } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api, type REvent, type Shell } from "../../src/api"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -85,4 +85,4 @@ function Fixture() {
     </SidebarProvider></TooltipProvider>
   )
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

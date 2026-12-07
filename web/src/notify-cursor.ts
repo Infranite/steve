@@ -1,3 +1,6 @@
+/** Long enough for newly revealed notices to be seen highlighted before they automatically count as read. */
+export const NOTICE_READ_DWELL_MS = 2500
+
 export type NoticeCursorScope = {
   userId: string | null
   workspaceId: string | null

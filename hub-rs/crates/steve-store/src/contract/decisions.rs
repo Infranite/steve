@@ -249,6 +249,7 @@ fn emit(w: &mut W<'_>, d: &Decision) {
         id: d.id.clone().into(),
         item_id: Some(d.item_id.clone().map(Into::into)),
     }));
+    super::github::emit_analysis_item_if_comment_decision(w, d);
 }
 
 impl DecisionRows<'_, W<'_>> {
@@ -758,6 +759,31 @@ pub fn all_for_item_actor(
     )
 }
 
+pub(crate) fn all_for_items_actor(
+    c: &mut impl Read,
+    ws: &str,
+    items: &[&str],
+    kind: &str,
+    actor: &str,
+) -> Result<Vec<Decision>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tie = c.db().dialect().insertion_order(Some("decisions"));
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("item_id").is_in(items.iter().copied()))
+            .and_where(Expr::col("subject_type").eq(kind))
+            .and_where(Expr::col("requested_by").eq(actor))
+            .order_by("created", Order::Desc)
+            .order_by_expr(tie, Order::Desc),
+        decode,
+    )
+}
+
 /// The latest resolved decision about a draft whose answer was `send` (the approval `execute` needs).
 pub fn send_approval(c: &mut impl Read, ws: &str, draft: &str) -> Result<Option<crate::Decision>> {
     let dialect = c.db().dialect();
@@ -887,6 +913,25 @@ pub fn open_item_decisions(c: &mut impl Read, item: &str) -> Result<Vec<Decision
             .columns(COLUMNS)
             .from("decisions")
             .and_where(Expr::col("item_id").eq(item))
+            .and_where(Expr::col("status").eq("open")),
+        decode,
+    )
+}
+
+/// Every open decision matching `(subject_type, subject_id, kind)`.
+pub fn open_by_subject_kind(
+    c: &mut impl Read,
+    subject_type: &str,
+    subject_id: &str,
+    kind: &str,
+) -> Result<Vec<Decision>> {
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("subject_type").eq(subject_type))
+            .and_where(Expr::col("subject_id").eq(subject_id))
+            .and_where(Expr::col("kind").eq(kind))
             .and_where(Expr::col("status").eq("open")),
         decode,
     )

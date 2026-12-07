@@ -919,20 +919,6 @@ impl StoreBackend {
     pub fn messages_search(&self, ws: &str, space: &str, q: &str, limit: i64) -> BResult<Vec<Obj>> {
         objs(self.0.messages().search(ws, space, q, limit).map_err(err)?)
     }
-    pub fn message_add(
-        &self,
-        ws: &str,
-        author: &str,
-        text: &str,
-        item: Option<&str>,
-        meta: &Value,
-        space: &str,
-    ) -> BResult<String> {
-        self.0
-            .messages()
-            .add(ws, author, text, item, meta, space)
-            .map_err(err)
-    }
     pub fn node_env_list(&self, me: &str, ws: &str, node: &str, principal: &str) -> BResult<Value> {
         use super::node_env as ne;
         use steve_store::node_environment as env;
@@ -1004,28 +990,24 @@ impl StoreBackend {
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
-        self.notices_post_with_code(ws, kind, level, text, None, None, item, post_host_line)
+        self.notices_post_with_code(ws, kind, class, text, None, None)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn notices_post_with_code(
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
         code: Option<&str>,
         params: Option<&serde_json::Value>,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
+        let (level, item, causal_key, post_host_line) = class.decompose();
         self.0
             .write(|w| {
-                s::thread::post_notice_with_code(
+                s::thread::post_notice_with_causal_key(
                     w,
                     ws,
                     kind,
@@ -1034,6 +1016,7 @@ impl StoreBackend {
                     code,
                     params,
                     item,
+                    causal_key,
                     post_host_line,
                     steve_store::now(),
                 )

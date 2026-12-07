@@ -2,12 +2,14 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItems } from "@/store"
+import { getItems, isClosedReportItem } from "@/store"
+import { partitionDoneAndReports } from "@/analysis-report"
 import type { RFile } from "@/api"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
 import { cue, onCue, type HeroCue } from "@/bus"
-import { LiveSteps, NoticeLine, openNoticeSheet, openRail, RailToggle, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
+import { LiveSteps, NoticeLine, clearNoticesRequest, openRail, RailToggle, showNotices, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
+import { resolveTodayTz } from "@/calendar/model"
 import { ChatRightRail } from "@/thread/chat-right-rail"
 import {
   isChatTargetExpired,
@@ -34,7 +36,7 @@ import { ProposalCard } from "@/config-ui"
 import { Cites, linkCites } from "@/knowledge/parts"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { SteveModelControl } from "@/steve-model"
-import { chatBusy, chatSend, endMeeting, focusItem, meeting, isPromoting, makeItem, decideCards, pendingCards, quoteMsg, reroute, st, stopReply, useShellSelector, tm, toast, type Item, type Msg } from "@/store"
+import { chatBusy, chatSend, endMeeting, focusItem, meeting, isPromoting, makeItem, decideCards, pendingCards, quoteMsg, reroute, st, stopReply, useShellSelector, useUserTimezone, tm, toast, type Item, type Msg } from "@/store"
 import { ChatQueue } from "@/queue"
 import { AwaySummary, type AwayItem } from "@/components/affect/away-summary"
 import { MessageActions, type MessageMoreAction } from "@/components/affect/message-actions"
@@ -164,20 +166,30 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
 function Away({ from }: { from: number }) {
   const t = useT()
   const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
-  const done = getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch)
+  const { done, reports } = partitionDoneAndReports(
+    getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch),
+    isClosedReportItem,
+  )
   const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
   const name = (i: Item) => `${i.id} ${i.t}`
   const items: AwayItem[] = [
     ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),
     ...done.map((i) => ({ id: i.id, title: name(i), kind: "done" as const, detail: i.progress || undefined })),
   ]
-  if (!items.length) return null
+  if (!items.length && !reports.length) return null
   return (
     <div className="mt-6 w-full max-w-[560px] self-start" data-digest>
-      <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
-        labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
-          action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
-          collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
+      {items.length > 0 && (
+        <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
+          labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
+            action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
+            collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
+      )}
+      {reports.length > 0 && (
+        <div className="mt-1.5 px-1 type-footnote text-muted-foreground" data-digest-reports={reports.length}>
+          {t("pages:chatTodos.autoReports", { count: reports.length })}
+        </div>
+      )}
     </div>
   )
 }
@@ -297,10 +309,15 @@ export const ChatView = memo(function ChatView() {
   const selectedTargetSetAtRef = useRef<number | null>(initialTargetEntry.savedAt)
   const [loadedTargetWs, setLoadedTargetWs] = useState<string | null>(wsId)
   const [todoSummary, setTodoSummary] = useState<ChatTodosSummary>({
-    doneToday: [],
     todoIds: [],
     todosReady: false,
   })
+  const userTz = useUserTimezone()?.effective || ""
+  const todayTz = resolveTodayTz(userTz)
+
+  useEffect(() => {
+    clearNoticesRequest()
+  }, [wsId])
 
   useEffect(() => {
     if (loadedTargetWs === wsId) return
@@ -330,6 +347,11 @@ export const ChatView = memo(function ChatView() {
     setSelectedTarget(null)
     writeStoredChatTarget(storage, wsId, null, Date.now())
   }, [storage, wsId])
+
+  const handleOpenNotices = useCallback(() => {
+    clearSelectedTarget()
+    showNotices()
+  }, [clearSelectedTarget])
 
   const handleSelectRow = useCallback(
     (row: ChatTodoRow) => {
@@ -617,7 +639,7 @@ export const ChatView = memo(function ChatView() {
   const lastMe = list.findLast((m) => m.k === "me")?.id, lastSteve = list.findLast((m) => m.k === "steve" && !m.notice)?.id
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
-    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} />{selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
+    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} tz={todayTz} />{selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
       <header className="flex h-13 shrink-0 items-center gap-2 border-b border-border/70 px-3 sm:px-5" data-chat-header>
         <MineButton />
         <Hero />
@@ -642,7 +664,7 @@ export const ChatView = memo(function ChatView() {
             const at = m.created
             const day = !!at && (!before?.created || new Date(before.created).toDateString() !== new Date(at).toDateString())
             const id = m.id
-            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} name={S?.n ?? "Steve"} />
+            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} name={S?.n ?? "Steve"} onOpenNotices={handleOpenNotices} />
           }} /></ReadingPosition>}
           <LiveTail memory={processMemory} />
           {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
@@ -667,7 +689,7 @@ export const ChatView = memo(function ChatView() {
         <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
           onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
       </div>
-    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} onSelectRow={handleSelectRow} doneTodayRows={todoSummary.doneToday} /></div>
+    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} tz={todayTz} /></div>
   )
 })
 
@@ -713,8 +735,8 @@ function LiveReply({ mid }: { mid: string }) {
   return text ? <SteveSays still><Markdown text={text} streaming /></SteveSays> : null
 }
 
-const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, name }: {
-  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; name: string
+const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, name, onOpenNotices }: {
+  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; name: string; onOpenNotices: () => void
 }) {
   const m = useThreadMessage(id)
   const drafted = useChatLive((s) => !!id && s.drafted === id)
@@ -743,7 +765,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
       </div>
     </>
   }
-  if (m.notice) return <>{dayLabel}<NoticeLine m={m} onOpen={openNoticeSheet} /></>
+  if (m.notice) return <>{dayLabel}<NoticeLine m={m} onOpen={onOpenNotices} /></>
   return <>
     {dayLabel}
     <div tabIndex={-1}

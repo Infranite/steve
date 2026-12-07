@@ -29,7 +29,7 @@ use axum::Router;
 use axum::routing::{delete, get, post};
 use steve_store::{Store, StoreError};
 
-pub use fleet::NodeFleet;
+pub use fleet::{LinkAttempt, LinkFailureDiscardReason, NodeFleet};
 pub use registry::NodeRegistry;
 
 pub fn now() -> i64 {
@@ -82,6 +82,7 @@ pub struct NodeService {
     pub registry: Arc<NodeRegistry>,
     pub fleet: Arc<NodeFleet>,
     pub limiter: pairing::Limiter,
+    pub(crate) upgrade_limiter: upgrade::UpgradeHttpLimiter,
     /// Taken while a link is checked against the store and installed, and while the owner's
     /// revoke/pause/resume acts on the live link: one cannot slip between the other's steps.
     pub(crate) links: tokio::sync::Mutex<()>,
@@ -180,7 +181,28 @@ impl NodeService {
         fleet: Arc<NodeFleet>,
         pin: Option<String>,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::with_ingress(store, fleet, pin, Ingress::default())
+        Self::build(
+            store,
+            fleet,
+            pin,
+            Ingress::default(),
+            upgrade::UpgradeHttpLimiter::default(),
+        )
+    }
+
+    pub fn with_upgrade_clock(
+        store: Store,
+        fleet: Arc<NodeFleet>,
+        pin: Option<String>,
+        clock: Arc<dyn steve_runtime::Clock>,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::build(
+            store,
+            fleet,
+            pin,
+            Ingress::default(),
+            upgrade::UpgradeHttpLimiter::with_clock(clock),
+        )
     }
 
     fn with_ingress(
@@ -188,6 +210,22 @@ impl NodeService {
         fleet: Arc<NodeFleet>,
         pin: Option<String>,
         ingress: Ingress,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::build(
+            store,
+            fleet,
+            pin,
+            ingress,
+            upgrade::UpgradeHttpLimiter::default(),
+        )
+    }
+
+    fn build(
+        store: Store,
+        fleet: Arc<NodeFleet>,
+        pin: Option<String>,
+        ingress: Ingress,
+        upgrade_limiter: upgrade::UpgradeHttpLimiter,
     ) -> Result<Arc<Self>, StoreError> {
         Ok(Arc::new(NodeService {
             hub_id: hub_id(&store)?,
@@ -199,6 +237,7 @@ impl NodeService {
             registry: Arc::new(NodeRegistry::default()),
             fleet,
             limiter: pairing::Limiter::default(),
+            upgrade_limiter,
             links: tokio::sync::Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
             identity: std::sync::OnceLock::new(),
@@ -251,6 +290,10 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
         .route("/node/pair", post(pairing::claim))
         .route("/node/rotate", post(pairing::rotate))
         .route("/node/upgrades/{operation}", get(upgrade::serve_archive))
+        .route(
+            "/node/upgrades/{operation}/progress",
+            post(upgrade::report_progress),
+        )
         .route("/node/ws", get(listener::upgrade))
         .layer(axum::Extension(door))
         .with_state(svc)

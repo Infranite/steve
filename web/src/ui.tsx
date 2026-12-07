@@ -7,7 +7,7 @@ import { ActorAvatar } from "@/components/actor-avatar"
 import { MineButton } from "@/mine"
 import { LANGS, lang, setLang, useT, type Lang } from "@/i18n"
 import { cn } from "cn"
-import { itemDisplayStatus } from "@/store"
+import { itemDisplayState, itemDisplayStatus } from "@/store"
 import { ScrollArea } from "@/components/affect/scroll-area-clean"
 import { ChevronLeftIcon, ListTodoIcon, MoonIcon, SearchIcon, SunIcon, MonitorIcon, XIcon, CircleCheckIcon, ChevronRightIcon, CircleAlertIcon, InfoIcon, TriangleAlertIcon, CircleAlertIcon as RelFailIcon, CircleCheckIcon as RelOkIcon, MegaphoneIcon as RelRunIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,7 @@ import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { analysisReportDotStatus, analysisReportLabelKey, analysisReportShortKey, closedAnalysisReport } from "@/analysis-report"
 import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sortTags, type Rel } from "@/store"
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { nativeBridge } from "@/hub"
@@ -194,14 +195,14 @@ export function Row({ title, sub, children, onClick, icon, className, controls =
  *  stretches it to its container with equal segments. An option is a value, or [value, label, tooltip] – with
  *  `iconOnly` the label is an icon and the tooltip names it. data-seg on each option, data-slot tabs/tabs-list/
  *  tabs-trigger as before. */
-export function Segmented<T extends string>({ value, onChange, options, className, iconOnly = false, size = "default", label, pressed = false, full = false }: { value: T; onChange: (v: T) => void; options: readonly (T | readonly [T, ReactNode, string?])[]; className?: string; iconOnly?: boolean; size?: "default" | "sm"; label?: string; pressed?: boolean; full?: boolean }) {
+export function Segmented<T extends string>({ value, onChange, options, className, iconOnly = false, size = "default", label, pressed = false, full = false, disabled = false, data }: { value: T; onChange: (v: T) => void; options: readonly (T | readonly [T, ReactNode, string?])[]; className?: string; iconOnly?: boolean; size?: "default" | "sm"; label?: string; pressed?: boolean; full?: boolean; disabled?: boolean; data?: Record<`data-${string}`, string | undefined> }) {
   const opts = options.map((o) => {
     const [v, l, tip] = typeof o === "string" ? [o, o, undefined] : o
     return { value: v as T, ...(iconOnly ? { icon: l } : { label: l }), ariaLabel: tip, title: tip, data: { "data-seg": v, "data-slot": "tabs-trigger" } }
   })
   return (
-    <SegmentedControl options={opts} value={value} onChange={onChange} size={size === "sm" ? "md" : "lg"} variant="tray" fullWidth={full} kind={pressed ? "radio" : "tabs"}
-      aria-label={label} className={cn("steve-seg", className)} data={{ "data-slot": "tabs" }} trackData={{ "data-slot": "tabs-list" }} />
+    <SegmentedControl options={opts} value={value} onChange={onChange} size={size === "sm" ? "md" : "lg"} variant="tray" fullWidth={full} kind={pressed ? "radio" : "tabs"} disabled={disabled}
+      aria-label={label} className={cn("steve-seg", className)} data={{ "data-slot": "tabs", ...data }} trackData={{ "data-slot": "tabs-list" }} />
   )
 }
 /** filters (shadcn ToggleGroup) — single choice, never empty */
@@ -641,10 +642,12 @@ export function useCommandShortcut(enabled: boolean) {
 }
 
 export function ItemRef({ id }: { id: string }) {
+  const t = useT()
   const i = getItem(id)
   if (!i) return null
   const bot = botName(i.b)
   const progress = i.progress.trim()
+  const closedReport = closedAnalysisReport(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport)
   return (
     <UIItem variant="outline" size="sm" render={<button type="button" onClick={() => go("#/items/" + id)} />} data-item-ref={id} className="mt-3 w-full max-w-md rounded-xl border-transparent bg-card text-left shadow-[var(--lift)] hover:bg-card hover:shadow-[var(--lift-hover)] anim-in">
       <ItemMedia variant="icon" className="rounded-lg bg-muted text-muted-foreground"><ListTodoIcon className="size-4" strokeWidth={1.5} /></ItemMedia>
@@ -656,7 +659,20 @@ export function ItemRef({ id }: { id: string }) {
           {progress ? ` · ${progress}` : ""}
         </ItemDescription>
       </ItemContent>
-      <ItemActions><Status s={itemDisplayStatus(i)} /></ItemActions>
+      <ItemActions>
+        {closedReport ? (
+          <span
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote text-muted-foreground"
+            data-analysis-report-status={closedReport.state}
+            title={t(analysisReportLabelKey(closedReport))}
+          >
+            <StatusDot s={analysisReportDotStatus(closedReport.state)} />
+            {t(analysisReportShortKey(closedReport.state))}
+          </span>
+        ) : (
+          <Status s={itemDisplayStatus(i)} />
+        )}
+      </ItemActions>
     </UIItem>
   )
 }

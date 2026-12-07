@@ -14,7 +14,7 @@ use futures::{SinkExt, StreamExt, future};
 use serde_json::Value;
 use steve_node_api::*;
 use steve_node_wire::envelope::{Frame, FrameSink, FrameStream, MAX_FRAME};
-use steve_node_wire::handshake::{self, Admission, Admitted, Hello};
+use steve_node_wire::handshake::{self, Admission, Admitted, Hello, ReportOutcome};
 use steve_node_wire::{Conn, ConnOptions, Handler, ServeHub, close};
 use steve_store::StoreError;
 
@@ -77,6 +77,9 @@ pub fn split(ws: WebSocket) -> (FrameSink, FrameStream) {
 /// The store's side of a handshake, for one connection.
 struct Admit {
     svc: Arc<NodeService>,
+    /// Monotonic token allocated on entry to order failure reports from disconnected attempts;
+    /// normal link installation mints a fresh watermark inside `attach_link`.
+    attempt: super::fleet::LinkAttempt,
     /// How this link reached the Hub, kept with the Node when it is admitted.
     arrival: Arrival,
     /// The incarnation before this link (a change: the Node restarted).
@@ -161,10 +164,23 @@ impl Admission for Admit {
         Ok(())
     }
 
-    async fn reported(&self, node: &NodeId, error: &str) {
-        tracing::warn!(node = %node, "node could not link: {error}");
-        self.svc.fleet.link_failed(node, now(), error);
-        super::tell(&self.svc.store, node.as_str()).await;
+    async fn reported(&self, node: &NodeId, error: &str) -> ReportOutcome {
+        match self.svc.fleet.link_failed(node, now(), error, self.attempt) {
+            Ok(()) => {
+                tracing::warn!(node = %node, "node could not link: {error}");
+                super::tell(&self.svc.store, node.as_str()).await;
+                ReportOutcome::Recorded
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    node = %node,
+                    attempt = ?self.attempt,
+                    reason = reason.as_str(),
+                    "discarded node link failure report"
+                );
+                ReportOutcome::Discarded
+            }
+        }
     }
 }
 
@@ -233,6 +249,7 @@ async fn serve_after(
     }
     let admit = Admit {
         svc: svc.clone(),
+        attempt: svc.fleet.begin_link_attempt(),
         arrival,
         previous: Mutex::new(None),
         incarnation: Mutex::new(None),
@@ -285,11 +302,10 @@ async fn serve_after(
         .zip(incarnation)
         .is_some_and(|(p, inc)| p != inc as i64);
     let remote = svc.fleet.remote(&node);
-    let Some(paused) = install_link(&svc, &node, conn.clone(), restarted).await else {
+    let Some(paused) = install_link(&svc, &node, conn.clone(), restarted, hello.proto).await else {
         return;
     };
     let _ = installed.send(true);
-    svc.fleet.linked(&node, hello.proto);
     let protocol_delta = i64::from(PROTOCOL) - i64::from(hello.proto);
     ::metrics::gauge!("steve_node_link_protocol_delta", "node" => node.to_string())
         .set(protocol_delta as f64);
@@ -488,6 +504,7 @@ pub async fn install_link(
     node: &NodeId,
     conn: Arc<Conn>,
     restarted: bool,
+    proto: u32,
 ) -> Option<bool> {
     let generation = conn.generation();
     let _g = svc.links.lock().await;
@@ -531,13 +548,13 @@ pub async fn install_link(
         return None;
     }
     // two parties with one key take the link from each other (M4): the Node takes no new work
-    // until its owner looks, rotates the key or revokes it
+    // until its owner resumes or revokes it in Devices (rotating the key alone leaves it paused)
     let paused = if !paused && svc.registry.taken_over_often(node.as_str()) {
         suspect_takeover(svc, node).await || paused
     } else {
         paused
     };
-    if !svc.fleet.remote(node).attach(conn.clone(), restarted) {
+    if !svc.fleet.attach_link(node, conn.clone(), restarted, proto) {
         // cannot happen while both are installed under the lock; never leave the two disagreeing
         svc.registry.remove(node.as_str(), generation);
         conn.close(None, close::FENCED, "fenced");
@@ -575,15 +592,18 @@ async fn suspect_takeover(svc: &NodeService, node: &NodeId) -> bool {
                 );
                 let params = serde_json::json!({ "name": name });
                 tx.scope(|w| {
-                    steve_store::notify::notify_in_with_code(
+                    steve_store::notify::post_coded_in(
                         w,
                         steve_store::WS,
                         "system",
-                        "fail",
+                        steve_store::notify::NoticeClass::itemless_fail(
+                            steve_store::notify::NoticeCause::NodeTakeoverSuspected {
+                                node_id: &id,
+                            },
+                        ),
                         &text,
                         "hub.node.takeover_suspected",
                         &params,
-                        None,
                     )
                 })?;
             }
