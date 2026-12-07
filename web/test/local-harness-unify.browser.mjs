@@ -87,7 +87,7 @@ try {
   await page.addInitScript(() => { localStorage.setItem("steve-lang", "zh-CN"); localStorage.setItem("steve-onboarded", "1") })
 
   // 1) Local Node Harness tab: unified list (1 set, 0 RuntimeSetupPanel) + typed AddHarness (0 raw JSON <textarea>)
-  await page.goto(base + "/#/devices/nodes/local/harness")
+  await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
   await page.locator('[data-node-harnesses="local"]').waitFor()
   await page.locator('[data-node-harness-id="claude-code"]').waitFor()
   assert.equal(await page.locator('[data-node-harnesses="local"]').count(), 1)

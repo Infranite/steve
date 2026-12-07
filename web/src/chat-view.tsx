@@ -58,9 +58,19 @@ import { lang, t as tr, useT } from "@/i18n"
 import { hubBase } from "@/hub"
 
 
+/** Maximum width of the central conversation column across Steve and IM views. */
+export const CHAT_COLUMN_MAX_W = "max-w-[840px]"
+/** Rendered height of `MsgActions` (`28px` `.ui-mac__btn` + `2px` `pt-0.5`). */
+const MSG_ACTIONS_HEIGHT_PX = 30
+/** Extra vertical breathing room below an active hover bar so it clears the next row cleanly. */
+const MSG_ACTIONS_CLEARANCE_PX = 6
+/** Single source of truth for vertical gap between main conversation rows (`VirtualList` and outer flex wrapper). */
+const CHAT_ROW_GAP_PX = MSG_ACTIONS_HEIGHT_PX + MSG_ACTIONS_CLEARANCE_PX
+/** Minimum overflow below the viewport (px) to treat the list as scrollable when `scrollTop` is already clamped to `0`. */
+const SCROLLABLE_OVERFLOW_MIN_PX = 2
+
 /* ═════════ 对话 ═════════ */
-/* One compact bar (ST-50): who, what Steve himself is doing right now, and the way to history and to 事项. How many items
- * he follows is on 事项, not under his name, so it does not read as “working on 8 things”. */
+/* One compact bar (ST-50): who, Steve's status on avatar/tooltip, channel switcher tabs, and the way to history and Today. */
 /* what each cue says, read when it plays so it is in the current language; "wary" counts what waits */
 const CUES = ["input", "think", "success", "affirm", "inspect", "love", "failure"] as const
 const cueLabel = (c: HeroCue): string | null => c === "wary" ? tr("pages:chat.waiting", { count: decideCards().length }) : (CUES as readonly string[]).includes(c) ? tr(`pages:chat.cue.${c as (typeof CUES)[number]}`) : null
@@ -68,8 +78,9 @@ const cueLabel = (c: HeroCue): string | null => c === "wary" ? tr("pages:chat.wa
 const PHASES = ["route", "answer", "research", "item", "config", "supplement"] as const
 const doingLabel = (phase: string) => tr(`pages:chat.doing.${(PHASES as readonly string[]).includes(phase) ? phase as (typeof PHASES)[number] : "answer"}`)
 
-export function Hero() {
+function Hero() {
   const S = st.bots.steve
+  const name = S?.n ?? "Steve"
   const t = useT()
   const [label, setLabel] = useState<string | null>(null)
   useEffect(() => {
@@ -81,33 +92,100 @@ export function Hero() {
   const doing = activity === "reply" ? t("pages:chat.doing.reply") : activity ? doingLabel(activity) : ""
   /* while he works, the work is the state; a cue only fills the quiet moments */
   const text = doing || label || t("pages:chat.idle")
+  const state = doing ? "doing" : label ? "cue" : "idle"
+  const statusTitle = t("pages:chat.heroStatus", { name, status: text })
   return (
-    <div className="flex min-w-0 shrink items-center gap-2.5" data-hero="compact">
-      <div className="shrink-0" onDoubleClick={() => cue("love")}><ActorAvatar actorId="steve" size={28} live tooltip={false} /></div>
-      <span className="shrink-0 type-headline">{S?.n ?? "Steve"}</span>
-      <span className={cn("flex min-w-0 items-center gap-1.5 truncate type-callout transition-colors duration-180", doing || label ? "text-foreground/80" : "text-tertiary")} data-hero-label>
-        {doing && <span className="size-1.5 shrink-0 rounded-full bg-blue dot-running" aria-hidden />}<span key={text} className="truncate anim-in">{text}</span></span>
-    </div>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <span
+            tabIndex={0}
+            aria-label={statusTitle}
+            className="inline-flex min-w-0 shrink-0 items-center gap-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-hero="compact"
+          />
+        }
+      >
+        <span className="relative shrink-0" onDoubleClick={() => cue("love")}>
+          <ActorAvatar actorId="steve" size={28} live tooltip={false} />
+          <span
+            className={cn(
+              "pointer-events-none absolute -bottom-0.5 -right-0.5 size-2 rounded-full ring-2 ring-background",
+              doing ? "bg-blue dot-running" : label ? "bg-foreground/70" : "bg-muted-foreground/45",
+            )}
+            aria-hidden
+            data-hero-status-dot
+            data-hero-state={state}
+          />
+        </span>
+        <span className="shrink-0 type-headline">{name}</span>
+        <span className="sr-only" data-hero-label>{text}</span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" align="start">
+        {statusTitle}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** Shared top bar for both the main conversation view and the IM view (one row on desktop, compact 2-row wrap with tabs on mobile). */
+export function ChatHeaderBar({
+  tabs,
+  actions,
+}: {
+  tabs?: ReactNode
+  actions?: ReactNode
+}) {
+  return (
+    <header
+      className={cn(
+        "flex shrink-0 flex-wrap items-center gap-x-2 border-b border-border/70 px-3 sm:h-13 sm:flex-nowrap sm:gap-2.5 sm:px-4",
+        !tabs && "h-13",
+      )}
+      data-chat-header
+    >
+      <div className={cn("flex min-w-0 shrink-0 items-center gap-2", tabs ? "h-11 sm:h-auto" : "h-auto")}>
+        <MineButton />
+        <Hero />
+      </div>
+      {tabs ? (
+        <>
+          <div className="flex-1 sm:hidden" />
+          {/* Future scope switcher docks alongside `<ChannelTabs>` in this `flex-1` slot without shifting `<header>`. */}
+          <div className="order-3 flex w-full min-w-0 items-center gap-2 pb-2 sm:order-none sm:w-auto sm:flex-1 sm:pb-0">
+            {tabs}
+          </div>
+        </>
+      ) : (
+        <div className="flex-1" />
+      )}
+      <div className="flex shrink-0 items-center gap-1">
+        {actions}
+      </div>
+    </header>
   )
 }
 
 /** `still`: no entrance, for the reply that takes the place of its draft */
 function SteveSays({ children, sub, still }: { children: ReactNode; sub?: string; still?: boolean }) {
   return (
-    <div className={cn("min-w-0 self-stretch px-1", !still && "anim-in")} data-steve-msg>
+    <div className={cn("min-w-0 self-stretch", !still && "anim-in")} data-steve-msg>
       {sub && <div className="mb-1.5 type-label text-tertiary">{sub}</div>}
       <div className="type-chat text-foreground">{children}</div>
     </div>
   )
 }
 
-const Me = ({ t, files }: { t: string; files?: RFile[] }) => <div className="flex max-w-[85%] items-start justify-end gap-2 self-end anim-in" data-me-msg>
-  <div className="flex min-w-0 flex-col items-end gap-1.5">
+const Me = ({ t, files }: { t: string; files?: RFile[] }) => (
+  <div className="flex max-w-[80%] flex-col items-end gap-1.5 self-end anim-in" data-me-msg>
     <Files files={files} align="end" />
-    {(t !== "（附件）" || !files?.length) && <div className="min-w-0 max-w-full rounded-2xl rounded-br-md bg-muted px-4 py-2.5 type-chat text-foreground"><Markdown text={t} /></div>}
+    {(t !== "（附件）" || !files?.length) && (
+      <div className="min-w-0 max-w-full rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 type-chat text-foreground">
+        <Markdown text={t} />
+      </div>
+    )}
   </div>
-  <ActorAvatar actorId="me" size={24} className="mt-1" />
-</div>
+)
 
 /* the actions under Steve's replies (affectUI Message Actions): copy, quote, and the corrections of thread routing (§3.5).
  * Regenerate, rating and read-aloud are left out: Steve has nothing behind them */
@@ -124,8 +202,15 @@ function MsgActions({ m, last }: { m: Msg; last: boolean }) {
     ...(fromChat ? [{ key: "inline", label: t("pages:chat.toInline"), icon: <MessageCircleIcon strokeWidth={1.75} />, onClick: () => void reroute(m, "inline"), attrs: { "data-to-inline": "" } }] : []),
   ]
   return (
-    <div className={cn("pointer-events-none absolute -bottom-8 left-0 right-0 opacity-0 transition-opacity [&_button]:pointer-events-auto focus-within:opacity-100 group-hover/sm:opacity-100 group-focus-within/sm:opacity-100", last && TOUCH_LAST)} data-msg-actions>
-      <MessageActions text={m.t ?? ""} actions={["copy"]} quiet={false} label={t("pages:chat.msgActions")} copyLabels={{ copy: t("common:action.copy"), copied: t("common:action.copied") }} more={more} />
+    <div className={cn("pointer-events-none absolute top-full left-0 right-0 flex items-center gap-2 pt-0.5 opacity-0 transition-opacity [&_button]:pointer-events-auto focus-within:opacity-100 group-hover/sm:opacity-100 group-focus-within/sm:opacity-100", last && TOUCH_LAST)} data-msg-actions>
+      <div className="min-w-0 flex-1">
+        <MessageActions text={m.t ?? ""} actions={["copy"]} quiet={false} label={t("pages:chat.msgActions")} copyLabels={{ copy: t("common:action.copy"), copied: t("common:action.copied") }} more={more} />
+      </div>
+      {m.created && (
+        <time className="shrink-0 type-footnote tabular-nums text-tertiary" dateTime={new Date(m.created).toISOString()} data-msg-time>
+          {tm(m.created)}
+        </time>
+      )}
     </div>
   )
 }
@@ -137,7 +222,12 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
   if (!m.id) return null
   const send = () => { const v = id.trim().toUpperCase().replace(/^#/, ""); if (!/^[A-Z]{1,6}-\d+$/.test(v)) { toast(t("pages:chat.badId")); return } setToItem(false); setId(""); void reroute(m, "item:" + v) }
   return (
-    <div className={cn("absolute -bottom-7 right-0 flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/me:opacity-100 group-focus-within/me:opacity-100", last && TOUCH_LAST)} data-me-actions>
+    <div className={cn("absolute top-full right-0 flex items-center gap-0.5 pt-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/me:opacity-100 group-focus-within/me:opacity-100", last && TOUCH_LAST)} data-me-actions>
+      {m.created && (
+        <time className="mr-1 type-footnote tabular-nums text-tertiary" dateTime={new Date(m.created).toISOString()} data-msg-time>
+          {tm(m.created)}
+        </time>
+      )}
       <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("pages:chat.quote")} className="text-muted-foreground" onClick={() => quoteMsg(m.id!)} />}><MessageSquareReplyIcon /></TooltipTrigger><TooltipContent>{t("pages:chat.quote")}</TooltipContent></Tooltip>
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("pages:chat.reroute")} className="text-muted-foreground" data-reroute-menu />}><RouteIcon /></DropdownMenuTrigger>
@@ -223,23 +313,28 @@ class ReadingPosition extends Component<{
 
   render() { return this.props.children }
 }
-/** Steve's messages this close together read as one run under one name */
-const RUN_GAP = 10 * 60_000
 const FLASH_MS = 1600
 const SCROLL_DRIFT_TOLERANCE_PX = 2
 const PRESERVE_SETTLE_MS = 150
 const PRESERVE_ALIGNED_FRAMES = 3
 const PRESERVE_MAX_FRAMES = 30
 type AutoScrollSnapshot = { top: number; height: number; client: number }
+const ME_BUBBLE_PADDING_Y_PX = 16
+const CHAT_LINE_HEIGHT_PX = 26
+const CHAT_BLANK_LINE_PX = 12
+const CHAT_MIN_ROW_HEIGHT_PX = 26
+/** Nominal character width budget per line for `estimateMessage` in the 840px column (narrower for 80%-capped owner bubbles). */
+const ME_ESTIMATE_COLUMNS = 60
+const STEVE_ESTIMATE_COLUMNS = 80
 const estimateMessage = ({ m }: { m: Msg }) => {
   // Count hard line breaks and block spacing too. Capping every reply at a
   // small estimate moves the history by whole viewports when a long row lands.
-  let height = 52
-  const columns = m.k === "me" ? 60 : 80
+  let height = m.k === "me" ? ME_BUBBLE_PADDING_Y_PX : 0
+  const columns = m.k === "me" ? ME_ESTIMATE_COLUMNS : STEVE_ESTIMATE_COLUMNS
   for (const line of (m.t ?? "").split("\n")) {
-    height += line.trim() ? Math.ceil(line.length / columns) * 22 : 12
+    height += line.trim() ? Math.ceil(line.length / columns) * CHAT_LINE_HEIGHT_PX : CHAT_BLANK_LINE_PX
   }
-  return height
+  return Math.max(CHAT_MIN_ROW_HEIGHT_PX, height)
 }
 
 /** your conversation with Steve; a channel's conversations are the IM page's (channels/im.tsx) */
@@ -512,7 +607,17 @@ export const ChatView = memo(function ChatView() {
     }
     // A scroll begun in the bounded process must never change the outer conversation's follow mode.
     const inProcess = (e: Event) => (e.target as HTMLElement)?.closest?.("[data-chat-process-scroll]")
-    const upward = () => { cancelRestore(); if (el.scrollTop > 0) { towardLatest.current = false; leave() } }
+    // Handles every upward-scroll input (wheel, keyboard PageUp/ArrowUp/Home, touch swipe, scrollbar drag).
+    // Also leaves follow mode when content overflows even if `scrollTop` is 0 at handler entry (e.g. a passive
+    // compositor wheel clamping `scrollTop` to 0 beforehand, or an upward key/wheel input while already at 0);
+    // short non-scrollable chats stay pinned because `gap()` is <= 0.
+    const upward = () => {
+      cancelRestore()
+      if (el.scrollTop > 0 || gap() >= SCROLLABLE_OVERFLOW_MIN_PX) {
+        towardLatest.current = false
+        leave()
+      }
+    }
     const downward = () => { cancelRestore(); towardLatest.current = true; if (!stuck.current && gap() < 40) bottom() }
     let y = 0
     const wheel = (e: WheelEvent) => { if (!inProcess(e)) { if (e.deltaY < 0) upward(); else if (e.deltaY > 0) downward() } }
@@ -640,31 +745,27 @@ export const ChatView = memo(function ChatView() {
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
     <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} tz={todayTz} />{selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
-      <header className="flex h-13 shrink-0 items-center gap-2 border-b border-border/70 px-3 sm:px-5" data-chat-header>
-        <MineButton />
-        <Hero />
-        <div className="flex-1" />
-        <HistoryToggle />
-        <RailToggle />
-      </header>
-      {channelsError && <div role="alert" className="mx-auto flex w-full max-w-[800px] items-center gap-2 px-4 type-footnote text-destructive sm:px-8">{channelsError}<Button size="xs" variant="ghost" onClick={retryChannels}>{t("common:action.retry")}</Button></div>}
-      <ChannelTabs channels={channels} current="steve" className="mx-auto max-w-[800px] border-b border-border/60 px-4 sm:px-8" />
+      <ChatHeaderBar
+        tabs={channels?.length ? <ChannelTabs channels={channels} current="steve" /> : undefined}
+        actions={<><HistoryToggle /><RailToggle /></>}
+      />
+      {channelsError && <div role="alert" className={cn("mx-auto flex w-full items-center gap-2 px-4 type-footnote text-destructive sm:px-6", CHAT_COLUMN_MAX_W)}>{channelsError}<Button size="xs" variant="ghost" onClick={retryChannels}>{t("common:action.retry")}</Button></div>}
       {/* the conversation never scrolls sideways: wide code and tables scroll in their own box, and a pixel too wide here
        * put a horizontal scrollbar line under the messages on every swipe */}
       <div className="relative flex min-h-0 flex-1 flex-col"><div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-none [overflow-anchor:none] outline-none" data-chat-scroll>
-        <div className="mx-auto flex w-full max-w-[800px] flex-col gap-8 px-4 pb-10 pt-5 sm:px-8" data-chat-messages>
-          {list.length > 0 && <div ref={top} className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
+        <div className={cn("mx-auto flex w-full flex-col px-4 pb-10 pt-5 sm:px-6", CHAT_COLUMN_MAX_W)} style={{ gap: `${CHAT_ROW_GAP_PX}px` }} data-chat-messages>
+          {list.length > 0 && <div ref={top} className="-mb-5 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
             {loading ? <span className="flex items-center gap-2"><Spinner className="size-3.5" />{t("pages:chat.loadingOlder")}</span> : more ? <button type="button" className="hover:text-foreground" onClick={() => void loadOlder()}>{t("pages:chat.older")}</button> : ended && <span>{t("pages:chat.start")}</span>}
           </div>}
           {entries.length > 0 && <ReadingPosition rows={entries}
             capture={() => !stuck.current && !restoring.current ? preserving.current ?? anchorNow() : null}
             restore={preserveAnchor}>
-            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={32} startAtEnd={stuck.current} onScrollWrite={recordAutoScroll} render={({ m, index }) => {
+            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={CHAT_ROW_GAP_PX} startAtEnd={stuck.current} onScrollWrite={recordAutoScroll} render={({ m, index }) => {
             const before = entries[index - 1]?.m
             const at = m.created
             const day = !!at && (!before?.created || new Date(before.created).toDateString() !== new Date(at).toDateString())
             const id = m.id
-            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} name={S?.n ?? "Steve"} onOpenNotices={handleOpenNotices} />
+            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} onOpenNotices={handleOpenNotices} />
           }} /></ReadingPosition>}
           <LiveTail memory={processMemory} />
           {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
@@ -682,7 +783,7 @@ export const ChatView = memo(function ChatView() {
           <Button size="sm" variant="ghost" className="rounded-full text-muted-foreground" onClick={bottom} data-jump-latest>{fresh ? t("pages:chat.newCount", { count: fresh }) : t("pages:chat.latest")}<ArrowDownIcon /></Button>
         </div>
         : unread && <Button className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full shadow-lg anim-in" size="sm" onClick={bottom} data-new-messages>{fresh ? t("pages:chat.newCount", { count: fresh }) : t("pages:chat.newMessages")}<ArrowDownIcon /></Button>}</div>
-      <div className="mx-auto w-full max-w-[800px] shrink-0 px-4 pb-[76px] pt-3 sm:px-8 md:pb-5" data-chat-input>
+      <div className={cn("mx-auto w-full shrink-0 px-4 pb-[76px] pt-3 sm:px-6 md:pb-5", CHAT_COLUMN_MAX_W)} data-chat-input>
         <ComposerDecisions skip={inThread} focus={focusItem()} threadItems={threadCardItems()} />
         <ComposerBars />
         <div className="flex min-w-0 justify-start px-1" data-chat-model><SteveModelControl /></div>
@@ -697,7 +798,7 @@ export const ChatView = memo(function ChatView() {
 const chatDay = (ts: number) => dayLabel(ts)
 
 function Day({ at }: { at?: number }) {
-  return at ? <div className="mb-8 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{chatDay(at)}</span><span className="h-px flex-1 bg-border/70" /></div> : null
+  return at ? <div className="mb-6 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{chatDay(at)}</span><span className="h-px flex-1 bg-border/70" /></div> : null
 }
 
 function ChatComposer(props: ComponentProps<typeof Composer>) {
@@ -706,13 +807,24 @@ function ChatComposer(props: ComponentProps<typeof Composer>) {
 }
 
 const LiveTail = memo(function LiveTail({ memory }: { memory: ProcessMemory }) {
+  const t = useT()
   const mid = useChatLive((s) => s.draft?.mid)
   const working = useChatLive((s) => !!(s.draft || s.live || s.thinking))
   const sending = useChatLive((s) => s.sending)
+  const steveName = st.bots.steve?.n ?? "Steve"
   if (!working && !sending.some((m) => !m.held)) return null
   return <div className="flex flex-col gap-2" data-chat-draft={mid} aria-busy="true">
-    {sending.filter((m) => !m.held).map((m) => <Me key={m.clientId} t={m.t ?? ""} files={m.files} />)}
-    {working && <>{mid && <LiveReply key={mid} mid={mid} />}<LiveSteps memory={memory} /></>}
+    {sending.filter((m) => !m.held).map((m) => (
+      <div key={m.clientId} role="article" aria-label={t("pages:chat.msgBy", { author: t("thread:who.me") })} className="flex flex-col">
+        <Me t={m.t ?? ""} files={m.files} />
+      </div>
+    ))}
+    {working && (
+      <div role="article" aria-label={t("pages:chat.msgBy", { author: steveName })} className="flex min-w-0 flex-col gap-2">
+        {mid && <LiveReply key={mid} mid={mid} />}
+        <LiveSteps memory={memory} />
+      </div>
+    )}
   </div>
 })
 
@@ -735,8 +847,8 @@ function LiveReply({ mid }: { mid: string }) {
   return text ? <SteveSays still><Markdown text={text} streaming /></SteveSays> : null
 }
 
-const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, name, onOpenNotices }: {
-  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; name: string; onOpenNotices: () => void
+const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, onOpenNotices }: {
+  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; onOpenNotices: () => void
 }) {
   const m = useThreadMessage(id)
   const drafted = useChatLive((s) => !!id && s.drafted === id)
@@ -748,14 +860,15 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
   const lit = m.id && flashing ? "bg-blue/8 shadow-[0_0_0_8px_color-mix(in_srgb,var(--blue)_8%,transparent)]" : ""
   /* a quote of the message right above says nothing the eye does not already see */
   const replyTo = m.replyTo && m.replyTo !== previous?.id ? m.replyTo : undefined
-  /* his name and the time head a run of his messages, not every one of them */
   /* an item's report is the card's delivery, folded there; not a second, full copy above it */
   const delivered = !!m.card && !m.cardOnly && !!m.t && m.card.delivery?.text === m.t
-  const head = !(previous?.k === "steve" && !previous.notice && !day && m.created && previous.created && m.created - previous.created < RUN_GAP)
+  const steveName = st.bots.steve?.n ?? "Steve"
   if (m.k === "me") {
     return <>
       {dayLabel}
       <div tabIndex={-1}
+        role="article"
+        aria-label={t("pages:chat.msgBy", { author: t("thread:who.me") })}
         className={cn("group/me relative flex flex-col gap-1.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
         data-msg={id} data-flash={lit ? "" : undefined}>
         <QuoteHead id={replyTo} className="self-end" />
@@ -769,13 +882,10 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
   return <>
     {dayLabel}
     <div tabIndex={-1}
+      role="article"
+      aria-label={t("pages:chat.msgBy", { author: steveName })}
       className={cn("group/sm relative flex min-w-0 flex-col gap-2.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
       data-msg={id} data-attention-reply={m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
-      {head && <div className="flex min-w-0 items-center gap-2 px-1 type-footnote text-tertiary" data-chat-author>
-        <ActorAvatar actorId="steve" size={18} />
-        <span className="truncate type-callout font-semibold text-foreground">{name}</span>
-        {m.created && <time className="shrink-0" dateTime={new Date(m.created).toISOString()}>{tm(m.created)}</time>}
-      </div>}
       <QuoteHead id={replyTo} />
       <TurnInterruption m={m} />
       <SteveSays still={drafted}>

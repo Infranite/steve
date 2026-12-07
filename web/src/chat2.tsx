@@ -266,14 +266,14 @@ export function SpaceLiveSteps({ space, memory, onStop, stopping }: {
   const phase = useSpaceLive(space, (s) => s.draft?.text ? "reply" : s.live ? "research" : s.phase || "start")
   const rawPhase = useSpaceLive(space, (s) => s.phase)
   if (!active) return null
-  return <div className="mt-4 flex w-full min-w-0 max-w-[682px] flex-col gap-2 pl-[42px]" data-im-live-steps={space}>
+  return <div className="mt-4 flex w-full min-w-0 flex-col gap-2" data-im-live-steps={space}>
     <LiveStepsView l={l} mid={mid} t0={t0} thinkingStartedAt={thinkingStartedAt} thinkingAt={thinkingAt}
       thinkingStage={thinkingStage} thought={thought} reply={reply} phase={phase} rawPhase={rawPhase} memory={memory}
       action={onStop ? <Button type="button" size="xs" variant="ghost" disabled={stopping} onClick={onStop} className="mt-0.5 shrink-0 gap-1 text-muted-foreground hover:text-destructive" data-im-live-stop>
         <SquareIcon className="size-3 fill-current" />
         <span>{t("channels:body.stopLive")}</span>
       </Button> : undefined} />
-    {draftText && <div className="min-w-0 max-w-[min(640px,100%)] whitespace-pre-wrap break-words rounded-2xl rounded-tl-md bg-card px-3.5 py-2 type-body shadow-[var(--lift)]" data-im-live-draft>{draftText}</div>}
+    {draftText && <div className="min-w-0 w-full whitespace-pre-wrap break-words type-chat text-foreground" data-im-live-draft>{draftText}</div>}
   </div>
 }
 

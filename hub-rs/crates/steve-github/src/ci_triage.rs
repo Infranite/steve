@@ -564,7 +564,7 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
     if ev.check.conclusion.as_deref() == Some("timed_out") || ev.is_timed_out {
         return PerCheckClass::Infrastructure(InfraReason::JobTimeout);
     }
-    // Keep legacy `#870` `INFRA_RULES` phrase matching strictly scoped to non-cancelled failures
+    // Keep the `#870` `INFRA_RULES` phrase matching strictly scoped to non-cancelled failures
     // (follow-up F1).
     if ev.check.conclusion.as_deref() != Some("cancelled")
         && let Some(reason) =

@@ -60,7 +60,7 @@ export function AutomationView({ tab }: { tab: Tab }) {
       {dialog === "rule" && <NewRuleDialog onClose={() => setDialog(null)} />}
       {dialog === "schedule" && <NewScheduleDialog onClose={() => setDialog(null)} onSaved={() => void sch.reload()} />}
       {tab === "signals" ? (
-        <SignalsView embedded />
+        <SignalsView />
       ) : (
         <div className="flex flex-col gap-8">
           <BlockedNotice groups={blockedGroups} total={stats?.blocked ?? 0} />

@@ -673,10 +673,10 @@ fn url_host(u: &str) -> Option<String> {
     })
 }
 
-/// `/#/accounts?error=<中文>`.
+/// `/#/settings/connections/accounts?error=<中文>`.
 pub fn error_location(msg: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(msg.as_bytes()).collect();
-    format!("/#/accounts?error={q}")
+    format!("/#/settings/connections/accounts?error={q}")
 }
 
 impl Connections {
@@ -1648,8 +1648,8 @@ impl Connections {
         oauth::authorize_url(&spec, &client.id, &redirect_uri, &state, &challenge).map_err(perr)
     }
 
-    /// `GET /auth/connect/callback`: where to send the browser (`/#/accounts/<id>`, or
-    /// `/#/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
+    /// `GET /auth/connect/callback`: where to send the browser (`/#/settings/connections/accounts/<id>`, or
+    /// `/#/settings/connections/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
     /// within 10 minutes, to the signed-in user.
     pub async fn oauth_callback(
         &self,
@@ -1659,7 +1659,7 @@ impl Connections {
         error: Option<&str>,
     ) -> String {
         match self.callback_inner(who, state, code, error).await {
-            Ok(account) => format!("/#/accounts/{account}"),
+            Ok(account) => format!("/#/settings/connections/accounts/{account}"),
             Err(msg) => error_location(&msg),
         }
     }
@@ -3189,7 +3189,10 @@ mod tests {
 
     #[test]
     fn error_location_is_encoded() {
-        assert_eq!(error_location("a b&c"), "/#/accounts?error=a+b%26c");
+        assert_eq!(
+            error_location("a b&c"),
+            "/#/settings/connections/accounts?error=a+b%26c"
+        );
     }
 
     #[test]

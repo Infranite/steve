@@ -1,4 +1,4 @@
-/* 能力 (#/capabilities[/mcp|skills|a2a]): the workspace's library of what Bots can use, defined once and chosen per
+/* 能力 (#/settings/caps[/mcp|skills|a2a]): the workspace's library of what Bots can use, defined once and chosen per
  * Bot on its own 能力 tab. MCP 服务器 starts with Steve itself ("Steve · 内置", every session has it) and how a
  * client outside Steve connects to it; then the servers you add. 技能 is the skills; A2A the remote agents, with
  * Steve's own Agent Card below them. */
@@ -15,7 +15,7 @@ type Tab = (typeof TABS)[number]
 export function CapabilitiesView({ tab, embedded = false }: { tab?: string; embedded?: boolean }) {
   const t = useT()
   const cur: Tab = (TABS as readonly string[]).includes(tab ?? "") ? (tab as Tab) : "mcp"
-  const base = embedded ? "#/settings/caps" : "#/capabilities"
+  const base = "#/settings/caps"
   const body = (
     <div className="flex flex-col gap-8" data-caps-page={cur}>
       <Segmented className="self-start" value={cur} onChange={(v) => go(v === "mcp" ? base : `${base}/${v}`)} label={t("caps:page.title")}

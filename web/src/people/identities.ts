@@ -213,7 +213,7 @@ export function readableAccountText(
   return ""
 }
 
-/** Picks the row title and optional monospace handle subtitle for `#/accounts`:
+/** Picks the row title and optional monospace handle subtitle for `#/settings/connections/accounts`:
  *  - Opaque accounts hide their machine handle and show only a readable name (never a raw ID).
  *  - Non-opaque accounts preserve a user-edited `display_name` (such as `"AWS 主账号"` or
  *    `"招商银行信用卡"`) as the title and show `handle` once in the subtitle when distinct. */

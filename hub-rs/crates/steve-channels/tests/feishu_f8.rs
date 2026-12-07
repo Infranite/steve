@@ -185,7 +185,7 @@ async fn setup() -> H {
     assert_eq!(st, 302);
     let loc = hd[header::LOCATION].to_str().expect("loc").to_string();
     let self_acc = loc
-        .strip_prefix("/#/accounts/")
+        .strip_prefix("/#/settings/connections/accounts/")
         .unwrap_or_else(|| panic!("not a success: {loc}"))
         .to_string();
     let source = env
