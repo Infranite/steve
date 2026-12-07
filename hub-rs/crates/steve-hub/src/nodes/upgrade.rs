@@ -3047,7 +3047,7 @@ pub async fn serve_archive(
     if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
         return endpoint.denied("bad_signature");
     }
-    let (row, _) =
+    let (row, rate_bps) =
         match load_staging_upgrade_and_rate_limit(&svc.store, &auth.node_id, &operation, endpoint)
             .await
         {
