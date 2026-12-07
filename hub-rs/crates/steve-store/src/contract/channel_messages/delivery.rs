@@ -2,6 +2,7 @@
 
 use sea_query::{Expr, ExprTrait, Func, Query, UpdateStatement};
 
+use crate::contract::Q;
 use crate::{Result, W};
 
 use steve_store_sqlite::digest::{self, Source};
@@ -22,6 +23,19 @@ pub fn transition(
     to: &str,
     sent_at: SentAt,
 ) -> Result<bool> {
+    transition_for_decision(w, id, from, to, sent_at, None)
+}
+
+/// Applies a status transition while exempting `except_decision` from stale-card auto-expiry
+/// (used by the decision resolve handler before `DecisionRows::resolve_choice` runs).
+pub fn transition_for_decision(
+    w: &mut W<'_>,
+    id: &str,
+    from: &[&str],
+    to: &str,
+    sent_at: SentAt,
+    except_decision: Option<&str>,
+) -> Result<bool> {
     let mut update = message(id);
     update.value("status", to);
     if !from.is_empty() {
@@ -33,7 +47,7 @@ pub fn transition(
     if let SentAt::ClearClaim(claim) = sent_at {
         update.and_where(Expr::col("sent").eq(claim));
     }
-    sync(w, id, &update)
+    sync_with_decision(w, id, &update, except_decision)
 }
 
 pub fn claim(w: &mut W<'_>, id: &str, now: i64, stale: i64, retry_unknown: bool) -> Result<bool> {
@@ -113,10 +127,37 @@ fn message(id: &str) -> UpdateStatement {
 }
 
 fn sync(w: &mut W<'_>, id: &str, update: &UpdateStatement) -> Result<bool> {
+    sync_with_decision(w, id, update, None)
+}
+
+fn sync_with_decision(
+    w: &mut W<'_>,
+    id: &str,
+    update: &UpdateStatement,
+    except_decision: Option<&str>,
+) -> Result<bool> {
     let old = SOURCE.scope(w.conn, id)?;
     let changed = w.exec(update)? != 0;
     if changed {
         digest::sync_message(w.conn, SOURCE, id, old.as_ref())?;
+        let state: Option<(String, String)> = w.one(
+            Query::select()
+                .columns(["direction", "status"])
+                .from("chan_messages")
+                .and_where(Expr::col("id").eq(id)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if let Some((direction, status)) = state
+            && direction == "out"
+            && !super::outbound::ACTIVE_FAIL_STATUSES.contains(&status.as_str())
+        {
+            super::outbound::expire_stale_fail_decisions(
+                w,
+                id,
+                except_decision,
+                "chan_message_left_fail_state",
+            )?;
+        }
     }
     Ok(changed)
 }

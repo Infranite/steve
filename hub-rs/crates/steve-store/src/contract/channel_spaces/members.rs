@@ -274,6 +274,34 @@ pub fn people(r: &mut impl Read, space: &str) -> Result<Vec<AudienceMember>> {
     })
 }
 
+pub(crate) fn has_foreign_bot_query(
+    ws: &str,
+    space: &str,
+    sender_account: &str,
+) -> SelectStatement {
+    let own_conn = Query::select()
+        // Literal `1` avoids an untyped bound `$n` parameter in PostgreSQL EXISTS subqueries.
+        .expr(Expr::cust("1"))
+        .from_as("connections", "c")
+        .and_where(Expr::col(("c", "workspace_id")).eq(ws))
+        .and_where(Expr::col(("c", "account_id")).equals(("m", "account_id")))
+        .and_where(Expr::col(("c", "status")).eq("ok"))
+        .take();
+    member_accounts(space)
+        .join_as(
+            JoinType::LeftJoin,
+            "parties",
+            "p",
+            Expr::col(("p", "id")).equals(("a", "party_id")),
+        )
+        .column(("a", "id"))
+        .cond_where(is_bot_cond())
+        .and_where(Expr::col(("m", "account_id")).ne(sender_account))
+        .and_where(Expr::exists(own_conn).not())
+        .limit(1)
+        .take()
+}
+
 /// Whether `space` records any bot account/party that is neither `sender_account` nor one of this
 /// workspace's own healthy (`"ok"`) connections (e.g. an external or third-party bot that reads the chat).
 pub fn has_foreign_bot(
@@ -282,26 +310,8 @@ pub fn has_foreign_bot(
     space: &str,
     sender_account: &str,
 ) -> Result<bool> {
-    let own_conn = Query::select()
-        .expr(Expr::val(1i64))
-        .from_as("connections", "c")
-        .and_where(Expr::col(("c", "workspace_id")).eq(ws))
-        .and_where(Expr::col(("c", "account_id")).equals(("m", "account_id")))
-        .and_where(Expr::col(("c", "status")).eq("ok"))
-        .take();
     Ok(r.one(
-        member_accounts(space)
-            .join_as(
-                JoinType::LeftJoin,
-                "parties",
-                "p",
-                Expr::col(("p", "id")).equals(("a", "party_id")),
-            )
-            .column(("a", "id"))
-            .cond_where(is_bot_cond())
-            .and_where(Expr::col(("m", "account_id")).ne(sender_account))
-            .and_where(Expr::exists(own_conn).not())
-            .limit(1),
+        &has_foreign_bot_query(ws, space, sender_account),
         |_| Ok(()),
     )?
     .is_some())

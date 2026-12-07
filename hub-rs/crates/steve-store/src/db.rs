@@ -366,8 +366,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/175.sql"),
     // 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
     include_str!("../migrations/176.sql"),
-    // 177: per-Node Hub-enforced upgrade download rate limit in bytes/sec (NULL = unlimited).
+    // 177: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
     include_str!("../migrations/177.sql"),
+    // 178: per-Node Hub-enforced upgrade download rate limit in bytes/sec (NULL = unlimited).
+    include_str!("../migrations/178.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
