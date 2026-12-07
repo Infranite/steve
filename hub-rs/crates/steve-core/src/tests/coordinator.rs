@@ -66,7 +66,7 @@ fn four_dispatch_topologies_never_auto_pick_main_bot() {
             title: "No team with dev".into(),
             goal: "Build feature".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(no_team_worker.bot_id.as_deref(), Some("dev"));
@@ -81,7 +81,7 @@ fn four_dispatch_topologies_never_auto_pick_main_bot() {
             title: "Only Steve available".into(),
             goal: "Write release notes".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(only_steve.bot_id, None);
@@ -143,7 +143,7 @@ fn four_dispatch_topologies_never_auto_pick_main_bot() {
             title: "Team with eligible member".into(),
             goal: "Ship update".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(with_team.bot_id.as_deref(), Some("worker"));
@@ -157,7 +157,7 @@ fn four_dispatch_topologies_never_auto_pick_main_bot() {
             title: "Team member disabled".into(),
             goal: "Audit pipeline".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(empty_team_item.bot_id, None);
@@ -178,7 +178,7 @@ fn four_dispatch_topologies_never_auto_pick_main_bot() {
             goal: "Coordinate".into(),
             bot: Some("steve".into()),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(explicit_steve.bot_id.as_deref(), Some("steve"));
@@ -199,7 +199,7 @@ fn five_unassigned_items_dedup_to_one_card_and_settle_together() {
                 title: format!("Waiting item {idx}"),
                 goal: format!("Do task {idx}"),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(item.bot_id, None);
@@ -259,7 +259,7 @@ fn later_switches_policy_to_steve_until_reverted_and_qualified_bot_still_wins() 
             title: "First wait".into(),
             goal: "Task 1".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let second = k
@@ -269,7 +269,7 @@ fn later_switches_policy_to_steve_until_reverted_and_qualified_bot_still_wins() 
             title: "Second wait".into(),
             goal: "Task 2".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let card = open_no_executor_cards(&k).pop().unwrap();
@@ -339,7 +339,7 @@ fn later_switches_policy_to_steve_until_reverted_and_qualified_bot_still_wins() 
             title: "Direct Steve".into(),
             goal: "Task 3".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(direct.bot_id.as_deref(), Some("steve"));
@@ -368,7 +368,7 @@ fn later_switches_policy_to_steve_until_reverted_and_qualified_bot_still_wins() 
             title: "Qualified wins".into(),
             goal: "Task 4".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(qualified.bot_id.as_deref(), Some("dev"));
@@ -386,7 +386,7 @@ fn later_switches_policy_to_steve_until_reverted_and_qualified_bot_still_wins() 
             title: "Ask restored".into(),
             goal: "Task 5".into(),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(ask_again.bot_id, None);
@@ -442,7 +442,7 @@ fn confirm_proposal_creates_bot_adds_to_team_and_starts_waiting_items() {
             goal: "Audit auth".into(),
             project: Some(None),
             required_specialties: vec!["security".into()],
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(item.bot_id, None);
@@ -554,7 +554,7 @@ fn manual_reassign_and_archive_reconcile_open_no_executor_card_and_emit_metrics(
                 title: "Wait A".into(),
                 goal: "A".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let b = k
@@ -564,7 +564,7 @@ fn manual_reassign_and_archive_reconcile_open_no_executor_card_and_emit_metrics(
                 title: "Wait B".into(),
                 goal: "B".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(open_no_executor_cards(&k).len(), 1);
@@ -591,7 +591,7 @@ fn manual_reassign_and_archive_reconcile_open_no_executor_card_and_emit_metrics(
                 title: "Wait C".into(),
                 goal: "C".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let card = open_no_executor_cards(&k).pop().unwrap();
@@ -617,7 +617,7 @@ fn manual_reassign_and_archive_reconcile_open_no_executor_card_and_emit_metrics(
                 title: "Direct D".into(),
                 goal: "D".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
     });
@@ -704,7 +704,7 @@ fn assign_bot_and_unassigned_reassign_preserve_item_wait_required_node() {
             goal: "Assign via decision card".into(),
             node: Some("mbp".into()),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let card = open_no_executor_cards(&k).pop().expect("no executor card");
@@ -743,7 +743,7 @@ fn assign_bot_and_unassigned_reassign_preserve_item_wait_required_node() {
             goal: "Reassign unassigned item".into(),
             node: Some("mbp".into()),
             project: Some(None),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     set_enabled(&k, "dev", true);

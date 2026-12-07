@@ -107,15 +107,13 @@ pub enum By {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub by: By,
-    /// The action (after muting); `record` when skipped or handled by a flow.
+    /// The decided action; `record` when skipped or handled by a flow.
     pub act: Act,
     /// The index of the rule that matched.
     pub rule: Option<usize>,
-    /// Muting turned the matched rule's action into `record`.
-    pub muted: bool,
     /// One line for the signal and logs (“起草，等你批准”).
     pub label: String,
-    /// The decision opened (handoff, draft approval).
+    /// The decision opened (handoff, draft approval, item proposal).
     pub decision_id: Option<String>,
     /// The outbound message made (a draft; a reply the responder sent).
     pub out_message_id: Option<String>,
@@ -130,7 +128,6 @@ impl Response {
             by: By::Skipped,
             act: Act::Record,
             rule: None,
-            muted: false,
             label: label.into(),
             decision_id: None,
             out_message_id: None,
@@ -159,17 +156,13 @@ pub struct Plan {
     pub sender_name: String,
     pub act: Act,
     pub rule: Option<usize>,
-    /// The space is muted (a handoff says nothing).
-    pub muted: bool,
+    /// Effective participation mode for this space (`handoff` under `record` sends no ack).
+    pub participation_mode: steve_types::ParticipationMode,
     /// Trigger words: the instruction after them (the act is then `reply`, as you).
     pub trigger: Option<String>,
     /// All inbound message ids belonging to the same burst turn (populated by [`crate::Replies`]
     /// when a burst spans multiple messages, so multimodal prep covers the whole burst; #268/#278).
     pub burst_message_ids: Vec<String>,
-    /// Optional structured decision prompt when proposing an item (e.g. bot DM notice proposals).
-    pub proposal_prompt: Option<Box<steve_types::DecisionPrompt>>,
-    /// Optional pre-rendered draft overriding the default raw context draft on item proposals.
-    pub proposal_draft: Option<String>,
 }
 
 /// Structured compose & delivery provenance captured by a C4 [`Responder`] when a turn bypasses
@@ -214,8 +207,13 @@ pub trait Responder: Send + Sync {
     }
 
     /// An explicit conversion creates the item without sending an acknowledgement to the chat.
-    async fn to_item(&self, ch: &Channels, plan: &Plan) -> ChannelResult<Option<Acted>> {
-        let _ = (ch, plan);
+    async fn to_item(
+        &self,
+        ch: &Channels,
+        plan: &Plan,
+        actor: &str,
+    ) -> ChannelResult<Option<Acted>> {
+        let _ = (ch, plan, actor);
         Ok(None)
     }
 
@@ -474,7 +472,6 @@ impl Channels {
             },
             act: plan.act,
             rule: plan.rule,
-            muted: false,
             label: crate::rules::action_label(plan.act).into(),
             decision_id: None,
             out_message_id: None,
@@ -538,19 +535,9 @@ impl Channels {
             && plan.act == Act::Reply
             && self.thread().is_some()
             && self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id);
-        let is_proposed_item = matches!(plan.act, Act::CreateItem(crate::rules::ItemMode::Propose));
-        let is_bot_item = matches!(plan.act, Act::CreateItem(_))
-            && self
-                .store()
-                .read(|r| {
-                    crate::membership::is_bot_sender(
-                        r,
-                        plan.sender_account_id.as_deref(),
-                        plan.sender_party_id.as_deref(),
-                    )
-                })
-                .unwrap_or(false);
-        if !uses_bot_live_card && !is_proposed_item && !is_bot_item {
+        // `Act::CreateItem` checks space intake policy and only places `👀` if it materializes an
+        // item directly for a human requester inside `Replies`.
+        if !uses_bot_live_card && plan.act != Act::CreateItem {
             self.react_ack(&plan.message_id).await;
         }
         let command = plan.trigger.is_some();
@@ -668,7 +655,7 @@ pub(crate) fn mark_event(w: &mut W<'_>, event_id: &str, r: &Response) -> Channel
             ),
         ),
         (By::Skipped, _) | (_, Act::Record) => ("recorded", trail(TRAIL_RULES, &rule)),
-        (_, Act::CreateItem(_)) if r.item_id.is_some() => ("item", rule),
+        (_, Act::CreateItem) if r.item_id.is_some() => ("item", rule),
         _ if r.decision_id.is_some() => ("need", rule),
         _ => return Ok(()),
     };

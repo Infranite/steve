@@ -55,26 +55,11 @@ impl Auth {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ItemMode {
-    Start,
-    Propose,
-}
-
-impl ItemMode {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Propose => "propose",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Act {
     Reply,
     Draft,
     Record,
-    CreateItem(ItemMode),
+    CreateItem,
     Handoff,
 }
 
@@ -84,7 +69,7 @@ impl Act {
             Self::Reply => "reply",
             Self::Draft => "draft",
             Self::Record => "record",
-            Self::CreateItem(_) => "create_item",
+            Self::CreateItem => "create_item",
             Self::Handoff => "handoff",
         }
     }

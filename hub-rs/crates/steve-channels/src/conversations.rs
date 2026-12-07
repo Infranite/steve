@@ -1504,7 +1504,7 @@ impl Channels {
         if allow_bot_notice
             && plan.mode == Mode::Bot
             && plan.act == Act::Reply
-            && !plan.muted
+            && plan.participation_mode == crate::spaces::ParticipationMode::Active
             && let Some(out) = self.responder().outbound()
         {
             let notice = steve_i18n::t!("channels.reply.duplicate_in_flight_notice");
@@ -4836,7 +4836,7 @@ mod tests {
                         membership_verified_conn: Some(&bot_con),
                         has_external: false,
                         disclosure: "private",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("example"),
                         now,
                     },

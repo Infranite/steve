@@ -666,10 +666,11 @@ async fn b46_rule5_non_gate_checks_ignored_and_gate_deps_included() {
     h.fake.set_check(REPO, sha2, "CI Gate", Some("failure"));
     emit_suite_completed(&h, sha2, "main").await;
 
-    let created = h.flow_core.created();
-    assert_eq!(created.len(), 1);
-    let Some(DecisionPrompt::CiFailureProposal { failed, .. }) = &created[0].proposal_prompt else {
-        panic!("expected structured CiFailureProposal: {:?}", created[0]);
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
+    assert_eq!(candidates.len(), 1);
+    let Some(steve_types::CiFailureProposalData { failed, .. }) = &candidates[0].ci_failure else {
+        panic!("expected structured ci_failure: {:?}", candidates[0]);
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"CI Gate"), "{names:?}");
@@ -712,20 +713,21 @@ async fn b46_unowned_pr_code_failure_reaches_item_proposal_through_template_grap
     h.gh.poll_repo(&h.repo).await.expect("poll checks");
     settle_all(&h).await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
     assert_eq!(
-        created.len(),
+        candidates.len(),
         1,
         "unowned third-party PR code failure must route through template_graph to item.create"
     );
-    let Some(DecisionPrompt::CiFailureProposal {
+    let Some(steve_types::CiFailureProposalData {
         target,
         category,
         failed,
         ..
-    }) = &created[0].proposal_prompt
+    }) = &candidates[0].ci_failure
     else {
-        panic!("expected CiFailureProposal: {:?}", created[0]);
+        panic!("expected ci_failure: {:?}", candidates[0]);
     };
     assert!(
         matches!(
@@ -763,11 +765,15 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
                 tags: vec![],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: ME.into() },
+                },
             },
         )
         .unwrap()
         .expect("item");
-    let item_prompt = DecisionPrompt::CiFailureProposal {
+    // Seed an existing open code-fix `item_proposal` decision for (REPO, sha, ["macos-runner"]).
+    let item_ci = steve_types::CiFailureProposalData {
         repo: REPO.into(),
         target: steve_types::CiFailureTarget::Branch {
             name: "main".into(),
@@ -783,6 +789,28 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         suggested_action: CiSuggestedAction::FixCode,
         configured_goal: None,
     };
+    let item_prompt = DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+        path: steve_types::ItemIntakePath::GithubTemplate,
+        source_ref: steve_types::SourceRef::GithubRepo {
+            connection_id: "c_gh".into(),
+            repo_id: h.repo.clone(),
+            repo_full_name: REPO.into(),
+            event_type: "github.check_failed".into(),
+        },
+        source_label: format!("GitHub {REPO}"),
+        sender_name: None,
+        space_id: None,
+        title: "Fix main CI".into(),
+        summary: "Fix macos-runner".into(),
+        link_host: None,
+        recent: vec![],
+        total_count: 1,
+        first_at: 1,
+        last_at: 1,
+        tier_decide: false,
+        extra_options: vec![],
+        ci_failure: Some(item_ci),
+    }));
     let item_card = h
         .env
         .store()
@@ -790,9 +818,9 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         .create(&steve_store::NewDecision {
             workspace_id: WS.into(),
             kind: "propose".into(),
-            subject_type: "item".into(),
-            subject_id: item.id.clone(),
-            item_id: Some(item.id.clone()),
+            subject_type: steve_types::ITEM_PROPOSAL_SUBJECT_TYPE.into(),
+            subject_id: format!("prp_{}", item.id),
+            item_id: None,
             session_id: None,
             question: String::new(),
             question_template: Some(item_prompt),
@@ -803,7 +831,10 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
                 })
                 .to_string(),
             ),
-            options: Some(vec!["yes".into(), "no".into()]),
+            options: Some(vec![
+                steve_types::ITEM_PROPOSAL_CHOICE_CREATE.into(),
+                steve_types::ITEM_PROPOSAL_CHOICE_DISMISS.into(),
+            ]),
             requested_by: "steve".into(),
             source: Some(steve_store::DecisionSource::Revision {
                 revision: "create:1".into(),
@@ -835,21 +866,27 @@ async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting
         "matching infra update must merge into open item proposal instead of opening a gh_ci_rerun card"
     );
     assert_eq!(open[0].id, item_card.id);
-    assert_eq!(open[0].subject_type, "item");
+    assert_eq!(
+        open[0].subject_type,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+    );
     assert_eq!(open[0].revision, 2);
-    let Some(DecisionPrompt::CiFailureProposal {
+    let Some(steve_types::CiFailureProposalData {
         failed,
         category,
         suggested_action,
         ..
-    }) = &open[0].question_template
+    }) = open[0]
+        .question_template
+        .as_ref()
+        .and_then(DecisionPrompt::ci_failure_data)
     else {
-        panic!("expected CiFailureProposal");
+        panic!("expected CI failure data on ItemProposal");
     };
     let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["macos-runner"]);
-    assert_eq!(*category, CiFailureCategory::CodeFailure);
-    assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
+    assert_eq!(category, CiFailureCategory::CodeFailure);
+    assert_eq!(suggested_action, CiSuggestedAction::FixCode);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1077,9 +1114,10 @@ async fn b46_unacquired_macos_runner_with_ci_gate_is_suppressed_with_zero_cards(
     h.fake.set_check_steps(gate3, &["Require every job"]);
     emit_suite_completed(&h, sha3, "main").await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
     assert_eq!(
-        created.len(),
+        candidates.len(),
         1,
         "real failing sibling alongside unacquired job must still propose a fix"
     );
@@ -1193,9 +1231,10 @@ async fn b46_manually_cancelled_workflow_run_with_failing_ci_gate_opens_no_card(
     h.fake.set_check_steps(gate3, &["Require every job"]);
     emit_suite_completed(&h, sha3, "main").await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
     assert_eq!(
-        created.len(),
+        candidates.len(),
         1,
         "genuine CI gate failure with all siblings passing must still propose a fix"
     );
@@ -1305,9 +1344,10 @@ async fn b46_superseded_run_attempt_never_opens_card_while_newer_attempt_runs_or
     assert_eq!(res.status, 202);
     settle_all(&h).await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
     assert_eq!(
-        created.len(),
+        candidates.len(),
         1,
         "genuine latest-attempt failure must still open a proposal card"
     );
@@ -1334,7 +1374,7 @@ async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_
 
     emit_suite_completed(&h, sha1, "main").await;
     assert!(
-        h.flow_core.created().is_empty(),
+        h.flow_core.created().is_empty() && h.flow_core.candidates().is_empty(),
         "while live workflow run is still in_progress, failure emission must wait"
     );
 
@@ -1361,8 +1401,9 @@ async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_
     assert_eq!(res.status, 202);
     settle_all(&h).await;
 
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "settling from in_progress to completed failure with unchanged gh_checks must open 1 card"
     );
@@ -1376,7 +1417,7 @@ async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_
     assert_eq!(res_dup.status, 202);
     settle_all(&h).await;
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "duplicate delivery of already-emitted failure must not open a second card"
     );
@@ -1407,7 +1448,7 @@ async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_
 
     emit_suite_completed(&h, pr_sha, "contrib/real-failure").await;
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "PR failure must wait while live workflow run is in_progress"
     );
@@ -1436,8 +1477,9 @@ async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_
     assert_eq!(res.status, 202);
     settle_all(&h).await;
 
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         2,
         "PR failure transitioning from in_progress to completed must open 1 proposal card"
     );
@@ -1510,8 +1552,9 @@ async fn b46_delayed_attempt1_webhook_does_not_swallow_attempt2_real_failure() {
         .expect("emit fresh attempt 2");
     assert_eq!(res2.status, 202);
     settle_all(&h).await;
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "Attempt 2 real failure must NOT be poisoned by earlier delayed Attempt 1 webhook"
     );
@@ -1524,7 +1567,7 @@ async fn b46_delayed_attempt1_webhook_does_not_swallow_attempt2_real_failure() {
         .expect("emit duplicate attempt 2");
     assert_eq!(res3.status, 202);
     settle_all(&h).await;
-    assert_eq!(h.flow_core.created().len(), 1);
+    assert_eq!(h.flow_core.candidates().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1925,16 +1968,17 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     h.fake.set_run_state(run3, "completed", Some("failure"), 1);
     emit_suite_completed(&h, sha3, "main").await;
 
-    let created = h.flow_core.created();
-    assert_eq!(created.len(), 1);
-    let Some(DecisionPrompt::CiFailureProposal {
+    assert!(h.flow_core.created().is_empty());
+    let candidates = h.flow_core.candidates();
+    assert_eq!(candidates.len(), 1);
+    let Some(steve_types::CiFailureProposalData {
         failed: failed3,
         category: cat3,
         suggested_action: act3,
         ..
-    }) = &created[0].proposal_prompt
+    }) = &candidates[0].ci_failure
     else {
-        panic!("expected CiFailureProposal: {:?}", created[0]);
+        panic!("expected ci_failure on candidate: {:?}", candidates[0]);
     };
     assert_eq!(*cat3, CiFailureCategory::CodeFailure);
     assert_eq!(*act3, CiSuggestedAction::FixCode);
@@ -2009,10 +2053,11 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert_eq!(res_pr.status, 202);
     settle_all(&h).await;
 
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
-        "owned PR timeout must still follow Rule ④ and never open a new code-fix item"
+        "owned PR timeout must still follow Rule ④ and never open a new code-fix proposal"
     );
     assert_eq!(
         h.fake.reruns(pr_run),
@@ -2278,20 +2323,21 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     settle_all(&h).await;
     emit_suite_completed(&h, sha_code, "main").await;
 
-    let created = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        created.len(),
+        h.flow_core.candidates().len(),
         1,
         "evaluating the same run twice (check_run + check_suite) must open 1 code-fix proposal"
     );
-    let Some(DecisionPrompt::CiFailureProposal {
+    let candidates = h.flow_core.candidates();
+    let Some(steve_types::CiFailureProposalData {
         failed: code_failed,
         category: code_cat,
         suggested_action: code_act,
         ..
-    }) = &created[0].proposal_prompt
+    }) = &candidates[0].ci_failure
     else {
-        panic!("expected CiFailureProposal");
+        panic!("expected ci_failure on candidate");
     };
     assert_eq!(*code_cat, CiFailureCategory::CodeFailure);
     assert_eq!(*code_act, CiSuggestedAction::FixCode);
@@ -2303,40 +2349,22 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
         vec!["CI gate", "rust-test (macos-15, 1/1)"]
     );
 
-    // Seed the open item proposal in the decisions table to mirror production `Core::create_item`,
-    // then fire a fresh workflow run with the EXACT same `(repo, sha_code, ["CI gate", "rust-test (macos-15, 1/1)"])`
-    // vs a DIFFERENT failed job set `(repo, sha_code, ["CI gate", "web"])` on the SAME `sha_code`.
-    let code_item = h
+    // FakeCore::submit_item_candidate already opened an `item_proposal` decision row; verify it is
+    // open before firing a fresh workflow run with the exact same vs distinct failed job set.
+    let open_code: Vec<_> = h
         .env
         .store()
-        .items()
-        .all(WS)
+        .decisions()
+        .open(WS)
         .unwrap()
         .into_iter()
-        .next()
-        .expect("FakeCore item");
-    h.env
-        .store()
-        .decisions()
-        .create(&steve_store::NewDecision {
-            workspace_id: WS.into(),
-            kind: "propose".into(),
-            subject_type: "item".into(),
-            subject_id: code_item.id.clone(),
-            item_id: Some(code_item.id.clone()),
-            session_id: None,
-            question: String::new(),
-            question_template: created[0].proposal_prompt.clone(),
-            draft: created[0].proposal_draft.clone(),
-            options: Some(vec!["yes".into(), "no".into()]),
-            requested_by: "steve".into(),
-            source: Some(steve_store::DecisionSource::Revision {
-                revision: "create:1".into(),
-            }),
-            ..Default::default()
-        })
-        .unwrap()
-        .expect("open code decision");
+        .filter(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)
+        .collect();
+    assert_eq!(open_code.len(), 1);
+    assert_eq!(
+        open_code[0].subject_type,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+    );
 
     // Re-run with NEW job IDs failing on the EXACT SAME job names -> merged into open card, 0 new items!
     h.fake.with(|w| {
@@ -2366,9 +2394,9 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     });
     emit_suite_completed(&h, sha_code, "main").await;
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
-        "fresh run with identical failed job set on open card must merge and never open a 2nd item"
+        "fresh run with identical failed job set on open card must merge and never open a 2nd proposal"
     );
 
     // Distinct failed job set (`["CI gate", "web"]` replacing `"rust-test (macos-15, 1/1)"`) on
@@ -2432,10 +2460,11 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     });
     emit_suite_completed(&h, sha_code, "main").await;
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         2,
         "changed failed job set on the same head_sha must be distinguished as a separate proposal"
     );
+    assert!(h.flow_core.created().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2585,8 +2614,9 @@ jobs:
     h.fake.set_run_state(r3, "completed", Some("failure"), 1);
     emit_suite_completed(&h, sha3, "main").await;
 
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "independent failing check starting after cancelled job must NEVER be suppressed"
     );
@@ -2624,7 +2654,9 @@ jobs:
         .collect();
     let open4_items: Vec<_> = open4
         .iter()
-        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .filter(|d| {
+            d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE && d.kind == "propose"
+        })
         .collect();
     assert_eq!(
         open4_reruns.len(),
@@ -2672,7 +2704,9 @@ jobs:
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .filter(|d| {
+            d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE && d.kind == "propose"
+        })
         .collect();
     assert_eq!(
         open5_reruns.len(),
@@ -2682,13 +2716,14 @@ jobs:
     assert_eq!(
         open5_items.len(),
         1,
-        "code-fix item opened by FakeCore must carry its propose item decision"
+        "code-fix proposal opened by FakeCore must carry its item_proposal decision"
     );
     assert_eq!(open5.len(), 4);
+    assert!(h.flow_core.created().is_empty());
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
-        "step-timeout and default-360m timeout must not open code-fix items"
+        "step-timeout and default-360m timeout must not open code-fix proposals"
     );
 }
 
@@ -3551,14 +3586,15 @@ jobs:
     h.fake.set_run_state(r4, "completed", Some("failure"), 1);
     emit_suite_completed(&h, sha4, "main").await;
 
-    let created4 = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let created4 = h.flow_core.candidates();
     assert_eq!(
         created4.len(),
         1,
         "failing gate with YAML 404 must stay fail-closed and not suppress"
     );
-    match &created4[0].proposal_prompt {
-        Some(DecisionPrompt::CiFailureProposal {
+    match &created4[0].ci_failure {
+        Some(steve_types::CiFailureProposalData {
             category,
             suggested_action,
             failed,
@@ -3606,14 +3642,15 @@ jobs:
     h.fake.set_run_state(r5, "completed", Some("failure"), 1);
     emit_suite_completed(&h, sha5, "main").await;
 
-    let created5 = h.flow_core.created();
+    assert!(h.flow_core.created().is_empty());
+    let created5 = h.flow_core.candidates();
     assert_eq!(
         created5.len(),
         2,
         "failing gate with YAML 500 must stay fail-closed and not suppress"
     );
-    match &created5[1].proposal_prompt {
-        Some(DecisionPrompt::CiFailureProposal {
+    match &created5[1].ci_failure {
+        Some(steve_types::CiFailureProposalData {
             category,
             suggested_action,
             failed,
@@ -3635,7 +3672,9 @@ jobs:
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "item" && d.kind == "propose")
+        .filter(|d| {
+            d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE && d.kind == "propose"
+        })
         .collect();
     assert_eq!(open5_reruns.len(), 1);
     assert_eq!(

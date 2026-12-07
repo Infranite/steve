@@ -1077,7 +1077,7 @@ impl Channels {
                 bot_count: info.bot_count,
                 membership_verified_conn: verified_conn,
                 has_external,
-                muted: spaces::default_new_space_muted(mode, info.kind),
+                participation_mode: spaces::default_new_space_participation_mode(mode, info.kind),
                 now,
                 platform: facts.platform.as_deref(),
             },
@@ -1105,8 +1105,8 @@ impl Channels {
         member_repo::add(w, ws, &space.id, &facts.account_id, "bot", now)?;
         let (n, _) = add_members(w, self.party_hooks(), ws, conn, facts, &space, members, now)?;
         let space = reload(w, &space.id)?;
-        // New bot groups default to silent record (`muted = true`, `configured = false`) and never
-        // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
+        // New bot groups default to silent record (`participation_mode = record`, `configured = false`) instead of
+        // opening a 4-choice ask decision in Inbox (#213); users can change the rule with one click on
         // the space page.
         registration::emit(w, ws, &space.id, steve_types::SpaceEventKind::Config);
         Ok(SpaceChange {
@@ -1156,7 +1156,9 @@ impl Channels {
                             bot_count: info.bot_count,
                             membership_verified_conn: None,
                             has_external: info.has_external,
-                            muted: spaces::default_new_space_muted(mode, info.kind),
+                            participation_mode: spaces::default_new_space_participation_mode(
+                                mode, info.kind,
+                            ),
                             now,
                             platform: facts.platform.as_deref(),
                         },

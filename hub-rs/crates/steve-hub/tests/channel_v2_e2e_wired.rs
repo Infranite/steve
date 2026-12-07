@@ -547,8 +547,19 @@ impl IsolatedHubEnv {
                     title: title.to_owned(),
                     goal: goal.to_owned(),
                     bot_id: self.bot_id.clone(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Active),
-                    ..NewItem::default()
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: self.owner_user_id.clone(),
+                        },
+                    },
                 },
             )
             .expect("store create item")
@@ -629,7 +640,7 @@ impl IsolatedHubEnv {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("example"),
                             now: now_ms,
                         },
@@ -669,7 +680,9 @@ impl IsolatedHubEnv {
                     &space_prefs::Settings {
                         duty: "",
                         rules: Some(&rules),
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
+                        item_intake: None,
+                        item_intake_set_by: None,
                         collab: false,
                         memory_scope: "space",
                         disclosure: &disclosure,
@@ -745,7 +758,7 @@ impl IsolatedHubEnv {
                             membership_verified_conn: Some(conn_id),
                             has_external: false,
                             disclosure: "private",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("example"),
                             now: now_ms,
                         },
@@ -3550,7 +3563,7 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                     membership_verified_conn: Some(&e.delegated_conn_id),
                     has_external: false,
                     disclosure: "private",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now,
                 },
@@ -3594,8 +3607,8 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
         )
     };
 
-    // 1. G0 bot DM card -> proposed item -> owner resolves `"no"` ("不需要"): zero messages &
-    //    zero reactions throughout its entire lifecycle.
+    // 1. G0 bot DM card -> itemless `item_proposal` -> owner clicks `dismiss`: ZERO items created,
+    //    zero messages & zero reactions throughout its entire lifecycle.
     let alert_content_1 = make_alert_card(
         "Service error rate threshold exceeded",
         "https://example.invalid/alerts/101",
@@ -3644,23 +3657,21 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
 
     let sig_1 =
         inspect::signals::signal_outcome_work_item_id(&e.store, &cm_bot_1).expect("read signal 1");
-    let item_1 = sig_1[1]
-        .as_str()
-        .expect("G0 bot notice must create proposed item 1")
-        .to_owned();
+    assert!(
+        sig_1[1].is_null(),
+        "G0 bot notice must NOT pre-create an item: {sig_1:?}"
+    );
+    assert!(e.store.items().all(&e.ws).unwrap().is_empty());
     let dec_1 = e
         .store
-        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_1))
-        .expect("read propose decision 1")
-        .expect("open propose decision 1");
+        .decisions()
+        .open(&e.ws)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)
+        .expect("open item_proposal decision 1");
     assert_eq!(dec_1.kind, "propose");
-    assert!(
-        e.store
-            .read(|r| bindings_repo::get(r, &e.ws, &item_1))
-            .expect("check binding 1")
-            .is_none(),
-        "G0 bot notice proposed item must NOT bind a channel task"
-    );
+    assert!(dec_1.item_id.is_none());
     assert!(e.delegated_fake.sent_messages().is_empty());
     assert!(
         e.delegated_fake
@@ -3675,29 +3686,35 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
         0
     );
 
-    // Owner answers propose card `"no"` ("不需要") -> item closes with `"你认为不需要"`, chat stays 100% silent.
+    // Owner answers proposal `"dismiss"` -> zero items created, proposal marked dismissed, chat silent.
     let (st_no, body_no) = e
         .call(
             "POST",
             &format!("/api/decisions/{}", dec_1.id),
-            Some(json!({"choice": "no"})),
+            Some(json!({"choice": steve_types::ITEM_PROPOSAL_CHOICE_DISMISS})),
         )
         .await;
-    assert_eq!(st_no, 200, "POST /api/decisions no failed: {body_no}");
+    assert_eq!(st_no, 200, "POST /api/decisions dismiss failed: {body_no}");
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let item_1_after = e.store.items().get(&item_1).expect("get item 1").unwrap();
-    assert_eq!(item_1_after.phase, ItemPhase::Closed);
-    assert_eq!(item_1_after.outcome.as_deref(), Some("cancelled"));
-    assert_eq!(item_1_after.closed_reason.as_deref(), Some("你认为不需要"));
+    assert!(
+        e.store.items().all(&e.ws).unwrap().is_empty(),
+        "dismissed bot notice proposal must create zero items"
+    );
+    let prp_1 = e
+        .store
+        .read(|r| steve_store::item_proposal_repo::by_decision(r, &e.ws, &dec_1.id))
+        .unwrap()
+        .expect("proposal row 1");
+    assert_eq!(prp_1.status, steve_store::ProposalStatus::Dismissed);
     assert!(
         e.delegated_fake.sent_messages().is_empty(),
-        "cancelling G0 bot notice item must send zero messages"
+        "dismissing G0 bot notice proposal must send zero messages"
     );
     assert!(
         e.delegated_fake
             .stored_message(&bot_loc_1)
-            .expect("stored bot msg 1 after cancel")
+            .expect("stored bot msg 1 after dismiss")
             .reactions
             .is_empty()
     );
@@ -3707,7 +3724,7 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
         0
     );
 
-    // 2. Second G0 bot DM card -> proposed -> approved `"yes"` -> completed: silent for whole life!
+    // 2. Second G0 bot DM card -> itemless proposal -> approved `"create"` -> completed: silent for whole life!
     let alert_content_2 = make_alert_card(
         "Database replica lag warning",
         "https://example.invalid/alerts/102",
@@ -3756,25 +3773,33 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
 
     let sig_2 =
         inspect::signals::signal_outcome_work_item_id(&e.store, &cm_bot_2).expect("read signal 2");
-    let item_2 = sig_2[1]
-        .as_str()
-        .expect("G0 bot notice must create proposed item 2")
-        .to_owned();
+    assert!(sig_2[1].is_null(), "bot card 2 must not pre-create item");
+    assert!(e.store.items().all(&e.ws).unwrap().is_empty());
     let dec_2 = e
         .store
-        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_2))
-        .expect("read propose decision 2")
-        .expect("open propose decision 2");
+        .decisions()
+        .open(&e.ws)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)
+        .expect("open item_proposal decision 2");
 
     let (st_yes, body_yes) = e
         .call(
             "POST",
             &format!("/api/decisions/{}", dec_2.id),
-            Some(json!({"choice": "yes"})),
+            Some(json!({"choice": steve_types::ITEM_PROPOSAL_CHOICE_CREATE})),
         )
         .await;
-    assert_eq!(st_yes, 200, "POST /api/decisions yes failed: {body_yes}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(st_yes, 200, "POST /api/decisions create failed: {body_yes}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let prp_2 = e
+        .store
+        .read(|r| steve_store::item_proposal_repo::by_decision(r, &e.ws, &dec_2.id))
+        .unwrap()
+        .expect("proposal row 2");
+    assert_eq!(prp_2.status, steve_store::ProposalStatus::Created);
+    let item_2 = prp_2.item_id.expect("materialized item 2");
     assert!(
         e.store
             .read(|r| bindings_repo::get(r, &e.ws, &item_2))
@@ -3821,8 +3846,8 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
         0
     );
 
-    // 3. Human `ItemMode::Propose` + `to_item` (`acknowledge = false`) on DelegatedUser:
-    //    zero thread bindings, zero sent messages, and zero Ack reactions.
+    // 3. Human `create_item` rule + `to_item` (`acknowledge = false`) on DelegatedUser:
+    //    itemless `tier_decide = true` proposal, zero thread bindings, zero sent messages, and zero Ack reactions.
     let human_group_remote = "group_human_propose_e2e";
     let human_peer = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
     e.delegated_fake.upsert_space(
@@ -3851,7 +3876,7 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
         Some(true),
         now,
     );
-    let propose_rules = json!([{"when": {"kind": "all"}, "act": "create_item", "mode": "propose"}]);
+    let propose_rules = json!([{"when": {"kind": "all"}, "act": "create_item"}]);
     let empty_defaults = json!({});
     e.store
         .write(|w| {
@@ -3861,7 +3886,9 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                 &space_prefs::Settings {
                     duty: "",
                     rules: Some(&propose_rules),
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    item_intake: None,
+                    item_intake_set_by: None,
                     collab: false,
                     memory_scope: "space",
                     disclosure: "internal",
@@ -3871,7 +3898,7 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                 now + 20_000,
             )
         })
-        .expect("configure propose rule");
+        .expect("configure create_item rule");
 
     let human_propose_loc = e.delegated_fake.inject_message(
         human_group_remote,
@@ -3917,16 +3944,26 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
 
     let sig_hp = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_human_propose)
         .expect("read human propose signal");
-    let item_hp = sig_hp[1]
-        .as_str()
-        .unwrap_or_else(|| panic!("human propose rule must create item (signal={sig_hp:?})"))
-        .to_owned();
     assert!(
-        e.store
-            .read(|r| bindings_repo::get(r, &e.ws, &item_hp))
-            .expect("check human propose binding")
-            .is_none(),
-        "human ItemMode::Propose must NOT bind channel task"
+        sig_hp[1].is_null(),
+        "human propose rule must open itemless proposal before creating item: {sig_hp:?}"
+    );
+    let dec_hp = e
+        .store
+        .decisions()
+        .open(&e.ws)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)
+        .expect("open human rule item_proposal decision");
+    let hp_prompt = dec_hp
+        .question_template
+        .as_ref()
+        .and_then(steve_types::DecisionPrompt::item_proposal)
+        .expect("human rule ItemProposal prompt");
+    assert!(
+        hp_prompt.tier_decide,
+        "human channel rule must surface in primary tier"
     );
     assert!(e.delegated_fake.sent_messages().is_empty());
     assert!(
@@ -3935,12 +3972,34 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
             .expect("stored human propose msg")
             .reactions
             .is_empty(),
-        "ItemMode::Propose must NOT place an Ack reaction"
+        "propose rule must NOT place an Ack reaction"
     );
     assert_eq!(
         inspect::messages::count_chan_messages_by_outgoing_and_space(&e.store, &human_group_id)
             .expect("human propose outgoing count"),
         0
+    );
+    let (st_hp, body_hp) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", dec_hp.id),
+            Some(json!({"choice": steve_types::ITEM_PROPOSAL_CHOICE_CREATE})),
+        )
+        .await;
+    assert_eq!(st_hp, 200, "accept human rule proposal failed: {body_hp}");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let prp_hp = e
+        .store
+        .read(|r| steve_store::item_proposal_repo::by_decision(r, &e.ws, &dec_hp.id))
+        .unwrap()
+        .expect("human proposal row");
+    let item_hp = prp_hp.item_id.expect("materialized human rule item");
+    assert!(
+        e.store
+            .read(|r| bindings_repo::get(r, &e.ws, &item_hp))
+            .expect("check human propose binding")
+            .is_none(),
+        "human item proposal must NOT bind channel task"
     );
 
     // Explicitly verify `Replies::to_item` (`acknowledge = false`) does NOT bind or react.
@@ -4015,12 +4074,11 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                 sender_name: "Ada".to_owned(),
                 act: Act::Handoff,
                 rule: None,
-                muted: false,
+                participation_mode: steve_types::ParticipationMode::Active,
                 trigger: None,
                 burst_message_ids: Vec::new(),
-                proposal_prompt: None,
-                proposal_draft: None,
             },
+            "me",
         )
         .await
         .expect("to_item execution")
@@ -4109,7 +4167,7 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
                         membership_verified_conn: Some(&e.delegated_conn_id),
                         has_external: false,
                         disclosure: "private",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("example"),
                         now,
                     },
@@ -4205,7 +4263,7 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
             }
         };
 
-    // 1. Two structurally matching cards in Bot DM #1 fold into ONE open decision card.
+    // 1. Two structurally matching cards in Bot DM #1 fold into ONE itemless decision card.
     let (dm_1, bot_1) = seed_bot_dm("dm_fold_e2e_1", "bot_fold_1", "AlertBot");
     let cm_1 = ingest_bot_card(
         "dm_fold_e2e_1",
@@ -4217,7 +4275,7 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
     )
     .await;
     let sig_1 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_1).unwrap();
-    let item_1 = sig_1[1].as_str().expect("item 1 created").to_owned();
+    assert!(sig_1[1].is_null(), "bot card 1 must open itemless proposal");
 
     let cm_2 = ingest_bot_card(
         "dm_fold_e2e_1",
@@ -4229,41 +4287,63 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
     )
     .await;
     let sig_2 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_2).unwrap();
-    assert_eq!(sig_2[1].as_str(), Some(item_1.as_str()));
+    assert!(
+        sig_2[1].is_null(),
+        "folded bot card 2 must not pre-create item"
+    );
+    assert!(e.store.items().all(&e.ws).unwrap().is_empty());
 
-    let dec_1 = e
-        .store
-        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_1))
-        .unwrap()
-        .expect("folded open decision");
-    assert_eq!(dec_1.options, vec!["yes", "no", "set_record", "set_item"]);
+    let open_1 = e.store.decisions().open(&e.ws).unwrap();
+    assert_eq!(open_1.len(), 1, "folded cards must share 1 open decision");
+    let dec_1 = &open_1[0];
+    assert_eq!(dec_1.subject_type, steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+    assert_eq!(
+        dec_1.options,
+        vec![
+            steve_types::ITEM_PROPOSAL_CHOICE_CREATE,
+            steve_types::ITEM_PROPOSAL_CHOICE_DISMISS,
+            steve_channels::item_source::OPTION_SPACE_RECORD_ONLY,
+            steve_channels::item_source::OPTION_SPACE_DIRECT_ITEMS,
+        ]
+    );
     let folded = dec_1
         .question_template
         .as_ref()
-        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-        .expect("BotNoticeProposal payload");
+        .and_then(steve_types::DecisionPrompt::item_proposal)
+        .expect("ItemProposal payload");
     assert_eq!(folded.total_count, 2);
     assert_eq!(folded.recent.len(), 2);
 
-    // 2. Owner clicks `set_record` -> item cancels, `space_prefs.bot_notices = "record"`, next card only records.
+    // 2. Owner clicks `channel.space_record_only` -> ZERO items created, proposal superseded,
+    //    `participation_mode = record`, next card only records.
     let (st_rec, body_rec) = e
         .call(
             "POST",
             &format!("/api/decisions/{}", dec_1.id),
-            Some(json!({"choice": "set_record"})),
+            Some(json!({"choice": steve_channels::item_source::OPTION_SPACE_RECORD_ONLY})),
         )
         .await;
-    assert_eq!(st_rec, 200, "set_record failed: {body_rec}");
+    assert_eq!(st_rec, 200, "space_record_only failed: {body_rec}");
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         e.store
-            .read(|r| preferences::bot_notices(r, &dm_1))
+            .read(|r| preferences::settings(r, &dm_1))
             .unwrap()
-            .as_deref(),
-        Some("record")
+            .expect("dm_1 settings")
+            .participation_mode,
+        steve_types::ParticipationMode::Record
     );
-    let item_1_after = e.store.items().get(&item_1).unwrap().unwrap();
-    assert_eq!(item_1_after.phase, ItemPhase::Closed);
+    assert!(e.store.items().all(&e.ws).unwrap().is_empty());
+    assert_eq!(
+        e.store.decisions().get(&dec_1.id).unwrap().unwrap().status,
+        steve_types::DecisionStatus::Resolved
+    );
+    let prp_1 = e
+        .store
+        .read(|r| steve_store::item_proposal_repo::by_decision(r, &e.ws, &dec_1.id))
+        .unwrap()
+        .expect("proposal row 1");
+    assert_eq!(prp_1.status, steve_store::ProposalStatus::Dismissed);
 
     let cm_3 = ingest_bot_card(
         "dm_fold_e2e_1",
@@ -4277,10 +4357,12 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
     let sig_3 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_3).unwrap();
     assert!(
         sig_3[1].is_null(),
-        "after set_record, subsequent cards must only be recorded: {sig_3:?}"
+        "after dm_record_only, subsequent cards must only be recorded: {sig_3:?}"
     );
+    assert!(e.store.decisions().open(&e.ws).unwrap().is_empty());
 
-    // 3. In Bot DM #2, owner clicks `set_item` -> sets `bot_notices = "item"` and starts the item silently.
+    // 3. In Bot DM #2, owner clicks `channel.dm_direct_items` -> sets `item_intake = direct`
+    //    and materializes the item silently.
     let (dm_2, bot_2) = seed_bot_dm("dm_fold_e2e_2", "bot_fold_2", "DeployBot");
     let cm_4 = ingest_bot_card(
         "dm_fold_e2e_2",
@@ -4292,28 +4374,41 @@ async fn scenario_g0_bot_notice_fold_and_one_click_space_switches() {
     )
     .await;
     let sig_4 = inspect::signals::signal_outcome_work_item_id(&e.store, &cm_4).unwrap();
-    let item_2 = sig_4[1].as_str().expect("item 2 created").to_owned();
+    assert!(
+        sig_4[1].is_null(),
+        "initial DM 2 card must open itemless proposal"
+    );
     let dec_2 = e
         .store
-        .read(|r| DecisionRows(r).open_for(&e.ws, "item", &item_2))
+        .decisions()
+        .open(&e.ws)
         .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)
         .expect("open decision 2");
 
     let (st_item, body_item) = e
         .call(
             "POST",
             &format!("/api/decisions/{}", dec_2.id),
-            Some(json!({"choice": "set_item"})),
+            Some(json!({"choice": steve_channels::item_source::OPTION_SPACE_DIRECT_ITEMS})),
         )
         .await;
-    assert_eq!(st_item, 200, "set_item failed: {body_item}");
+    assert_eq!(st_item, 200, "space_direct_items failed: {body_item}");
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         e.store
-            .read(|r| preferences::bot_notices(r, &dm_2))
+            .read(|r| preferences::settings(r, &dm_2))
             .unwrap()
-            .as_deref(),
-        Some("item")
+            .map(|s| s.item_intake),
+        Some(steve_types::ItemIntakeMode::Direct)
     );
+    let prp_2 = e
+        .store
+        .read(|r| steve_store::item_proposal_repo::by_decision(r, &e.ws, &dec_2.id))
+        .unwrap()
+        .expect("proposal row 2");
+    assert_eq!(prp_2.status, steve_store::ProposalStatus::Created);
+    assert!(prp_2.item_id.is_some());
     assert!(e.delegated_fake.sent_messages().is_empty());
 }

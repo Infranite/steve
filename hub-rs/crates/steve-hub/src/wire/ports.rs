@@ -132,15 +132,36 @@ impl steve_mail::items::MailItems for MailItems {
     async fn create_item(&self, req: steve_mail::items::ItemRequest) -> Result<String, String> {
         let c = self.0.clone();
         blocking(move || {
+            let actor = req.by;
             c.create_item(steve_core::CreateItem {
                 ws: req.ws,
                 goal: req.goal,
                 title: req.title,
                 bot: req.bot,
+                team: None,
+                node: None,
+                node_tags: vec![],
+                required_specialties: vec![],
+                excluded_bots: vec![],
+                project: None,
                 source: Some(req.source),
+                parent: None,
+                tag_ids: vec![],
+                deps: vec![],
                 propose: req.propose,
-                actor: Some(req.by),
-                ..Default::default()
+                proposal_prompt: None,
+                proposal_draft: None,
+                accept_auto: false,
+                opening: None,
+                files: vec![],
+                actor: Some(actor.clone()),
+                requester: None,
+                placement_reason: None,
+                placement_why: None,
+                title_fallback: false,
+                origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                    id: actor,
+                }),
             })
             .map(|i| i.id)
             .map_err(|e| e.to_string())

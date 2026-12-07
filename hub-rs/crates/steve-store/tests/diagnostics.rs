@@ -33,7 +33,18 @@ fn setup() -> (common::T, String, String) {
                 title: "Diagnostic fixture".into(),
                 goal: "Observe a failure".into(),
                 bot_id: "worker".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -191,8 +202,20 @@ fn new_items_capture_immediately_without_reads_or_owner_activation() {
             &NewItem {
                 kind: Some("chat".into()),
                 title: "New conversation".into(),
+                goal: String::new(),
                 bot_id: "worker".into(),
-                ..Default::default()
+                project_id: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()

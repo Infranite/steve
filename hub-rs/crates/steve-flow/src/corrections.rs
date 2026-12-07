@@ -370,7 +370,7 @@ pub async fn correct(
                 "flow.correction.has_item"
             )));
         }
-        let item = crate::decisions::to_item(cx, &who.ws, &ev.id).await?;
+        let item = crate::decisions::to_item(cx, &who.ws, &ev.id, &who.me).await?;
         let id = record(cx, who, &ev, action, scope, None, None, None, Some(&item))?;
         return Ok(Corrected {
             id,

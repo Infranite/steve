@@ -537,7 +537,7 @@ async fn new_group_defaults_to_silent_record_with_one_click_rule_change() {
     let h = setup().await;
     let con = s(&h.connect_bot(None).await["connection_id"]);
 
-    // New bot group: default silent record (muted=true, configured=false), no inbox ask card.
+    // New bot group: default silent record (participation_mode="record", configured=false), no inbox ask card.
     let c =
         h.ch.on_space_event(WS, &con, joined(ids::GROUP_CHAT, "平台值班群"))
             .await
@@ -554,20 +554,20 @@ async fn new_group_defaults_to_silent_record_with_one_click_rule_change() {
     let (_, sp) = h
         .call("GET", &format!("/spaces/{}", c.space_id), None)
         .await;
-    assert_eq!(sp["muted"], true);
+    assert_eq!(sp["participation_mode"], "record");
     assert_eq!(sp["configured"], false);
     assert_eq!(sp["role"], "record");
 
-    // One-click rule change on the space page switches to default rules and marks configured.
+    // One-click rule change on the space page switches to active rules and marks configured.
     let (st, sp) = h
         .call(
             "PATCH",
             &format!("/spaces/{}", c.space_id),
-            Some(json!({"muted": false})),
+            Some(json!({"participation_mode": "active"})),
         )
         .await;
     assert_eq!(st, 200, "{sp}");
-    assert_eq!(sp["muted"], false);
+    assert_eq!(sp["participation_mode"], "active");
     assert_eq!(sp["configured"], true);
     assert_eq!(
         inspect::people::count_revisions_by_object(h.env.store(), &c.space_id).unwrap(),
@@ -907,7 +907,9 @@ async fn connecting_starts_the_long_connection_and_syncs_chats_without_a_restart
     let one = format!("/spaces/{}", s(&list[0]["id"]));
     let (st, v) = h.call("GET", &one, None).await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = h.call("PATCH", &one, Some(json!({"muted": true}))).await;
+    let (st, v) = h
+        .call("PATCH", &one, Some(json!({"participation_mode": "record"})))
+        .await;
     assert_eq!(st, 409, "{v}");
     assert_eq!(v["error"], steve_channels::spaces::DISCONNECTED);
     // a bot account's spaces are the workspace's: another member sees them …
@@ -1125,7 +1127,7 @@ async fn new_group_alert_suggestion_quiet_and_block() {
     seed::spaces::set_space_name_for_new_group_decision_quiet_block_and(h.env.store(), &c.space_id)
         .unwrap();
     let (_, sp) = h.call("GET", &path, None).await;
-    assert_eq!(sp["muted"], true);
+    assert_eq!(sp["participation_mode"], "record");
     assert_eq!(sp["configured"], false);
     assert!(
         sp["suggest_quiet"].as_str().unwrap_or("").contains("告警"),

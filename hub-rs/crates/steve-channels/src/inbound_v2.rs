@@ -922,7 +922,7 @@ fn ensure_space_row(
             bot_count,
             has_external,
             membership_verified_conn: None,
-            muted: false,
+            participation_mode: steve_types::ParticipationMode::Active,
             now,
             platform: facts.platform.as_deref(),
         },

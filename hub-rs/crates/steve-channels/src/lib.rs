@@ -135,6 +135,7 @@ pub mod im_mcp;
 pub mod inbound;
 pub mod inbound_v2;
 pub mod incoming_reactions;
+pub mod item_source;
 pub mod lifecycle;
 pub mod live_turn;
 pub mod media;

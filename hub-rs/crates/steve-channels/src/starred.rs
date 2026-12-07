@@ -8,7 +8,7 @@
 //! **What reaches you**: a message from a starred person that is meant for you — a private chat, an
 //! @ of you, or a reply to you in a group — becomes a personal notification ([`crate::notifications`],
 //! kind `starred`, urgency `high`) through your own notification policy and its route. It does so
-//! whatever the space's replies are set to (the rules, 只记录 `muted`, `reply_as_you = record`, no
+//! whatever the space's replies are set to (the rules, 只记录 `participation_mode = record`, no
 //! voice there, no grant to send as you): those decide what is drafted or asked for you, this only
 //! tells you. Under `digest` it goes out now only to the private chat you chose for it, else it stays
 //! in your inbox, as under `log`; quiet hours hold it unless you allowed starred contacts through
@@ -26,7 +26,7 @@
 //! **What does not**: anything you are there for yourself — you answered it or are chatting there,
 //! in any space of the chat ([`crate::presence::owner_engaged_chat`]), asked when the message comes
 //! in and again before it is sent, so nothing goes out once you replied; a chat you set aside in any
-//! of its spaces (不提醒, 屏蔽, `reply_as_you = off`, which win over the star); the same sender's next
+//! of its spaces (不提醒, 屏蔽, `participation_mode = off`, which win over the star); the same sender's next
 //! messages while you have not spoken there since the last notification (one per stretch of talk).
 //! The star never makes a draft: what is drafted or asked is still the rules' and the composer's
 //! ([`crate::decide`]: a starred contact's card). Purging or deleting the message purges every copy
@@ -36,7 +36,7 @@ use steve_modules::Caller;
 use steve_store::channel_message_repo::starred::{self as repo, Message as Stored};
 
 use crate::inbound::{Inbound, Next};
-use crate::spaces::{self, Attention, Mode, ReplyAsYou};
+use crate::spaces::{self, Attention, Mode, ParticipationMode};
 use crate::{ChannelResult, Channels};
 
 /// The notification's head.
@@ -75,11 +75,11 @@ pub const LABEL_AGAIN: &str = "⭐ 星标联系人，刚提醒过你，不重复
 pub const LABEL_POLICY_OFF: &str = "⭐ 星标联系人，你的个人通知没打开，没有单独提醒";
 pub const LABEL_YOU_THERE: &str = "⭐ 星标联系人，你已在这里，不单独提醒";
 
-/// The space is set aside for the star: 不提醒 or 屏蔽, or `reply_as_you = off` (Steve leaves it
-/// alone on your account).
+/// The space is set aside for the star: 不提醒 or 屏蔽, or `participation_mode = off` (Steve leaves
+/// it alone on your account).
 pub fn set_aside(r: &mut impl steve_store::Read, space: &str) -> ChannelResult<bool> {
     let set = spaces::settings(r, space)?;
-    Ok(set.attention >= Attention::Quiet || set.reply_as_you == ReplyAsYou::Off)
+    Ok(set.attention >= Attention::Quiet || set.participation_mode == ParticipationMode::Off)
 }
 
 /// How a message reached you, in the notification.
