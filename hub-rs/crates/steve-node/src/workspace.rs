@@ -403,6 +403,7 @@ impl Commands {
             deadline,
             false,
             GitLaunch::ReadOnlyAudited(&shadow),
+            std::time::Instant::now(),
         )
     }
 
@@ -447,6 +448,7 @@ impl Commands {
                 shadow: &shadow,
                 writable: Vec::new(),
             },
+            std::time::Instant::now(),
         )
     }
 
@@ -490,6 +492,7 @@ impl Commands {
                         shadow: &shadow,
                         writable: vec![objects_dir.clone()],
                     },
+                    std::time::Instant::now(),
                 )
                 .map_err(Failed::into_api_error)?;
             if r.truncated {
@@ -568,6 +571,7 @@ impl Commands {
             deadline,
             git_touches_worktrees(args),
             GitLaunch::WriteAudited { shadow, writable },
+            std::time::Instant::now(),
         )
         .map_err(Failed::into_api_error)
     }
@@ -631,24 +635,28 @@ impl Commands {
                 deadline,
             )
             .map_err(Failed::into_api_error)?;
-        let target = if url_ran.code == Some(0) {
-            let raw = String::from_utf8_lossy(&url_ran.stdout).trim().to_string();
-            if raw.is_empty() {
+        let target = match url_ran.code {
+            Some(0) => {
+                let raw = String::from_utf8_lossy(&url_ran.stdout).trim().to_string();
+                if raw.is_empty() {
+                    return Err(Error::new(
+                        Code::Invalid,
+                        format!("unknown remote: {remote}"),
+                    ));
+                }
+                raw
+            }
+            Some(_) => {
                 return Err(Error::new(
                     Code::Invalid,
-                    format!("unknown remote: {remote}"),
+                    if url_ran.stderr.is_empty() {
+                        format!("unknown remote: {remote}")
+                    } else {
+                        url_ran.stderr
+                    },
                 ));
             }
-            raw
-        } else {
-            return Err(Error::new(
-                Code::Invalid,
-                if url_ran.stderr.is_empty() {
-                    format!("unknown remote: {remote}")
-                } else {
-                    url_ran.stderr
-                },
-            ));
+            None => return Err(Error::new(Code::Internal, "git cancelled or timed out")),
         };
         let target = validate_git_remote(&target)
             .map_err(|e| Error::new(Code::Invalid, format!("disallowed git remote URL: {e:?}")))?;
@@ -678,14 +686,19 @@ impl Commands {
         let target = match self.audited_remote_url(dir, remote, deadline) {
             Ok(t) => t,
             Err(e) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         };
         let empty_tmp = match self.create_staging_tempdir(".steve-ls-remote-") {
             Ok(d) => d,
             Err(e) => {
-                record_host_git_metrics(OP, "error", "none", started);
+                record_host_git_metrics(OP, HostGitOutcome::Error, HostGitConfine::None, started);
                 return Err(e);
             }
         };
@@ -703,6 +716,7 @@ impl Commands {
                     git_dir: &unused_git_dir,
                     op: OP,
                 },
+                started,
             )
             .map_err(Failed::into_api_error)?;
         if r.code.is_none() {
@@ -726,7 +740,12 @@ impl Commands {
         let target = match self.audited_remote_url(dir, remote, deadline) {
             Ok(t) => t,
             Err(e) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         };
@@ -735,11 +754,21 @@ impl Commands {
         let repo_root = match discover_git_root_within(dir, Some(&roots), Some(homes)) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::Rejected,
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(Error::new(Code::Invalid, "not a git repository"));
             }
             Err(e) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         };
@@ -754,14 +783,19 @@ impl Commands {
         ) {
             Ok(s) => s,
             Err(e) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         };
         let empty_cwd = match self.create_staging_tempdir(".steve-fetch-cwd-") {
             Ok(d) => d,
             Err(e) => {
-                record_host_git_metrics(OP, "error", "none", started);
+                record_host_git_metrics(OP, HostGitOutcome::Error, HostGitConfine::None, started);
                 return Err(e);
             }
         };
@@ -789,6 +823,7 @@ impl Commands {
                     git_dir: &shadow.shadow_dir,
                     op: OP,
                 },
+                started,
             )
             .map_err(Failed::into_api_error)?;
         if r.code == Some(0) {
@@ -810,14 +845,19 @@ impl Commands {
         let target = match self.audited_remote_url(dir, remote, deadline) {
             Ok(t) => t,
             Err(e) => {
-                record_host_git_metrics(OP, "rejected", "none", started);
+                record_host_git_metrics(
+                    OP,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         };
         let empty_tmp = match self.create_staging_tempdir(".steve-symref-") {
             Ok(d) => d,
             Err(e) => {
-                record_host_git_metrics(OP, "error", "none", started);
+                record_host_git_metrics(OP, HostGitOutcome::Error, HostGitConfine::None, started);
                 return Err(e);
             }
         };
@@ -835,6 +875,7 @@ impl Commands {
                     git_dir: &unused_git_dir,
                     op: OP,
                 },
+                started,
             )
             .map_err(Failed::into_api_error)?;
         if r.code != Some(0) {
@@ -968,11 +1009,18 @@ impl Commands {
         limit: std::time::Duration,
         lock_worktrees: bool,
         launch: GitLaunch<'_>,
+        wall_started: std::time::Instant,
     ) -> Result<Ran, Failed> {
         use std::os::fd::AsRawFd;
         use std::sync::atomic::Ordering;
         let session = control_session(&self.op);
         if self.inner.closed.load(Ordering::SeqCst) {
+            record_host_git_metrics(
+                launch.op_name(),
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                wall_started,
+            );
             return Err(Failed::Pipe("node shutting down".into()));
         }
         let started_at = std::time::Instant::now();
@@ -997,9 +1045,21 @@ impl Commands {
                     break None;
                 }
                 if self.inner.closed.load(Ordering::SeqCst) {
+                    record_host_git_metrics(
+                        launch.op_name(),
+                        HostGitOutcome::Error,
+                        HostGitConfine::None,
+                        wall_started,
+                    );
                     return Err(Failed::Pipe("node shutting down".into()));
                 }
                 if std::time::Instant::now() >= deadline {
+                    record_host_git_metrics(
+                        launch.op_name(),
+                        HostGitOutcome::Error,
+                        HostGitConfine::None,
+                        wall_started,
+                    );
                     return Ok(Ran {
                         code: None,
                         stdout: Vec::new(),
@@ -1022,7 +1082,7 @@ impl Commands {
             mut err,
             metric,
             wall_started,
-        } = self.open_git_pipes(dir, args, env, input, &session, launch)?;
+        } = self.open_git_pipes(dir, args, env, input, &session, launch, wall_started)?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut truncated = false;
@@ -1068,23 +1128,19 @@ impl Commands {
             let _ = drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
         }
         if !crate::procs::wait_gone(pid, started).gone() {
-            record_host_git_metrics(metric.0, "error", metric.1, wall_started);
+            record_host_git_metrics(metric.0, HostGitOutcome::Error, metric.1, wall_started);
             return Err(Failed::Pipe("git group stop uncertain".into()));
         }
         if let Err(e) = self.inner.j.tx(|t| t.drop_proc(&session, pid)) {
-            record_host_git_metrics(metric.0, "error", metric.1, wall_started);
+            record_host_git_metrics(metric.0, HostGitOutcome::Error, metric.1, wall_started);
             return Err(Failed::Pipe(e.to_string()));
         }
         if let Some(f) = feeding {
             let _ = f.join();
         }
+        let outcome = status.map_or(HostGitOutcome::Error, HostGitOutcome::from_exit_status);
         let code = status.map(|s| s.code().unwrap_or(-1));
-        record_host_git_metrics(
-            metric.0,
-            if code == Some(0) { "ok" } else { "error" },
-            metric.1,
-            wall_started,
-        );
+        record_host_git_metrics(metric.0, outcome, metric.1, wall_started);
         Ok(Ran {
             code,
             stdout,
@@ -1094,6 +1150,7 @@ impl Commands {
     }
 
     /// Register the child before releasing its go pipe, then make both output pipes bounded.
+    #[allow(clippy::too_many_arguments)]
     fn open_git_pipes(
         &self,
         dir: &Path,
@@ -1102,12 +1159,12 @@ impl Commands {
         input: &[u8],
         session: &SessionId,
         launch: GitLaunch<'_>,
+        wall_started: std::time::Instant,
     ) -> Result<GitPipes, Failed> {
         use std::ffi::OsString;
         use std::io::Write;
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         use std::process::Stdio;
-        let wall_started = std::time::Instant::now();
         let launch_op = launch.op_name();
         let path_env = std::env::var_os("PATH");
         let git_bin = steve_runtime::process::resolve_program(
@@ -1116,7 +1173,12 @@ impl Commands {
             None,
         )
         .map_err(|e| {
-            record_host_git_metrics(launch_op, "error", "none", wall_started);
+            record_host_git_metrics(
+                launch_op,
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                wall_started,
+            );
             Failed::Pipe(e.to_string())
         })?;
         let work_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -1153,7 +1215,12 @@ impl Commands {
                         user_home,
                     )
                     .map_err(|e| {
-                        record_host_git_metrics(launch_op, "refused", "confined", wall_started);
+                        record_host_git_metrics(
+                            launch_op,
+                            HostGitOutcome::Refused,
+                            HostGitConfine::Confined,
+                            wall_started,
+                        );
                         Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
                     })?;
                 warn_if_host_git_unconfined(launch_op, &wrapped);
@@ -1164,7 +1231,12 @@ impl Commands {
                     None,
                 )
                 .map_err(|e| {
-                    record_host_git_metrics(launch_op, "error", confine_label, wall_started);
+                    record_host_git_metrics(
+                        launch_op,
+                        HostGitOutcome::Error,
+                        confine_label,
+                        wall_started,
+                    );
                     Failed::Pipe(e.to_string())
                 })?;
                 let mut c = Command::new(&prog);
@@ -1204,7 +1276,12 @@ impl Commands {
                         user_home,
                     )
                     .map_err(|e| {
-                        record_host_git_metrics(launch_op, "refused", "confined", wall_started);
+                        record_host_git_metrics(
+                            launch_op,
+                            HostGitOutcome::Refused,
+                            HostGitConfine::Confined,
+                            wall_started,
+                        );
                         Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
                     })?;
                 warn_if_host_git_unconfined(launch_op, &wrapped);
@@ -1215,7 +1292,12 @@ impl Commands {
                     None,
                 )
                 .map_err(|e| {
-                    record_host_git_metrics(launch_op, "error", confine_label, wall_started);
+                    record_host_git_metrics(
+                        launch_op,
+                        HostGitOutcome::Error,
+                        confine_label,
+                        wall_started,
+                    );
                     Failed::Pipe(e.to_string())
                 })?;
                 let mut c = Command::new(&prog);
@@ -1249,7 +1331,7 @@ impl Commands {
                     .env("GIT_ATTR_NOSYSTEM", "1")
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .env("LC_ALL", "C");
-                (c, "none")
+                (c, HostGitConfine::None)
             }
         };
         for (name, _) in std::env::vars_os() {
@@ -1268,7 +1350,12 @@ impl Commands {
         {
             Ok(child) => child,
             Err(e) => {
-                record_host_git_metrics(launch_op, "error", confine_label, wall_started);
+                record_host_git_metrics(
+                    launch_op,
+                    HostGitOutcome::Error,
+                    confine_label,
+                    wall_started,
+                );
                 return Err(Failed::Pipe(e.to_string()));
             }
         };
@@ -1287,7 +1374,12 @@ impl Commands {
             drop(child.stdin.take());
             let _ = child.kill();
             let _ = child.wait();
-            record_host_git_metrics(launch_op, "error", confine_label, wall_started);
+            record_host_git_metrics(
+                launch_op,
+                HostGitOutcome::Error,
+                confine_label,
+                wall_started,
+            );
             return Err(Failed::Pipe(e.to_string()));
         }
         let mut pipe = child.stdin.take().expect("pipe");
@@ -1313,7 +1405,12 @@ impl Commands {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                record_host_git_metrics(launch_op, "error", confine_label, wall_started);
+                record_host_git_metrics(
+                    launch_op,
+                    HostGitOutcome::Error,
+                    confine_label,
+                    wall_started,
+                );
                 return Err(Failed::Pipe(
                     "cannot bound git pipes; process evidence retained".into(),
                 ));
@@ -1342,7 +1439,7 @@ struct GitPipes {
     feeding: Option<std::thread::JoinHandle<()>>,
     out: std::process::ChildStdout,
     err: std::process::ChildStderr,
-    metric: (&'static str, &'static str),
+    metric: (&'static str, HostGitConfine),
     wall_started: std::time::Instant,
 }
 
@@ -3211,17 +3308,64 @@ pub struct HostGitContext<'a> {
     pub roots: Option<&'a [Root]>,
 }
 
+pub(crate) use steve_confine::HostGitConfine;
+
+/// Closed-set outcome label for `steve_node_host_git_total{outcome=...}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostGitOutcome {
+    /// Git exited normally with status `0`.
+    Ok,
+    /// Git exited normally with a non-zero exit code (e.g. `merge-base --is-ancestor`,
+    /// `rev-parse --verify --quiet`, `config --get`, or a rebase conflict).
+    NonZero,
+    /// Rejected before spawning Git due to invalid input, untrusted repository layout, or
+    /// disallowed remote policy (`Code::Invalid` or `Code::Forbidden`).
+    Rejected,
+    /// Refused by the host-side Git confinement wrapper (`HostGitConfineError`).
+    Refused,
+    /// Steve-side or process execution failure (resolve/spawn/pipe/journal IO error, Node
+    /// shutdown, lock wait timeout, command timeout/cancellation, or signal termination).
+    Error,
+}
+
+impl HostGitOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NonZero => "nonzero",
+            Self::Rejected => "rejected",
+            Self::Refused => "refused",
+            Self::Error => "error",
+        }
+    }
+
+    pub(crate) fn from_exit_status(status: std::process::ExitStatus) -> Self {
+        match status.code() {
+            Some(0) => Self::Ok,
+            Some(_) => Self::NonZero,
+            None => Self::Error,
+        }
+    }
+
+    pub(crate) fn from_api_error(err: &Error) -> Self {
+        match err.code {
+            Code::Invalid | Code::Forbidden => Self::Rejected,
+            _ => Self::Error,
+        }
+    }
+}
+
 pub(crate) fn record_host_git_metrics(
     op: &'static str,
-    outcome: &'static str,
-    confine: &'static str,
+    outcome: HostGitOutcome,
+    confine: HostGitConfine,
     started: std::time::Instant,
 ) {
     metrics::counter!(
         "steve_node_host_git_total",
         "op" => op,
-        "outcome" => outcome,
-        "confine" => confine,
+        "outcome" => outcome.as_str(),
+        "confine" => confine.as_str(),
     )
     .increment(1);
     metrics::histogram!("steve_node_host_git_seconds", "op" => op)
@@ -3252,11 +3396,21 @@ pub(crate) fn run_untrusted_readonly_git_raw(
         match discover_git_root_within(dir, ctx.roots, Some(ctx.homes)) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                record_host_git_metrics(op, "rejected", "none", started);
+                record_host_git_metrics(
+                    op,
+                    HostGitOutcome::Rejected,
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(Error::new(Code::Invalid, "not a git repository"));
             }
             Err(e) => {
-                record_host_git_metrics(op, "rejected", "none", started);
+                record_host_git_metrics(
+                    op,
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
                 return Err(e);
             }
         }
@@ -3272,7 +3426,12 @@ pub(crate) fn run_untrusted_readonly_git_raw(
     ) {
         Ok(s) => s,
         Err(e) => {
-            record_host_git_metrics(op, "rejected", "none", started);
+            record_host_git_metrics(
+                op,
+                HostGitOutcome::from_api_error(&e),
+                HostGitConfine::None,
+                started,
+            );
             return Err(e);
         }
     };
@@ -3289,7 +3448,7 @@ pub(crate) fn run_untrusted_readonly_git_raw(
         None,
     )
     .map_err(|e| {
-        record_host_git_metrics(op, "error", "none", started);
+        record_host_git_metrics(op, HostGitOutcome::Error, HostGitConfine::None, started);
         Error::new(Code::Internal, format!("{op}: {e}"))
     })?;
     let wrapped = match ctx.confine.wrap_readonly_host_git(
@@ -3302,7 +3461,12 @@ pub(crate) fn run_untrusted_readonly_git_raw(
     ) {
         Ok(w) => w,
         Err(e) => {
-            record_host_git_metrics(op, "refused", "confined", started);
+            record_host_git_metrics(
+                op,
+                HostGitOutcome::Refused,
+                HostGitConfine::Confined,
+                started,
+            );
             return Err(record_host_git_security_refusal(&e));
         }
     };
@@ -3314,7 +3478,7 @@ pub(crate) fn run_untrusted_readonly_git_raw(
         None,
     )
     .map_err(|e| {
-        record_host_git_metrics(op, "error", confine_label, started);
+        record_host_git_metrics(op, HostGitOutcome::Error, confine_label, started);
         Error::new(Code::Internal, format!("{op}: {e}"))
     })?;
 
@@ -3351,13 +3515,13 @@ pub(crate) fn run_untrusted_readonly_git_raw(
     ) {
         Ok(o) => o,
         Err(e) => {
-            record_host_git_metrics(op, "error", confine_label, started);
+            record_host_git_metrics(op, HostGitOutcome::Error, confine_label, started);
             return Err(Error::new(Code::Internal, format!("{op}: {e}")));
         }
     };
     record_host_git_metrics(
         op,
-        if out.status.success() { "ok" } else { "error" },
+        HostGitOutcome::from_exit_status(out.status),
         confine_label,
         started,
     );
@@ -4151,5 +4315,320 @@ mod tests {
             assert!(sync_regular_file_atomic(&src, &sym_parent.join("dst")).is_err());
             assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
         }
+    }
+
+    #[test]
+    fn host_git_metrics_classify_remote_ops_nonzero_exits_and_pre_spawn_errors() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CounterMap(Arc<Mutex<HashMap<String, u64>>>);
+        struct Inc(Arc<Mutex<HashMap<String, u64>>>, String);
+        impl metrics::CounterFn for Inc {
+            fn increment(&self, value: u64) {
+                *self.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
+            }
+            fn absolute(&self, value: u64) {
+                self.0.lock().unwrap().insert(self.1.clone(), value);
+            }
+        }
+        impl metrics::Recorder for CounterMap {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                let id = format!("{}[{}]", key.name(), labels.join(","));
+                metrics::Counter::from_arc(Arc::new(Inc(self.0.clone(), id)))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        // Pure helper unit assertions.
+        assert_eq!(
+            HostGitOutcome::from_api_error(&Error::new(Code::Invalid, "bad")),
+            HostGitOutcome::Rejected
+        );
+        assert_eq!(
+            HostGitOutcome::from_api_error(&Error::new(Code::Forbidden, "denied")),
+            HostGitOutcome::Rejected
+        );
+        assert_eq!(
+            HostGitOutcome::from_api_error(&Error::new(Code::Internal, "io")),
+            HostGitOutcome::Error
+        );
+        assert_eq!(
+            HostGitOutcome::from_api_error(&Error::new(Code::Unavailable, "off")),
+            HostGitOutcome::Error
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let ok_status = std::process::ExitStatus::from_raw(0);
+            assert_eq!(ok_status.code(), Some(0));
+            assert_eq!(
+                HostGitOutcome::from_exit_status(ok_status),
+                HostGitOutcome::Ok
+            );
+            let nonzero_status = std::process::ExitStatus::from_raw(1 << 8);
+            assert_eq!(nonzero_status.code(), Some(1));
+            assert_eq!(
+                HostGitOutcome::from_exit_status(nonzero_status),
+                HostGitOutcome::NonZero
+            );
+            let signal_status = std::process::ExitStatus::from_raw(9);
+            assert_eq!(signal_status.code(), None);
+            assert_eq!(
+                HostGitOutcome::from_exit_status(signal_status),
+                HostGitOutcome::Error
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let upstream = root.join("upstream");
+        init_repo(&upstream);
+        git_ok(&upstream, &["tag", "v1.0.0"]);
+
+        let repo = root.join("repo");
+        init_repo(&repo);
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        );
+        git_ok(&repo, &["remote", "add", "evil", "ext::sh -c true"]);
+
+        let node_cfg = crate::NodeConfig {
+            ceiling: crate::PolicyCeiling::unlimited(),
+            node: NodeId::new("n_metrics").unwrap(),
+            home: root.join("node-home"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: root.join("steve"),
+                codex_home: root.join("codex"),
+                user_home: root.clone(),
+                version: "0.0.0".into(),
+            },
+            roots: vec![Root {
+                id: RootId::new("r1").unwrap(),
+                display: "r1".into(),
+                path: root.clone(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: Capacity::SESSIONS_DEFAULT,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: crate::Storage::default(),
+        };
+        let node = crate::LocalNode::open(node_cfg).unwrap();
+        let commands = Commands {
+            inner: node.0.clone(),
+            op: OperationId::new("op_metrics_test").unwrap(),
+        };
+
+        let recorder = CounterMap::default();
+        let counts = recorder.0.clone();
+
+        metrics::with_local_recorder(&recorder, || {
+            let tags = commands
+                .ls_remote_tags(&repo, "origin", HOST_GIT_SMALL_OUTPUT_CAP, DEADLINE)
+                .expect("ls_remote_tags ok");
+            assert_eq!(tags.code, Some(0));
+            assert!(String::from_utf8_lossy(&tags.stdout).contains("v1.0.0"));
+
+            let fetched = commands
+                .fetch_remote(&repo, "origin", true, DEADLINE)
+                .expect("fetch_remote ok");
+            assert_eq!(fetched.code, Some(0));
+
+            let default_branch = commands
+                .resolve_remote_default_branch(&repo, "origin", DEADLINE)
+                .expect("resolve_remote_default_branch ok");
+            assert_eq!(default_branch.as_deref(), Some("main"));
+
+            // Normal non-zero Git exits record `nonzero`, not `error`.
+            let probe = commands
+                .read_with(
+                    &repo,
+                    &["rev-parse", "--verify", "--quiet", "refs/heads/missing"],
+                    &[],
+                    &[],
+                    HOST_GIT_SMALL_OUTPUT_CAP,
+                    DEADLINE,
+                )
+                .expect("rev-parse returns Ran");
+            assert_eq!(probe.code, Some(1));
+
+            assert!(
+                commands
+                    .ls_remote_tags(&repo, "missing", HOST_GIT_SMALL_OUTPUT_CAP, DEADLINE)
+                    .is_err()
+            );
+            assert!(
+                commands
+                    .ls_remote_tags(&repo, "evil", HOST_GIT_SMALL_OUTPUT_CAP, DEADLINE)
+                    .is_err()
+            );
+            assert!(
+                commands
+                    .fetch_remote(&repo, "evil", false, DEADLINE)
+                    .is_err()
+            );
+
+            // Pre-spawn shutdown exit records `outcome=error` with `confine=none`.
+            node.0
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let Err(shutdown_err) = commands.read_with(
+                &repo,
+                &["rev-parse", "HEAD"],
+                &[],
+                &[],
+                HOST_GIT_SMALL_OUTPUT_CAP,
+                DEADLINE,
+            ) else {
+                panic!("expected pre-spawn shutdown error");
+            };
+            assert!(matches!(shutdown_err, Failed::Pipe(_)));
+        });
+
+        let recorded = counts.lock().unwrap();
+        let sum_op = |op: &str| -> u64 {
+            let needle = format!("op={op},");
+            recorded
+                .iter()
+                .filter(|(k, _)| k.starts_with("steve_node_host_git_total[") && k.contains(&needle))
+                .map(|(_, v)| *v)
+                .sum()
+        };
+
+        // 1 success ("origin") + 2 rejected ("missing", "evil") = 3 ls_remote_tags calls.
+        assert_eq!(
+            recorded
+                .get("steve_node_host_git_total[confine=none,op=ls_remote_tags,outcome=ok]")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "ls_remote_tags ok count: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .get("steve_node_host_git_total[confine=none,op=ls_remote_tags,outcome=rejected]")
+                .copied()
+                .unwrap_or(0),
+            2,
+            "ls_remote_tags rejected count: {recorded:?}"
+        );
+        assert_eq!(
+            sum_op("ls_remote_tags"),
+            3,
+            "ls_remote_tags total: {recorded:?}"
+        );
+
+        // 1 success ("origin") + 1 rejected ("evil") = 2 fetch_remote calls.
+        assert_eq!(
+            recorded
+                .get("steve_node_host_git_total[confine=none,op=fetch_remote,outcome=ok]")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "fetch_remote ok count: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .get("steve_node_host_git_total[confine=none,op=fetch_remote,outcome=rejected]")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "fetch_remote rejected count: {recorded:?}"
+        );
+        assert_eq!(
+            sum_op("fetch_remote"),
+            2,
+            "fetch_remote total: {recorded:?}"
+        );
+
+        // 1 success ("origin") for resolve_remote_default_branch.
+        assert_eq!(
+            recorded
+                .get(
+                    "steve_node_host_git_total[confine=none,op=resolve_remote_default_branch,outcome=ok]"
+                )
+                .copied()
+                .unwrap_or(0),
+            1,
+            "resolve_remote_default_branch ok count: {recorded:?}"
+        );
+        assert_eq!(
+            sum_op("resolve_remote_default_branch"),
+            1,
+            "resolve_remote_default_branch total: {recorded:?}"
+        );
+
+        // Non-zero exits inside `workspace_read` record `nonzero` (rev-parse + missing remote config),
+        // never `error`; only the pre-spawn shutdown path records `confine=none, outcome=error`.
+        let ws_nonzero: u64 = recorded
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("steve_node_host_git_total[")
+                    && k.contains("op=workspace_read,outcome=nonzero")
+            })
+            .map(|(_, v)| *v)
+            .sum();
+        assert_eq!(ws_nonzero, 2, "workspace_read nonzero count: {recorded:?}");
+        assert_eq!(
+            recorded
+                .get("steve_node_host_git_total[confine=none,op=workspace_read,outcome=error]")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "workspace_read pre-spawn error count: {recorded:?}"
+        );
     }
 }

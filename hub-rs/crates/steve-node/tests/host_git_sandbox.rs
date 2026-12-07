@@ -1524,11 +1524,19 @@ fn host_git_runs_unconfined_when_backend_is_off_and_records_metric() {
     let user_home = root.join("user");
     let worktrees_root = root.join("worktrees");
     let repo = root.join("repo");
-    for d in [&steve_home, &node_home, &user_home, &worktrees_root] {
+    let empty_repo = root.join("empty-repo");
+    for d in [
+        &steve_home,
+        &node_home,
+        &user_home,
+        &worktrees_root,
+        &empty_repo,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
     workspace::ensure_protected_node_subdir(&node_home, NODE_STAGING_DIR).unwrap();
     init_repo(&repo);
+    git_ok(&empty_repo, &["init", "-b", "main"]);
     let wt_clean = worktrees_root.join("wt-clean");
     git_ok(
         &repo,
@@ -1573,6 +1581,19 @@ fn host_git_runs_unconfined_when_backend_is_off_and_records_metric() {
         .expect("unconfined head check succeeds")
         .expect("HEAD resolved");
         assert!(!head.is_empty());
+
+        let missing_head = workspace::untrusted_head_of(
+            &empty_repo,
+            &off_confine,
+            homes,
+            Some(&user_home),
+            Duration::from_secs(5),
+            64 * 1024,
+        );
+        assert!(
+            missing_head.is_err(),
+            "unborn repo HEAD probe should return non-zero failure: {missing_head:?}"
+        );
 
         let fp = workspace::fingerprint_in(&repo, &off_confine, homes, Some(&user_home));
         assert!(
@@ -1627,6 +1648,23 @@ fn host_git_runs_unconfined_when_backend_is_off_and_records_metric() {
     assert!(
         unavailable_ok >= 4,
         "expected >=4 unconfined host_git metrics recorded (including housekeeping_write), got {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .get("steve_node_host_git_total[confine=unavailable,op=head_probe,outcome=nonzero]")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "expected non-zero git exit on unborn HEAD to record outcome=nonzero, got {recorded:?}"
+    );
+    let error_count: u64 = recorded
+        .iter()
+        .filter(|(k, _)| k.starts_with("steve_node_host_git_total[") && k.contains("outcome=error"))
+        .map(|(_, v)| *v)
+        .sum();
+    assert_eq!(
+        error_count, 0,
+        "normal non-zero git exit must not record outcome=error, got {recorded:?}"
     );
     let hk_write = recorded
         .get("steve_node_host_git_total[confine=unavailable,op=housekeeping_write,outcome=ok]")

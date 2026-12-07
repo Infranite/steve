@@ -1395,7 +1395,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_node_host_git_total",
         Count,
-        "Host-side Git operations (local audited probes/writes and remote fetch, ls-remote, and clone). Labels: op, outcome (ok, rejected, refused, error), confine (confined, unavailable, none).",
+        "Host-side Git operations (local audited probes/writes and remote fetch, ls-remote, and clone). Labels: op, outcome (ok, nonzero, rejected, refused, error), confine (confined, unavailable, none).",
     ),
     MetricSpec::counter(
         "steve_node_ingest_commits_total",

@@ -1559,8 +1559,12 @@ impl Staging {
         let res = self.clone_repo_inner(remote, branch, progress).await;
         crate::workspace::record_host_git_metrics(
             "project_clone",
-            if res.is_ok() { "ok" } else { "error" },
-            "none",
+            if res.is_ok() {
+                crate::workspace::HostGitOutcome::Ok
+            } else {
+                crate::workspace::HostGitOutcome::Error
+            },
+            crate::workspace::HostGitConfine::None,
             started,
         );
         res
