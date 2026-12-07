@@ -419,6 +419,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             status: DecisionStatus::Open,
             result: None,
+            release_status: None,
             requested_by: "steve".into(),
             resolved_by: None,
             created: Millis(1),

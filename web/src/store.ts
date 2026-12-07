@@ -448,22 +448,8 @@ export function formatReleaseStatus(status: ItemReleaseStatus): Rel {
   }
 }
 /** Single settled decision's release outcome for toast and Inbox Done rows; item cards read `Item.rel` from `ItemView.release_status`. */
-export function relOf(d: { id?: string; kind: string; subject_type: string; status: string; result?: unknown }): Rel | undefined {
-  const r = resultOf(d)
-  if (d.kind !== "approve" || d.subject_type !== "release" || d.status !== "resolved" || !r.approved) return undefined
-  const outcome = r.outcome
-  if (outcome !== "releasing" && outcome !== "not_released" && outcome !== "failed" && outcome !== "released") {
-    return undefined
-  }
-  return formatReleaseStatus({
-    decision_id: d.id ?? "",
-    outcome,
-    target_kind: r.kind === "hub" || r.kind === "web" || r.kind === "hub+web" ? r.kind : undefined,
-    version: typeof r.version === "string" && r.version ? r.version : undefined,
-    reason: typeof r.reason === "string" && r.reason ? r.reason : undefined,
-    note: typeof r.note === "string" && r.note ? r.note : undefined,
-    hub_only: outcome === "failed" && Boolean(r.hub_ok) && !r.web_ok,
-  })
+export function relOf(d: { release_status?: ItemReleaseStatus | null }): Rel | undefined {
+  return d.release_status ? formatReleaseStatus(d.release_status) : undefined
 }
 /* ── alerts that are over ──
  * closed alerts are remembered by the Hub in `thread_notices` (returned in `shell.dismissedAlerts`),

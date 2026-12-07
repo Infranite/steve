@@ -8,8 +8,8 @@ use sea_query::{Alias, Expr, ExprTrait, Order, Query, SelectStatement};
 use serde::{Deserialize, Serialize};
 use steve_types::{
     BotPlacement, CloseKind, ClosedBy, ItemOutcome, ItemParent, ItemPhase, ItemReleaseStatus,
-    ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, Millis, OperationBlocker,
-    ReleaseOutcome, ReleaseTargetKind,
+    ItemSnooze, ItemState, ItemView, ItemWait, Millis, OperationBlocker, ReleaseOutcome,
+    ReleaseTargetKind,
 };
 
 use super::{CHUNK, Page, page, read_ids};
@@ -218,13 +218,8 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
     } else {
         None
     };
-    let Json((_source_label, source_code)) =
-        r.get::<Json<(String, String)>>(19).map_err(|error| {
-            crate::StoreError::Rejected(format!("invalid item source json: {error}"))
-        })?;
-    let source = source_code.parse::<ItemSourceKind>().map_err(|_| {
-        crate::StoreError::Rejected(format!("unknown item source kind: {source_code}"))
-    })?;
+    let raw_source: String = r.get(19)?;
+    let (_source_label, source) = crate::types::parse_item_source_json(&raw_source)?;
     let mut v = ItemView {
         placement: r
             .get::<Option<Json<BotPlacement>>>(31)?
@@ -515,6 +510,49 @@ pub struct ItemText {
     pub goals_list: Vec<Goal>,
 }
 
+/// One corrupt item row skipped during isolated projection loading/flushing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedItemRow {
+    pub ws: String,
+    pub id: String,
+    pub error: crate::ItemSourceError,
+}
+
+/// Result of an isolated [`ItemViews`] batch read: valid hydrated views plus skipped corrupt rows.
+#[derive(Debug, Clone)]
+pub struct ItemViewBatch {
+    pub views: Vec<ItemView>,
+    pub skipped: Vec<SkippedItemRow>,
+}
+
+fn row_isolated(r: &Row<'_>) -> Result<std::result::Result<ItemView, SkippedItemRow>> {
+    match row(r) {
+        Ok(view) => Ok(Ok(view)),
+        Err(crate::StoreError::InvalidItemSource(error)) => Ok(Err(SkippedItemRow {
+            ws: r.get(1)?,
+            id: r.get(0)?,
+            error,
+        })),
+        Err(other) => Err(other),
+    }
+}
+
+fn split_and_hydrate(
+    c: &mut impl Read,
+    rows: Vec<std::result::Result<ItemView, SkippedItemRow>>,
+) -> Result<ItemViewBatch> {
+    let mut valid = Vec::with_capacity(rows.len());
+    let mut skipped = Vec::new();
+    for entry in rows {
+        match entry {
+            Ok(view) => valid.push(view),
+            Err(skip) => skipped.push(skip),
+        }
+    }
+    let views = hydrate(c, valid)?;
+    Ok(ItemViewBatch { views, skipped })
+}
+
 pub struct ItemViews<'a, C>(pub(super) &'a mut C);
 
 impl<C: Read> ItemViews<'_, C> {
@@ -559,9 +597,26 @@ impl<C: Read> ItemViews<'_, C> {
         hydrate(self.0, rows)
     }
 
+    /// Reads hot items while isolating corrupt `items.source` rows into [`ItemViewBatch::skipped`]
+    /// so one bad row never blocks startup snapshot loading.
+    pub fn hot_isolated(&mut self) -> Result<ItemViewBatch> {
+        let rows = self.0.all(
+            select().and_where(Expr::col(Alias::new("archived")).eq(false)),
+            row_isolated,
+        )?;
+        split_and_hydrate(self.0, rows)
+    }
+
     pub fn of(&mut self, ws: &str, ids: &[String]) -> Result<Vec<ItemView>> {
         let rows = read_ids(self.0, select(), ws, ids, row)?;
         hydrate(self.0, rows)
+    }
+
+    /// Reads requested items while isolating corrupt `items.source` rows into
+    /// [`ItemViewBatch::skipped`] so one bad row never stalls workspace view flushes.
+    pub fn of_isolated(&mut self, ws: &str, ids: &[String]) -> Result<ItemViewBatch> {
+        let rows = read_ids(self.0, select(), ws, ids, row_isolated)?;
+        split_and_hydrate(self.0, rows)
     }
 
     pub fn archived(

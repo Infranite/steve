@@ -2,7 +2,7 @@ import { SessionPermission } from "@/approval"
 import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
 import { useItemState, useViewKinds } from "@/data/sync"
-import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
+import { useItemDetail, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
 import { isWorkflowChildItem } from "@/items-hierarchy"
 import { VirtualList } from "@/components/virtual-list"
@@ -574,7 +574,6 @@ export function ItemView({ id }: { id: string }) {
   const i = useItemDetail(id)
   const hasDispatchTimeline = !!i?.tl.some((e) => e[0] === "dispatch")
   const { data: dispatchNodes } = useDispatchNodes(hasDispatchTimeline)
-  useNotices(i?.rel?.tone === "fail")
   const work = useItemState(id)
   useSessionQueue(i?.qs)
 

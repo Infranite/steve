@@ -38,7 +38,9 @@ pub(super) fn hot_all(store: &Store, routes: &RuntimeRoutes) -> steve_store::Res
             .into_iter()
             .map(View::Decision)
             .collect();
-        out.extend(r.item_views().hot()?.into_iter().map(View::Item));
+        let items = r.item_views().hot_isolated()?;
+        record_skipped_items(&items.skipped, "hot");
+        out.extend(items.views.into_iter().map(View::Item));
         out.extend(r.session_views().hot()?.into_iter().map(View::Session));
         out.extend(r.message_views().hot()?.into_iter().map(View::Message));
         for v in &mut out {
@@ -58,7 +60,36 @@ pub(crate) fn read_by_id(
     ws: &str,
     ids: &[String],
 ) -> steve_store::Result<Vec<View>> {
+    store.read(|r| of_with_isolation(r, routes, k, ws, ids, false))
+}
+
+pub(super) fn read_by_id_isolated(
+    store: &Store,
+    routes: &RuntimeRoutes,
+    k: ViewKind,
+    ws: &str,
+    ids: &[String],
+) -> steve_store::Result<Vec<View>> {
     store.read(|r| of(r, routes, k, ws, ids))
+}
+
+fn record_skipped_items(skipped: &[steve_store::views::SkippedItemRow], phase: &'static str) {
+    for row in skipped {
+        tracing::error!(
+            ws = %row.ws,
+            item_id = %row.id,
+            phase,
+            reason = row.error.reason_code(),
+            error = %row.error,
+            "projection: skipping item row with unreadable source"
+        );
+        metrics::counter!(
+            "steve_projection_skipped_rows_total",
+            "kind" => "item",
+            "reason" => row.error.reason_code()
+        )
+        .increment(1);
+    }
 }
 
 pub(super) fn of(
@@ -68,6 +99,17 @@ pub(super) fn of(
     ws: &str,
     ids: &[String],
 ) -> steve_store::Result<Vec<View>> {
+    of_with_isolation(r, routes, k, ws, ids, true)
+}
+
+fn of_with_isolation(
+    r: &mut impl Views,
+    routes: &RuntimeRoutes,
+    k: ViewKind,
+    ws: &str,
+    ids: &[String],
+    isolate: bool,
+) -> steve_store::Result<Vec<View>> {
     let mut views: Vec<View> = match k {
         ViewKind::Decision => r
             .decision_views()
@@ -75,6 +117,11 @@ pub(super) fn of(
             .into_iter()
             .map(View::Decision)
             .collect(),
+        ViewKind::Item if isolate => {
+            let items = r.item_views().of_isolated(ws, ids)?;
+            record_skipped_items(&items.skipped, "of");
+            items.views.into_iter().map(View::Item).collect()
+        }
         ViewKind::Item => r
             .item_views()
             .of(ws, ids)?

@@ -7,4 +7,4 @@
  * `Workflow` represents retired dynamic work-graph child items retained only in closed history
  * (migration 142); new items must satisfy [`Self::is_creatable`].
  */
-export type ItemSourceKind = "chat" | "manual" | "sig" | "chan" | "mail" | "sched" | "fork" | "script" | "mcp" | "a2a" | "workflow";
+export type ItemSourceKind = "chat" | "chat_proposal" | "manual" | "sig" | "chan" | "mail" | "sched" | "fork" | "script" | "mcp" | "a2a" | "workflow";

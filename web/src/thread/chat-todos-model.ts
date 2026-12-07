@@ -245,6 +245,7 @@ export function sourceKindForTodo(todo: Todo): { kind: ChatTodoSourceKind; label
 
 const ITEM_SOURCE_BUCKET: Record<ItemSourceKind, ChatTodoSourceKind> = {
   chat: "chat",
+  chat_proposal: "chat",
   chan: "chat",
   mail: "mail",
   sched: "calendar",
@@ -264,6 +265,7 @@ const ITEM_SOURCE_BUCKET: Record<ItemSourceKind, ChatTodoSourceKind> = {
 export function sourceKindForItem(source: ItemSourceKind): ChatTodoSourceKind {
   switch (source) {
     case "chat":
+    case "chat_proposal":
     case "chan":
     case "mail":
     case "sched":

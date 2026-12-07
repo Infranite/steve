@@ -300,7 +300,10 @@ async fn create_now(
             deps,
             project,
             tag_ids,
-            source: [steve_i18n::t!("hub.item.source_manual"), "manual".into()],
+            source: (
+                steve_i18n::t!("hub.item.source_manual"),
+                steve_types::ItemSourceKind::Manual,
+            ),
             mode,
             actor: c.me.clone(),
             opening: None,

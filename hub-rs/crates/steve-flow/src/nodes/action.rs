@@ -134,7 +134,7 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
                     .collect()
             })
             .unwrap_or_default(),
-        source: ("定时".into(), "sched".into()),
+        source: ("定时".into(), steve_types::ItemSourceKind::Sched),
         propose,
         proposal_prompt: None,
         proposal_draft: None,
@@ -880,7 +880,10 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
             .map(str::to_owned),
         project: cfg["project"].as_str().map(String::from),
         tag_ids: super::str_list(cfg, "tags").unwrap_or_default(),
-        source: (source_label(src).to_string(), "sig".into()),
+        source: (
+            source_label(src).to_string(),
+            steve_types::ItemSourceKind::Sig,
+        ),
         propose,
         proposal_prompt,
         proposal_draft,

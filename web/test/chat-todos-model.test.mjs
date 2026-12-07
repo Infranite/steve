@@ -851,6 +851,7 @@ test("buildChatTodoRows shows sendUnknown instead of sendFailed for uncertain fa
 test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejects unknown values", () => {
   const expected = {
     chat: "chat",
+    chat_proposal: "chat",
     chan: "chat",
     mail: "mail",
     sched: "calendar",
@@ -877,10 +878,12 @@ test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejec
       // Localized label in src[0] says "对话", while canonical Hub code is "sig" -> must map to "signal".
       item({ id: "ST-SIG", t: "Signal item", st: "done", source: "sig", src: ["对话", "sig"], updated: NOW - 5 * MIN }),
       item({ id: "ST-MCP", t: "MCP item", st: "run", source: "mcp", src: ["MCP · external", "mcp"], dispatching: true, updated: NOW - 2 * MIN }),
+      item({ id: "ST-PROP", t: "Chat proposal", st: "run", source: "chat_proposal", src: ["对话里别人的提议", "chat_proposal"], dispatching: true, updated: NOW - 1 * MIN }),
     ],
     sessions: [],
     todos: [],
   })
   assert.equal(built.doneToday.find((r) => r.entityId === "ST-SIG")?.sourceKind, "signal")
   assert.equal(built.running.find((r) => r.entityId === "ST-MCP")?.sourceKind, "integration")
+  assert.equal(built.running.find((r) => r.entityId === "ST-PROP")?.sourceKind, "chat")
 })

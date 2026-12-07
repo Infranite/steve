@@ -812,7 +812,7 @@ try {
             goalsList: [{ version: 1, text: "修复对账任务凌晨超时", created: NOW - 25 * 60_000 }],
             planRounds: [], timeline: [],
             artifacts: [{ id: "art_pr_218", kind: "pr", title: "PR #218 · 并发拉取对账流水", location: "https://github.com/acme/billing-api/pull/218", created: NOW - 4 * 60_000, delivery_id: null }],
-            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
+            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
             dependents: [], annotations: [], thread: { follow: true, origin_msg: "m_origin_205" },
           })
         }

@@ -532,7 +532,10 @@ async fn r1_real_runs_ignore_and_create_items_linked_from_the_event() {
     .await;
     let req = &e.core.created()[0];
     assert!(req.propose);
-    assert_eq!(req.source, ("邮件".to_string(), "sig".to_string()));
+    assert_eq!(
+        req.source,
+        ("邮件".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert_eq!(req.bot, None);
     assert!(req.goal.contains("请在 11-05 前付款"));
     let item = req_item(&e, &evt);
@@ -1343,7 +1346,10 @@ async fn item_goals_quote_only_what_came_from_outside() {
     })
     .await;
     let req = e.core.created()[0].clone();
-    assert_eq!(req.source, ("手动".to_string(), "sig".to_string()));
+    assert_eq!(
+        req.source,
+        ("手动".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert_eq!(req.goal, "每天汇总后发到群里：销售");
     assert!(!req.goal.contains(UNTRUSTED_OPEN));
 

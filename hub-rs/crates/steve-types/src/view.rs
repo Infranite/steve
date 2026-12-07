@@ -155,7 +155,6 @@ pub struct ItemView {
     Clone,
     Copy,
     Debug,
-    Default,
     PartialEq,
     Eq,
     Hash,
@@ -171,8 +170,8 @@ pub struct ItemView {
 #[strum(serialize_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum ItemSourceKind {
-    #[default]
     Chat,
+    ChatProposal,
     Manual,
     Sig,
     Chan,
@@ -186,8 +185,9 @@ pub enum ItemSourceKind {
 }
 
 impl ItemSourceKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Chat,
+        Self::ChatProposal,
         Self::Manual,
         Self::Sig,
         Self::Chan,
@@ -203,6 +203,7 @@ impl ItemSourceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::ChatProposal => "chat_proposal",
             Self::Manual => "manual",
             Self::Sig => "sig",
             Self::Chan => "chan",
@@ -589,6 +590,10 @@ pub struct DecisionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub wait: Option<WaitContract>,
+    /// Canonical outcome of an approved `approve`/`release` decision, decoded by the Hub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_status: Option<ItemReleaseStatus>,
 }
 
 /// The text shown on a decision card.

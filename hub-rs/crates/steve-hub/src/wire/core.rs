@@ -36,7 +36,7 @@ pub struct CreateItem {
     /// `None` → the bot's default project; `Some(None)` → explicitly no project.
     pub project: Option<Option<String>>,
     pub tag_ids: Vec<String>,
-    pub source: [String; 2],
+    pub source: (String, steve_types::ItemSourceKind),
     /// `start` or `propose`.
     pub mode: String,
     pub actor: String,
@@ -175,6 +175,10 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Store(steve_store::StoreError::TypedConflict(c)) => BackendError {
             status: 409,
             message: super::store::conflict_shown(&c),
+        },
+        CoreError::Store(steve_store::StoreError::InvalidItemSource(error)) => BackendError {
+            status: 400,
+            message: error.to_string(),
         },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
@@ -1504,7 +1508,7 @@ impl CoreDomain {
 
     pub async fn create_item(&self, p: CreateItem) -> Result<Obj, crate::error::ApiError> {
         let c = self.core.clone();
-        let [a, b] = p.source;
+        let (a, b) = p.source;
         let n = steve_core::CreateItem {
             ws: p.ws,
             goal: p.goal,

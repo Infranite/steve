@@ -107,7 +107,7 @@ impl Core for FakeCore {
                     title: &req.title,
                     bot: &bot,
                     project: req.project.as_deref(),
-                    source: &json!([req.source.0, req.source.1]),
+                    source: &json!([req.source.0, req.source.1.as_str()]),
                     requester: req.requester.as_deref(),
                     tag_ids: &req.tag_ids,
                     propose: req.propose,

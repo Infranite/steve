@@ -38,7 +38,7 @@ pub struct NewItem {
     pub project_id: Option<String>,
     pub kind: Option<String>,
     pub phase: Option<ItemPhase>,
-    pub source: Option<(String, String)>,
+    pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
     /// Written in the same transaction; for a task item they may hold at most one category
     /// ([`super::kinds::checked`]); ambiguous multiple categories are refused.
@@ -197,18 +197,16 @@ impl Items<'_> {
             let id = if task { format!("{prefix}-{no}") } else { uid("chat") };
             let t = now();
             let source = match &p.source {
-                Some((label, code)) => {
-                    let parsed = code.parse::<steve_types::ItemSourceKind>().map_err(|_| {
-                        crate::StoreError::Rejected(format!("unknown item source kind: {code}"))
-                    })?;
-                    if !parsed.is_creatable() {
-                        return Err(crate::StoreError::Rejected(format!(
-                            "retired item source kind: {code}"
-                        )));
+                Some((label, kind)) => {
+                    if !kind.is_creatable() {
+                        return Err(crate::ItemSourceError::RetiredKind {
+                            code: kind.as_str().to_owned(),
+                        }
+                        .into());
                     }
-                    to_json(&(label, code))?
+                    to_json(&(label, kind))?
                 }
-                None => r#"["对话","chat"]"#.to_string(),
+                None => to_json(&("对话", steve_types::ItemSourceKind::Chat))?,
             };
             let parent = p.parent.as_ref().map(to_json).transpose()?;
             tx.run(

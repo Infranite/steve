@@ -1884,6 +1884,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Buckets::Default,
         "One reconciliation of every workspace's hot views.",
     ),
+    MetricSpec::counter(
+        "steve_projection_skipped_rows_total",
+        Count,
+        "Rows skipped while reading projection views instead of stalling the workspace. Labels: kind, reason.",
+    ),
     MetricSpec::histogram(
         "steve_projection_snapshot_store_calls",
         Count,

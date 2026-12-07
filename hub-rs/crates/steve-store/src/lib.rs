@@ -202,6 +202,9 @@ pub enum StoreError {
     /// A notice payload violated the `thread_notices` causal-key contract.
     #[error(transparent)]
     InvalidNotice(#[from] NoticeContractError),
+    /// An item row's `source` JSON failed typed `ItemSourceKind` decoding or creation rules.
+    #[error(transparent)]
+    InvalidItemSource(#[from] ItemSourceError),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]
@@ -218,6 +221,28 @@ pub enum StoreError {
     /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
     #[error("Steve message in main thread without item_id requires a non-empty metadata object")]
     UntypedSteveMessage,
+}
+
+/// Typed decode and creation errors for `items.source`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ItemSourceError {
+    #[error("invalid item source json: {message}")]
+    InvalidJson { message: String },
+    #[error("unknown item source kind: {code}")]
+    UnknownKind { code: String },
+    #[error("retired item source kind: {code}")]
+    RetiredKind { code: String },
+}
+
+impl ItemSourceError {
+    /// Stable metric/log reason tag for item-source failures.
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidJson { .. } => "invalid_source_json",
+            Self::UnknownKind { .. } => "unknown_source_kind",
+            Self::RetiredKind { .. } => "retired_source_kind",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -650,11 +650,12 @@ test("an approved release that was not released says so by its outcome in en, no
   const s = harness().store
   await i18n.default.changeLanguage("en")
   try {
-    const d = (result) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, ...result } })
-    const not = s.relOf(d({ outcome: "not_released" }))
+    const d = (release_status) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", release_status })
+    const not = s.relOf(d({ decision_id: "d1", outcome: "not_released" }))
     assert.equal(not.tone, "fail"); assert.equal(not.outcome, "not_released"); assert.doesNotMatch(not.text, /[一-鿿]/)
-    assert.equal(s.relOf(d({ outcome: "not_released", reason: "no changes" })).outcome, "not_released")
-    assert.equal(s.relOf(d({ outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "not_released", reason: "no changes" })).outcome, "not_released")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf({ id: "d_raw", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, outcome: "released", kind: "hub" } }), undefined)
   } finally { await i18n.default.changeLanguage("zh-CN") }
 })
 

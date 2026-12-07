@@ -41,6 +41,7 @@ struct Env {
 
 impl Env {
     async fn start() -> Self {
+        steve_hub::metrics::install();
         steve_modules::net::forbid_in_this_process();
         let home = tempfile::tempdir().expect("tempdir");
         let h = home.path().to_path_buf();
@@ -1110,38 +1111,29 @@ async fn item_source_kind_parity_and_strict_rejection() {
     let e = Env::start().await;
     let tag = feat_tag(&e.store);
 
-    // 1. Strict write validation rejects retired `workflow` and unknown codes.
+    // 1. Strict write validation rejects retired `workflow`, and unknown codes fail to parse.
     let retired = e.store.items().create(
         WS,
         &NewItem {
             title: "retired workflow".into(),
             goal: "g".into(),
             bot_id: "steve".into(),
-            source: Some(("Workflow".into(), "workflow".into())),
+            source: Some(("Workflow".into(), ItemSourceKind::Workflow)),
             tags: vec![tag.clone()],
             ..Default::default()
         },
     );
     assert!(
-        matches!(retired, Err(StoreError::Rejected(_))),
+        matches!(
+            retired,
+            Err(StoreError::InvalidItemSource(
+                steve_store::ItemSourceError::RetiredKind { ref code }
+            )) if code == "workflow"
+        ),
         "{retired:?}"
     );
 
-    let unknown = e.store.items().create(
-        WS,
-        &NewItem {
-            title: "unknown source".into(),
-            goal: "g".into(),
-            bot_id: "steve".into(),
-            source: Some(("Unknown".into(), "mystery".into())),
-            tags: vec![tag.clone()],
-            ..Default::default()
-        },
-    );
-    assert!(
-        matches!(unknown, Err(StoreError::Rejected(_))),
-        "{unknown:?}"
-    );
+    assert!("mystery".parse::<ItemSourceKind>().is_err());
 
     // 2. Seed one item per creatable `ItemSourceKind`, plus one archived historical `Workflow` item.
     let mut id_by_kind: HashMap<ItemSourceKind, String> = HashMap::new();
@@ -1158,7 +1150,7 @@ async fn item_source_kind_parity_and_strict_rejection() {
                     title: format!("src-{}", kind.as_str()),
                     goal: "g".into(),
                     bot_id: "steve".into(),
-                    source: Some((format!("label-{}", kind.as_str()), kind.as_str().into())),
+                    source: Some((format!("label-{}", kind.as_str()), kind)),
                     tags: vec![tag.clone()],
                     ..Default::default()
                 },
@@ -1306,8 +1298,18 @@ async fn item_source_kind_parity_and_strict_rejection() {
         .store
         .read(|r| r.item_views().of(WS, std::slice::from_ref(&target_id)));
     assert!(
-        matches!(store_err, Err(StoreError::Rejected(_))),
-        "expected Rejected on corrupt source: {store_err:?}"
+        matches!(
+            store_err,
+            Err(StoreError::InvalidItemSource(
+                steve_store::ItemSourceError::UnknownKind { ref code }
+            )) if code == "mystery"
+        ),
+        "expected UnknownKind on corrupt source: {store_err:?}"
+    );
+    let item_err = e.store.items().get(&target_id);
+    assert!(
+        item_err.is_err(),
+        "expected Item::from_row to reject corrupt source: {item_err:?}"
     );
     let (status, err_body) = e
         .call(
@@ -1319,5 +1321,356 @@ async fn item_source_kind_parity_and_strict_rejection() {
     assert!(
         status >= 400,
         "expected HTTP error on corrupt source, got {status}: {err_body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_release_status_parity_across_views_and_settle() {
+    let e = Env::start().await;
+    let tag = feat_tag(&e.store);
+
+    let cases: [(&str, Value, Option<ReleaseOutcome>, bool); 7] = [
+        (
+            "releasing",
+            json!({ "approved": true, "outcome": "releasing", "kind": "hub+web", "version": "0.2.0" }),
+            Some(ReleaseOutcome::Releasing),
+            false,
+        ),
+        (
+            "released",
+            json!({ "approved": true, "outcome": "released", "kind": "hub", "version": "0.2.1" }),
+            Some(ReleaseOutcome::Released),
+            false,
+        ),
+        (
+            "failed_hub_only",
+            json!({ "approved": true, "outcome": "failed", "kind": "hub+web", "hub_ok": true, "web_ok": false, "reason": "web_failed", "note": "check logs" }),
+            Some(ReleaseOutcome::Failed),
+            true,
+        ),
+        (
+            "failed_both",
+            json!({ "approved": true, "outcome": "failed", "kind": "hub+web", "hub_ok": false, "web_ok": false, "reason": "hub_failed" }),
+            Some(ReleaseOutcome::Failed),
+            false,
+        ),
+        (
+            "not_released",
+            json!({ "approved": true, "outcome": "not_released", "kind": "web", "reason": "no_changes" }),
+            Some(ReleaseOutcome::NotReleased),
+            false,
+        ),
+        (
+            "unapproved",
+            json!({ "approved": false, "outcome": "released" }),
+            None,
+            false,
+        ),
+        (
+            "unknown_outcome",
+            json!({ "approved": true, "outcome": "unknown" }),
+            None,
+            false,
+        ),
+    ];
+
+    let mut pairs = Vec::new();
+    for (name, result, expected_outcome, expected_hub_only) in &cases {
+        let item = e
+            .store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: format!("rel-{name}"),
+                    goal: "g".into(),
+                    bot_id: "steve".into(),
+                    tags: vec![tag.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let dec = e
+            .store
+            .decisions()
+            .create(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "release".into(),
+                subject_id: item.id.clone(),
+                item_id: Some(item.id.clone()),
+                question: format!("Release {name}?"),
+                requested_by: "steve".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        e.store
+            .decisions()
+            .resolve(&dec.id, result, DecisionChange::Resolve, None)
+            .unwrap();
+        pairs.push((item.id, dec.id, *expected_outcome, *expected_hub_only));
+    }
+
+    let d_dismissed = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: WS.into(),
+            kind: "approve".into(),
+            subject_type: "release".into(),
+            subject_id: "rel-dismissed".into(),
+            item_id: None,
+            question: "Dismissed release?".into(),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    e.store
+        .decisions()
+        .resolve(
+            &d_dismissed.id,
+            &json!({ "approved": true, "outcome": "released" }),
+            DecisionChange::Dismiss,
+            None,
+        )
+        .unwrap();
+
+    // Settled DecisionView list via HTTP must agree with ItemView.release_status and store views.
+    let (st, page) = e
+        .call(
+            "GET",
+            "/api/views/page?kind=decision&status=settled&since=0",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{page}");
+    let settled_api = page["views"].as_array().expect("settled decision views");
+
+    let dec_ids: Vec<String> = pairs.iter().map(|(_, did, _, _)| did.clone()).collect();
+    let store_decs = e
+        .store
+        .read(|r| r.decision_views().of(WS, &dec_ids))
+        .unwrap();
+
+    for (item_id, dec_id, expected_outcome, expected_hub_only) in &pairs {
+        let item_rel = rel_status(&e.item_by_id(item_id).await);
+        let api_dec = settled_api
+            .iter()
+            .find(|v| v["id"].as_str() == Some(dec_id.as_str()))
+            .expect("settled decision view in API");
+        let api_dec_rel = rel_status(api_dec);
+        let store_dec_rel = store_decs
+            .iter()
+            .find(|v| v.id.as_str() == dec_id.as_str())
+            .and_then(|v| v.release_status.clone());
+
+        assert_eq!(
+            api_dec_rel, item_rel,
+            "API DecisionView vs ItemView for {dec_id}"
+        );
+        assert_eq!(
+            store_dec_rel, item_rel,
+            "Store DecisionView vs ItemView for {dec_id}"
+        );
+        match expected_outcome {
+            Some(outcome) => {
+                let rel = api_dec_rel.expect("release_status");
+                assert_eq!(rel.decision_id.as_str(), dec_id);
+                assert_eq!(rel.outcome, *outcome);
+                assert_eq!(rel.hub_only, *expected_hub_only);
+            }
+            None => assert!(api_dec_rel.is_none(), "expected None for {dec_id}"),
+        }
+    }
+
+    let api_dismissed = settled_api
+        .iter()
+        .find(|v| v["id"].as_str() == Some(d_dismissed.id.as_str()))
+        .expect("dismissed release decision");
+    assert!(rel_status(api_dismissed).is_none());
+
+    // POST /api/decisions/:id must also emit the canonical `release_status` (or omit when rejected).
+    let d_post_yes = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: WS.into(),
+            kind: "approve".into(),
+            subject_type: "release".into(),
+            subject_id: "rel-post-yes".into(),
+            item_id: None,
+            question: "Release yes?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    let (st_yes, body_yes) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", d_post_yes.id),
+            Some(json!({ "choice": "yes", "revision": d_post_yes.revision })),
+        )
+        .await;
+    assert_eq!(st_yes, 200, "{body_yes}");
+    let post_yes_rel = rel_status(&body_yes).expect("POST /api/decisions/:id release_status");
+    assert_eq!(post_yes_rel.decision_id.as_str(), d_post_yes.id);
+    assert_eq!(post_yes_rel.outcome, ReleaseOutcome::NotReleased);
+    assert!(!post_yes_rel.hub_only);
+    let view_yes = e
+        .store
+        .read(|r| {
+            r.decision_views()
+                .of(WS, std::slice::from_ref(&d_post_yes.id))
+        })
+        .unwrap();
+    assert_eq!(view_yes[0].release_status.as_ref(), Some(&post_yes_rel));
+
+    let d_post_no = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: WS.into(),
+            kind: "approve".into(),
+            subject_type: "release".into(),
+            subject_id: "rel-post-no".into(),
+            item_id: None,
+            question: "Release no?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    let (st_no, body_no) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", d_post_no.id),
+            Some(json!({ "choice": "no", "revision": d_post_no.revision })),
+        )
+        .await;
+    assert_eq!(st_no, 200, "{body_no}");
+    assert!(rel_status(&body_no).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn projection_isolates_corrupt_item_source_rows_without_stalling() {
+    let e = Env::start().await;
+    let tag = feat_tag(&e.store);
+    let make_item = |title: &str| {
+        e.store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: title.into(),
+                    goal: title.into(),
+                    bot_id: "steve".into(),
+                    tags: vec![tag.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let good = make_item("good item");
+    let bad_unknown = make_item("bad unknown");
+    let bad_json = make_item("bad json");
+    let (_, initial) = e.item_snapshot().await;
+    assert!(initial.iter().any(|v| v["id"] == good.id));
+    assert!(initial.iter().any(|v| v["id"] == bad_unknown.id));
+    assert!(initial.iter().any(|v| v["id"] == bad_json.id));
+
+    steve_store::testkit::hub::views::set_item_source_json(
+        &e.store,
+        &bad_unknown.id,
+        r#"["Unknown","mystery"]"#,
+    )
+    .unwrap();
+    steve_store::testkit::hub::views::set_item_source_json(&e.store, &bad_json.id, "not-json")
+        .unwrap();
+
+    // Trigger Flush reads on both corrupt rows (via decision events -> `extra_item_ids`),
+    // mutate `good`, and create a fresh valid item.
+    for (idx, bad_id) in [&bad_unknown.id, &bad_json.id].into_iter().enumerate() {
+        e.store
+            .decisions()
+            .create(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "ask".into(),
+                subject_type: "question".into(),
+                subject_id: format!("isolate-http-{idx}"),
+                item_id: Some(bad_id.clone()),
+                question: "Ping corrupt item?".into(),
+                requested_by: "steve".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+    }
+    e.store
+        .items()
+        .patch(
+            &good.id,
+            &ItemPatch {
+                title: Some("good flushed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let good_after = make_item("good after corruption");
+
+    let deadline = tokio::time::Instant::now() + SSE_TIMEOUT;
+    let items = loop {
+        let (_, snap) = e.item_snapshot().await;
+        let has_updated_good = snap
+            .iter()
+            .any(|v| v["id"] == good.id && v["title"] == "good flushed");
+        let has_after = snap.iter().any(|v| v["id"] == good_after.id);
+        let lacks_bad = !snap
+            .iter()
+            .any(|v| v["id"] == bad_unknown.id || v["id"] == bad_json.id);
+        if has_updated_good && has_after && lacks_bad {
+            break snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "projection stalled instead of isolating corrupt item rows: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(items.iter().any(|v| v["id"] == good_after.id));
+
+    // Strict GET /api/views?kind=item&ids=... still errors on a directly requested corrupt item.
+    let (status, _) = e
+        .call(
+            "GET",
+            &format!("/api/views?kind=item&ids={}", bad_unknown.id),
+            None,
+        )
+        .await;
+    assert!(status >= 400);
+
+    let prom = steve_hub::metrics::render().expect("metrics installed");
+    assert!(
+        prom.lines().any(|line| {
+            line.starts_with("steve_projection_skipped_rows_total{")
+                && line.contains("kind=\"item\"")
+                && line.contains("reason=\"unknown_source_kind\"")
+        }),
+        "missing unknown_source_kind counter in metrics:\n{prom}"
+    );
+    assert!(
+        prom.lines().any(|line| {
+            line.starts_with("steve_projection_skipped_rows_total{")
+                && line.contains("kind=\"item\"")
+                && line.contains("reason=\"invalid_source_json\"")
+        }),
+        "missing invalid_source_json counter in metrics:\n{prom}"
     );
 }
