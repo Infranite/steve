@@ -141,7 +141,7 @@ enum AutoRetryDecision {
 }
 
 enum WaitStagingOutcome {
-    State(NodeUpgradeState),
+    State(Box<NodeUpgradeState>),
     Cancelled,
 }
 
@@ -1215,7 +1215,7 @@ impl Upgrades {
                 })
             })? {
             WaitStagingOutcome::Cancelled => return Ok("abandoned".into()),
-            WaitStagingOutcome::State(s) => s,
+            WaitStagingOutcome::State(s) => *s,
         };
         if s.phase != "staged" {
             if s.phase == "abandoned" || *cancel_rx.borrow() {
@@ -1405,7 +1405,7 @@ impl Upgrades {
             if let Ok(s) = status_res
                 && s.phase != "staging"
             {
-                return Ok(WaitStagingOutcome::State(s));
+                return Ok(WaitStagingOutcome::State(Box::new(s)));
             }
             let (done, session_high, node_received, total, path, last_activity, completed_at) =
                 match self.transfers.staging_state(op.as_str()) {
