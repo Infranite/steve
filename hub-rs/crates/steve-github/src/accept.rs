@@ -1201,7 +1201,7 @@ impl GitHub {
             .or_else(|| d.result["decided_by"].as_str())
             .unwrap_or("owner")
             .to_owned();
-        let _ = self.store().write(|tx| {
+        match self.store().write(|tx| {
             tx.audit(
                 &ws,
                 &actor,
@@ -1209,11 +1209,43 @@ impl GitHub {
                 &d.id,
                 &json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),
             )
-            .map_err(ApiError::from)
-        });
-        if let Some(flow) = self.flow() {
+            .map_err(ApiError::from)?;
             let msg = steve_i18n::t!("github.ci.rerun_done", repo = repo.full_name, n = done);
-            let _ = flow.core.post_steve_message(&ws, &msg, json!({})).await;
+            let notice_params = json!({
+                "repo": repo.full_name,
+                "n": done,
+                "decision_id": d.id,
+                "runs": done_list,
+            });
+            steve_store::notify::notify_in_with_code(
+                tx,
+                &ws,
+                "system",
+                "success",
+                &msg,
+                crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
+                &notice_params,
+                d.item_id.as_deref(),
+            )
+            .map_err(ApiError::from)?;
+            Ok::<_, ApiError>(())
+        }) {
+            Ok(()) => crate::ci_triage::NoticeMetric::emitted(
+                crate::ci_triage::GithubNoticeCode::CiRerunDone,
+            )
+            .record(),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws,
+                    repo = %repo.full_name,
+                    error = %err,
+                    "failed to record github ci rerun audit and notice"
+                );
+                crate::ci_triage::NoticeMetric::write_failed(
+                    crate::ci_triage::GithubNoticeCode::CiRerunDone,
+                )
+                .record();
+            }
         }
         Ran::Done(
             json!({"repo": repo.full_name, "runs": run_ids, "rerun_done": done_list, "reran": done}),

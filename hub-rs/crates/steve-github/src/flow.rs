@@ -942,14 +942,6 @@ mod tests {
         async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String> {
             self.0.resume_item(ws, item_id).await
         }
-        async fn post_steve_message(
-            &self,
-            ws: &str,
-            text: &str,
-            meta: Value,
-        ) -> Result<(), String> {
-            self.0.post_steve_message(ws, text, meta).await
-        }
         async fn digest_text(&self, ws: &str) -> Result<String, String> {
             self.0.digest_text(ws).await
         }
@@ -1490,14 +1482,6 @@ mod tests {
         }
         async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String> {
             self.inner.resume_item(ws, item_id).await
-        }
-        async fn post_steve_message(
-            &self,
-            ws: &str,
-            text: &str,
-            meta: Value,
-        ) -> Result<(), String> {
-            self.inner.post_steve_message(ws, text, meta).await
         }
         async fn digest_text(&self, ws: &str) -> Result<String, String> {
             self.inner.digest_text(ws).await

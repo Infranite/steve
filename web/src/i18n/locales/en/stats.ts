@@ -485,7 +485,7 @@ export default {
     kpi: {
       exact: "{{dur}} ({{what}}). {{def}}",
       done: "Items done",
-      doneDef: "Items whose status became Done in this range; an item counts once.",
+      doneDef: "Items whose status became Done in this range; an item counts once, excluding auto-generated GitHub analysis reports.",
       cost: "Est. cost",
       agent: "Agent working time",
       agentDef: "The running time of every agent turn in this range, including items not yet done and conversations without an item.",
@@ -572,7 +572,7 @@ export default {
       rowTitle: "Only this Bot",
       empty: "No Bot had usage in this range.",
       done: "Done",
-      doneDef: "Items done in this range.",
+      doneDef: "Items done in this range, excluding auto-generated GitHub analysis reports.",
       firstPass: "First pass",
       firstPassDef: "Of the items first delivered with a verdict, the share accepted at the first review; below, how many have a verdict.",
       judged_one: "{{count}} with a verdict",
