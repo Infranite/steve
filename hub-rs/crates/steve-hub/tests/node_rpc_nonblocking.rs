@@ -632,6 +632,7 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
         .session_create(&steve_store::NewSession {
             workspace_id: "default".into(),
             item_id: Some(item.id.clone()),
+            cycle: 0,
             bot_id: None,
             harness: "claude-code".into(),
             model: None,

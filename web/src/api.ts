@@ -44,6 +44,7 @@ import type {
   ReasoningEffort,
   ResumeCapability,
   SubagentCapability,
+  ThreadRef,
   UpgradeCapability,
   UsageAttribution,
   UserTimezone,
@@ -487,7 +488,7 @@ export const api = {
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
   me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string; refs?: ThreadRef[] } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}), ...(to.refs?.length ? { refs: to.refs } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),

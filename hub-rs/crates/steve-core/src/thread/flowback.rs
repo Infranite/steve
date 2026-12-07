@@ -672,6 +672,7 @@ mod tests {
             node: None,
             node_tags: vec![],
             deps: deps.into_iter().map(str::to_owned).collect(),
+            relations: vec![],
             group: group.map(str::to_owned),
             recommended: false,
             rationale: None,

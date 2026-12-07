@@ -14,6 +14,7 @@ CREATE TABLE settings (
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    cycle BIGINT NOT NULL DEFAULT 1,
     first_tool_at BIGINT
 );
 CREATE TABLE items (

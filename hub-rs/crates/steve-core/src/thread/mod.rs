@@ -15,6 +15,7 @@ pub(crate) mod progress;
 pub mod project_infer;
 mod reroute;
 pub mod research;
+mod route_action;
 pub mod tags;
 pub mod title;
 
@@ -33,7 +34,7 @@ use crate::Core;
 use crate::error::{CoreError, Result};
 use crate::gateway::{self, FocusItem, Route, RouteCtx, Said};
 use crate::repo::{FileRef, Message};
-use crate::util::{js_head, now};
+use crate::util::{js_head, js_len, now};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -43,8 +44,47 @@ use steve_modules::contacts::item_people::{self, Mention};
 use steve_store::{
     EditQueuedOutcome, StopTaskOutcome, SubmitInput, SubmitOutcome, WithdrawOutcome, thread,
 };
+use steve_types::{MAX_THREAD_REFS, ThreadRef, ThreadRouteDelivery, ThreadRouteRefSource};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum summary length displayed on a thread supplement/reopen card while full text lives in the item timeline.
+pub(crate) const SUPPLEMENT_CARD_SUMMARY_CHARS: usize = 160;
+
+pub(crate) fn make_card_summary(text: &str) -> (String, bool) {
+    let compact: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = text.trim();
+    if js_len(&compact) <= SUPPLEMENT_CARD_SUMMARY_CHARS {
+        (compact, js_len(trimmed) > SUPPLEMENT_CARD_SUMMARY_CHARS)
+    } else {
+        (
+            format!("{}…", js_head(&compact, SUPPLEMENT_CARD_SUMMARY_CHARS - 1)),
+            true,
+        )
+    }
+}
+
+pub(crate) fn record_route_metric(ref_source: ThreadRouteRefSource, delivery: ThreadRouteDelivery) {
+    metrics::counter!(
+        "steve_thread_route_total",
+        "ref_source" => ref_source.as_str(),
+        "delivery" => delivery.as_str(),
+    )
+    .increment(1);
+}
+
+pub(crate) fn record_route_ref_rejected(source: &'static str) {
+    metrics::counter!("steve_thread_route_ref_rejected_total", "source" => source).increment(1);
+}
+
+pub(crate) fn record_route_split_tasks(count: usize) {
+    metrics::histogram!("steve_thread_route_split_tasks").record(count as f64);
+}
 
 static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(\S+)\s*").expect("valid regex"));
 
@@ -289,11 +329,20 @@ pub trait ConvHost: Send + Sync {
     fn said(&self, ws: &str, space: &str, id: &str);
 }
 
-/// Where a message goes besides the router: straight to an item, or quoting a message.
+/// Where a message goes besides the router: straight to an item, quoting a message, or structured refs.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SayTo {
     pub item: Option<String>,
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ThreadRef>,
+}
+
+/// Optional per-turn offer and structured-reference context passed into the thread router.
+#[derive(Default)]
+pub(crate) struct RouteTurnContext<'a> {
+    pub active_offers: Option<gateway::ActiveOfferContext>,
+    pub refs: &'a [ThreadRef],
 }
 
 /// Outcome returned after submitting a message to a thread space.
@@ -415,8 +464,25 @@ pub(crate) fn route_step(r: &Route, d: Option<&decide::Decision>, ms: i64) -> Va
         "guard": d.and_then(|d| d.guard),
         "title": r.title, "project": r.project, "tags": r.tag_ids,
         "newTags": r.new_tags.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        "refItems": r.items,
+        "refWhy": r.item_why,
+        "refRejected": r.item_ref_rejected,
+        "relations": r.relations,
         "why": r.why, "model": r.model, "ms": ms
     })
+}
+
+pub(crate) fn stamp_route_step(
+    step: &mut Value,
+    ref_source: ThreadRouteRefSource,
+    delivery: ThreadRouteDelivery,
+    split_count: usize,
+) {
+    if let Some(obj) = step.as_object_mut() {
+        obj.insert("refSource".into(), json!(ref_source));
+        obj.insert("delivery".into(), json!(delivery));
+        obj.insert("splitCount".into(), json!(split_count));
+    }
 }
 
 /// In-memory cancellation signal for a running task (paired with durable `cancel_requested_at`).
@@ -499,6 +565,7 @@ fn submit_digest(text: &str, to: &SayTo, files: &[FileRef], mentions: &[Mention]
         "text": text,
         "item": to.item,
         "reply_to": to.reply_to,
+        "refs": to.refs,
         "files": file_ids,
         "mentions": mentions,
     });
@@ -620,6 +687,8 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
@@ -651,6 +720,57 @@ impl Core {
         }
     }
 
+    fn normalize_thread_refs(&self, ws: &str, raw: Vec<ThreadRef>) -> Result<Vec<ThreadRef>> {
+        if raw.len() > MAX_THREAD_REFS {
+            return Err(CoreError::Status(
+                400,
+                steve_i18n::t!("core.error.invalid", fields = "refs"),
+            ));
+        }
+        let mut out: Vec<ThreadRef> = Vec::with_capacity(raw.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        for r in raw {
+            match r {
+                ThreadRef::Item {
+                    id,
+                    title,
+                    relation,
+                    why,
+                } => {
+                    let norm_id = id.as_str().trim().trim_start_matches('#').to_uppercase();
+                    let Some(item) = self
+                        .store()
+                        .item(&norm_id)?
+                        .filter(|i| i.workspace_id == ws && i.kind == "task")
+                    else {
+                        record_route_ref_rejected("structured");
+                        return Err(CoreError::Status(
+                            400,
+                            steve_i18n::t!("core.error.invalid", fields = "refs"),
+                        ));
+                    };
+                    if !seen.insert(item.id.clone()) {
+                        continue;
+                    }
+                    let title = title
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| Some(item.title.clone()));
+                    let why = why
+                        .map(|w| js_head(w.trim(), 200).to_string())
+                        .filter(|w| !w.is_empty());
+                    out.push(ThreadRef::Item {
+                        id: item.id.into(),
+                        title,
+                        relation,
+                        why,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn say_with_key(
         &self,
@@ -675,7 +795,7 @@ impl Core {
         text: &str,
         files: &[FileRef],
         mentions: &[Mention],
-        to: SayTo,
+        mut to: SayTo,
         mut meta: Map<String, Value>,
         client_key: Option<&str>,
     ) -> Result<SayReceipt> {
@@ -685,6 +805,7 @@ impl Core {
                 steve_i18n::t!("core.error.invalid", fields = "text"),
             ));
         }
+        to.refs = self.normalize_thread_refs(ws, std::mem::take(&mut to.refs))?;
         if !files.is_empty() {
             meta.insert("files".into(), json!(files));
         }
@@ -693,6 +814,9 @@ impl Core {
         }
         if let Some(i) = &to.item {
             meta.insert("to".into(), json!(i));
+        }
+        if !to.refs.is_empty() {
+            meta.insert("refs".into(), json!(to.refs));
         }
         let meta_val = if meta.is_empty() {
             Value::Null
@@ -706,6 +830,10 @@ impl Core {
         let digest = submit_digest(text, &to, files, mentions);
         let conv = Conv::main();
         let conv_json = serde_json::to_string(&conv)?;
+        let ref_item_ids: Vec<String> = to.refs.iter().map(|r| r.item_id().to_owned()).collect();
+        let refs_json = (!to.refs.is_empty())
+            .then(|| serde_json::to_string(&to.refs))
+            .transpose()?;
         let file_ids: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
         let files_json = (!files.is_empty())
             .then(|| serde_json::to_string(files))
@@ -731,6 +859,8 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: to.item.as_deref(),
                     to_reply_to: to.reply_to.as_deref(),
+                    ref_item_ids: &ref_item_ids,
+                    refs_json: refs_json.as_deref(),
                     file_ids: &file_ids,
                     files_json: files_json.as_deref(),
                     mentions_json: mentions_json.as_deref(),
@@ -955,6 +1085,12 @@ impl Core {
                 .get("reply_to")
                 .and_then(Value::as_str)
                 .map(String::from),
+            refs: m
+                .meta
+                .get("refs")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
         };
         let new_digest = submit_digest(text, &to, &files, &[]);
         let outcome = self
@@ -1183,7 +1319,7 @@ impl Core {
     }
 
     /// Send a conversation message to an item; records a durable `append_item` dispatch ref
-    /// (at most one per `(ws, origin)`) and `thread_forwarded` until the turn ends.
+    /// (at most one per `(ws, origin, dispatch_slot)`) and `thread_forwarded` until the turn ends.
     /// Returns the durable `thread_dispatch_refs.id`.
     pub(crate) fn forward(
         &self,
@@ -1192,16 +1328,34 @@ impl Core {
         files: &[FileRef],
         mid: &str,
     ) -> Result<String> {
+        self.forward_slot(item, text, files, mid, "")
+    }
+
+    pub(crate) fn forward_slot(
+        &self,
+        item: &str,
+        text: &str,
+        files: &[FileRef],
+        mid: &str,
+        dispatch_slot: &str,
+    ) -> Result<String> {
         let ws = self
             .store()
             .item(item)?
             .map(|i| i.workspace_id)
             .unwrap_or_else(|| crate::repo::WS.to_string());
         let from_question = decide::pure_question(text);
-        let claim = self
-            .store()
-            .store()
-            .write(|w| thread::claim_dispatch(w, &ws, mid, "append_item", from_question, now()))?;
+        let claim = self.store().store().write(|w| {
+            thread::claim_dispatch_slot(
+                w,
+                &ws,
+                mid,
+                "append_item",
+                dispatch_slot,
+                from_question,
+                now(),
+            )
+        })?;
         let disp = match claim {
             steve_store::DispatchClaim::Existing(existing) => {
                 if existing.state == "applied" && existing.target_item_id.as_deref() == Some(item) {
@@ -1234,20 +1388,6 @@ impl Core {
         Ok(disp.id)
     }
 
-    pub(crate) fn forward_open(
-        &self,
-        item: &str,
-        text: &str,
-        files: &[FileRef],
-        mid: &str,
-    ) -> Result<Option<String>> {
-        match self.forward(item, text, files, mid) {
-            Ok(disp_id) => Ok(Some(disp_id)),
-            Err(_) if self.store().item(item)?.is_some_and(|i| i.is_closed()) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// The forwarded message an item's turn answered, once.
     pub(crate) fn forwarded_take(&self, item: &str) -> Option<Forwarded> {
         self.store()
@@ -1274,6 +1414,23 @@ impl Core {
         let projects = db.projects(ws)?;
         let repo = self.config().steve_repo.clone();
         let items = db.items(ws)?;
+        let recent_items = if guest {
+            vec![]
+        } else {
+            let mut recent: Vec<&crate::repo::Item> =
+                items.iter().filter(|i| i.kind == "task").collect();
+            recent.sort_by_key(|i| std::cmp::Reverse(i.updated));
+            recent
+                .into_iter()
+                .take(gateway::ROUTE_CONTEXT_ITEMS_MAX)
+                .map(|i| FocusItem {
+                    id: i.id.clone(),
+                    title: i.title.clone(),
+                    status: i.outcome.clone().unwrap_or_else(|| i.phase.as_str().into()),
+                    origin: String::new(),
+                })
+                .collect()
+        };
         Ok(RouteCtx {
             bots: db
                 .bots(ws)?
@@ -1291,15 +1448,8 @@ impl Core {
             } else {
                 self.focus(ws, &items)?
             },
-            closed_items: if guest {
-                vec![]
-            } else {
-                items
-                    .iter()
-                    .filter(|i| i.is_closed())
-                    .map(|i| i.id.clone())
-                    .collect()
-            },
+            recent_items,
+            refs: vec![],
             items: items.into_iter().map(|i| i.id).collect(),
             researching: self.researching(ws),
             pending: vec![],
@@ -1377,21 +1527,29 @@ impl Core {
         promote: bool,
         guest: bool,
     ) -> Result<Route> {
-        self.route_in_with_offers(ws, text, history, promote, guest, None)
-            .await
+        self.route_in_with_context(
+            ws,
+            text,
+            history,
+            promote,
+            guest,
+            RouteTurnContext::default(),
+        )
+        .await
     }
 
-    pub(crate) async fn route_in_with_offers(
+    pub(crate) async fn route_in_with_context(
         &self,
         ws: &str,
         text: &str,
         history: &[Said],
         promote: bool,
         guest: bool,
-        active_offers: Option<gateway::ActiveOfferContext>,
+        extra: RouteTurnContext<'_>,
     ) -> Result<Route> {
         let mut c = self.route_ctx_for_team(ws, guest, None)?;
-        c.active_offers = active_offers;
+        c.active_offers = extra.active_offers;
+        c.refs = extra.refs.to_vec();
         let route = crate::stats::tagged(
             "route",
             ws,

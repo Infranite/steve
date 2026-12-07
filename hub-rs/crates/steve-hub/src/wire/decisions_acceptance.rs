@@ -1533,6 +1533,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 cwd: work_dir.display().to_string(),
                 title: "Secret session".into(),
                 token: "tok_secret".into(),
+                ..Default::default()
             })
             .unwrap();
         let asked =
@@ -1958,6 +1959,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 cwd: h._dir.path().display().to_string(),
                 title: "Ended start session".into(),
                 token: "tok_start".into(),
+                ..Default::default()
             })
             .unwrap();
         store
@@ -2146,6 +2148,7 @@ async fn answering_an_ask_decision_wakes_an_idle_node_session() {
             cwd: dir.path().display().to_string(),
             title: "Idle node session".into(),
             token: "tok_wake".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -2355,6 +2358,7 @@ async fn ask_owner_and_harness_native_permission_flow_through_unified_settlement
                 cwd: dir.path().display().to_string(),
                 title: title.into(),
                 token: tok.into(),
+                ..Default::default()
             })
             .unwrap()
     };
