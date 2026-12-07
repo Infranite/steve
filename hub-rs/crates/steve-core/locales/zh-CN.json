@@ -35,6 +35,7 @@
   "core.decision.handled": "这个决定已经处理过了",
   "core.decision.not_found": "没有这个决定",
   "core.decision.not_undoable": "这个决定不能撤销",
+  "core.decision.project_binding_requires_hub": "项目节点绑定决定需要通过 Hub 实时核实访问权限后才能处理。",
   "core.decision.stall_owner": "这张卡需要你处理。",
   "core.decision.stall_stop_unconfirmed": "节点仍未确认停止，请等待对账后再继续。",
   "core.decision.undo_closed": "事项已经结束了，这个决定不能再撤销；需要时新建周期",

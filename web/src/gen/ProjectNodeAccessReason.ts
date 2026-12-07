@@ -4,4 +4,4 @@
 /**
  * Typed machine-readable failure code recorded when repository or directory access fails.
  */
-export type ProjectNodeAccessReason = "auth_failed" | "repo_not_found" | "dir_missing" | "outside_roots" | "node_exec_disabled" | "node_offline" | "node_unauthorized" | "git_unavailable" | "network_error" | "timeout" | "remote_missing" | "unsupported_node" | "unknown";
+export type ProjectNodeAccessReason = "auth_failed" | "repo_not_found" | "dir_missing" | "outside_roots" | "node_exec_disabled" | "node_offline" | "node_unauthorized" | "git_unavailable" | "network_error" | "timeout" | "remote_missing" | "unsupported_node" | "invalid_target" | "unknown";

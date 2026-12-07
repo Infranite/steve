@@ -1575,6 +1575,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Node-side project directory and setup operations (browse, describe, register/unregister root, setup). Labels: op, outcome (ok, forbidden, error).",
     ),
+    MetricSpec::histogram(
+        "steve_node_repo_access_check_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Node-side repository/directory access verification check. Label: mode.",
+    ),
+    MetricSpec::counter(
+        "steve_node_repo_access_check_total",
+        Count,
+        "Node-side repository/directory access verification checks. Labels: mode (directory, remote_git), outcome (verified, denied, error), reason.",
+    ),
     MetricSpec::counter(
         "steve_node_research_probe_errors_total",
         Count,
@@ -1917,10 +1928,31 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Bounded subprocess invocations. Labels: operation, result (ok, nonzero, timeout, pipe_drain_timeout, output_limit, cancelled, error).",
     ),
     MetricSpec::gauge("steve_process_threads", Count, "Threads."),
+    MetricSpec::histogram(
+        "steve_project_access_check_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Hub-initiated per-Node repository/directory access check. Labels: trigger, mode.",
+    ),
+    MetricSpec::counter(
+        "steve_project_access_check_total",
+        Count,
+        "Hub-initiated per-Node repository/directory access checks. Labels: trigger (bind, manual, periodic, proposal_confirm), mode (directory, remote_git), outcome (verified, denied, error), reason.",
+    ),
+    MetricSpec::counter(
+        "steve_project_binding_alerts_total",
+        Count,
+        "Project <-> Node access alert card lifecycle actions. Label: action (opened, updated, auto_closed, recovered_manual, unbound).",
+    ),
+    MetricSpec::counter(
+        "steve_project_binding_proposals_total",
+        Count,
+        "Project <-> Node binding proposal lifecycle actions. Label: action (proposed, confirmed, confirm_failed, rejected).",
+    ),
     MetricSpec::counter(
         "steve_project_node_binding_total",
         Count,
-        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune), outcome (ok, error).",
+        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune, verify), outcome (ok, error).",
     ),
     MetricSpec::gauge(
         "steve_projection_bytes",
