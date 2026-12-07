@@ -469,15 +469,17 @@ pub fn is_workspace_owner(
     Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
 }
 
-/// Workspace-wide settings whose mutation requires a workspace owner (`workspace_members.role == "owner"`).
-pub const WORKSPACE_OWNER_SETTINGS: &[&str] =
-    &["quiet", steve_store::bot_dispatch::NO_EXECUTOR_SETTING];
+/// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in `schema`.
+pub fn touches_workspace_owner_setting_in(
+    schema: &steve_types::settings::WorkspaceSettingsSchema,
+    map: &Map<String, Value>,
+) -> bool {
+    map.keys().any(|k| schema.requires_workspace_owner(k))
+}
 
-/// Returns `true` when `map` touches any setting listed in [`WORKSPACE_OWNER_SETTINGS`].
+/// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in the embedded settings schema.
 pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {
-    WORKSPACE_OWNER_SETTINGS
-        .iter()
-        .any(|k| map.contains_key(*k))
+    touches_workspace_owner_setting_in(steve_types::settings::schema(), map)
 }
 
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
@@ -2057,5 +2059,27 @@ mod tests {
                 .unwrap(),
             json!({"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]})
         );
+    }
+
+    #[test]
+    fn touches_workspace_owner_setting_reads_schema_editor_without_allowlist() {
+        let mut schema = steve_types::settings::schema().clone();
+        schema.items.push(steve_types::settings::SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: steve_types::settings::SettingScope::Workspace,
+            editor: steve_types::settings::SettingEditor::WorkspaceOwner,
+            labels: None,
+        });
+        let custom_patch: Map<String, Value> =
+            serde_json::from_value(json!({ "customGuard": "on" })).unwrap();
+        let member_patch: Map<String, Value> =
+            serde_json::from_value(json!({ "archDays": "7" })).unwrap();
+        assert!(touches_workspace_owner_setting_in(&schema, &custom_patch));
+        assert!(!touches_workspace_owner_setting(&custom_patch));
+        assert!(!touches_workspace_owner_setting_in(&schema, &member_patch));
     }
 }

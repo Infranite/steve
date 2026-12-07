@@ -59,7 +59,7 @@ impl<'de> Deserialize<'de> for SettingLabels {
     }
 }
 
-/// Storage and authorization scope of a setting in `workspace_settings.json`.
+/// Storage scope of a setting in `workspace_settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingScope {
@@ -68,10 +68,24 @@ pub enum SettingScope {
     Member,
 }
 
+/// Who may modify a setting. `Member`: any workspace member (member-scoped keys apply to themselves only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingEditor {
+    Member,
+    WorkspaceOwner,
+}
+
 /// Key for per-member away summary threshold in [`WorkspaceSettingsSchema`].
 pub const AWAY_HOURS_KEY: &str = "awayH";
 /// Default value for [`AWAY_HOURS_KEY`] when a member has not configured an override.
 pub const AWAY_HOURS_DEFAULT: &str = "4";
+/// Key for workspace Feishu auto-poll quiet hours in [`WorkspaceSettingsSchema`].
+pub const QUIET_HOURS_KEY: &str = "quiet";
+/// Stored code value that disables Feishu auto-poll quiet hours.
+pub const QUIET_HOURS_OFF: &str = "off";
+/// Default value for [`QUIET_HOURS_KEY`] when unset or unrecognized.
+pub const QUIET_HOURS_DEFAULT: &str = "23:00 – 08:00";
 
 /// One workspace setting's contract: key, allowed values, default, and optional value labels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +97,7 @@ pub struct SettingSpec {
     pub live: bool,
     #[serde(default)]
     pub scope: SettingScope,
+    pub editor: SettingEditor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<SettingLabels>,
 }
@@ -132,6 +147,31 @@ impl WorkspaceSettingsSchema {
             "data" => Some(&self.data),
             _ => None,
         }
+    }
+
+    /// Look up one setting spec by key inside this schema.
+    pub fn find(&self, key: &str) -> Option<&SettingSpec> {
+        self.categories()
+            .into_iter()
+            .flat_map(|(_, specs)| specs.iter())
+            .find(|spec| spec.key == key)
+    }
+
+    /// Whether `value` is allowed for workspace setting `key` inside this schema.
+    pub fn allowed(&self, key: &str, value: &str) -> bool {
+        self.find(key).is_some_and(|spec| spec.allows(value))
+    }
+
+    /// Whether `key` is stored per `(workspace_id, user_id)` member inside this schema.
+    pub fn is_member_scoped(&self, key: &str) -> bool {
+        self.find(key)
+            .is_some_and(|spec| spec.scope == SettingScope::Member)
+    }
+
+    /// Whether changing `key` requires a workspace owner (`workspace_members.role == "owner"`).
+    pub fn requires_workspace_owner(&self, key: &str) -> bool {
+        self.find(key)
+            .is_some_and(|spec| spec.editor == SettingEditor::WorkspaceOwner)
     }
 }
 
@@ -185,6 +225,11 @@ pub fn is_member_scoped(key: &str) -> bool {
     find(key).is_some_and(|spec| spec.scope == SettingScope::Member)
 }
 
+/// Whether changing `key` requires a workspace owner (`workspace_members.role == "owner"`).
+pub fn requires_workspace_owner(key: &str) -> bool {
+    find(key).is_some_and(|spec| spec.editor == SettingEditor::WorkspaceOwner)
+}
+
 /// `(key, def)` pairs in schema order.
 pub fn defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
     ALL_SPECS
@@ -211,6 +256,12 @@ mod tests {
                 spec.def,
                 spec.key,
                 spec.values
+            );
+            assert!(
+                !(spec.scope == SettingScope::Member
+                    && spec.editor == SettingEditor::WorkspaceOwner),
+                "setting {} cannot combine member scope with workspace_owner editor",
+                spec.key
             );
         }
         assert!(find("reduceMotion").is_none());
@@ -242,10 +293,33 @@ mod tests {
         assert!(is_member_scoped(AWAY_HOURS_KEY));
         assert!(!is_member_scoped("archDays"));
         assert!(!is_member_scoped("nope"));
+        assert!(requires_workspace_owner("quiet"));
+        assert!(requires_workspace_owner("noExecutor"));
+        assert!(!requires_workspace_owner("archDays"));
+        assert!(!requires_workspace_owner(AWAY_HOURS_KEY));
+        assert!(!requires_workspace_owner("nope"));
+        assert_eq!(
+            find(QUIET_HOURS_KEY).map(|spec| spec.def.as_str()),
+            Some(QUIET_HOURS_DEFAULT)
+        );
         assert_eq!(
             find(AWAY_HOURS_KEY).map(|spec| spec.def.as_str()),
             Some(AWAY_HOURS_DEFAULT)
         );
+
+        let mut extended = schema().clone();
+        extended.items.push(SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: SettingScope::Workspace,
+            editor: SettingEditor::WorkspaceOwner,
+            labels: None,
+        });
+        assert!(extended.requires_workspace_owner("customGuard"));
+        assert!(!requires_workspace_owner("customGuard"));
 
         assert!(category("notify").is_none());
         let myconn = category("myconn").expect("myconn category");
@@ -257,5 +331,29 @@ mod tests {
             serde_json::from_str(schema_json()).expect("reparse schema_json");
         assert_eq!(parsed, *schema());
         assert_eq!(serde_json::to_string(&parsed).unwrap(), schema_json());
+    }
+
+    #[test]
+    fn setting_spec_rejects_missing_editor_and_quiet_stores_off_code() {
+        let missing_editor = r#"{
+            "key": "noEditor",
+            "label": "No Editor",
+            "values": ["a", "b"],
+            "def": "a",
+            "live": true
+        }"#;
+        let res = serde_json::from_str::<SettingSpec>(missing_editor);
+        assert!(
+            res.is_err(),
+            "SettingSpec must require explicit `editor` instead of defaulting: {res:?}"
+        );
+        assert!(
+            allowed("quiet", "off"),
+            "quiet must accept ASCII code `off`"
+        );
+        assert!(
+            !allowed("quiet", "关闭"),
+            "quiet must reject UI Chinese literal `关闭`"
+        );
     }
 }
