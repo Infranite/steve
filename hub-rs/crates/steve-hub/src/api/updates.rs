@@ -385,7 +385,7 @@ mod tests {
                 Some(raw_channel),
             ))
             .unwrap();
-            assert_eq!(blank["build_commit"], Value::Null);
+            assert_eq!(blank["build_commit"], serde_json::Value::Null);
             assert!(!blank.as_object().unwrap().contains_key("build_channel"));
         }
 

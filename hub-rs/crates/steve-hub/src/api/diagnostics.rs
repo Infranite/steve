@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use steve_store::Store;
 use tracing::Instrument;
 

@@ -24,7 +24,7 @@ test("adminNodeActions forbids revoking local node and disables actions on revok
   assert.deepEqual(adminNodeActions({ local: false, state: "revoked" }), [])
 })
 
-test("adminNodeOwnerLabel formats system local owner, named member, and id fallback", () => {
+test("adminNodeOwnerLabel formats system local owner, named member, and raw id", () => {
   const labels = { systemOwner: "这台 Hub", unnamed: "未命名成员" }
   assert.equal(
     adminNodeOwnerLabel({ local: true, owner: "system", owner_name: null, is_mine: false }, labels),

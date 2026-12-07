@@ -72,6 +72,7 @@ export type DevicesData = {
   adminNodesError: string
   reloadAdminNodes: () => void
   refreshAdminNodes: () => Promise<void>
+  acquireAdminNodes: () => () => void
   /** the Hub's upgrade policy for Nodes and how long an upgrade waits; null when it could not be read */
   upgradeDefault: RUpgradeDefault | null
   /** the Hub's default for loading a Node owner's personal agent config; null when it could not be read */
@@ -144,19 +145,25 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     lastHealth = v
     setHealthState({ value: v, error: "" })
   }, [])
-  /* admin-only list of everyone's Nodes; non-admins issue zero /api/admin/nodes requests and 403 stays quiet */
+  /* admin-only list of everyone's Nodes; polled only while HubAdminNodesSection is mounted */
   const [adminState, setAdminState] = useState<{ value: RAdminNode[] | null; off: boolean; error: string }>(() => ({
     value: st.owner ? lastAdminNodes?.nodes ?? null : null,
     off: st.owner ? !!lastAdminNodes?.off : false,
     error: "",
   }))
   const [adminRev, setAdminRev] = useState(0)
+  const [adminConsumers, setAdminConsumers] = useState(0)
+  const acquireAdminNodes = useCallback(() => {
+    setAdminConsumers((c) => c + 1)
+    return () => setAdminConsumers((c) => Math.max(0, c - 1))
+  }, [])
   useEffect(() => {
     if (!st.owner) {
       lastAdminNodes = null
       setAdminState({ value: null, off: false, error: "" })
       return
     }
+    if (adminConsumers === 0) return
     let live = true, busy = false, timer: ReturnType<typeof setTimeout> | undefined
     const read = async () => {
       if (!live || busy) return
@@ -185,7 +192,7 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void read()
     document.addEventListener("visibilitychange", visible)
     return () => { live = false; clearTimeout(timer); document.removeEventListener("visibilitychange", visible) }
-  }, [st.owner, adminRev])
+  }, [st.owner, adminConsumers, adminRev])
   const reloadAdminNodes = useCallback(() => setAdminRev((x) => x + 1), [])
   const refreshAdminNodes = useCallback(async () => {
     if (!st.owner) return
@@ -212,7 +219,7 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void readNodes()
     devices.reload()
     harnesses.reload()
-    if (st.owner) reloadAdminNodes()
+    if (st.owner && adminConsumers > 0) reloadAdminNodes()
   })
   useHubEvents(["client"], () => acc.reload())
   const hubVersion = nodes?.hub_version || st.version || ""
@@ -233,7 +240,7 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     access: acc.value, accessError: acc.error, hubVersion, vitals: vit.value, vitalsError: vit.error,
     health: healthState.value, healthError: healthState.error,
     adminNodes: adminState.value, adminNodesOff: adminState.off, adminNodesError: adminState.error,
-    reloadAdminNodes, refreshAdminNodes,
+    reloadAdminNodes, refreshAdminNodes, acquireAdminNodes,
     upgradeDefault: defs.value?.upgrade ?? null, contextDefault: defs.value?.context ?? null,
     reloadNodes, reloadAccess: acc.reload, reloadDefaults: defs.reload, reloadHealth, replaceHealth,
   }

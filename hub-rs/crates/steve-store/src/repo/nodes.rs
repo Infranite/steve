@@ -174,7 +174,7 @@ pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bo
     told(tx, node_id, n)
 }
 
-/// Hub administrator pause/resume transition for any paired or local Node regardless of owner.
+/// Hub administrator pause/resume state change for any paired or local Node regardless of owner.
 /// Returns the prior [`NodeRow`] and emits `DevicesEvent::Node` to its owner on update.
 pub fn set_state_admin(
     tx: &mut W<'_>,

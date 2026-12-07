@@ -16,7 +16,7 @@ use axum::http::HeaderMap;
 use axum::{Extension, Json, extract::State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steve_store::{Read, Store, StoreError, UserRows, WS, WorkspaceSettings, now};
+use steve_store::{Read, Store, StoreError, WS, WorkspaceSettings, now};
 
 const KEY: &str = "hub.metadata.v1";
 
@@ -180,6 +180,7 @@ pub async fn put(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use steve_store::UserRows;
     fn fixture() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();

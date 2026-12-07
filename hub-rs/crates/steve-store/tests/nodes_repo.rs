@@ -254,7 +254,7 @@ fn admin_node_operations_cover_all_owners_and_refuse_local_revoke() {
     .unwrap();
 
     let listed: Vec<String> = s
-        .read(list_all)
+        .read(|r| list_all(r))
         .unwrap()
         .into_iter()
         .map(|n| n.node_id)

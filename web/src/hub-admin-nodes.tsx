@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { api, type RAdminNode, type RAdminNodeAction } from "@/api"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -10,7 +10,7 @@ import { useDevices } from "@/devices-data"
 import { Chip } from "@/devices-ui"
 import { adminNodeActions, adminNodeOwnerLabel, adminNodeStatus, sortAdminNodes, type AdminNodeStatus } from "@/hub-admin-nodes-model"
 import { useT } from "@/i18n"
-import { st, toast } from "@/store"
+import { toast } from "@/store"
 import { Blank, Panel, Section } from "@/ui"
 
 const STATUS_TONE: Record<AdminNodeStatus, "success" | "warning" | "danger" | "info" | "neutral"> = {
@@ -21,28 +21,30 @@ const STATUS_TONE: Record<AdminNodeStatus, "success" | "warning" | "danger" | "i
   revoked: "danger",
 }
 
-const STATUS_KEY: Record<AdminNodeStatus, string> = {
+const STATUS_KEY = {
   online: "manage:hubDevices.allNodesStatusOnline",
   offline: "manage:hubDevices.allNodesStatusOffline",
   paused: "manage:hubDevices.allNodesStatusPaused",
   pending: "manage:hubDevices.allNodesStatusPending",
   revoked: "manage:hubDevices.allNodesStatusRevoked",
-}
+} as const satisfies Record<AdminNodeStatus, string>
 
-const TOAST_KEY: Record<RAdminNodeAction, string> = {
+const TOAST_KEY = {
   pause: "manage:hubDevices.allNodesPausedToast",
   resume: "manage:hubDevices.allNodesResumedToast",
   revoke: "manage:hubDevices.allNodesRevokedToast",
-}
+} as const satisfies Record<RAdminNodeAction, string>
 
 type PendingAction = { node: RAdminNode; action: RAdminNodeAction }
 
 export function HubAdminNodesSection() {
   const t = useT()
-  const { adminNodes, adminNodesOff, adminNodesError, refreshAdminNodes } = useDevices()
+  const { adminNodes, adminNodesOff, adminNodesError, refreshAdminNodes, acquireAdminNodes } = useDevices()
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [busy, setBusy] = useState(false)
   const [submitError, setSubmitError] = useState("")
+
+  useEffect(() => acquireAdminNodes(), [acquireAdminNodes])
 
   const ownerLabels = {
     systemOwner: t("manage:hubDevices.allNodesSystemOwner"),
@@ -282,7 +284,7 @@ function AdminNodeConfirmDialog({
 }) {
   const t = useT()
   const { node, action } = pending
-  const isSelf = node.is_mine || (node.local && st.owner && node.owner === st.owner)
+  const isSelf = node.is_mine
 
   const title = action === "pause"
     ? t("manage:hubDevices.allNodesPauseTitle")

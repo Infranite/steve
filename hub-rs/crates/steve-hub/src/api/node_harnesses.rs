@@ -15,7 +15,7 @@ use steve_node_api::{
     AdapterStatus, Code, Command, ComponentStatus, GrantId, HarnessCapability, HarnessSetup,
     InstallHarness, MissingCommandKind, Node, NodeId, OperationId, SetupState, Timestamp,
 };
-use steve_store::{Read, UserRows, node_directory};
+use steve_store::{Read, node_directory};
 use steve_types::devices::{
     HarnessDegradedReason, InstallNodeHarnessResponse, NodeHarnessComponentStatus,
     NodeHarnessComponentView, NodeHarnessDetectedView, NodeHarnessRefreshResponse,
