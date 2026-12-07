@@ -309,9 +309,9 @@ pub trait ChangeOp: Send + Sync {
     ) -> ApiResult<()>;
 }
 
-/// Legacy/system placeholder creator values that do not identify a real user account.
-/// Drafts with one of these creators fail closed and require a workspace owner to drop.
-const UNATTRIBUTED_CREATORS: &[&str] = &["", "me", "steve", "Steve"];
+/// Creator values that do not identify a user account: the empty creator of a draft stored without an
+/// actor, and Steve's own system identities. Such drafts fail closed and require a workspace owner to drop.
+const UNATTRIBUTED_CREATORS: &[&str] = &["", "steve", "Steve"];
 
 /// The response of `POST /api/config/draft`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
