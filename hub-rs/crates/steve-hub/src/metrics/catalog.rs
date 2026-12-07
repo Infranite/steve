@@ -1386,6 +1386,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Git facts responses trimmed by a Node to fit within MAX_FRAME before wire serialization.",
     ),
+    MetricSpec::histogram(
+        "steve_node_host_git_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one host-side Git operation on an untrusted workspace. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_node_host_git_total",
+        Count,
+        "Host-side Git operations on untrusted workspaces. Labels: op, outcome (ok, rejected, refused, error), confine (confined, unavailable, none).",
+    ),
     MetricSpec::counter(
         "steve_node_ingest_commits_total",
         Count,
@@ -1552,6 +1563,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_process_threads",
         Count,
         "The Node process's threads. Labels: node.",
+    ),
+    MetricSpec::histogram(
+        "steve_node_project_op_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Node-side project directory or setup operation. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_node_project_op_total",
+        Count,
+        "Node-side project directory and setup operations (browse, describe, register/unregister root, setup). Labels: op, outcome (ok, forbidden, error).",
     ),
     MetricSpec::counter(
         "steve_node_research_probe_errors_total",

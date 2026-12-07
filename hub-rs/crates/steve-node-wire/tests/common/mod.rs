@@ -34,6 +34,50 @@ pub fn wire(node: Arc<dyn Node>, generation: u64) -> Wired {
     wire_with(node, generation, None)
 }
 
+/// As [`wire`], with a live project-ops gate on the remote `NodeServer`.
+pub fn wire_project_ops_gate(
+    node: Arc<dyn Node>,
+    generation: u64,
+    gate: impl Fn() -> bool + Send + Sync + 'static,
+) -> Wired {
+    let (h, n): (End, End) = pair();
+    let sink = Arc::new(RecordingSink::default());
+    let tools = Arc::new(StubTools::default());
+    let hub_conn = Conn::spawn(
+        h.sink,
+        h.stream,
+        generation,
+        Arc::new(ServeHub {
+            sink: sink.clone(),
+            tools: tools.clone(),
+            files: None,
+            secrets: None,
+        }),
+        opts("h"),
+    );
+    let node_conn = Conn::spawn(
+        n.sink,
+        n.stream,
+        generation,
+        NodeServer::with_project_ops_gate(node.clone(), gate),
+        opts("n"),
+    );
+    let remote = RemoteNode::new(node.id().clone());
+    remote.attach(hub_conn.clone(), false);
+    let link = HubLink::new();
+    link.set(Some(node_conn.clone()));
+    Wired {
+        remote,
+        hub_conn,
+        node_conn,
+        link,
+        sink,
+        tools,
+        hub_faults: h.faults,
+        node_faults: n.faults,
+    }
+}
+
 /// As [`wire`], the Hub side answering `secret.take` from `secrets`.
 pub fn wire_with(
     node: Arc<dyn Node>,
