@@ -66,9 +66,9 @@ export function GroupedSpaces({ a, empty, onChanged }: { a: ChannelAccount; empt
         <SectionLabel>{t("channels:groups.new", { n: g.fresh.length })}</SectionLabel>
         <div className="mb-2 flex flex-wrap items-center gap-2" data-spaces-batch>
           <span className="type-footnote text-muted-foreground">{t("channels:groups.batchHint")}</span>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void batch({ muted: true }, t("channels:groups.batchRecordDone", { count: g.fresh.length }))} data-batch="record">{t("channels:groups.batchRecord")}</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void batch({ participation_mode: "record" }, t("channels:groups.batchRecordDone", { count: g.fresh.length }))} data-batch="record">{t("channels:groups.batchRecord")}</Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => void batch({ attention: "quiet" }, t("channels:groups.batchQuietDone", { count: g.fresh.length }))} data-batch="quiet">{t("channels:groups.batchQuiet")}</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void batch({ muted: false }, t("channels:groups.batchKeepDone", { count: g.fresh.length }))} data-batch="keep">{t("channels:groups.batchKeep")}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void batch({ participation_mode: "active" }, t("channels:groups.batchKeepDone", { count: g.fresh.length }))} data-batch="keep">{t("channels:groups.batchKeep")}</Button>
         </div>
         <Group>{g.fresh.slice(0, NEW_SHOWN).map(row)}</Group>
         {g.fresh.length > NEW_SHOWN && <Disclosure label={t("channels:groups.moreNew", { count: g.fresh.length - NEW_SHOWN })} className="mt-2"><Group className="mt-2">{g.fresh.slice(NEW_SHOWN).map(row)}</Group></Disclosure>}

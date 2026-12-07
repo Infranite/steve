@@ -97,7 +97,9 @@ fn account_json(ch: &Channels, v: &Viewer, id: &str, with_spaces: bool) -> ApiRe
                         "attention": set.attention, "member_count": full.member_count,
                         "has_external": s.has_external, "status": s.status,
                         "persona": full.persona,
-                        "muted": set.muted, "configured": set.configured, "own_rules": set.rules.is_some(),
+                        "participation_mode": set.participation_mode,
+                        "item_intake": set.item_intake,
+                        "configured": set.configured, "own_rules": set.rules.is_some(),
                         "flow_id": set.flow_id, "last_message": s.last_message,
                     }))
                 })

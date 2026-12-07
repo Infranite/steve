@@ -170,28 +170,36 @@ pub fn set_space_name_for_new_group_decision_quiet_block_and(
     })
 }
 
-pub fn seed_space_preference(store: &Store, space: &str) -> Result<()> {
+pub fn seed_space_participation_record(store: &Store, space: &str) -> Result<()> {
     project_write(store, |c| {
-        c.execute(r#"INSERT INTO space_prefs (space_id, workspace_id, reply_as_you, updated) VALUES (?1, 'default', 'record', 1)
-           ON CONFLICT (space_id) DO UPDATE SET reply_as_you = 'record'"#, params![space])?;
+        c.execute(
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'record', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'record'"#,
+            params![space],
+        )?;
         Ok(())
     })
 }
 
-pub fn set_space_preference_reply_as_you_off(store: &Store, space_id: &str) -> Result<()> {
+pub fn set_space_participation_off(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET reply_as_you = 'off' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'off', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'off'"#,
             params![space_id],
         )?;
         Ok(())
     })
 }
 
-pub fn set_space_preference_reply_as_you_draft(store: &Store, space_id: &str) -> Result<()> {
+pub fn set_space_participation_active(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET reply_as_you = 'draft' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'active', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'active'"#,
             params![space_id],
         )?;
         Ok(())
@@ -201,20 +209,11 @@ pub fn set_space_preference_reply_as_you_draft(store: &Store, space_id: &str) ->
 pub fn set_space_preference_attention_quiet(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET attention = 'quiet' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_prefs (space_id, workspace_id, attention, updated)
+               VALUES (?1, 'default', 'quiet', 1)
+               ON CONFLICT (space_id) DO UPDATE SET attention = 'quiet'"#,
             params![space_id],
         )?;
-        Ok(())
-    })
-}
-
-pub fn seed_space_preference_for_a_bots_notice_becomes_an_item_by_it(
-    store: &Store,
-    space: &str,
-) -> Result<()> {
-    project_write(store, |c| {
-        c.execute(r#"INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated) VALUES (?1, 'default', 'record', 1)
-           ON CONFLICT (space_id) DO UPDATE SET bot_notices = 'record'"#, params![space])?;
         Ok(())
     })
 }
@@ -222,7 +221,9 @@ pub fn seed_space_preference_for_a_bots_notice_becomes_an_item_by_it(
 pub fn set_space_preference_bot_notices_item(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET bot_notices = 'item' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated)
+               VALUES (?1, 'default', 'item', 1)
+               ON CONFLICT (space_id) DO UPDATE SET bot_notices = 'item'"#,
             params![space_id],
         )?;
         Ok(())
@@ -307,7 +308,7 @@ pub fn attention_accounts(store: &Store) -> Result<()> {
 pub fn attention_preferences(store: &Store) -> Result<()> {
     store.write_locked(|c| {
         c.execute_batch("INSERT INTO space_prefs(space_id,workspace_id,attention,updated) VALUES('dm','default','quiet',1),('blocked','default','blocked',1);
-          INSERT INTO space_settings(space_id,workspace_id,muted,disclosure,updated) VALUES('dm','default',1,'{}',1);
+          INSERT INTO space_settings(space_id,workspace_id,participation_mode,disclosure,updated) VALUES('dm','default','record','{}',1);
           INSERT INTO conversation_preferences(workspace_id,user_id,space_id,closed) VALUES('default','usr_dev','closed',1);
           UPDATE spaces SET status='left' WHERE id='left';
           UPDATE space_identities SET left_at=1 WHERE space_id='left';")?;

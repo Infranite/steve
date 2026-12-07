@@ -182,7 +182,7 @@ async fn a_start_failure_follows_the_request_locale() {
                 goal: "g".into(),
                 title: "x".into(),
                 project: Some(Some(p.id)),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap()
     })

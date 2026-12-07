@@ -111,6 +111,16 @@ pub fn settings(
     })
 }
 
+/// Reads the configured [`ScopeMode`] for `(ws, connection_id, ext_id)`, defaulting to `Receive`.
+pub fn scope_mode_for(
+    c: &mut impl Read,
+    ws: &str,
+    connection_id: &str,
+    ext_id: &str,
+) -> steve_store::Result<ScopeMode> {
+    Ok(settings(c, ws, connection_id)?.scope_mode(Some(ext_id)))
+}
+
 /// Writes the settings; `revision + 1` when the row existed.
 pub fn save(w: &mut W<'_>, s: &SourceSettings, now: i64) -> FlowResult<()> {
     let types = serde_json::to_value(&s.types)?;
@@ -325,6 +335,8 @@ pub struct SourcePatch {
 pub struct ScopePatch {
     pub connection_id: String,
     pub ext_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub mode: ScopeMode,
 }
 
@@ -420,10 +432,22 @@ pub fn patch_tx(
             .filter(|x| x.connection_id == conn.id)
         {
             match s.scopes.iter_mut().find(|x| x.ext_id == sp.ext_id) {
-                Some(x) => x.mode = sp.mode,
+                Some(x) => {
+                    x.mode = sp.mode;
+                    if let Some(ref name) = sp.name
+                        && !name.trim().is_empty()
+                    {
+                        x.name = name.clone();
+                    }
+                }
                 None => s.scopes.push(ScopeSetting {
                     ext_id: sp.ext_id.clone(),
-                    name: sp.ext_id.clone(),
+                    name: sp
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or(&sp.ext_id)
+                        .to_owned(),
                     mode: sp.mode,
                 }),
             }

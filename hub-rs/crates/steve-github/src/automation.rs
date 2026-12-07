@@ -1465,10 +1465,18 @@ fn create_completed_report(
                 goal,
                 bot_id: input.bot.id.clone(),
                 project_id: current.project_id.clone(),
+                kind: None,
                 phase: None,
                 source: Some(("GitHub".into(), steve_types::ItemSourceKind::Sig)),
+                parent: None,
                 tags: vec![report_category(store, input.ws)?],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Automation {
+                        source: "github.analysis".into(),
+                    },
+                },
             },
         )?
         .ok_or_else(|| ApiError::Internal("没有建成结果事项".into()))?;
@@ -2033,6 +2041,9 @@ mod harness_block_tests {
             dry_run: false,
             sender: Value::Null,
             effects: steve_flow::nodes::Effects::default(),
+            pending_links: Vec::new(),
+            source_ref_override: None,
+            path_override: None,
         };
         let outcome = run_analysis_model(&mut cx, "default", Tier::Smart, "review", &store)
             .await
@@ -2062,6 +2073,9 @@ mod harness_block_tests {
             dry_run: false,
             sender: Value::Null,
             effects: steve_flow::nodes::Effects::default(),
+            pending_links: Vec::new(),
+            source_ref_override: None,
+            path_override: None,
         };
         let _ = run_analysis_model(&mut cx2, "default", Tier::Smart, "review", &store)
             .await
@@ -2082,6 +2096,9 @@ mod harness_block_tests {
             dry_run: false,
             sender: Value::Null,
             effects: steve_flow::nodes::Effects::default(),
+            pending_links: Vec::new(),
+            source_ref_override: None,
+            path_override: None,
         };
         run_analysis_model(&mut cx3, "default", Tier::Smart, "review", &store)
             .await
@@ -2106,6 +2123,9 @@ mod harness_block_tests {
             dry_run: false,
             sender: Value::Null,
             effects: steve_flow::nodes::Effects::default(),
+            pending_links: Vec::new(),
+            source_ref_override: None,
+            path_override: None,
         };
         let _ = run_analysis_model(&mut cx4, "default", Tier::Smart, "review", &store)
             .await

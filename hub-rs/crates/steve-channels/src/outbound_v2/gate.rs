@@ -23,7 +23,7 @@ use crate::adapters::ext_ws::{ME, REALM, WRITE_POLICY};
 use crate::bindings;
 use crate::disclosure;
 use crate::drivers::BoundDriver;
-use crate::spaces::{self, Attention, Mode, ReplyAsYou};
+use crate::spaces::{self, Attention, Mode, ParticipationMode};
 use crate::write_blocks;
 
 /// Logical outbound write path recorded in `steve_channel_v2_write_gate_total{path, result}`.
@@ -56,7 +56,7 @@ impl WriteGatePath {
     }
 
     /// Returns `true` for autonomous/automated outbound paths that must also respect `Attention::Quiet`,
-    /// `space_settings.muted`, and `ReplyAsYou::Record` ("只记录").
+    /// `ParticipationMode::Record`, and `ParticipationMode::Off`.
     pub const fn is_automated(self) -> bool {
         matches!(
             self,
@@ -91,8 +91,8 @@ pub fn is_space_private_audience(
 
 /// Account mode requirement enforced against BOTH the Hub connection record and driver handshake.
 ///
-/// Precedence on `Mode::Own` (`spaces.rs` / `inbound.rs`):
-/// `屏蔽 (Attention::Blocked)` > `your /bot (/a)` > `不提醒` > `reply_as_you` > `只记录` > `rules`.
+/// Precedence (`spaces.rs` / `inbound.rs`):
+/// `屏蔽 (Attention::Blocked)` > `your /bot (/a)` > `不提醒` > `participation_mode` > `rules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteGateRequirement {
     /// Must be a Hub `Mode::Bot` connection running in `AccountMode::Bot`.
@@ -128,9 +128,8 @@ pub enum WriteGateReason {
     WriteBlocked,
     SpaceAttentionBlocked,
     SpaceAttentionQuiet,
-    SpaceMuted,
-    ReplyAsYouOff,
-    ReplyAsYouRecord,
+    SpaceOff,
+    SpaceRecordOnly,
     LiveTurnNonPrivateAudience,
     DisclosureBlocked,
     StoreError,
@@ -138,7 +137,7 @@ pub enum WriteGateReason {
 
 impl WriteGateReason {
     /// Every local write-gate refusal variant, in canonical order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 23] = [
         Self::AuthNotReady,
         Self::WritePolicyForbidden,
         Self::ConnectionMismatch,
@@ -157,9 +156,8 @@ impl WriteGateReason {
         Self::WriteBlocked,
         Self::SpaceAttentionBlocked,
         Self::SpaceAttentionQuiet,
-        Self::SpaceMuted,
-        Self::ReplyAsYouOff,
-        Self::ReplyAsYouRecord,
+        Self::SpaceOff,
+        Self::SpaceRecordOnly,
         Self::LiveTurnNonPrivateAudience,
         Self::DisclosureBlocked,
         Self::StoreError,
@@ -187,9 +185,8 @@ impl WriteGateReason {
             Self::WriteBlocked => "write_blocked",
             Self::SpaceAttentionBlocked => "space_attention_blocked",
             Self::SpaceAttentionQuiet => "space_attention_quiet",
-            Self::SpaceMuted => "space_muted",
-            Self::ReplyAsYouOff => "reply_as_you_off",
-            Self::ReplyAsYouRecord => "reply_as_you_record",
+            Self::SpaceOff => "space_off",
+            Self::SpaceRecordOnly => "space_record_only",
             Self::LiveTurnNonPrivateAudience => "live_turn_non_private_audience",
             Self::DisclosureBlocked => "disclosure_blocked",
             Self::StoreError => "store_error",
@@ -341,14 +338,11 @@ impl WriteGateDenial {
             WriteGateReason::SpaceAttentionQuiet => {
                 steve_i18n::t!("channels.write_gate.space_attention_quiet")
             }
-            WriteGateReason::SpaceMuted => {
-                steve_i18n::t!("channels.write_gate.space_muted")
+            WriteGateReason::SpaceOff => {
+                steve_i18n::t!("channels.write_gate.space_off")
             }
-            WriteGateReason::ReplyAsYouOff => {
-                steve_i18n::t!("channels.write_gate.reply_as_you_off")
-            }
-            WriteGateReason::ReplyAsYouRecord => {
-                steve_i18n::t!("channels.write_gate.reply_as_you_record")
+            WriteGateReason::SpaceRecordOnly => {
+                steve_i18n::t!("channels.write_gate.space_record_only")
             }
             WriteGateReason::LiveTurnNonPrivateAudience => {
                 steve_i18n::t!("channels.write_gate.live_turn_non_private_audience")
@@ -638,11 +632,9 @@ pub fn enforce_write_gate_detailed(
                 .and_then(|s| s.attention.as_deref())
                 .and_then(Attention::parse)
                 .unwrap_or(Attention::Realtime);
-            let muted = settings_row.as_ref().is_some_and(|s| s.muted);
-            let reply_as_you = settings_row
+            let participation_mode = settings_row
                 .as_ref()
-                .and_then(|s| s.reply_as_you.as_deref())
-                .and_then(ReplyAsYou::parse)
+                .map(|s| s.participation_mode)
                 .unwrap_or_default();
 
             if attention == Attention::Blocked {
@@ -657,30 +649,24 @@ pub fn enforce_write_gate_detailed(
                     "target space attention is quiet, refusing automated write",
                 )));
             }
-            if path.is_automated() && muted {
+            let allow_owner_cmd = hub_mode == Mode::Own
+                && path == WriteGatePath::SendIntent
+                && cx.requirement == WriteGateRequirement::OwnerCommand;
+            if participation_mode == ParticipationMode::Off && !allow_owner_cmd {
                 return Ok(Err(WriteGateDenial::write_forbidden(
-                    WriteGateReason::SpaceMuted,
-                    "target space is muted (record-only), refusing automated write",
+                    WriteGateReason::SpaceOff,
+                    "participation_mode is off for target space",
                 )));
             }
-            if hub_mode == Mode::Own {
-                let allow_owner_cmd = path == WriteGatePath::SendIntent
-                    && cx.requirement == WriteGateRequirement::OwnerCommand;
-                if reply_as_you == ReplyAsYou::Off && !allow_owner_cmd {
-                    return Ok(Err(WriteGateDenial::write_forbidden(
-                        WriteGateReason::ReplyAsYouOff,
-                        "reply_as_you is off for target space",
-                    )));
-                }
-                if reply_as_you == ReplyAsYou::Record
-                    && (path.is_automated()
-                        || cx.requirement == WriteGateRequirement::DelegatedUserProxy)
-                {
-                    return Ok(Err(WriteGateDenial::write_forbidden(
-                        WriteGateReason::ReplyAsYouRecord,
-                        "reply_as_you is record-only for target space, refusing automated/proxy write",
-                    )));
-                }
+            if participation_mode == ParticipationMode::Record
+                && (path.is_automated()
+                    || (hub_mode == Mode::Own
+                        && cx.requirement == WriteGateRequirement::DelegatedUserProxy))
+            {
+                return Ok(Err(WriteGateDenial::write_forbidden(
+                    WriteGateReason::SpaceRecordOnly,
+                    "target space is record-only, refusing automated/proxy write",
+                )));
             }
 
             // 5. Bot live streaming turns (`LiveTurnOpen` / `LiveTurnEvent`) push unreviewed

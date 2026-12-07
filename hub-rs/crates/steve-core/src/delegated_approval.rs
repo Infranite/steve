@@ -1300,6 +1300,9 @@ mod tests {
             closed_at: None,
             closed_reason: None,
             title_fallback: false,
+            origin: "requested".into(),
+            proposal_id: None,
+            origin_source_ref: None,
         }
     }
 

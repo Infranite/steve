@@ -514,7 +514,10 @@ async fn member_and_chat_events_over_the_long_connection() {
         .store()
         .read(|db| steve_channels::spaces::settings(db, &space))
         .unwrap();
-    assert!(set.muted);
+    assert_eq!(
+        set.participation_mode,
+        steve_types::ParticipationMode::Record
+    );
     assert_eq!(
         inspect::spaces::count_space_members_by_space_count(h.env.store(), &space).unwrap(),
         4,
