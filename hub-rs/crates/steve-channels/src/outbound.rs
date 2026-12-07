@@ -1731,12 +1731,21 @@ async fn send_chosen(
     let plan = plan_of(ch.store(), ws, message)?;
     let t = OutTarget::reply(&plan);
     let now = ch.now();
-    let (p, audience, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
+    let Some((p, audience, said, seen)) = ch.store().read(|r| -> ChannelResult<_> {
+        if steve_store::DecisionRows(r)
+            .get(decision)?
+            .is_none_or(|card| !card.result["composed"].is_null())
+        {
+            return Ok(None);
+        }
         let p = place(r, &t.ws, &t.connection_id, &t.space_id, None)?;
         let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
         let seen = seen_of(r, ws, &t.space_id, message, p.mode, now)?;
-        Ok((p, a, audience_said(r, &t)?, seen))
-    })?;
+        Ok(Some((p, a, audience_said(r, &t)?, seen)))
+    })?
+    else {
+        return Ok(());
+    };
     let cx = CheckCx {
         ws: ws.into(),
         actor: match (&p.persona, p.mode) {
@@ -3474,6 +3483,44 @@ impl DeliveryWrite<'_> {
     }
 }
 
+/// Removes an in-flight key from `busy` when the owning worker or loop iteration finishes, errors,
+/// panics, or is aborted.
+struct BusyGuard {
+    busy: Arc<Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl BusyGuard {
+    fn new(busy: Arc<Mutex<std::collections::HashSet<String>>>, key: String) -> Self {
+        Self { busy, key }
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        lock(&self.busy).remove(&self.key);
+    }
+}
+
+/// Reads pending items while holding `busy_set` so another sweep cannot observe pre-commit database
+/// state in the window where an in-flight worker finishes committing and releases its key.
+fn claim_pending<T, E>(
+    busy_set: &Arc<Mutex<std::collections::HashSet<String>>>,
+    read_pending: impl FnOnce() -> std::result::Result<Vec<T>, E>,
+    key_of: impl Fn(&T) -> String,
+) -> std::result::Result<Vec<(BusyGuard, T)>, E> {
+    let mut busy = lock(busy_set);
+    let rows = read_pending()?;
+    let mut claimed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = key_of(&row);
+        if busy.insert(key.clone()) {
+            claimed.push((BusyGuard::new(busy_set.clone(), key), row));
+        }
+    }
+    Ok(claimed)
+}
+
 impl Outbox {
     pub fn new(link: OutLink) -> Self {
         let deferred = Arc::new(steve_runtime::due::RowDeadlines::default());
@@ -4109,21 +4156,22 @@ impl Outbox {
 
     fn queue_instructed_drafts(&self, ch: &Channels) {
         // “告诉它怎么回”: the composer drafts with your words, each on a task of its own
-        match ch
-            .store()
-            .read(|r| queue_repo::instructions(r, ch.now() - LATE_MS, respond::INSTRUCT))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::instructions(r, ch.now() - LATE_MS, respond::INSTRUCT))
+            },
+            |(_, d, _, _)| d.clone(),
+        ) {
             Ok(asked) => {
-                for (ws, d, m, words) in asked {
-                    if !lock(&self.rewriting).insert(d.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                for (guard, (ws, d, m, words)) in asked {
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = compose_instructed(&ch, &ws, &d, &m, &words).await {
                             tracing::warn!(decision = d, "drafting with your words failed: {e}");
                         }
-                        lock(&busy).remove(&d);
                     });
                 }
             }
@@ -4133,28 +4181,32 @@ impl Outbox {
 
     fn queue_chosen_drafts(&self, ch: &Channels) {
         // “发这条草稿”: the card's draft is checked first, each on a task of its own
-        match ch
-            .store()
-            .read(|r| queue_repo::chosen_drafts(r, ch.now() - LATE_MS, respond::SEND_DRAFT))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::chosen_drafts(r, ch.now() - LATE_MS, respond::SEND_DRAFT))
+            },
+            |row| row.decision.clone(),
+        ) {
             Ok(chosen) => {
-                for queue_repo::Chosen {
-                    ws,
-                    decision: d,
-                    message: m,
-                    draft,
-                    by,
-                } in chosen
+                for (
+                    guard,
+                    queue_repo::Chosen {
+                        ws,
+                        decision: d,
+                        message: m,
+                        draft,
+                        by,
+                    },
+                ) in chosen
                 {
-                    if !lock(&self.rewriting).insert(d.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = send_chosen(&ch, &ws, &d, &m, &draft, &by).await {
                             tracing::warn!(decision = d, "sending a card's draft failed: {e}");
                         }
-                        lock(&busy).remove(&d);
                     });
                 }
             }
@@ -4165,22 +4217,22 @@ impl Outbox {
     fn queue_disclosure_checks(&self, ch: &Channels) {
         // drafts on your own account whose disclosure check runs after they were written, each on a
         // task of its own
-        match ch
-            .store()
-            .read(|r| message_repo::pending_disclosure(r, basis::CHECKING, 20))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| message_repo::pending_disclosure(r, basis::CHECKING, 20))
+            },
+            |m| format!("check:{m}"),
+        ) {
             Ok(waiting) => {
-                for m in waiting {
-                    let key = format!("check:{m}");
-                    if !lock(&self.rewriting).insert(key.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                for (guard, m) in waiting {
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = check_later(&ch, &m).await {
                             tracing::warn!(message = m, "checking a draft failed: {e}");
                         }
-                        lock(&busy).remove(&key);
                     });
                 }
             }
@@ -4190,24 +4242,25 @@ impl Outbox {
 
     fn queue_rewrites(&self, ch: &Channels) {
         // “改写后再看”: each on a task of its own, so a slow model does not hold up the sends
-        match ch
-            .store()
-            .read(|r| queue_repo::rewrites(r, SUBJECT_MESSAGE, REWRITE))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::rewrites(r, SUBJECT_MESSAGE, REWRITE))
+            },
+            |(m, _)| m.clone(),
+        ) {
             Ok(asked) => {
-                for (m, d) in asked {
-                    if !lock(&self.rewriting).insert(m.clone()) {
-                        continue;
-                    }
-                    let (ch, link, busy) = (ch.clone(), self.link.clone(), self.rewriting.clone());
+                for (guard, (m, d)) in asked {
+                    let (ch, link) = (ch.clone(), self.link.clone());
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = rewrite_draft(&ch, &link, &m, &d).await {
                             tracing::warn!(message = m, "rewriting a draft failed: {e}");
                             if let Err(e) = rewrite_failed(&ch, &m, &d) {
                                 tracing::warn!(message = m, "putting the draft back: {e}");
                             }
                         }
-                        lock(&busy).remove(&m);
                     });
                 }
             }
@@ -4304,7 +4357,11 @@ impl Outbox {
     }
 
     async fn convert_due(&self, ch: &Channels) {
-        let pending = ch.store().read(|r| queue_repo::item_conversions(r));
+        let pending = claim_pending(
+            &self.converting,
+            || ch.store().read(|r| queue_repo::item_conversions(r)),
+            |(decision, _, _)| decision.clone(),
+        );
         let pending = match pending {
             Ok(p) => p,
             Err(e) => {
@@ -4312,10 +4369,7 @@ impl Outbox {
                 return;
             }
         };
-        for (decision, ws, source) in pending {
-            if !lock(&self.converting).insert(decision.clone()) {
-                continue;
-            }
+        for (_guard, (decision, ws, source)) in pending {
             let result = async {
                 let prior = ch.store().read(|r| -> ChannelResult<Option<String>> {
                     channel_message_repo::projection::get(r, &source)?
@@ -4353,7 +4407,6 @@ impl Outbox {
                 })
             }
             .await;
-            lock(&self.converting).remove(&decision);
             if let Err(e) = result {
                 tracing::warn!(decision, "handoff to item: {e}");
             }
@@ -6624,6 +6677,88 @@ mod permission_tests {
                 "anchor {bad} must fail closed (anchors_complete = false)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::{BusyGuard, claim_pending, lock};
+
+    #[test]
+    fn claim_pending_serializes_store_read_with_in_flight_release() {
+        const ROUNDS: usize = 250;
+        for _ in 0..ROUNDS {
+            let busy = Arc::new(Mutex::new(HashSet::new()));
+            let committed = Arc::new(AtomicBool::new(false));
+            let initial =
+                claim_pending(&busy, || Ok::<_, ()>(vec!["d1"]), |row| (*row).to_owned()).unwrap();
+            assert_eq!(initial.len(), 1);
+            let guard = initial.into_iter().next().unwrap().0;
+
+            let ready = Arc::new(Barrier::new(2));
+            let (busy2, committed2, ready2) = (busy.clone(), committed.clone(), ready.clone());
+            let sweeper = std::thread::spawn(move || {
+                ready2.wait();
+                claim_pending(
+                    &busy2,
+                    || {
+                        if committed2.load(Ordering::SeqCst) {
+                            Ok::<_, ()>(vec![])
+                        } else {
+                            Ok(vec!["d1"])
+                        }
+                    },
+                    |row| (*row).to_owned(),
+                )
+                .unwrap()
+                .len()
+            });
+
+            ready.wait();
+            committed.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            assert_eq!(sweeper.join().unwrap(), 0);
+            assert!(lock(&busy).is_empty());
+        }
+    }
+
+    #[test]
+    fn claim_pending_skips_held_keys_and_busy_guard_cleans_up_on_drop_and_panic() {
+        let busy = Arc::new(Mutex::new(HashSet::new()));
+        let first =
+            claim_pending(&busy, || Ok::<_, ()>(vec!["d1"]), |row| (*row).to_owned()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(lock(&busy).contains("d1"));
+
+        let second = claim_pending(
+            &busy,
+            || Ok::<_, ()>(vec!["d1", "d2"]),
+            |row| (*row).to_owned(),
+        )
+        .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1, "d2");
+        assert!(lock(&busy).contains("d2"));
+
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _panicking = second;
+            panic!("worker aborted");
+        }));
+        assert!(caught.is_err());
+        assert!(!lock(&busy).contains("d2"));
+        assert!(lock(&busy).contains("d1"));
+
+        drop(first);
+        let manual = BusyGuard::new(busy.clone(), "d3".into());
+        assert!(lock(&busy).insert("d3".into()));
+        drop(manual);
+        assert!(lock(&busy).is_empty());
     }
 }
 
