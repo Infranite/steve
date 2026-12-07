@@ -27,6 +27,7 @@ pub struct ActiveAttempt {
     pub operation: String,
     pub revision: i64,
     pub state: String,
+    pub cancel_mode: Option<steve_node_api::CancelMode>,
 }
 
 pub fn active_for(r: &mut impl Read, session: &str, asked: &str) -> Result<Option<ActiveAttempt>> {
@@ -37,6 +38,8 @@ pub fn active_for(r: &mut impl Read, session: &str, asked: &str) -> Result<Optio
                 ("a", "operation_id"),
                 ("a", "revision"),
                 ("a", "state"),
+                ("a", "cancel_requested"),
+                ("a", "cancel_after_prompt"),
             ])
             .from_as("runtime_sessions", "s")
             .join_as(
@@ -67,6 +70,7 @@ pub fn active_for(r: &mut impl Read, session: &str, asked: &str) -> Result<Optio
                 operation: row.get(1)?,
                 revision: row.get(2)?,
                 state: row.get(3)?,
+                cancel_mode: super::decode_cancel_mode(row.get(4)?, row.get(5)?),
             })
         },
     )

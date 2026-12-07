@@ -747,6 +747,7 @@ async fn cancel_is_an_intent() {
             Cancel {
                 target: op("op_t"),
                 reason: "paused".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await

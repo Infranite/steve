@@ -370,10 +370,12 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/177.sql"),
     // 178: close open unkeyed item-less failure notices (#1125).
     include_str!("../migrations/178.sql"),
-    // 179: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
+    // 179: record whether a pending attempt cancellation waits until session/prompt is written.
     include_str!("../migrations/179.sql"),
-    // 180: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+    // 180: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
     include_str!("../migrations/180.sql"),
+    // 181: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+    include_str!("../migrations/181.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

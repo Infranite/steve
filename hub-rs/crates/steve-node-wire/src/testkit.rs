@@ -46,6 +46,12 @@ pub struct End {
     pub faults: Arc<Faults>,
 }
 
+impl End {
+    pub async fn send_frame(&mut self, frame: Frame) -> std::io::Result<()> {
+        self.sink.send(frame).await
+    }
+}
+
 fn end(
     tx: mpsc::UnboundedSender<Frame>,
     rx: mpsc::UnboundedReceiver<Frame>,

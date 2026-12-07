@@ -1,13 +1,14 @@
 //! T4, applying: one Node event's effects (transcript projection, attempt/turn state transitions,
 //! gateway retries, attempt statistics facts), and what the business side hears after the commit.
 
+use super::send::ReceiptOutcome;
 use super::*;
 use steve_store::node_commands::{self, dispatch};
 use steve_store::node_sessions::observations;
 use steve_store::{EventSource, KeptFacts};
 
 /// Retries of a turn after a passing gateway failure or a provider stream interruption.
-const RETRY_DELAYS_MS: [i64; 3] = [20_000, 60_000, 120_000];
+pub(super) const RETRY_DELAYS_MS: [i64; 3] = [20_000, 60_000, 120_000];
 
 /// How many message roles the coordinator keeps in memory before it starts over.
 const ROLES_KEPT: usize = 4096;
@@ -96,11 +97,14 @@ impl NodeRuntime {
         w: &mut W<'_>,
         ev: &NodeEvent,
         received: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let approval = self.permission_event_in(w, ev)?;
         let after = self.facts_in(w, ev)?;
         self.realtime_in(w, ev, received)?;
-        let end = self.apply_in(w, ev)?;
+        let ReceiptOutcome {
+            end,
+            cancel_upgraded,
+        } = self.apply_in(w, ev)?;
         self.activity_in(w, ev, received)?;
         let mut staged = self.staged.lock().unwrap();
         staged.extend(
@@ -109,7 +113,7 @@ impl NodeRuntime {
         );
         staged.extend(approval.into_iter().chain(after).map(Tell::After));
         staged.extend(end.map(Tell::End));
-        Ok(())
+        Ok(cancel_upgraded)
     }
 
     /// The diagnostic record of structured session diagnostics emitted by a Node.
@@ -659,11 +663,12 @@ impl NodeRuntime {
         Ok(())
     }
 
-    /// One event's effects in `w`. Returns a turn end to tell the business side after the commit.
-    fn apply_in(&self, w: &mut W<'_>, ev: &NodeEvent) -> Result<Option<End>, StoreError> {
+    /// One event's effects in `w`. Returns a turn end to tell the business side after the commit,
+    /// plus whether a settled cancel upgraded an in-flight cancel to `Immediate`.
+    fn apply_in(&self, w: &mut W<'_>, ev: &NodeEvent) -> Result<ReceiptOutcome, StoreError> {
         if let Subject::Execution(ExecutionRef::Job { attempt, .. }) = &ev.subject {
             self.job_event_in(w, ev, attempt.as_str())?;
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         }
         let session = match &ev.subject {
             Subject::Session { session } => Some(session.to_string()),
@@ -671,8 +676,13 @@ impl NodeRuntime {
             _ => None,
         };
         let mut end = None;
+        let mut cancel_upgraded = false;
         match &ev.body {
-            EventBody::OperationChanged { receipt } => end = self.receipt_in(w, receipt)?,
+            EventBody::OperationChanged { receipt } => {
+                let outcome = self.receipt_in(w, receipt)?;
+                end = outcome.end;
+                cancel_upgraded = outcome.cancel_upgraded;
+            }
             EventBody::AttemptStarted => {
                 if let Subject::Execution(x) = &ev.subject
                     && let Some(node_turns::Attempt { revision: rev, state, .. }) = self.attempt_row(x.attempt().as_str())?
@@ -695,7 +705,7 @@ impl NodeRuntime {
             }
             EventBody::AttemptEnded { completion } => {
                 let Subject::Execution(x) = &ev.subject else {
-                    return Ok(None);
+                    return Ok(ReceiptOutcome::default());
                 };
                 let attempt = x.attempt().as_str();
                 let Some(node_turns::Attempt {
@@ -704,10 +714,10 @@ impl NodeRuntime {
                     ..
                 }) = self.attempt_row(attempt)?
                 else {
-                    return Ok(None);
+                    return Ok(ReceiptOutcome::default());
                 };
                 if state == "finished" {
-                    return Ok(None);
+                    return Ok(ReceiptOutcome::default());
                 }
                 let effective = self.effective_completion_in(w, attempt, completion)?;
                 if let Some(stall) = self.stall_evidence_in(w, attempt)? {
@@ -738,7 +748,7 @@ impl NodeRuntime {
                     .ok_or_else(|| conflict("missing start command"))?;
                 let terminal = matches!(terminal.as_str(), "finished" | "rejected");
                 if !terminal {
-                    self.receipt_in(
+                    let _ = self.receipt_in(
                         w,
                         &Receipt {
                             operation: idv(op)?,
@@ -751,8 +761,10 @@ impl NodeRuntime {
                     )?;
                 }
                 self.store_event_in(w, &s, ev)?;
-                end = self.after_attempt_in(w, &s, &turn, &effective)?;
-                return Ok(end);
+                return Ok(ReceiptOutcome {
+                    end: self.after_attempt_in(w, &s, &turn, &effective)?,
+                    cancel_upgraded: false,
+                });
             }
             EventBody::Diagnostic { code, .. } if code == STEVE_TOOLS_MISSING => {
                 if let Some(s) = &session {
@@ -773,7 +785,10 @@ impl NodeRuntime {
         {
             self.store_event_in(w, &s, ev)?;
         }
-        Ok(end)
+        Ok(ReceiptOutcome {
+            end,
+            cancel_upgraded,
+        })
     }
 
     /// The session's Steve event, once (the Node's stream position is its identity).
@@ -849,28 +864,34 @@ impl NodeRuntime {
         turn: &str,
         c: &Completion,
     ) -> Result<Option<End>, StoreError> {
-        let (ordinal, cancelled) = self.store.read(|r| node_turns::retry_state(r, turn))?;
+        let retry = self.store.read(|r| node_turns::retry_state(r, turn))?;
         let quota_reset = c
             .error
             .as_ref()
             .is_some_and(|e| steve_core::has_quota_reset(&said(e), self.clock.now()));
         if c.outcome == Outcome::Failed
             && !c.acted
-            && !cancelled
+            && retry.cancel_mode != Some(CancelMode::Immediate)
             && !quota_reset
             && let Some(Error {
                 retry: Retry::Later { after_ms },
                 ..
             }) = &c.error
-            && let Some(delay) = RETRY_DELAYS_MS.get(ordinal as usize)
+            && let Some(delay) = RETRY_DELAYS_MS.get(retry.ordinal as usize)
             && config::desired_in(&self.store, session)?.is_none()
             && self.item_blocker_in(session)?.is_none()
             && self
                 .store
                 .read(|r| node_turns::retry::allowed(r, session))?
         {
-            let hint = after_ms.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
-            let at = self.clock.now().saturating_add((*delay).max(hint));
+            // Under AfterPrompt the goal is only to flush the opening prompt and cancel it on the
+            // Node without waiting through model-gateway retry backoff.
+            let at = if retry.cancel_mode == Some(CancelMode::AfterPrompt) {
+                self.clock.now()
+            } else {
+                let hint = after_ms.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
+                self.clock.now().saturating_add((*delay).max(hint))
+            };
             if node_turns::retry::before_deadline(tx, turn, at)? {
                 let (spec, _) = self.store.read(|r| node_turns::latest_spec(r, turn))?;
                 let srev = self.session_revision(session)?;
@@ -885,7 +906,14 @@ impl NodeRuntime {
                     },
                     self.clock.now(),
                 )?;
-                self.attempt_in(tx, session, turn, ordinal + 1, spec.run.prompt)?;
+                self.attempt_in(
+                    tx,
+                    session,
+                    turn,
+                    retry.ordinal + 1,
+                    spec.run.prompt,
+                    retry.cancel_mode,
+                )?;
                 dispatch::schedule_turn_retry(tx, turn, at)?;
                 return Ok(None);
             }

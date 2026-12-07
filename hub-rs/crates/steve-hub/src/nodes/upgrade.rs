@@ -81,6 +81,73 @@ pub struct UpgradeRequester {
     pub name: Option<String>,
 }
 
+/// Typed refusal returned by [`Upgrades::start`] and mapped to closed wire codes on
+/// `POST /api/nodes/{id}/upgrade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeStartError {
+    HubDevBuild,
+    Offline,
+    Unknown,
+    Manual,
+    Current,
+    Busy,
+    Internal(String),
+}
+
+impl UpgradeStartError {
+    /// Closed wire error code for HTTP API responses.
+    pub const fn as_code(&self) -> &'static str {
+        match self {
+            Self::HubDevBuild => "hub_dev_build",
+            Self::Offline => "offline",
+            Self::Unknown => "unknown",
+            Self::Manual => "manual",
+            Self::Current => "current",
+            Self::Busy => "busy",
+            Self::Internal(_) => "internal",
+        }
+    }
+}
+
+impl std::fmt::Display for UpgradeStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Internal(detail) => write!(f, "internal: {detail}"),
+            _ => f.write_str(self.as_code()),
+        }
+    }
+}
+
+impl std::error::Error for UpgradeStartError {}
+
+/// Typed upgrade eligibility returned by [`Upgrades::assess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeAssessment {
+    Outdated,
+    Current,
+    Manual,
+    Unknown,
+    HubDevBuild,
+}
+
+impl UpgradeAssessment {
+    /// Whether the Hub can initiate an upgrade from this assessment.
+    pub const fn can_upgrade(self) -> bool {
+        matches!(self, Self::Outdated)
+    }
+
+    /// Closed wire reason code for `GET /api/nodes` upgrade views.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Outdated => "outdated",
+            Self::Current => "current",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+            Self::HubDevBuild => "hub_dev_build",
+        }
+    }
+}
+
 /// Read buffer size when re-hashing an existing cached upgrade archive inside `spawn_blocking`:
 /// 256 KiB amortizes read syscalls across ~100 MB archives, aligns with streaming chunk scale,
 /// and keeps per-blocking-task heap allocation small.
@@ -227,18 +294,7 @@ fn classify_node_failure(
 /// What the orchestration needs of the fleet, so tests can stand in.
 pub trait Fleet: Send + Sync {
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery>;
-    fn linked(&self, node: &str) -> bool;
-    /// Generation of the currently installed live link, if any; used to fence stale
-    /// `probe_build` outcomes across reconnects.
-    fn link_generation(&self, node: &str) -> Option<u64> {
-        self.linked(node).then_some(0)
-    }
-    fn upgrade_only(&self, _node: &str) -> bool {
-        false
-    }
-    fn protocol_older(&self, _node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        None
-    }
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot;
     /// Stop (or start again) giving the Node new turns.
     fn hold(&self, node: &str, on: bool);
     /// Shared transfer progress & HTTP stream cancellation board (when backed by [`LiveFleet`]).
@@ -250,26 +306,14 @@ pub trait Fleet: Send + Sync {
 /// The real fleet: each Node's link and coordinator.
 pub struct LiveFleet {
     pub fleet: Arc<super::NodeFleet>,
-    pub registry: Arc<super::NodeRegistry>,
 }
 
 impl Fleet for LiveFleet {
-    fn upgrade_only(&self, node: &str) -> bool {
-        self.registry
-            .conn(node)
-            .is_some_and(|connection| !connection.is_closed() && connection.is_upgrade())
-    }
-    fn protocol_older(&self, node: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-        self.fleet.protocol_older(node)
+    fn link_snapshot(&self, node: &str) -> super::LinkSnapshot {
+        self.fleet.link_snapshot(node)
     }
     fn discovery(&self, node: &NodeId) -> Arc<dyn Discovery> {
         self.fleet.remote(node)
-    }
-    fn linked(&self, node: &str) -> bool {
-        self.registry.current(node).is_some()
-    }
-    fn link_generation(&self, node: &str) -> Option<u64> {
-        self.registry.current(node)
     }
     fn hold(&self, node: &str, on: bool) {
         if let Some(rt) = self.fleet.runtime_for(node) {
@@ -314,9 +358,10 @@ impl Timing {
     }
 }
 
-/// What a Node told the Hub about itself the last time it was asked.
+/// What a Node told the Hub about itself on a specific link generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
+    pub generation: u64,
     pub build: Option<BuildIdentity>,
     pub upgradable: bool,
     pub at: i64,
@@ -432,12 +477,16 @@ impl Upgrades {
         self.seen.lock().unwrap().get(node).cloned()
     }
 
+    pub fn seen_for_generation(&self, node: &str, generation: u64) -> Option<Seen> {
+        self.seen(node).filter(|s| s.generation == generation)
+    }
+
     /// Spawns a background `probe_build` for `node` unless one is already in flight for the
     /// current link generation, preventing repeated `GET /api/nodes` polls from stacking
     /// concurrent probes on a hanging link while allowing a reconnect (higher generation) to
     /// probe immediately without being dropped behind an older connection's hanging probe.
     pub fn spawn_look_if_idle(self: &Arc<Self>, store: Store, node: String) {
-        let Some(generation) = self.fleet.link_generation(&node) else {
+        let Some(generation) = self.fleet.link_snapshot(&node).generation else {
             return;
         };
         {
@@ -476,11 +525,10 @@ impl Upgrades {
         });
     }
 
-    /// Asks a linked Node what it runs (and remembers it).
+    /// Asks a linked Node what it runs and caches it under the active link generation.
+    /// Returns `None` when the Node is offline, reconnected mid-probe, or failed to answer.
     pub async fn look(&self, node: &str) -> Option<Seen> {
-        let Some(generation) = self.fleet.link_generation(node) else {
-            return self.seen(node);
-        };
+        let generation = self.fleet.link_snapshot(node).generation?;
         self.look_for_generation(node, generation).await
     }
 
@@ -501,14 +549,14 @@ impl Upgrades {
 
     async fn look_for_generation(&self, node: &str, expected_gen: u64) -> Option<Seen> {
         let id = NodeId::new(node).ok()?;
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
             return None;
         }
         let started = std::time::Instant::now();
         let timeout = self.probe_timeout();
         let res = tokio::time::timeout(timeout, self.fleet.discovery(&id).probe_build()).await;
         let elapsed = started.elapsed();
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
             crate::metrics::record_node_probe(
                 node,
                 crate::metrics::NodeProbeKind::Build,
@@ -523,15 +571,7 @@ impl Upgrades {
             return None;
         }
         let probe = match res {
-            Ok(Ok(probe)) => {
-                crate::metrics::record_node_probe(
-                    node,
-                    crate::metrics::NodeProbeKind::Build,
-                    crate::metrics::NodeProbeOutcome::Ok,
-                    elapsed,
-                );
-                probe
-            }
+            Ok(Ok(probe)) => probe,
             Ok(Err(e)) => {
                 crate::metrics::record_node_probe(
                     node,
@@ -560,15 +600,54 @@ impl Upgrades {
             }
         };
         let s = Seen {
+            generation: expected_gen,
             upgradable: probe.upgradable,
             build: probe.build.map(Into::into),
             at: now(),
         };
-        if self.fleet.link_generation(node) != Some(expected_gen) {
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
+            crate::metrics::record_node_probe(
+                node,
+                crate::metrics::NodeProbeKind::Build,
+                crate::metrics::NodeProbeOutcome::StaleGeneration,
+                elapsed,
+            );
+            tracing::debug!(
+                node,
+                expected_gen,
+                "ignoring stale-generation node build probe result"
+            );
             return None;
         }
+        {
+            let mut seen_map = self.seen.lock().unwrap();
+            if seen_map
+                .get(node)
+                .is_some_and(|prev| prev.generation > expected_gen)
+            {
+                drop(seen_map);
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Build,
+                    crate::metrics::NodeProbeOutcome::StaleGeneration,
+                    elapsed,
+                );
+                tracing::debug!(
+                    node,
+                    expected_gen,
+                    "dropping superseded node build probe result"
+                );
+                return None;
+            }
+            seen_map.insert(node.into(), s.clone());
+        }
+        crate::metrics::record_node_probe(
+            node,
+            crate::metrics::NodeProbeKind::Build,
+            crate::metrics::NodeProbeOutcome::Ok,
+            elapsed,
+        );
         self.clear_stale(node, expected_gen);
-        self.seen.lock().unwrap().insert(node.into(), s.clone());
         if let Some(build) = &s.build {
             self.reconcile_observed(node, build).await;
         }
@@ -609,44 +688,65 @@ impl Upgrades {
     }
 
     /// Whether the Hub could upgrade `node` now, and why not.
-    pub fn assess(&self, seen: Option<&Seen>) -> (bool, &'static str) {
+    pub fn assess(&self, seen: Option<&Seen>) -> UpgradeAssessment {
         let Some(hub) = &self.hub else {
-            return (false, "hub_dev_build");
+            return UpgradeAssessment::HubDevBuild;
         };
         let Some(seen) = seen else {
-            return (false, "unknown");
+            return UpgradeAssessment::Unknown;
         };
         if !seen.upgradable {
-            return (false, "manual");
+            return UpgradeAssessment::Manual;
         }
         match &seen.build {
-            None => (false, "unknown"),
+            None => UpgradeAssessment::Unknown,
             Some(b) if upgrade_bridge::refuse_downgrade(&b.version, &hub.version).is_err() => {
-                (false, "manual")
+                UpgradeAssessment::Manual
             }
-            Some(b) if b.version == hub.version && b.commit == hub.commit => (false, "current"),
-            Some(_) => (true, "outdated"),
+            Some(b) if b.version == hub.version && b.commit == hub.commit => {
+                UpgradeAssessment::Current
+            }
+            Some(_) => UpgradeAssessment::Outdated,
         }
     }
 
-    /// Starts upgrading `node` to the Hub's release for `by`; the operation id. Refused (with why)
-    /// for a Node that cannot be or is being upgraded.
+    /// Starts upgrading `node` to the Hub's release for `by`; the operation id. Refused with a
+    /// typed error when the Node is offline, switched link generations mid-probe, or cannot be
+    /// upgraded.
     pub async fn start(
         self: &Arc<Self>,
         node: &str,
         by: &str,
         force: bool,
-    ) -> Result<String, String> {
-        let hub = self.hub.clone().ok_or("this hub is a development build")?;
-        let seen = self.look(node).await;
-        let (ok, why) = self.assess(seen.as_ref());
-        if !ok {
-            return Err(why.into());
+    ) -> Result<String, UpgradeStartError> {
+        let hub = self.hub.clone().ok_or(UpgradeStartError::HubDevBuild)?;
+        let Some(expected_gen) = self.fleet.link_snapshot(node).generation else {
+            return Err(UpgradeStartError::Offline);
+        };
+        let seen = self.look_for_generation(node, expected_gen).await;
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
+            return Err(UpgradeStartError::Offline);
         }
-        let build = seen.and_then(|s| s.build).ok_or("unknown")?;
+        let Some(seen) = seen else {
+            return Err(UpgradeStartError::Unknown);
+        };
+        if seen.generation != expected_gen {
+            return Err(UpgradeStartError::Offline);
+        }
+        match self.assess(Some(&seen)) {
+            UpgradeAssessment::Outdated => {}
+            UpgradeAssessment::HubDevBuild => return Err(UpgradeStartError::HubDevBuild),
+            UpgradeAssessment::Manual => return Err(UpgradeStartError::Manual),
+            UpgradeAssessment::Current => return Err(UpgradeStartError::Current),
+            UpgradeAssessment::Unknown => return Err(UpgradeStartError::Unknown),
+        }
+        let build = seen.build.ok_or(UpgradeStartError::Unknown)?;
         let op = format!(
             "nup_{}",
-            hex::encode(steve_node_wire::identity::random::<12>().map_err(|e| e.to_string())?)
+            hex::encode(
+                steve_node_wire::identity::random::<12>()
+                    .map_err(|e| UpgradeStartError::Internal(e.to_string()))?,
+            )
         );
         let row = UpgradeRow {
             operation_id: op.clone(),
@@ -672,10 +772,10 @@ impl Upgrades {
             store.write(|tx| store_nodes::upgrade_insert(tx, &row))
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| UpgradeStartError::Internal(e.to_string()))?
+        .map_err(|e| UpgradeStartError::Internal(e.to_string()))?;
         if !inserted {
-            return Err("busy".into());
+            return Err(UpgradeStartError::Busy);
         }
         let me = self.clone();
         let op2 = op.clone();
@@ -764,7 +864,7 @@ impl Upgrades {
     }
 
     async fn running(&self, node: &str) -> i64 {
-        if self.fleet.upgrade_only(node) {
+        if self.fleet.link_snapshot(node).upgrade_only() {
             let Ok(id) = NodeId::new(node) else {
                 return i64::MAX;
             };
@@ -1423,13 +1523,13 @@ impl Upgrades {
         .unwrap_or_default();
         let tasks = rows
             .into_iter()
-            .filter(|(n, _)| self.fleet.linked(&n.node_id))
+            .filter(|(n, _)| self.fleet.link_snapshot(&n.node_id).linked())
             .map(|(n, policy)| {
                 let me = self.clone();
                 let hub = hub.clone();
                 async move {
                     let seen = me.look(&n.node_id).await;
-                    if policy != "auto" || !me.assess(seen.as_ref()).0 {
+                    if policy != "auto" || !me.assess(seen.as_ref()).can_upgrade() {
                         return;
                     }
                     let (store, node_id) = (me.store.clone(), n.node_id.clone());
@@ -1495,17 +1595,19 @@ impl Upgrades {
         }
     }
 
-    /// What Devices shows for a Node.
+    /// What Devices shows for a Node, evaluated against `link` so callers combine
+    /// `linked`, `link_mode`, and `protocol_older` from one atomic snapshot.
     pub fn view(
         &self,
         node: &steve_store::nodes::NodeRow,
         default: &str,
         latest: Option<&UpgradeRow>,
         requester: Option<&UpgradeRequester>,
+        link: &super::LinkSnapshot,
     ) -> Value {
         let seen = self.seen(&node.node_id);
-        let current_gen = self.fleet.link_generation(&node.node_id);
-        let linked = current_gen.is_some();
+        let current_gen = link.generation;
+        let linked = link.linked();
         let probe_failed = current_gen.is_some_and(|g| {
             self.stale
                 .lock()
@@ -1513,19 +1615,16 @@ impl Upgrades {
                 .get(&node.node_id)
                 == Some(&g)
         });
+        let generation_matches = |s: &Seen| current_gen == Some(s.generation);
         let stale = seen.as_ref().is_some_and(|s| {
-            !linked || probe_failed || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
+            !linked
+                || !generation_matches(s)
+                || probe_failed
+                || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
         });
-        let (can, why) = self.assess(seen.as_ref());
-        let upgrade_only = self.fleet.upgrade_only(&node.node_id);
-        let link_mode = if upgrade_only {
-            steve_types::devices::NodeLinkMode::UpgradeOnly
-        } else {
-            steve_types::devices::NodeLinkMode::Normal
-        };
-        let protocol_older = upgrade_only
-            .then(|| self.fleet.protocol_older(&node.node_id))
-            .flatten();
+        let assessment = self.assess(seen.as_ref().filter(|s| generation_matches(s)));
+        let link_mode = link.link_mode;
+        let protocol_older = link.protocol_older;
         let transfer = latest
             .filter(|r| r.phase == "staging")
             .and_then(|r| self.transfers.snapshot(&r.operation_id));
@@ -1549,8 +1648,8 @@ impl Upgrades {
             "stale": stale,
             "policy": node.upgrade_policy.clone().unwrap_or_else(|| default.to_string()),
             "own_policy": node.upgrade_policy,
-            "can": can,
-            "reason": why,
+            "can": assessment.can_upgrade(),
+            "reason": assessment.as_code(),
             "link_mode": link_mode,
             "protocol_older": protocol_older,
             "latest": latest_view,
@@ -1738,7 +1837,11 @@ pub async fn start(
     let force = body.map(|b| b.0.force).unwrap_or(false);
     match up.start(&id, &caller.me, force).await {
         Ok(op) => json_response(202, &json!({ "operation": op })),
-        Err(why) => err(409, &why),
+        Err(ref why @ UpgradeStartError::Internal(ref detail)) => {
+            tracing::warn!(node = %id, error = %detail, "failed to start node upgrade");
+            err(500, why.as_code())
+        }
+        Err(why) => err(409, why.as_code()),
     }
 }
 
@@ -2520,6 +2623,19 @@ mod tests {
         }
     }
 
+    // Fixed active link generation used by single-link upgrade unit test doubles.
+    const TEST_LINK_GENERATION: u64 = 1;
+
+    fn test_normal_snapshot(generation: Option<u64>) -> super::super::LinkSnapshot {
+        super::super::LinkSnapshot {
+            generation,
+            link_mode: steve_types::devices::NodeLinkMode::Normal,
+            protocol: generation.map(|_| PROTOCOL),
+            protocol_older: None,
+            link_failure: None,
+        }
+    }
+
     struct TestFleet {
         node: Arc<FakeNode>,
         remote: Mutex<Option<Arc<steve_node_wire::RemoteNode>>>,
@@ -2534,24 +2650,34 @@ mod tests {
             }
             self.node.clone()
         }
-        fn upgrade_only(&self, _: &str) -> bool {
-            if self.protocol_older.lock().unwrap().is_some() {
-                return true;
-            }
-            self.remote
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            let protocol_older_override = *self.protocol_older.lock().unwrap();
+            let remote_upgrade = self
+                .remote
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|r| r.is_upgrade())
-        }
-        fn protocol_older(&self, _: &str) -> Option<steve_types::devices::NodeProtocolOlder> {
-            Some(
-                (*self.protocol_older.lock().unwrap())
-                    .unwrap_or(steve_types::devices::NodeProtocolOlder::Node),
-            )
-        }
-        fn linked(&self, _: &str) -> bool {
-            true
+                .is_some_and(|r| r.is_upgrade());
+            let protocol_older = protocol_older_override.or_else(|| {
+                remote_upgrade.then_some(steve_types::devices::NodeProtocolOlder::Node)
+            });
+            let link_mode = if protocol_older.is_some() {
+                steve_types::devices::NodeLinkMode::UpgradeOnly
+            } else {
+                steve_types::devices::NodeLinkMode::Normal
+            };
+            let protocol = match protocol_older {
+                Some(steve_types::devices::NodeProtocolOlder::Node) => Some(PROTOCOL - 1),
+                Some(steve_types::devices::NodeProtocolOlder::Hub) => Some(PROTOCOL + 1),
+                None => Some(PROTOCOL),
+            };
+            super::super::LinkSnapshot {
+                generation: Some(TEST_LINK_GENERATION),
+                link_mode,
+                protocol,
+                protocol_older,
+                link_failure: None,
+            }
         }
         fn hold(&self, _: &str, on: bool) {
             self.holds.lock().unwrap().push(on);
@@ -2755,7 +2881,13 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None, None);
+        let view = f.up.view(
+            &row,
+            "notify",
+            None,
+            None,
+            &f.fleet.link_snapshot(&row.node_id),
+        );
         assert_eq!(view["link_mode"], "upgrade_only");
         assert_eq!(view["protocol_older"], "node");
         assert_eq!(view["reason"], "outdated");
@@ -3178,7 +3310,10 @@ mod tests {
         assert_eq!(*f.fleet.holds.lock().unwrap(), vec![true, false]);
         assert_eq!(f.up.seen("n_a").unwrap().build, Some(build("2.0.0", 'b')));
         // done: now current, nothing more to do
-        assert_eq!(f.up.start("n_a", "u", false).await.unwrap_err(), "current");
+        assert_eq!(
+            f.up.start("n_a", "u", false).await.unwrap_err(),
+            UpgradeStartError::Current
+        );
     }
 
     #[tokio::test]
@@ -3271,7 +3406,10 @@ mod tests {
         }
         assert_eq!(f.up.row(&op).await.unwrap().phase, "draining");
         // a second start is still refused; switch now acts on the same upgrade
-        assert_eq!(f.up.start("n_a", "u", true).await.unwrap_err(), "busy");
+        assert_eq!(
+            f.up.start("n_a", "u", true).await.unwrap_err(),
+            UpgradeStartError::Busy
+        );
         assert_eq!(f.up.switch_now("n_a").await.unwrap(), op);
         let r = tokio::time::timeout(Duration::from_secs(5), ended(&f, &op))
             .await
@@ -3295,12 +3433,21 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let view = f.up.view(&row, "notify", None, None);
+        let view = f.up.view(
+            &row,
+            "notify",
+            None,
+            None,
+            &f.fleet.link_snapshot(&row.node_id),
+        );
         assert_eq!(view["reason"], "manual");
         assert_eq!(view["can"], false);
         assert_eq!(view["link_mode"], "upgrade_only");
         assert_eq!(view["protocol_older"], "hub");
-        assert_eq!(f.up.start("n_a", "u", true).await.unwrap_err(), "manual");
+        assert_eq!(
+            f.up.start("n_a", "u", true).await.unwrap_err(),
+            UpgradeStartError::Manual
+        );
         assert!(f.node.staged_upgrades().is_empty());
     }
 
@@ -3309,14 +3456,17 @@ mod tests {
         let manual = fixture(false, Some(build("2.0.0", 'b')), 1000);
         assert_eq!(
             manual.up.start("n_a", "u", false).await.unwrap_err(),
-            "manual"
+            UpgradeStartError::Manual
         );
         let dev = fixture(true, None, 1000);
-        assert!(dev.up.start("n_a", "u", false).await.is_err());
+        assert_eq!(
+            dev.up.start("n_a", "u", false).await.unwrap_err(),
+            UpgradeStartError::HubDevBuild
+        );
         let current = fixture(true, Some(build("1.0.0", 'a')), 1000);
         assert_eq!(
             current.up.start("n_a", "u", false).await.unwrap_err(),
-            "current"
+            UpgradeStartError::Current
         );
         // same version, another commit: still another build
         let rebuilt = fixture(true, Some(build("1.0.0", 'c')), 1000);
@@ -3533,7 +3683,13 @@ mod tests {
             .into_iter()
             .find(|n| n.node_id == "n_a")
             .expect("node row");
-        let fresh_view = f.up.view(&node_row, "manual", None, None);
+        let fresh_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(fresh_view["stale"], false);
         assert_eq!(fresh_view["checked_at"], first.at);
         assert_eq!(fresh_view["build"]["version"], "1.0.0");
@@ -3543,7 +3699,13 @@ mod tests {
         let detached = steve_node_wire::RemoteNode::new(NodeId::new("n_a").unwrap());
         *f.fleet.remote.lock().unwrap() = Some(detached);
         assert!(f.up.look("n_a").await.is_none());
-        let stale_view = f.up.view(&node_row, "manual", None, None);
+        let stale_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(stale_view["stale"], true);
         assert_eq!(stale_view["checked_at"], first.at);
         assert_eq!(stale_view["build"]["version"], "1.0.0");
@@ -3551,7 +3713,13 @@ mod tests {
         // Recovery clears the stale flag.
         *f.fleet.remote.lock().unwrap() = None;
         let recovered = f.up.look("n_a").await.expect("recovered build probe");
-        let recovered_view = f.up.view(&node_row, "manual", None, None);
+        let recovered_view = f.up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &f.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(recovered_view["stale"], false);
         assert_eq!(recovered_view["checked_at"], recovered.at);
     }
@@ -3622,12 +3790,9 @@ mod tests {
             fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
                 self.discovery.clone()
             }
-            fn linked(&self, _: &str) -> bool {
-                self.generation.load(Ordering::SeqCst) > 0
-            }
-            fn link_generation(&self, _: &str) -> Option<u64> {
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
                 let g = self.generation.load(Ordering::SeqCst);
-                (g > 0).then_some(g)
+                test_normal_snapshot((g > 0).then_some(g))
             }
             fn hold(&self, _: &str, _: bool) {}
         }
@@ -3706,7 +3871,13 @@ mod tests {
                 .is_some_and(|b| b.version == "2.0.0")
         })
         .await;
-        let view_gen2 = up.view(&node_row, "manual", None, None);
+        let view_gen2 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_gen2["stale"], false);
         assert_eq!(view_gen2["build"]["version"], "2.0.0");
 
@@ -3715,7 +3886,13 @@ mod tests {
             .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_err = up.view(&node_row, "manual", None, None);
+        let view_after_late_err = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_after_late_err["stale"], false);
         assert_eq!(view_after_late_err["build"]["version"], "2.0.0");
 
@@ -3744,9 +3921,125 @@ mod tests {
         .unwrap();
         done.notified().await;
         tokio::task::yield_now().await;
-        let view_after_late_ok = up.view(&node_row, "manual", None, None);
+        let view_after_late_ok = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &up.fleet.link_snapshot(&node_row.node_id),
+        );
         assert_eq!(view_after_late_ok["stale"], false);
         assert_eq!(view_after_late_ok["build"]["version"], "3.0.0");
+    }
+
+    #[tokio::test]
+    async fn view_marks_prior_generation_seen_stale_and_unknown_until_reprobed() {
+        use steve_types::devices::{NodeLinkMode, NodeProtocolOlder};
+
+        struct SnapshotFleet {
+            node: Arc<FakeNode>,
+            snap: Mutex<super::super::LinkSnapshot>,
+        }
+
+        impl Fleet for SnapshotFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.node.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                self.snap.lock().unwrap().clone()
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+        let node_row = store
+            .read(|c| store_nodes::list_live(c))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_id == "n_a")
+            .expect("node row");
+
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("0.29.0", 'a')));
+
+        let fleet = Arc::new(SnapshotFleet {
+            node: base.clone(),
+            snap: Mutex::new(super::super::LinkSnapshot {
+                generation: Some(1),
+                link_mode: NodeLinkMode::UpgradeOnly,
+                protocol: Some(PROTOCOL - 1),
+                protocol_older: Some(NodeProtocolOlder::Node),
+                link_failure: None,
+            }),
+        });
+        let up = Upgrades::with(
+            store,
+            dir.path().to_path_buf(),
+            fleet.clone(),
+            Timing::from_vars(|_| None),
+            Some(build("2.0.0", 'b')),
+            None,
+        );
+
+        let s1 = up.look("n_a").await.expect("gen-1 probe");
+        assert_eq!(s1.generation, 1);
+        let v1 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v1["stale"], false);
+        assert_eq!(v1["can"], true);
+        assert_eq!(v1["reason"], "outdated");
+        assert_eq!(v1["link_mode"], "upgrade_only");
+        assert_eq!(v1["build"]["version"], "0.29.0");
+
+        // Node upgrades locally and reconnects on generation 2 (normal mode) before gen-2 probe returns.
+        *fleet.snap.lock().unwrap() = super::super::LinkSnapshot {
+            generation: Some(2),
+            link_mode: NodeLinkMode::Normal,
+            protocol: Some(PROTOCOL),
+            protocol_older: None,
+            link_failure: None,
+        };
+        assert!(up.seen_for_generation("n_a", 2).is_none());
+        let v2 = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v2["link_mode"], "normal");
+        assert!(v2["protocol_older"].is_null());
+        assert_eq!(v2["stale"], true);
+        assert_eq!(v2["can"], false);
+        assert_eq!(v2["reason"], "unknown");
+        assert_eq!(v2["build"]["version"], "0.29.0");
+        assert_eq!(v2["checked_at"], s1.at);
+
+        base.set_build(Some(build("2.0.0", 'b')));
+        let s2 = up.look("n_a").await.expect("gen-2 probe");
+        assert_eq!(s2.generation, 2);
+        let v2_after = up.view(
+            &node_row,
+            "manual",
+            None,
+            None,
+            &fleet.link_snapshot(&node_row.node_id),
+        );
+        assert_eq!(v2_after["stale"], false);
+        assert_eq!(v2_after["can"], false);
+        assert_eq!(v2_after["reason"], "current");
+        assert_eq!(v2_after["build"]["version"], "2.0.0");
+        assert_eq!(v2_after["checked_at"], s2.at);
     }
 
     #[tokio::test]
@@ -3993,7 +4286,7 @@ mod tests {
         let seen_none = dev_none.up.look("n_a").await;
         assert_eq!(
             dev_none.up.assess(seen_none.as_ref()),
-            (false, "hub_dev_build")
+            UpgradeAssessment::HubDevBuild
         );
         dev_none.up.sweep().await;
         assert!(dev_none.node.staged_upgrades().is_empty());
@@ -4057,8 +4350,8 @@ mod tests {
             fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
                 self.0.clone()
             }
-            fn linked(&self, _: &str) -> bool {
-                true
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                test_normal_snapshot(Some(TEST_LINK_GENERATION))
             }
             fn hold(&self, _: &str, _: bool) {}
         }
@@ -4313,8 +4606,8 @@ mod tests {
         fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
             self.disc.clone()
         }
-        fn linked(&self, _: &str) -> bool {
-            true
+        fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+            test_normal_snapshot(Some(TEST_LINK_GENERATION))
         }
         fn hold(&self, _: &str, _: bool) {}
         fn upgrade_transfers(&self) -> Option<Arc<super::super::transfer::TransferBoard>> {
@@ -4506,7 +4799,13 @@ mod tests {
             is_self: true,
             name: Some("Alice".into()),
         };
-        let viewed = up.view(&node, "notify", Some(&ended_row), Some(&req));
+        let viewed = up.view(
+            &node,
+            "notify",
+            Some(&ended_row),
+            Some(&req),
+            &up.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(viewed["latest"]["error"], plain);
         assert_eq!(viewed["latest"]["failure"]["code"], "stage_stall");
         assert_eq!(viewed["latest"]["failure"]["switched"], false);
@@ -4660,7 +4959,13 @@ mod tests {
             .read(|db| store_nodes::get(db, "n_a"))
             .unwrap()
             .unwrap();
-        let v = f.up.view(&node, "notify", Some(&row), None);
+        let v = f.up.view(
+            &node,
+            "notify",
+            Some(&row),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(v["transfer"]["done"], 400);
         assert_eq!(v["transfer"]["total"], 1000);
         assert_eq!(v["transfer"]["path"], "http");
@@ -4669,7 +4974,13 @@ mod tests {
 
         f.up.phase("nup_view", "staged", None, None).await;
         let updated = f.up.row("nup_view").await.unwrap();
-        let v_after = f.up.view(&node, "notify", Some(&updated), None);
+        let v_after = f.up.view(
+            &node,
+            "notify",
+            Some(&updated),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert!(v_after["transfer"].is_null());
     }
 
@@ -4782,7 +5093,13 @@ mod tests {
             is_self: false,
             name: Some("Bob".into()),
         };
-        let v_sha = f.up.view(&node, "notify", Some(&row), Some(&req));
+        let v_sha = f.up.view(
+            &node,
+            "notify",
+            Some(&row),
+            Some(&req),
+            &f.fleet.link_snapshot(&node.node_id),
+        );
         assert_eq!(v_sha["latest"]["error"], "sha256 mismatch on archive");
         assert_eq!(v_sha["latest"]["failure"]["code"], "checksum_mismatch");
         assert_eq!(v_sha["latest"]["failure"]["switched"], false);
@@ -4790,14 +5107,20 @@ mod tests {
         assert_eq!(v_sha["latest"]["requested_by_name"], "Bob");
 
         // A row without structured failure metadata keeps raw error untouched and failure: null in `view()`.
-        let mut legacy = row.clone();
-        legacy.error = Some(raw_json_like.into());
-        legacy.failure = None;
-        let v_legacy = f.up.view(&node, "notify", Some(&legacy), None);
-        assert_eq!(v_legacy["latest"]["error"], raw_json_like);
-        assert!(v_legacy["latest"]["failure"].is_null());
-        assert_eq!(v_legacy["latest"]["requested_by_self"], false);
-        assert!(v_legacy["latest"]["requested_by_name"].is_null());
+        let mut without_failure = row.clone();
+        without_failure.error = Some(raw_json_like.into());
+        without_failure.failure = None;
+        let v_without_failure = f.up.view(
+            &node,
+            "notify",
+            Some(&without_failure),
+            None,
+            &f.fleet.link_snapshot(&node.node_id),
+        );
+        assert_eq!(v_without_failure["latest"]["error"], raw_json_like);
+        assert!(v_without_failure["latest"]["failure"].is_null());
+        assert_eq!(v_without_failure["latest"]["requested_by_self"], false);
+        assert!(v_without_failure["latest"]["requested_by_name"].is_null());
     }
 
     #[tokio::test]
@@ -5330,5 +5653,313 @@ mod tests {
             2,
             "\n{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn offline_look_returns_none_and_start_refuses_without_inserting_row() {
+        struct ToggleFleet {
+            node: Arc<FakeNode>,
+            snap: Mutex<super::super::LinkSnapshot>,
+        }
+
+        impl Fleet for ToggleFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.node.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                self.snap.lock().unwrap().clone()
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("1.0.0", 'a')));
+
+        let fleet = Arc::new(ToggleFleet {
+            node: base,
+            snap: Mutex::new(test_normal_snapshot(Some(1))),
+        });
+        let up = Upgrades::with(
+            store.clone(),
+            dir.path().to_path_buf(),
+            fleet.clone(),
+            Timing::from_vars(|_| None),
+            Some(build("2.0.0", 'b')),
+            None,
+        );
+
+        assert_eq!(up.look("n_a").await.expect("gen-1 seen").generation, 1);
+
+        // Detach the link while keeping gen-1 `seen` cached.
+        *fleet.snap.lock().unwrap() = super::super::LinkSnapshot::offline();
+        assert!(up.look("n_a").await.is_none());
+        assert_eq!(
+            up.start("n_a", "u", false).await.unwrap_err(),
+            UpgradeStartError::Offline
+        );
+        assert!(
+            store
+                .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+                .unwrap()
+                .is_none(),
+            "offline start must not insert an upgrade row"
+        );
+    }
+
+    struct BlockedProbeFixture {
+        _dir: tempfile::TempDir,
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        up: Arc<Upgrades>,
+        store: Store,
+    }
+
+    fn blocked_probe_fixture() -> BlockedProbeFixture {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::Notify;
+
+        struct BlockingBuildDiscovery {
+            base: Arc<FakeNode>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for BlockingBuildDiscovery {
+            async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+                self.base.history(page).await
+            }
+            async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+                self.base.import_history(c).await
+            }
+            async fn import_page(
+                &self,
+                import: OperationId,
+                page: PageRequest,
+            ) -> ApiResult<ImportedPage> {
+                self.base.import_page(import, page).await
+            }
+            async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+                self.base.locate(source).await
+            }
+            async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+                self.base.set_session_capacity(sessions).await
+            }
+            async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+                self.base.probe(fresh).await
+            }
+            async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.base.probe_build().await
+            }
+        }
+
+        struct SwitchingFleet {
+            discovery: Arc<BlockingBuildDiscovery>,
+            generation: Arc<AtomicU64>,
+        }
+
+        impl Fleet for SwitchingFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.discovery.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                let g = self.generation.load(Ordering::SeqCst);
+                test_normal_snapshot((g > 0).then_some(g))
+            }
+            fn hold(&self, _: &str, _: bool) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+
+        let base = FakeNode::new("n_a");
+        base.set_upgradable(true);
+        base.set_build(Some(build("1.0.0", 'a')));
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let generation = Arc::new(AtomicU64::new(1));
+        let fleet = Arc::new(SwitchingFleet {
+            discovery: Arc::new(BlockingBuildDiscovery {
+                base,
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            generation: generation.clone(),
+        });
+        let up = Upgrades::with(
+            store.clone(),
+            dir.path().to_path_buf(),
+            fleet,
+            Timing::from_vars(|_| None),
+            Some(build("2.0.0", 'b')),
+            None,
+        );
+        BlockedProbeFixture {
+            _dir: dir,
+            generation,
+            entered,
+            release,
+            up,
+            store,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_refuses_offline_when_link_generation_changes_mid_probe() {
+        use std::sync::atomic::Ordering;
+        let f = blocked_probe_fixture();
+
+        let task = {
+            let up = f.up.clone();
+            tokio::spawn(async move { up.start("n_a", "u", false).await })
+        };
+        f.entered.notified().await;
+        // Link generation rotates while `start`'s gen-1 probe is in flight.
+        f.generation.store(2, Ordering::SeqCst);
+        f.release.notify_one();
+        assert_eq!(task.await.unwrap().unwrap_err(), UpgradeStartError::Offline);
+        assert!(
+            f.store
+                .read(|c| store_nodes::upgrade_latest(c, "n_a"))
+                .unwrap()
+                .is_none(),
+            "mid-probe generation switch must not insert an upgrade row"
+        );
+    }
+
+    #[test]
+    fn stale_generation_build_probes_record_stale_metric_not_ok() {
+        use std::sync::atomic::Ordering;
+        let f = blocked_probe_fixture();
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                // Drop path 1: link generation changes before committing gen-1 probe.
+                let task1 = {
+                    let up = f.up.clone();
+                    tokio::spawn(async move { up.look("n_a").await })
+                };
+                f.entered.notified().await;
+                f.generation.store(2, Ordering::SeqCst);
+                f.release.notify_one();
+                assert!(task1.await.unwrap().is_none());
+
+                // Drop path 2: `seen` already records generation 2 before gen-1 probe commits.
+                f.generation.store(1, Ordering::SeqCst);
+                let task2 = {
+                    let up = f.up.clone();
+                    tokio::spawn(async move { up.look("n_a").await })
+                };
+                f.entered.notified().await;
+                f.up.seen.lock().unwrap().insert(
+                    "n_a".into(),
+                    Seen {
+                        generation: 2,
+                        upgradable: true,
+                        build: Some(build("2.0.0", 'b')),
+                        at: now(),
+                    },
+                );
+                f.release.notify_one();
+                assert!(task2.await.unwrap().is_none());
+            });
+        });
+
+        let rendered = handle.render();
+        let count_for = |outcome: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("steve_node_probes_total{")
+                        && line.contains("node=\"n_a\"")
+                        && line.contains("kind=\"build\"")
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+                .sum()
+        };
+        assert_eq!(count_for("stale_generation"), 2, "\n{rendered}");
+        assert_eq!(count_for("ok"), 0, "\n{rendered}");
+    }
+
+    #[test]
+    fn assess_returns_typed_variants_and_codes() {
+        let dev = fixture(true, None, 1000);
+        assert_eq!(dev.up.assess(None), UpgradeAssessment::HubDevBuild);
+        assert!(!UpgradeAssessment::HubDevBuild.can_upgrade());
+        assert_eq!(UpgradeAssessment::HubDevBuild.as_code(), "hub_dev_build");
+
+        let rel = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        assert_eq!(rel.up.assess(None), UpgradeAssessment::Unknown);
+        let no_build = Seen {
+            generation: 1,
+            upgradable: true,
+            build: None,
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&no_build)), UpgradeAssessment::Unknown);
+        assert!(!UpgradeAssessment::Unknown.can_upgrade());
+        assert_eq!(UpgradeAssessment::Unknown.as_code(), "unknown");
+
+        let not_upgradable = Seen {
+            generation: 1,
+            upgradable: false,
+            build: Some(build("1.0.0", 'a')),
+            at: 1,
+        };
+        assert_eq!(
+            rel.up.assess(Some(&not_upgradable)),
+            UpgradeAssessment::Manual
+        );
+        let newer_node = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("3.0.0", 'c')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&newer_node)), UpgradeAssessment::Manual);
+        assert!(!UpgradeAssessment::Manual.can_upgrade());
+        assert_eq!(UpgradeAssessment::Manual.as_code(), "manual");
+
+        let current = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("2.0.0", 'b')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&current)), UpgradeAssessment::Current);
+        assert!(!UpgradeAssessment::Current.can_upgrade());
+        assert_eq!(UpgradeAssessment::Current.as_code(), "current");
+
+        let outdated = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("1.0.0", 'a')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&outdated)), UpgradeAssessment::Outdated);
+        assert!(UpgradeAssessment::Outdated.can_upgrade());
+        assert_eq!(UpgradeAssessment::Outdated.as_code(), "outdated");
     }
 }

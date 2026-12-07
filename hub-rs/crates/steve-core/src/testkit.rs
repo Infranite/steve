@@ -24,6 +24,8 @@ pub struct FakeState {
     pub next_attempt: u64,
     /// Sessions whose running turn a stop reached.
     pub cancelled: Vec<String>,
+    /// Sessions whose running turn was interrupted with [`AgentRuntime::stop_after_prompt`].
+    pub cancelled_after_prompt: Vec<String>,
     /// Every `stop` and what it did.
     pub stops: Vec<(Running, Stop)>,
     /// The user's stops ([`AgentRuntime::stop`]), each a cancel too.
@@ -425,6 +427,13 @@ impl AgentRuntime for FakeRuntime {
             stop
         };
         self.stopped.notify_waiters();
+        Ok(stop)
+    }
+    fn stop_after_prompt(&self, turn: &Running) -> Result<Stop> {
+        let stop = self.stop(turn)?;
+        if stop == Stop::Requested {
+            self.st().cancelled_after_prompt.push(turn.session.clone());
+        }
         Ok(stop)
     }
     fn user_stop(&self, sid: &str) -> Result<Stop> {

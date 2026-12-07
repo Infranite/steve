@@ -296,3 +296,38 @@ fn the_users_stop_is_a_stop_and_a_pause_only_a_cancel() {
     assert_eq!(k.rt.st().cancelled, vec![sid.clone(), sid.clone()]);
     assert_eq!(k.rt.st().stopped, std::slice::from_ref(&sid));
 }
+
+#[test]
+fn follow_up_interrupts_cancel_after_prompt_while_stops_are_immediate() {
+    let k = Kit::new();
+    let (item, sid) = started(&k);
+
+    let q = queue(&k, &sid, &["跟进一"]);
+    assert_eq!(
+        k.core.queued_send_now(&sid, &q[0]).unwrap(),
+        SendNow::Interrupted
+    );
+    assert_eq!(k.rt.st().cancelled_after_prompt, std::slice::from_ref(&sid));
+    k.core
+        .session_message(&sid, "直接插队", true, &[], "me")
+        .unwrap();
+    assert_eq!(
+        k.rt.st().cancelled_after_prompt,
+        vec![sid.clone(), sid.clone()]
+    );
+    k.core
+        .supplement(&item, "改个方向", crate::SupplementMode::Steer, &[], "me")
+        .unwrap();
+    assert_eq!(
+        k.rt.st().cancelled_after_prompt,
+        vec![sid.clone(), sid.clone(), sid.clone()]
+    );
+
+    // Explicit Stop and Pause remain immediate cancellations.
+    assert!(k.core.cancel_turn(&sid).unwrap());
+    k.core
+        .item_action(&item, crate::ItemAction::Pause, "me")
+        .unwrap();
+    assert_eq!(k.rt.st().cancelled_after_prompt.len(), 3);
+    assert_eq!(k.rt.st().cancelled.len(), 5);
+}

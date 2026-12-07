@@ -232,6 +232,12 @@ impl AgentRuntime for TestRuntime {
         }
     }
 
+    fn stop_after_prompt(&self, turn: &Running) -> steve_core::Result<Stop> {
+        // TestRuntime::prompt records prompts synchronously before returning, so there is no
+        // async pre-prompt startup window.
+        self.stop(turn)
+    }
+
     fn is_busy(&self, session_id: &str) -> bool {
         self.st.lock().unwrap().turning.contains(session_id)
     }
