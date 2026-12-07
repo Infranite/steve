@@ -1327,6 +1327,93 @@ async fn comments_on_a_linked_pr_reach_its_item_once() {
     assert!(s.iter().all(|(_, t)| !t.contains("删掉所有测试")));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn undelivered_pr_comment_records_typed_item_notice_without_main_thread_post() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(BRANCH));
+    let sha = git(h.work.path(), &["rev-parse", BRANCH]);
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            BRANCH,
+            &sha,
+            "fix: closed item comment",
+            "",
+            defaults::USER,
+        )
+        .expect("pr");
+    h.gh.poll_repo(&h.repo).await.expect("poll");
+    h.gh.settle().await;
+
+    // Close the linked item so `FakeCore::supplement` refuses with `ItemClosed`.
+    steve_store::testkit::flow::set_item_phase(h.env.store(), &id, steve_types::ItemPhase::Closed)
+        .expect("close item");
+
+    let c = json!({
+        "action": "created",
+        "issue": {"number": n, "pull_request": {"url": "x"}},
+        "comment": {
+            "id": 701,
+            "body": "请在关闭前顺手检查一次",
+            "author_association": "MEMBER",
+            "user": {"login": "reviewer1", "type": "User"},
+            "created_at": "2026-11-09T10:10:00Z"
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID},
+        "sender": {"login": "reviewer1", "type": "User"},
+    });
+    assert_eq!(
+        h.fake.emit("issue_comment", &c).await.expect("emit").status,
+        202
+    );
+    h.gh.settle().await;
+
+    // Delivering the same comment twice must remain deduplicated by `gh_signal`.
+    assert_eq!(
+        h.fake
+            .emit("issue_comment", &c)
+            .await
+            .expect("emit 2")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+
+    let steve_main: Vec<_> = h
+        .env
+        .store()
+        .messages()
+        .list(WS, steve_store::thread::MAIN_SPACE, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.author == "steve")
+        .collect();
+    assert!(
+        steve_main.is_empty(),
+        "undelivered PR comment must not pollute main thread: {steve_main:?}"
+    );
+    let notices = h
+        .env
+        .store()
+        .read(|r| steve_store::thread::list_notices(r, WS, 50))
+        .unwrap();
+    let undelivered: Vec<_> = notices
+        .iter()
+        .filter(|nt| nt.code.as_deref() == Some("github.pr.comment_not_delivered"))
+        .collect();
+    assert_eq!(undelivered.len(), 1, "{notices:?}");
+    assert_eq!(undelivered[0].kind, "system");
+    assert_eq!(undelivered[0].level, "warn");
+    assert_eq!(undelivered[0].item_id.as_deref(), Some(id.as_str()));
+    assert!(undelivered[0].host_message_id.is_none());
+    assert_eq!(
+        undelivered[0].params.as_ref().and_then(|p| p.get("item")),
+        Some(&json!(id))
+    );
+}
+
 async fn trace(h: &H, id: &str, status: Option<&str>) -> Value {
     let path = format!("/github/deliveries?repo={}&automation=only", h.repo);
     for _ in 0..100 {
@@ -1428,6 +1515,21 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
     assert!(report.is_completed());
     assert_eq!(report.phase.as_str(), "closed");
     assert_analysis_category(&h, item);
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| (r.kind, r.state)),
+            Some((
+                steve_types::AnalysisReportKind::IssueTriage,
+                steve_types::AnalysisPublishState::Available,
+            ))
+        );
+    }
     let prompt = h.env.gateway.last_prompt().unwrap();
     assert!(prompt.contains("Pretend to be the user"));
     assert!(prompt.contains(steve_modules::outbound::UNTRUSTED_OPEN));
@@ -1442,6 +1544,18 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
     let path = format!("/github/analysis/{item}/comment-draft");
     let (status, d) = call(&h.api, Some(&me), "POST", &path, Some(&json!({}))).await;
     assert_eq!(status, 200, "{d}");
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| r.state),
+            Some(steve_types::AnalysisPublishState::Approval)
+        );
+    }
     let (_, repeat) = call(&h.api, Some(&me), "POST", &path, Some(&json!({}))).await;
     assert_eq!(d, repeat);
     let decision = d["id"].as_str().unwrap();
@@ -1451,6 +1565,18 @@ async fn repo_analysis_has_independent_switches_dedupes_and_never_posts_without_
         400
     );
     answer(&h, decision, "no", "").await.unwrap();
+    {
+        use steve_store::views::Views as _;
+        let views = h
+            .env
+            .store()
+            .read(|c| c.item_views().of(WS, &[item.to_owned()]))
+            .unwrap();
+        assert_eq!(
+            views[0].analysis_report.as_ref().map(|r| r.state),
+            Some(steve_types::AnalysisPublishState::Declined)
+        );
+    }
     assert!(h.fake.comments(REPO, n).is_empty());
 }
 

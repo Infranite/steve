@@ -1366,7 +1366,13 @@ async fn a_follow_up_resumes_the_research_session() {
     );
     /* something else in between: a fresh run */
     k.db()
-        .message_add(WS, "steve", "已发布新版本", None, None)
+        .message_add(
+            WS,
+            "steve",
+            "已发布新版本",
+            None,
+            Some(&json!({"notice": {"kind": "release", "level": "ok", "ref": "ntc_test"}})),
+        )
         .unwrap();
     k.core.say(WS, "再问一个", &[]).unwrap();
     settle(&k, 7).await;

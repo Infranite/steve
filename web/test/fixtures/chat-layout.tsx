@@ -2,7 +2,7 @@ import { setSpaceLive, spaceLive, updateChat } from "../../src/data/live"
 import { reduceSpaceLiveState, type ChannelWorkLiveEvent } from "../../src/channels/live-state"
 import { fixtureItem, fixtureWorkspace, seedDecisions, seedItems, seedMessages } from "./view-data"
 import { useEffect, useRef, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ChatView } from "../../src/chat-view"
 import ImPage from "../../src/channels/im"
@@ -76,7 +76,7 @@ function Fixture() {
     : conv ? <ImPage space={conv} focusMessage={searchFocus} /> : <ChatView />
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)
 
 /* Authoritative chat phases for Thinking State regression. No model request is made by these events. */
 window.addEventListener("fixture-thinking-stage", (event) => {

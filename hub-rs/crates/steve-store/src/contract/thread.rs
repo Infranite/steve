@@ -610,6 +610,7 @@ fn insert_message(
     meta: &Value,
     at: i64,
 ) -> Result<String> {
+    crate::repo::validate_message_insert(space, author, item_id, meta)?;
     let id = uid("msg");
     let created = next_message_created(w, ws, space, at)?;
     let meta_str = truthy(meta)
@@ -1597,17 +1598,19 @@ pub fn commit_reply(w: &mut W<'_>, input: &CommitReplyInput<'_>) -> Result<Commi
     let at = now();
     let receipt_id = uid("rcpt");
     let reply_message_id = if let Some(text) = input.reply_text {
-        let mut meta = input.reply_meta.clone();
-        if let Some(obj) = meta.as_object_mut() {
-            obj.entry("origin")
-                .or_insert_with(|| Value::String(task.origin_message_id.clone()));
-            obj.entry("run")
-                .or_insert_with(|| Value::String(task.id.clone()));
-            obj.insert("receipt".into(), Value::String(receipt_id.clone()));
-            if input.record_attention_commit {
-                obj.insert("run_receipt".into(), Value::Bool(true));
-            }
+        let mut obj = match input.reply_meta {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        obj.entry("origin")
+            .or_insert_with(|| Value::String(task.origin_message_id.clone()));
+        obj.entry("run")
+            .or_insert_with(|| Value::String(task.id.clone()));
+        obj.insert("receipt".into(), Value::String(receipt_id.clone()));
+        if input.record_attention_commit {
+            obj.insert("run_receipt".into(), Value::Bool(true));
         }
+        let meta = Value::Object(obj);
         Some(insert_message(
             w,
             &task.workspace_id,
@@ -2880,41 +2883,11 @@ pub fn close_notice(
 
 /// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
 /// [`crate::notify::NoticeCloseReason`], emitting events and metrics in the same transaction.
-pub(crate) fn close_open_notices_by_causal_key_typed(
-    w: &mut W<'_>,
-    ws: &str,
-    causal_key: &str,
-    reason: crate::notify::NoticeCloseReason,
-    at: i64,
-) -> Result<u64> {
-    close_open_notices_by_causal_key_inner(w, ws, causal_key, reason.as_str(), Some(reason), at)
-}
-
-/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
-/// corresponding notification/main-space events in the same transaction.
 pub fn close_open_notices_by_causal_key(
     w: &mut W<'_>,
     ws: &str,
     causal_key: &str,
-    closed_by: &str,
-    at: i64,
-) -> Result<u64> {
-    close_open_notices_by_causal_key_inner(
-        w,
-        ws,
-        causal_key,
-        closed_by,
-        crate::notify::NoticeCloseReason::from_raw(closed_by),
-        at,
-    )
-}
-
-fn close_open_notices_by_causal_key_inner(
-    w: &mut W<'_>,
-    ws: &str,
-    causal_key: &str,
-    closed_by: &str,
-    reason: Option<crate::notify::NoticeCloseReason>,
+    reason: crate::notify::NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
     let open: Vec<(String, Option<String>, Option<String>)> = w.all(
@@ -2932,7 +2905,7 @@ fn close_open_notices_by_causal_key_inner(
             Query::update()
                 .table("thread_notices")
                 .value("closed_at", at)
-                .value("closed_by", closed_by)
+                .value("closed_by", reason.as_str())
                 .and_where(Expr::col("id").eq(&id))
                 .and_where(Expr::col("closed_at").is_null()),
         )?;
@@ -2940,7 +2913,7 @@ fn close_open_notices_by_causal_key_inner(
             continue;
         }
         closed += 1;
-        if let Some(outcome) = reason.and_then(crate::notify::NoticeCloseReason::metric_outcome) {
+        if let Some(outcome) = reason.metric_outcome() {
             metrics::counter!(
                 "steve_thread_notices_total",
                 "code" => crate::notify::metric_code(code.as_deref()),

@@ -393,6 +393,14 @@ pub enum NoticeCloseReason {
     Recovered,
     /// Explicitly dismissed without claiming recovery.
     Dismissed,
+    /// Consecutive default-branch CI failure streak reset after a non-infra outcome.
+    Reset,
+    /// Repository automation was disabled.
+    RepoDisabled,
+    /// Repository was unlinked from the workspace.
+    RepoUnlinked,
+    /// Operator settled the associated alert decision without dismissing.
+    Resolved,
 }
 
 impl NoticeCloseReason {
@@ -400,21 +408,21 @@ impl NoticeCloseReason {
         match self {
             Self::Recovered => "recovered",
             Self::Dismissed => "dismissed",
+            Self::Reset => "reset",
+            Self::RepoDisabled => "repo_disabled",
+            Self::RepoUnlinked => "repo_unlinked",
+            Self::Resolved => "resolved",
         }
     }
 
     pub const fn metric_outcome(self) -> Option<&'static str> {
         match self {
             Self::Recovered => Some("closed_recovered"),
-            Self::Dismissed => None,
-        }
-    }
-
-    pub(crate) fn from_raw(raw: &str) -> Option<Self> {
-        match raw {
-            "recovered" => Some(Self::Recovered),
-            "dismissed" => Some(Self::Dismissed),
-            _ => None,
+            Self::Dismissed
+            | Self::Reset
+            | Self::RepoDisabled
+            | Self::RepoUnlinked
+            | Self::Resolved => None,
         }
     }
 }
@@ -427,13 +435,7 @@ pub fn close_cause_in(
     reason: NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
-    crate::thread::close_open_notices_by_causal_key_typed(
-        tx,
-        ws,
-        cause.causal_key().as_str(),
-        reason,
-        at,
-    )
+    crate::thread::close_open_notices_by_causal_key(tx, ws, cause.causal_key().as_str(), reason, at)
 }
 
 /// Close open notices matching `cause`'s canonical causal key in its own transaction.

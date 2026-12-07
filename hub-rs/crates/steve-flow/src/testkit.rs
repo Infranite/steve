@@ -30,15 +30,7 @@ pub enum CoreCall {
     Create(ItemRequest),
     Pause(String),
     Resume(String),
-    Post {
-        ws: String,
-        text: String,
-        meta: Value,
-    },
-    Supplement {
-        item: String,
-        text: String,
-    },
+    Supplement { item: String, text: String },
 }
 
 /// steve-core stand-in: `create_item` inserts an `items` row `ST-<n>` (with `accept_mode`, `source`,
@@ -47,8 +39,6 @@ pub enum CoreCall {
 pub struct FakeCore {
     pub calls: Mutex<Vec<CoreCall>>,
     pub store: Mutex<Option<steve_store::Store>>,
-    /// Make `post_steve_message` fail.
-    pub fail_post: Mutex<bool>,
     /// [`Core::can_run`] refuses every Bot with this reason (#222).
     pub blocked: Mutex<Option<String>>,
 }
@@ -67,16 +57,6 @@ impl FakeCore {
             .into_iter()
             .filter_map(|c| match c {
                 CoreCall::Create(r) => Some(r),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn posts(&self) -> Vec<(String, Value)> {
-        self.calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                CoreCall::Post { text, meta, .. } => Some((text, meta)),
                 _ => None,
             })
             .collect()
@@ -180,18 +160,6 @@ impl Core for FakeCore {
             flow_store::set_item_phase(s, item_id, steve_types::ItemPhase::Active)
                 .map_err(|e| e.to_string())
         })
-    }
-
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String> {
-        if *lock(&self.fail_post) {
-            return Err("post failed".into());
-        }
-        lock(&self.calls).push(CoreCall::Post {
-            ws: ws.into(),
-            text: text.into(),
-            meta,
-        });
-        Ok(())
     }
 
     async fn digest_text(&self, _: &str) -> Result<String, String> {

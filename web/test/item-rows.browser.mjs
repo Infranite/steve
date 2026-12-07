@@ -270,12 +270,6 @@ try {
     await page.goto(base + "/test/fixtures/item-rows.html" + c.query)
     await page.locator('[data-items-group="drop"] [data-item-row="ST-238"]').waitFor()
     await page.locator('[data-item-row="ST-9999"]').waitFor()
-    if (c.locale === "en") {
-      await page.waitForFunction(() => {
-        const tm = document.querySelector('[data-item-row="ST-9999"] [data-item-col="time"]')?.textContent ?? ""
-        return document.documentElement.lang === "en" && /Yesterday/.test(tm)
-      })
-    }
     const g = await page.evaluate(({ tier, width }) => {
       const singleLine = (el) => {
         const range = document.createRange()

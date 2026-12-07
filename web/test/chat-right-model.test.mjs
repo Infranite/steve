@@ -254,7 +254,7 @@ test("splitUnifiedDiffHunks and summarizeFoldedHunks ignore preamble +/- headers
   assert.deepEqual(summary, { count: 2, added: 1, removed: 2 })
 })
 
-test("buildTodayTimelineModel renders past without strikethrough, now line, done pins, and tomorrow merge", () => {
+test("buildTodayTimelineModel renders today's meetings, todayDay in tz, and tomorrow merge", () => {
   const tz = "Asia/Shanghai"
   const at = (dayOffset, h, m) => Date.UTC(2026, 11, 6 + dayOffset, h - 8, m, 0)
   const nowMs = at(0, 14, 20)
@@ -350,52 +350,7 @@ test("buildTodayTimelineModel renders past without strikethrough, now line, done
     },
   ]
 
-  const doneRows = [
-    {
-      key: "done:item:ST-190",
-      group: "done",
-      entityKind: "item",
-      entityId: "ST-190",
-      itemId: "ST-190",
-      sessionId: null,
-      title: "Fix idempotency key",
-      note: "ST-190",
-      projectId: null,
-      projectName: null,
-      projectTag: null,
-      sourceKind: "chat",
-      href: "#/items/ST-190",
-      harness: null,
-      time: { kind: "hm", at: at(0, 11, 15) },
-      dueUrgent: false,
-      urgent: false,
-      sortAt: at(0, 11, 15),
-      priorityRank: 0,
-    },
-    {
-      key: "done:item:ST-191",
-      group: "done",
-      entityKind: "item",
-      entityId: "ST-191",
-      itemId: "ST-191",
-      sessionId: null,
-      title: "Update runbook",
-      note: "ST-191",
-      projectId: null,
-      projectName: null,
-      projectTag: null,
-      sourceKind: "chat",
-      href: "#/items/ST-191",
-      harness: null,
-      time: { kind: "hm", at: at(0, 11, 20) },
-      dueUrgent: false,
-      urgent: false,
-      sortAt: at(0, 11, 20),
-      priorityRank: 0,
-    },
-  ]
-
-  const model = buildTodayTimelineModel({ events, todos, doneRows, nowMs, tz })
+  const model = buildTodayTimelineModel({ events, todos, nowMs, tz })
   assert.equal(model.todayDay, "2026-12-06")
   assert.equal(model.tomorrowDay, "2026-12-07")
   assert.equal(model.showNowLine, true)
@@ -403,8 +358,6 @@ test("buildTodayTimelineModel renders past without strikethrough, now line, done
   assert.equal(model.timedEvents.length, 2)
   assert.equal(model.timedEvents[0].status, "past")
   assert.equal(model.timedEvents[1].status, "current")
-  assert.equal(model.doneMarkers.length, 2)
-  assert.equal(model.doneMarkers[0].lane !== model.doneMarkers[1].lane, true)
   assert.equal(model.tomorrowEntries.length, 2)
   assert.equal(model.tomorrowEntries[0].kind, "meeting")
   assert.equal(model.tomorrowEntries[1].kind, "todo")
@@ -569,4 +522,40 @@ test("M3: normalizeItemTimeline accepts only Item.tl tuples and extractRecentAct
       { id: "11", kind: "me", source: "timeline", failed: false },
     ],
   )
+})
+
+test("today timeline preserves side-by-side and short min-height meeting layout without done markers", () => {
+  const tz = "Asia/Shanghai"
+  const nowMs = Date.UTC(2026, 11, 6, 18 - 8, 30, 0)
+  const ev = (id, sh, sm, eh, em) => ({
+    id,
+    meeting_id: id,
+    calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" },
+    title: id,
+    all_day: false,
+    start_ms: Date.UTC(2026, 11, 6, sh - 8, sm, 0),
+    end_ms: Date.UTC(2026, 11, 6, eh - 8, em, 0),
+    status: "confirmed",
+    busy_only: false,
+    location: "",
+  })
+
+  const events = [
+    ev("ev_col_long", 10, 0, 11, 0),
+    ev("ev_col_short", 10, 0, 10, 30),
+    ev("ev_short_15", 13, 0, 13, 15),
+  ]
+
+  const m = buildTodayTimelineModel({ events, todos: [], nowMs, tz })
+  assert.equal(m.todayDay, "2026-12-06")
+  assert.equal(m.timedEvents.length, 3)
+
+  const evColLong = m.timedEvents.find((x) => x.id === "ev_col_long")
+  const evColShort = m.timedEvents.find((x) => x.id === "ev_col_short")
+  const evShort15 = m.timedEvents.find((x) => x.id === "ev_short_15")
+  assert.equal(evColLong?.cols, 2)
+  assert.equal(evColShort?.cols, 2)
+  assert.notEqual(evColLong?.col, evColShort?.col)
+  assert.ok(evShort15 && evShort15.heightPx >= chatRightModel.TIMELINE_EVENT_MIN_HEIGHT_PX)
+  assert.ok(evShort15 && evShort15.heightPx < chatRightModel.TIMELINE_EVENT_COMPACT_HEIGHT_PX)
 })

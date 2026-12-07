@@ -5782,11 +5782,16 @@ impl Tx<'_> {
             let resolved = store.write::<_, CoreError>(|w| {
                 settle_answer_in(w, &d, &cx, result, DecisionChange::Resolve, None, delegated)?;
                 let causal = steve_store::health_watch::health_notice_causal_key(&d.subject_id);
+                let close_reason = match choice {
+                    "recovered" => steve_store::notify::NoticeCloseReason::Recovered,
+                    "dismissed" | "dismiss" => steve_store::notify::NoticeCloseReason::Dismissed,
+                    _ => steve_store::notify::NoticeCloseReason::Resolved,
+                };
                 steve_store::thread::close_open_notices_by_causal_key(
                     w,
                     &d.workspace_id,
                     &causal,
-                    choice,
+                    close_reason,
                     crate::util::now(),
                 )?;
                 steve_store::DecisionRows(w)

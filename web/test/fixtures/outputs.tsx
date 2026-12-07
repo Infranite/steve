@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api, type RAnnotation, type RItemDetail, type ROutPreview, type Shell } from "../../src/api"
@@ -94,4 +94,4 @@ api.annSend = async (_i, ids, key) => {
 }
 void refresh()
 function App() { useStore(); return <SidebarProvider><main className="w-full"><ItemView id={ID} /></main><Toaster /></SidebarProvider> }
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)

@@ -35,7 +35,7 @@ impl HubLink {
         self.slot.lock().unwrap().clone()
     }
 
-    /// The authenticated socket, also available to the permanent upgrade archive reader.
+    /// The authenticated ordinary connection.
     fn live_conn(&self) -> ApiResult<Arc<Conn>> {
         self.current()
             .filter(|c| !c.is_closed())
@@ -173,35 +173,6 @@ impl HubFiles for RemoteFiles {
     ) -> ApiResult<ReadChunk> {
         // hex doubles the bytes: keep a chunk's frame within a bulk frame
         let max = max.min(CHUNK_BYTES);
-        if let FileAccess::Operation { operation } = &access
-            && id.as_str().starts_with(upgrade_bridge::ARTIFACT_PREFIX)
-        {
-            if id.as_str() != format!("{}{operation}", upgrade_bridge::ARTIFACT_PREFIX) {
-                return Err(Error::new(
-                    Code::Forbidden,
-                    "archive belongs to another operation",
-                ));
-            }
-            let request = upgrade_v1::FetchRequest {
-                operation: operation.to_string(),
-                offset,
-                max,
-            };
-            let value = self
-                .0
-                .live_conn()?
-                .call_upgrade(upgrade_v1::UPGRADE_FETCH, to_value(&request)?, None)
-                .await?;
-            let response: upgrade_v1::FetchResponse =
-                crate::upgrade::decode(value).map_err(Error::from)?;
-            if response.offset != offset
-                || response.bytes.len() > max as usize
-                || (!response.eof && response.bytes.is_empty())
-            {
-                return Err(Error::new(Code::Invalid, "invalid upgrade chunk bounds"));
-            }
-            return Ok(response.into());
-        }
         let a = FetchArgs {
             access,
             id,

@@ -187,6 +187,7 @@ export default {
     all: "All receipts",
     filter: "PRs and issues",
     prepareComment: "Prepare GitHub comment",
+    commentDraftPrepared: "GitHub comment draft queued for approval",
     openComment: "View comment",
     runUnavailable: "No run detail is retained for this receipt.",
     receipt: {
