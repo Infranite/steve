@@ -813,6 +813,26 @@ async fn devices_list_hides_old_node_version_and_marks_upgrade_stale_on_new_gene
     assert_eq!(d2["upgrade"]["reason"], "unknown");
     assert_eq!(d2["upgrade"]["build"]["version"], "0.29.0");
 
+    // Detaching generation 2 leaves the Node offline while gen-1 `seen` is still cached:
+    // POST /api/nodes/{n}/upgrade must fail with 409 {"error":"offline"} and insert no upgrade row.
+    h.svc.fleet.remote(&node).detach(2);
+    let d3 = row(&h, n).await;
+    assert_eq!(d3["linked"], false);
+    assert_eq!(d3["upgrade"]["can"], false);
+    assert_eq!(d3["upgrade"]["reason"], "unknown");
+    let (start_status, start_body) = h
+        .post("u1", &format!("/api/nodes/{n}/upgrade"), json!({}))
+        .await;
+    assert_eq!(start_status, 409, "{start_body}");
+    assert_eq!(start_body["error"], "offline", "{start_body}");
+    assert!(
+        h.store
+            .read(|c| steve_store::nodes::upgrade_latest(c, n))
+            .unwrap()
+            .is_none(),
+        "offline POST /upgrade must not insert an upgrade row"
+    );
+
     c1_h.close(None, close::GOODBYE, "done");
     c1_n.close(None, close::GOODBYE, "done");
     c2_h.close(None, close::GOODBYE, "done");

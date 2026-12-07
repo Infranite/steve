@@ -955,7 +955,7 @@ function DiagnosticsNodeTab({ v }: { v: NodeView }) {
 /** who and what it is: its id, the fingerprint checked when it was paired, its owner, when it last connected */
 function Identity({ v }: { v: NodeView }) {
   const t = useT()
-  const build = v.node?.upgrade?.build
+  const build = v.node?.upgrade?.stale ? null : v.node?.upgrade?.build
   const row = (k: string, val: ReactNode, data?: Record<string, string>) => <div className="contents" {...data}><dt className="type-callout text-muted-foreground">{k}</dt><dd className="min-w-0 type-callout [overflow-wrap:anywhere]">{val}</dd></div>
   return (
     <DCard icon={<ShieldCheckIcon />} title={t("devices:node.identity")} sub={t("devices:node.identitySub")} data-node-identity>

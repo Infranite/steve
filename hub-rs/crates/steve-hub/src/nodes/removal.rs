@@ -217,27 +217,34 @@ impl Removals {
         let id = NodeId::new(node).ok()?;
         let expected_gen = self.fleet.link_snapshot(node).generation?;
         let started = std::time::Instant::now();
-        let caps = match tokio::time::timeout(
+        let res = tokio::time::timeout(
             REMOVAL_PROBE_TIMEOUT,
             self.fleet.discovery(&id).probe(false),
         )
-        .await
-        {
-            Ok(Ok(caps)) => {
-                crate::metrics::record_node_probe(
-                    node,
-                    crate::metrics::NodeProbeKind::Removal,
-                    crate::metrics::NodeProbeOutcome::Ok,
-                    started.elapsed(),
-                );
-                caps
-            }
+        .await;
+        let elapsed = started.elapsed();
+        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
+            crate::metrics::record_node_probe(
+                node,
+                crate::metrics::NodeProbeKind::Removal,
+                crate::metrics::NodeProbeOutcome::StaleGeneration,
+                elapsed,
+            );
+            tracing::debug!(
+                node,
+                expected_gen,
+                "ignoring stale-generation node removal probe result"
+            );
+            return None;
+        }
+        let caps = match res {
+            Ok(Ok(caps)) => caps,
             Ok(Err(_)) => {
                 crate::metrics::record_node_probe(
                     node,
                     crate::metrics::NodeProbeKind::Removal,
                     crate::metrics::NodeProbeOutcome::Error,
-                    started.elapsed(),
+                    elapsed,
                 );
                 return None;
             }
@@ -246,28 +253,45 @@ impl Removals {
                     node,
                     crate::metrics::NodeProbeKind::Removal,
                     crate::metrics::NodeProbeOutcome::Timeout,
-                    started.elapsed(),
+                    elapsed,
                 );
                 return None;
             }
         };
-        if self.fleet.link_snapshot(node).generation != Some(expected_gen) {
-            return None;
-        }
         let can = caps.features.iter().any(|f| f == FEATURE_NODE_REMOVE);
-        let mut seen = self.seen.lock().unwrap();
-        if seen
-            .get(node)
-            .is_some_and(|prev| prev.generation > expected_gen)
         {
-            return None;
+            let mut seen = self.seen.lock().unwrap();
+            if seen
+                .get(node)
+                .is_some_and(|prev| prev.generation > expected_gen)
+            {
+                drop(seen);
+                crate::metrics::record_node_probe(
+                    node,
+                    crate::metrics::NodeProbeKind::Removal,
+                    crate::metrics::NodeProbeOutcome::StaleGeneration,
+                    elapsed,
+                );
+                tracing::debug!(
+                    node,
+                    expected_gen,
+                    "dropping superseded node removal probe result"
+                );
+                return None;
+            }
+            seen.insert(
+                node.into(),
+                RemovalSeen {
+                    generation: expected_gen,
+                    can,
+                },
+            );
         }
-        seen.insert(
-            node.into(),
-            RemovalSeen {
-                generation: expected_gen,
-                can,
-            },
+        crate::metrics::record_node_probe(
+            node,
+            crate::metrics::NodeProbeKind::Removal,
+            crate::metrics::NodeProbeOutcome::Ok,
+            elapsed,
         );
         Some(can)
     }
@@ -940,5 +964,165 @@ mod tests {
         let r = ended(&f, "nrm_x").await;
         assert_eq!(r.phase, "removed");
         assert_eq!(f.fleet.unpaired.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_generation_removal_probes_record_stale_metric_not_ok() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedRemovalDiscovery {
+            base: Arc<FakeNode>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for GatedRemovalDiscovery {
+            async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+                self.base.history(page).await
+            }
+            async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+                self.base.import_history(c).await
+            }
+            async fn import_page(
+                &self,
+                import: OperationId,
+                page: PageRequest,
+            ) -> ApiResult<ImportedPage> {
+                self.base.import_page(import, page).await
+            }
+            async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+                self.base.locate(source).await
+            }
+            async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+                self.base.set_session_capacity(sessions).await
+            }
+            async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.base.probe(fresh).await
+            }
+            async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
+                self.base.probe_build().await
+            }
+        }
+
+        struct GatedFleet {
+            discovery: Arc<GatedRemovalDiscovery>,
+            generation: AtomicU64,
+        }
+
+        #[async_trait]
+        impl Fleet for GatedFleet {
+            fn discovery(&self, _: &NodeId) -> Arc<dyn Discovery> {
+                self.discovery.clone()
+            }
+            fn link_snapshot(&self, _: &str) -> super::super::LinkSnapshot {
+                let g = self.generation.load(Ordering::SeqCst);
+                super::super::LinkSnapshot {
+                    generation: (g > 0).then_some(g),
+                    link_mode: steve_types::devices::NodeLinkMode::Normal,
+                    protocol: (g > 0).then_some(PROTOCOL),
+                    protocol_older: None,
+                    link_failure: None,
+                }
+            }
+            fn hold(&self, _: &str, _: bool) {}
+            async fn unpair(&self, _: &str, _: &str) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_nodes(&store).unwrap();
+
+        let base = FakeNode::new("n_a");
+        base.set_features(vec![FEATURE_NODE_REMOVE.into()]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fleet = Arc::new(GatedFleet {
+            discovery: Arc::new(GatedRemovalDiscovery {
+                base,
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            generation: AtomicU64::new(1),
+        });
+        let rm = Removals::new(
+            store,
+            fleet.clone(),
+            Timing {
+                poll: Duration::from_millis(10),
+                grace: Duration::from_secs(5),
+                settle: Duration::from_millis(200),
+            },
+        );
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                // Drop path 1: link generation advances while `probe(false)` is in flight.
+                let task1 = {
+                    let rm = rm.clone();
+                    tokio::spawn(async move { rm.look("n_a").await })
+                };
+                entered.notified().await;
+                fleet.generation.store(2, Ordering::SeqCst);
+                release.notify_one();
+                assert!(task1.await.unwrap().is_none());
+
+                // Drop path 2: `seen` already records generation 2 before generation 1 probe commits.
+                fleet.generation.store(1, Ordering::SeqCst);
+                let task2 = {
+                    let rm = rm.clone();
+                    tokio::spawn(async move { rm.look("n_a").await })
+                };
+                entered.notified().await;
+                rm.seen.lock().unwrap().insert(
+                    "n_a".into(),
+                    RemovalSeen {
+                        generation: 2,
+                        can: false,
+                    },
+                );
+                release.notify_one();
+                assert!(task2.await.unwrap().is_none());
+                assert_eq!(rm.seen_for_generation("n_a", 2), Some(false));
+            });
+        });
+
+        let rendered = handle.render();
+        let count_for = |outcome: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("steve_node_probes_total{")
+                        && line.contains("node=\"n_a\"")
+                        && line.contains("kind=\"removal\"")
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+                .sum()
+        };
+        assert_eq!(
+            count_for("stale_generation"),
+            2,
+            "both discarded probes must increment outcome=\"stale_generation\":\n{rendered}"
+        );
+        assert_eq!(
+            count_for("ok"),
+            0,
+            "discarded probes must never increment outcome=\"ok\":\n{rendered}"
+        );
     }
 }
