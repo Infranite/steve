@@ -159,6 +159,8 @@ CREATE TABLE revisions (
 CREATE TABLE connections (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    account_id TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
     account_mode TEXT CHECK (account_mode IS NULL OR account_mode IN ('bot', 'delegated_user')),
     tenant_kind TEXT CHECK (tenant_kind IS NULL OR tenant_kind IN ('enterprise', 'personal', 'community', 'unknown')),
     tenant_name TEXT,
@@ -399,4 +401,33 @@ CREATE TABLE wf_deferred_wakeups (
     prompt TEXT NOT NULL,
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (parent_item_id, parent_cycle)
+);
+
+CREATE TABLE stat_rebuild_pending (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    flagged_at BIGINT NOT NULL
+);
+
+CREATE TABLE parties (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    type TEXT NOT NULL,
+    contact_kind TEXT
+);
+
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    party_id TEXT NOT NULL REFERENCES parties(id),
+    kind TEXT NOT NULL
+);
+
+CREATE TABLE space_members (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    space_id TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    role TEXT NOT NULL DEFAULT 'member',
+    joined BIGINT NOT NULL,
+    PRIMARY KEY (space_id, account_id)
 );

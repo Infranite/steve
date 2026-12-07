@@ -388,6 +388,7 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
         Ok(())
     })?;
     workflow_ledger_round_trip(f)?;
+    stat_rebuilds_and_foreign_bot_round_trip(f)?;
     Ok(())
 }
 
@@ -708,5 +709,151 @@ fn postgres_contract_backup_policy() -> Result<()> {
     };
     f.write(|w| set_daily(w, updated, "owner"))?;
     assert_eq!(f.read(|r| daily(r))?, updated);
+    Ok(())
+}
+
+fn stat_rebuilds_and_foreign_bot_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::channel_spaces::members;
+    use crate::statistics::StatRebuilds;
+
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change", 100))?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change_2", 200))?;
+    f.read(|r| {
+        assert!(StatRebuilds(r).is_pending("w")?);
+        assert_eq!(StatRebuilds(r).pending()?, vec!["w".to_string()]);
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).clear("w"))?;
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        w.db().batch(
+            "INSERT INTO parties (id, workspace_id, type, contact_kind) VALUES
+                 ('p-human', 'w', 'person', NULL),
+                 ('p-sender', 'w', 'person', NULL),
+                 ('p-own-ok', 'w', 'person', NULL),
+                 ('p-own-err', 'w', 'person', NULL),
+                 ('p-ext-kind', 'w', 'person', NULL),
+                 ('p-ext-contact', 'w', 'person', 'bot'),
+                 ('p-ext-type', 'bot', NULL);
+             INSERT INTO accounts (id, workspace_id, party_id, kind) VALUES
+                 ('a-human', 'w', 'p-human', 'personal'),
+                 ('a-sender-bot', 'w', 'p-sender', 'app_bot'),
+                 ('a-own-ok-bot', 'w', 'p-own-ok', 'app_bot'),
+                 ('a-own-err-bot', 'w', 'p-own-err', 'bot'),
+                 ('a-ext-kind', 'w', 'p-ext-kind', 'app_bot'),
+                 ('a-ext-contact', 'w', 'p-ext-contact', 'other'),
+                 ('a-ext-type', 'w', 'p-ext-type', 'other');
+             INSERT INTO connections (id, workspace_id, account_id, status) VALUES
+                 ('conn-ok', 'w', 'a-own-ok-bot', 'ok'),
+                 ('conn-err', 'w', 'a-own-err-bot', 'error');
+             INSERT INTO space_members (workspace_id, space_id, account_id, role, joined) VALUES
+                 ('w', 'sp-clean', 'a-human', 'member', 1),
+                 ('w', 'sp-clean', 'a-sender-bot', 'bot', 2),
+                 ('w', 'sp-clean', 'a-own-ok-bot', 'bot', 3),
+                 ('w', 'sp-err-conn', 'a-sender-bot', 'bot', 1),
+                 ('w', 'sp-err-conn', 'a-own-err-bot', 'bot', 2),
+                 ('w', 'sp-ext-kind', 'a-ext-kind', 'bot', 1),
+                 ('w', 'sp-ext-contact', 'a-ext-contact', 'member', 1),
+                 ('w', 'sp-ext-type', 'a-ext-type', 'member', 1);",
+        )
+    })?;
+    f.read(|r| {
+        assert!(!members::has_foreign_bot(
+            r,
+            "w",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        // Same members queried against another workspace do not match w's healthy connection.
+        assert!(members::has_foreign_bot(
+            r,
+            "w-other",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-err-conn",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-kind",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-contact",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-type",
+            "a-sender-bot"
+        )?);
+        Ok(())
+    })
+}
+
+#[test]
+fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
+    use super::super::backend::Dialect;
+    use crate::statistics::StatRebuilds;
+
+    let (pending_sql, pending_values) =
+        Dialect::Postgres.render(&crate::statistics::is_pending_query("w"))?;
+    assert!(
+        pending_sql.contains(r#"SELECT 1 FROM "stat_rebuild_pending""#),
+        "expected literal 1 in StatRebuilds::is_pending SQL: {pending_sql}"
+    );
+    assert!(
+        !pending_sql.contains("SELECT $"),
+        "StatRebuilds::is_pending must not bind SELECT parameter on PG: {pending_sql}"
+    );
+    assert_eq!(pending_values.0.len(), 1);
+    assert!(matches!(pending_values.0[0], sea_query::Value::String(_)));
+    for value in &pending_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (bot_sql, bot_values) = Dialect::Postgres.render(
+        &crate::channel_spaces::members::has_foreign_bot_query("w", "sp", "a-sender"),
+    )?;
+    assert!(
+        bot_sql.contains(r#"EXISTS(SELECT 1 FROM "connections""#),
+        "expected literal 1 inside EXISTS subquery in has_foreign_bot SQL: {bot_sql}"
+    );
+    assert!(
+        !bot_sql.contains("SELECT $"),
+        "has_foreign_bot must not bind SELECT parameter on PG: {bot_sql}"
+    );
+    assert_eq!(bot_values.0.len(), 9);
+    assert_eq!(bot_values.0[8], sea_query::Value::BigInt(Some(1)));
+    for value in &bot_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
+    let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
+    store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).flag("w", "tz_change", 10))?;
+    assert!(store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).clear("w"))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
     Ok(())
 }
