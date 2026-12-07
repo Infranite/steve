@@ -12,6 +12,7 @@ export default {
       native_workflow: "工作流",
     },
     mergePullRequest: "合并 PR #{{number}}（{{repo}}）？",
+    partyMerge: "{{handle}} 可能是 {{intoName}}",
     ciFailureProposalPr: "{{repo}} 的 PR #{{number}} 检查失败（{{checks}}），原因类别：{{category}}，建议{{action}}。",
     ciFailureProposalBranch: "{{repo}} 的 {{branch}} 分支检查失败（{{checks}}），原因类别：{{category}}，建议{{action}}。",
     ciFailureProposalPrWithGoal: "{{repo}} 的 PR #{{number}} 检查失败（{{checks}}），原因类别：{{category}}，请确认是否按流程目标执行。",

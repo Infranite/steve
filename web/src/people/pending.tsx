@@ -10,7 +10,13 @@ import { api } from "@/api"
 import { Checkbox } from "@/components/ui/checkbox"
 import { go, Group, Row, SectionLabel, Segmented, Empty } from "@/ui"
 import { nameOf, people, type Contact, type MergeProposal, type PendingContact } from "@/api/people"
-import { matchesRawHandle, proposalFromDisplay } from "@/people/identities"
+import type { MergePartyCard } from "@/gen/MergePartyCard"
+import { isAmbiguousNamesakeExpired } from "@/decision-options"
+import {
+  formatMergePartyDetails,
+  formatMergeProposalReason,
+} from "./merge-reason"
+import { matchesRawHandle } from "@/people/identities"
 import { tm, toast } from "@/store"
 import { useHubQuery } from "@/data/use-hub-query"
 import { Loading, PEOPLE_EVENTS, act, joinList, orgLine } from "@/people/common"
@@ -61,7 +67,7 @@ export function PendingContacts() {
   const selectedSet = new Set(sel)
   return (
     <div className="flex flex-col gap-6" data-pending>
-      {ms.length > 0 && <section><SectionLabel>{t("people:pending.sameHead", { n: ms.length })}</SectionLabel><div className="flex flex-col gap-3">{ms.map((m) => <ProposalCard key={m.id} m={m} />)}</div></section>}
+      {ms.length > 0 && <section><SectionLabel>{t("people:pending.sameHead", { n: ms.length })}</SectionLabel><div className="flex flex-col gap-3">{ms.map((m) => <ProposalCard key={m.id} m={m} onChanged={onRowChanged} />)}</div></section>}
       {unk.length > 0 && <section data-unknown-list>
         <SectionLabel right={bulk && <Segmented size="sm" value={order} onChange={(v) => { corder = v; setOrder(v) }} options={[["active", t("people:pending.order.active")], ["space", t("people:pending.order.space")]] as const} />}>{t("people:pending.judgeHead", { n: unk.length })}</SectionLabel>
         {bulk && <><div className="mb-3 flex flex-wrap items-center gap-2">
@@ -132,26 +138,129 @@ const UnknownRow = memo(function UnknownRow({ c, pick, checked, onCheck, busy, o
   )
 })
 
+function MergePartySummary({
+  card,
+  side,
+  fallbackName,
+  contactKind,
+  unconfirmed,
+}: {
+  card: MergePartyCard
+  side: "from" | "into"
+  fallbackName?: string
+  contactKind?: string | null
+  unconfirmed?: boolean
+}) {
+  const t = useT()
+  const details = formatMergePartyDetails(card)
+  const rawName = card.name.trim()
+  const nameless = !rawName
+  const label =
+    rawName ||
+    fallbackName?.trim() ||
+    (card.system_name ? t("people:identity.unnamed", { system: card.system_name }) : t("api:person.unknown"))
+  const idParts = [details.email, details.handle].filter((x): x is string => Boolean(x))
+  return (
+    <div className="flex min-w-0 flex-1 items-start gap-2.5" data-merge-side={side}>
+      <ActorAvatar
+        actor={partyActor({
+          id: card.party_id,
+          name: nameless ? "?" : label,
+          contactKind,
+          avatar: card.avatar,
+          unconfirmed,
+        })}
+        size={32}
+      />
+      <div className="min-w-0 flex-1">
+        <a
+          href={"#/contacts/" + card.party_id}
+          title={label}
+          className="block truncate type-body font-medium hover:underline"
+        >
+          {label}
+        </a>
+        {details.orgLine && (
+          <div className="truncate type-footnote text-muted-foreground" data-merge-org title={details.orgLine}>
+            {details.orgLine}
+          </div>
+        )}
+        {idParts.length > 0 && (
+          <div
+            className="break-all font-mono type-footnote text-muted-foreground"
+            data-merge-identity
+          >
+            {idParts.join(" · ")}
+          </div>
+        )}
+        {idParts.length === 0 && details.opaqueSystem && (
+          <div className="truncate type-footnote text-muted-foreground" data-merge-identity>
+            {details.opaqueSystem}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /* a proposal is answered through its decision when it has one (the Hub's handler merges and closes the card in 待处理);
  * without one, “合并” is the manual merge and “不是同一个人” has nothing to record, so it is not offered */
-function ProposalCard({ m }: { m: MergeProposal }) {
+function ProposalCard({ m, onChanged }: { m: MergeProposal; onChanged?: () => void }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
-  const run = async (p: Promise<unknown>, ok: string) => { setBusy(true); await act(p, ok); setBusy(false) }
-  const merge = () => run(m.decision_id ? api.decide(m.decision_id, "merge") : people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
-  const from = proposalFromDisplay(m)
-  const fromText = from.text || (m.account?.system_name ? t("people:identity.unnamed", { system: m.account.system_name }) : t("api:person.unknown"))
+  const run = async (p: Promise<unknown>, ok: string) => {
+    setBusy(true)
+    try {
+      await act(p, ok)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const merge = async () => {
+    if (!m.decision_id) {
+      await run(people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await act(api.decide(m.decision_id, "merge"))
+      if (!res) return
+      if (isAmbiguousNamesakeExpired(res)) {
+        toast(t("people:pending.expiredAmbiguous"))
+      } else if (res.status === "expired") {
+        toast(t("people:pending.expiredGeneric"))
+      } else {
+        toast(t("people:pending.mergedSplit", { name: m.into.name }))
+      }
+      onChanged?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+  const reasonText = formatMergeProposalReason(m.reason)
   return (
-    /* who might be whom and why on the left, the answer on the right: one row on a desktop, stacked on a phone */
+    /* who might be whom and why on the left, the answer on the right: stacked cleanly on narrow widths */
     <div className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3 shadow-[var(--lift)] sm:flex-row sm:items-center" data-merge={m.id}>
       <div className="min-w-0 flex-1">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex min-w-0 items-center gap-2"><ActorAvatar actor={partyActor({ id: m.from.id, name: from.nameless ? "?" : fromText, contactKind: m.from.kind, avatar: m.from.avatar, unconfirmed: m.from.kind === "unconfirmed" })} size={32} /><span className={from.mono ? "truncate font-mono type-callout" : "truncate type-callout"}>{fromText}</span></span>
-        <ChevronRightIcon className="size-4 text-tertiary" aria-label={t("people:pending.maybe")} />
-        <a href={"#/contacts/" + m.into.id} className="inline-flex min-w-0 items-center gap-2 hover:underline"><ActorAvatar actor={partyActor({ id: m.into.id, name: m.into.name, contactKind: m.into.kind, avatar: m.into.avatar })} size={32} /><span className="type-body">{m.into.name}</span></a>
-        {orgLine(m.into) && <span className="type-footnote text-muted-foreground">{orgLine(m.into)}</span>}
-      </div>
-      {m.reason && <div className="mt-1.5 type-footnote text-muted-foreground">{t("people:shared.reason", { reason: m.reason })}</div>}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-3">
+          <MergePartySummary
+            card={m.from_card}
+            side="from"
+            fallbackName={m.from_label}
+            contactKind={m.from.kind}
+            unconfirmed={m.from.kind === "unconfirmed"}
+          />
+          <ChevronRightIcon
+            className="ml-2.5 size-4 shrink-0 rotate-90 text-tertiary sm:ml-0 sm:mt-2 sm:rotate-0"
+            aria-label={t("people:pending.maybe")}
+          />
+          <MergePartySummary
+            card={m.into_card}
+            side="into"
+            contactKind={m.into.kind}
+          />
+        </div>
+        {reasonText && <div className="mt-2 type-footnote text-muted-foreground" data-merge-reason>{t("people:shared.reason", { reason: reasonText })}</div>}
       </div>
       <div className="flex shrink-0 justify-end gap-2">
         {m.decision_id && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(api.decide(m.decision_id!, "not_same"), t("people:pending.notedNotSame"))} data-merge-no>{t("people:shared.notSame")}</Button>}
@@ -198,10 +307,24 @@ export function PeopleDecisionBody({ w, busy, act: choose }: { w: Wait; busy: bo
   const t = useT()
   const foot = (c: ReactNode) => <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-2.5!">{c}</CardFooter>
   const merge = w.subject === "party_merge", line = subjectLine(w.subject)
+  const mergePrompt = merge && w.prompt?.code === "party_merge" ? w.prompt : null
+  const draftText = merge
+    ? (mergePrompt ? formatMergeProposalReason(mergePrompt.reason) : "")
+    : w.draft
   return <>
     <CardContent className="pb-4">
       {line && <div className="type-footnote text-muted-foreground">{line}</div>}
-      {w.draft && <div className="mt-1.5 break-words type-body text-muted-foreground">{merge ? t("people:shared.reason", { reason: w.draft }) : w.draft}</div>}
+      {mergePrompt && (
+        <div className="mt-2.5 flex flex-col gap-2 rounded-lg border border-border/60 bg-muted/30 p-3 sm:flex-row sm:items-start sm:gap-3" data-merge-cards>
+          <MergePartySummary card={mergePrompt.from} side="from" unconfirmed />
+          <ChevronRightIcon
+            className="ml-2.5 size-4 shrink-0 rotate-90 text-tertiary sm:ml-0 sm:mt-2 sm:rotate-0"
+            aria-label={t("people:pending.maybe")}
+          />
+          <MergePartySummary card={mergePrompt.into} side="into" />
+        </div>
+      )}
+      {draftText && <div className="mt-2 break-words type-body text-muted-foreground" data-merge-reason={merge ? "" : undefined}>{merge ? t("people:shared.reason", { reason: draftText }) : draftText}</div>}
       {merge && <button type="button" onClick={() => go("#/contacts")} className="mt-1.5 type-footnote text-muted-foreground hover:text-foreground hover:underline">{t("people:decision.seePending")}</button>}
     </CardContent>
     {foot(merge

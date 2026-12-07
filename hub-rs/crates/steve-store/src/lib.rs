@@ -127,9 +127,15 @@ pub use contract::{
     SignalListRows, SignalRow, SignalRows, SignalTriage, SourceConfig, StartupRecord, TagRows, W,
     WorkspaceSettings, Workspaces,
 };
+pub use contract::{
+    ActiveHumanNameIndex, NameMatch, accounts, bots, connections, decisions as decision_repo,
+    files as file_repo, flows as flow_repo, github, grants, items as item_repo, links as link_repo,
+    mail, normalize_human_name, parties, projects, sessions as session_repo, settings, sources,
+};
 pub use contract::{AttrDef, AttrValue, Attributes, ContactQuery, NewDef, NewValue};
 pub use contract::{
-    ContactMerge, ContactMerges, DirectoryConnection, MergeProposals, NewMergeProposal,
+    ContactMerge, ContactMerges, DirectoryConnection, MergeProposals, NewMergeProposal, Proposal,
+    ProposalMeta,
 };
 pub use contract::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
 pub use contract::{
@@ -137,11 +143,6 @@ pub use contract::{
 };
 pub use contract::{MembershipRow, SyncedTeam, TeamDetails, TeamRef, Teams};
 pub use contract::{Steward, StewardKey, Stewards};
-pub use contract::{
-    accounts, bots, connections, decisions as decision_repo, files as file_repo,
-    flows as flow_repo, github, grants, items as item_repo, links as link_repo, mail, parties,
-    projects, sessions as session_repo, settings, sources,
-};
 pub use ingest::*;
 #[cfg(feature = "testkit")]
 pub use instrumentation::count_queries;

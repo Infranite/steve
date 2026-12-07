@@ -69,6 +69,18 @@ pub fn github_party(store: &Store, key: &str) -> Result<serde_json::Value> {
     )
 }
 
+pub fn github_party_opt(store: &Store, key: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT party_id FROM accounts WHERE system_id = 'github' AND handle = ?",
+            rusqlite::params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+}
+
 pub fn connection_config(store: &Store, key: &str) -> Result<serde_json::Value> {
     value(
         store,
@@ -145,5 +157,71 @@ pub fn raw_caps_and_disabled(store: &Store, id: &str) -> Result<(Vec<String>, Ve
             .get(id)?
             .ok_or_else(|| crate::StoreError::Storage(format!("missing connection {id}")))?;
         Ok((row.caps, row.disabled_caps))
+    })
+}
+
+pub fn strip_me_rel(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        Ok(c.execute(
+            "UPDATE parties SET rels = '[]', source = 'identify' WHERE id = ?",
+            [id],
+        )?)
+    })
+}
+
+pub fn strip_me_proof(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        let updated = c.execute(
+            "UPDATE parties SET rels = '[]', source = 'identify' WHERE id = ?",
+            [id],
+        )?;
+        c.execute(
+            "DELETE FROM audit WHERE action = 'party.create' AND target = ?",
+            [id],
+        )?;
+        Ok(updated)
+    })
+}
+
+pub fn merge_count(store: &Store, from: &str, into: &str) -> Result<i64> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM merges WHERE from_id = ? AND into_id = ?",
+            rusqlite::params![from, into],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+pub fn handle_row_count(store: &Store, ws: &str, family: &str, handle: &str) -> Result<i64> {
+    store.sqlite_read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM account_handles WHERE workspace_id = ? AND family = ? AND handle = ?",
+            rusqlite::params![ws, family, handle],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+pub fn open_merge_proposals(
+    store: &Store,
+    from: &str,
+    into: &str,
+) -> Result<Vec<(String, Option<String>)>> {
+    store.sqlite_read(|c| {
+        let mut stmt = c.prepare_cached(
+            "SELECT id, decision_id FROM merge_proposals WHERE from_id = ? AND into_id = ? AND status = 'open' ORDER BY created, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![from, into], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+pub fn reject_merge_proposal(store: &Store, id: &str) -> Result<usize> {
+    store.write_locked(|c| {
+        Ok(c.execute(
+            "UPDATE merge_proposals SET status = 'rejected', resolved = 1 WHERE id = ?",
+            [id],
+        )?)
     })
 }

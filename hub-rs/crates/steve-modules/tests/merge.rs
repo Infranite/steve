@@ -542,10 +542,12 @@ async fn proposal_merge_through_the_decision_and_undo() {
     assert_eq!(ps[0]["from"]["id"], json!(from));
     assert_eq!(ps[0]["into"]["id"], json!(sarah));
     assert_eq!(
-        ps[0]["account"]["handle"],
+        ps[0]["from_card"]["handle"],
         json!("sarah.c.design@gmail.com")
     );
-    assert_eq!(ps[0]["account"]["system"], json!("mail"));
+    assert_eq!(ps[0]["from_card"]["system_name"], json!("邮件"));
+    assert!(ps[0].get("account").is_none());
+    assert!(ps[0].get("from_nameless").is_none());
     assert_eq!(ps[0]["decision_id"], json!(d));
     assert_eq!(
         pending["unconfirmed"]
@@ -637,6 +639,27 @@ async fn me_match_proposes_without_auto_merge_and_folds_out_of_decide_tier() {
         json!({ "aliases": ["owner@corp.example"] }),
     )
     .await;
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Corp", "domains": ["corp.example"] }),
+    )
+    .await);
+    ok(
+        &r,
+        "POST",
+        &format!("/contacts/{me_id}/jobs"),
+        json!({ "org_id": org, "title": "创始人" }),
+    )
+    .await;
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}/jobs/{org}"),
+        json!({ "dept": "产品", "title": "创始人" }),
+    )
+    .await;
     let seen = t
         .store()
         .write(|tx| {
@@ -663,13 +686,23 @@ async fn me_match_proposes_without_auto_merge_and_folds_out_of_decide_tier() {
                 &me_id,
                 &seen.party_id,
                 &seen.account_id,
-                Some("Owner Alt"),
                 &["owner@corp.example"],
             )
         })
         .unwrap()
         .expect("merge proposal id");
     assert!(mp.starts_with("mp_"), "{mp}");
+    let pending_resp = ok(&r, "GET", "/merges", Value::Null).await;
+    let prop_json = pending_resp["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == mp)
+        .expect("proposal in GET /merges");
+    assert_eq!(prop_json["from_card"]["email"], "owner@corp.example");
+    assert_eq!(prop_json["into_card"]["org"], "Corp");
+    assert_eq!(prop_json["into_card"]["dept"], "产品");
+    assert_eq!(prop_json["into_card"]["title"], "创始人");
     // Safety rule: an unconfirmed inbound contact is never silently merged into “我”.
     assert_eq!(
         fixture::party_status(t.store(), &seen.party_id).unwrap(),
@@ -803,4 +836,468 @@ async fn attr_def_proposals() {
         fixture::attr_def_details(t.store()).unwrap(),
         "wechat/微信/proposed"
     );
+}
+
+#[tokio::test]
+async fn party_merge_decision_expires_cleanly_after_proposal_deleted() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let (mp, d, _from) = propose(&t);
+    fixture::delete_proposal(t.store(), &mp).unwrap();
+    assert!(decisions::expire(&t.modules, &d).unwrap());
+    assert_eq!(decision(&t, &d).status.as_str(), "expired");
+}
+
+#[tokio::test]
+async fn propose_if_me_rejects_unverified_129_me_party_and_unverified_email_accounts() {
+    let t = env();
+    // Create an unverified legacy-129-like party with user_id set, without `rels: ["me"]` or `party.create {me:true}` audit.
+    let unproven_me = t
+        .store()
+        .write(|tx| {
+            steve_store::UserRows(tx).insert(
+                "usr_unproven",
+                WS,
+                "unproven",
+                "Unproven Me",
+                "member",
+                2,
+            )?;
+            tx.members().add(WS, "usr_unproven", "member", 2)?;
+            let mut p = steve_store::NewParty::new("contact", "Unproven Me", "usr_unproven");
+            p.user_id = Some("usr_unproven".into());
+            p.aliases = vec!["unproven@corp.example".into()];
+            Ok::<_, steve_store::StoreError>(tx.contacts().insert(WS, &p)?.id)
+        })
+        .unwrap();
+    let seen_1 = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "unproven@corp.example",
+                &Hints {
+                    display_name: Some("Other".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let prop_1 = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &unproven_me,
+                &seen_1.party_id,
+                &seen_1.account_id,
+                &["unproven@corp.example"],
+            )
+        })
+        .unwrap();
+    assert!(
+        prop_1.is_none(),
+        "unverified 129 me row must never receive proposals"
+    );
+
+    // Verified "me" party whose only matching email account is unverified (`verified = 0`) must also be skipped.
+    let r = app(&t);
+    let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
+    t.store()
+        .write(|tx| {
+            steve_modules::accounts::repo::insert(
+                tx,
+                WS,
+                &steve_modules::accounts::repo::NewAccount {
+                    system_id: "mail".into(),
+                    family: "email".into(),
+                    party_id: me_id.clone(),
+                    kind: "work_email".into(),
+                    handle: "unverified@corp.example".into(),
+                    handle_display: "unverified@corp.example".into(),
+                    display_name: "Me".into(),
+                    verified: false,
+                    confidence: 0.6,
+                    source: "identify".into(),
+                    source_label: String::new(),
+                },
+            )
+        })
+        .unwrap();
+    let seen_2 = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "unverified@corp.example",
+                &Hints {
+                    display_name: Some("Maybe Me".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let prop_2 = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &me_id,
+                &seen_2.party_id,
+                &seen_2.account_id,
+                &["unverified@corp.example"],
+            )
+        })
+        .unwrap();
+    assert!(
+        prop_2.is_none(),
+        "unverified email on me must not trigger MeEmail"
+    );
+}
+
+#[tokio::test]
+async fn creating_third_namesake_expires_open_name_proposal_but_keeps_me_email_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let sarah_x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let (mp_name, d_name, from_id) = propose(&t);
+
+    // Also open a verified-email MeEmail proposal that must survive namesake creation.
+    let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}"),
+        json!({ "aliases": ["sarah.me@corp.example"] }),
+    )
+    .await;
+    let seen_me = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "sarah.me@corp.example",
+                &Hints {
+                    display_name: Some("Sarah Me".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let mp_me = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &me_id,
+                &seen_me.party_id,
+                &seen_me.account_id,
+                &["sarah.me@corp.example"],
+            )
+        })
+        .unwrap()
+        .expect("me email proposal");
+    let d_me = fixture::proposal_decision(t.store(), &mp_me).unwrap();
+
+    // Before adding a third "Sarah Chen", both mp_name and mp_me must remain open and listed.
+    let before = ok(&r, "GET", "/merges", Value::Null).await;
+    let before_ids: Vec<&str> = before["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(before_ids.contains(&mp_name.as_str()), "{before}");
+    assert!(before_ids.contains(&mp_me.as_str()), "{before}");
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_name).unwrap(),
+        "open"
+    );
+    assert_eq!(decision(&t, &d_name).status.as_str(), "open");
+
+    // Creating a third contact named "Sarah Chen" hides mp_name from GET /merges and causes
+    // resolving d_name("merge") to expire both without merging, while keeping mp_me alive.
+    ok(&r, "POST", "/contacts", json!({ "name": "Sarah Chen" })).await;
+    let after = ok(&r, "GET", "/merges", Value::Null).await;
+    let after_ids: Vec<&str> = after["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(!after_ids.contains(&mp_name.as_str()), "{after}");
+    assert!(after_ids.contains(&mp_me.as_str()), "{after}");
+
+    let settled_name = resolve(&t, &d_name, "merge").unwrap();
+    assert_eq!(settled_name.status.as_str(), "expired");
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_name).unwrap(),
+        "expired"
+    );
+    assert_eq!(decision(&t, &d_name).status.as_str(), "expired");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    let p_x = t
+        .store()
+        .read(|r| r.contacts().party(&sarah_x))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "active");
+    assert_eq!(p_x.status, "active");
+
+    assert_eq!(fixture::proposal_status(t.store(), &mp_me).unwrap(), "open");
+    let settled_me = resolve(&t, &d_me, "merge").unwrap();
+    assert_eq!(settled_me.status.as_str(), "resolved");
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_me).unwrap(),
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn editing_target_alias_preserves_unique_name_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let sarah_x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let (mp, d_id, from_id) = propose(&t);
+
+    // Updating the target contact with an alias must NOT self-invalidate its own unique proposal.
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{sarah_x}"),
+        json!({ "name": "Sarah Chen", "aliases": ["S. Chen"], "note": "verified alias" }),
+    )
+    .await;
+    let pending = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "unique proposal must remain in GET /merges after alias edit: {pending}"
+    );
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "open");
+    assert_eq!(decision(&t, &d_id).status.as_str(), "open");
+
+    let settled = resolve(&t, &d_id, "merge").unwrap();
+    assert_eq!(settled.status.as_str(), "resolved");
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "merged");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "merged");
+    assert_eq!(p_from.merged_into.as_deref(), Some(sarah_x.as_str()));
+}
+
+#[tokio::test]
+async fn split_restoring_namesake_blocks_open_name_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let sarah_x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let sarah_old_dup = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let merged = ok(
+        &r,
+        "POST",
+        &format!("/contacts/{sarah_old_dup}/merge"),
+        json!({ "into": sarah_x }),
+    )
+    .await;
+    let merge_id = merged["merge_id"].as_str().unwrap().to_string();
+
+    // Only one active "Sarah Chen" exists now, so incoming message opens a valid unique proposal.
+    let (mp, d_id, from_id) = propose(&t);
+    let pending_before = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending_before["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "{pending_before}"
+    );
+
+    // Splitting the earlier merge restores a third active "Sarah Chen", blocking mp.
+    ok(
+        &r,
+        "POST",
+        &format!("/merges/{merge_id}/split"),
+        Value::Null,
+    )
+    .await;
+    let pending_after = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        !pending_after["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "{pending_after}"
+    );
+
+    let settled = resolve(&t, &d_id, "merge").unwrap();
+    assert_eq!(settled.status.as_str(), "expired");
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "expired");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "active");
+}
+
+#[tokio::test]
+async fn alias_match_with_ambiguous_primary_name_suppresses_proposal_and_decision() {
+    let t = env();
+    let r = app(&t);
+    let acme = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let globex = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Globex", "domains": ["globex.com"] }),
+    )
+    .await);
+
+    // X is named "陈莎" with alias "Sarah Chen" at Acme; Y is also named "陈莎" at Globex.
+    let x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "陈莎", "aliases": ["Sarah Chen"], "org_id": acme }),
+    )
+    .await);
+    let y = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "陈莎", "org_id": globex }),
+    )
+    .await);
+
+    let seen = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "sarah@acme.com",
+                &Hints {
+                    display_name: Some("Sarah Chen".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+    assert!(
+        seen.proposal.is_none(),
+        "alias match when primary name has another namesake must suppress proposal"
+    );
+    assert_ne!(seen.party_id, x);
+    assert_ne!(seen.party_id, y);
+
+    let acc = t
+        .store()
+        .read(|r| steve_store::Accounts(r).get(&seen.account_id))
+        .unwrap()
+        .unwrap();
+    assert!(
+        acc.verified,
+        "suppressed proposal must leave account verified"
+    );
+
+    let pending = ok(&r, "GET", "/merges", Value::Null).await;
+    assert_eq!(pending["proposals"].as_array().unwrap().len(), 0);
+    assert_eq!(fixture::open_proposal_count(t.store()).unwrap(), 0);
+    let open_decisions = t
+        .store()
+        .read(|r| steve_store::decision_repo::open_count(r, WS))
+        .unwrap();
+    assert_eq!(open_decisions, 0);
 }
