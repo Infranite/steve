@@ -281,10 +281,49 @@ pub struct StreamHead {
     pub acknowledged: u64,
 }
 
+/// How a turn cancellation behaves before `session/prompt` has been written to the adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelMode {
+    /// Abort immediately without sending `session/prompt` when the turn has not written it yet.
+    #[default]
+    Immediate,
+    /// Finish opening/preparing and write `session/prompt` first, then send `session/cancel`
+    /// immediately behind it on the same adapter stream.
+    AfterPrompt,
+}
+
+impl CancelMode {
+    pub fn is_immediate(&self) -> bool {
+        matches!(self, Self::Immediate)
+    }
+
+    pub fn is_after_prompt(&self) -> bool {
+        matches!(self, Self::AfterPrompt)
+    }
+
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::AfterPrompt => "after_prompt",
+        }
+    }
+
+    /// Monotonic join: `Immediate` dominates `AfterPrompt`.
+    pub fn merge(current: Option<Self>, incoming: Self) -> Self {
+        match (current, incoming) {
+            (Some(Self::Immediate), _) | (_, Self::Immediate) => Self::Immediate,
+            _ => Self::AfterPrompt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancel {
     pub target: OperationId,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "CancelMode::is_immediate")]
+    pub mode: CancelMode,
 }
 
 /// Cancel a single active subtask (e.g. an ACP RFD child subagent) without cancelling the parent turn.

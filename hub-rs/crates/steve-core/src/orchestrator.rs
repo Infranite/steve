@@ -5813,11 +5813,16 @@ impl Tx<'_> {
             let resolved = store.write::<_, CoreError>(|w| {
                 settle_answer_in(w, &d, &cx, result, DecisionChange::Resolve, None, delegated)?;
                 let causal = steve_store::health_watch::health_notice_causal_key(&d.subject_id);
+                let close_reason = match choice {
+                    "recovered" => steve_store::notify::NoticeCloseReason::Recovered,
+                    "dismissed" | "dismiss" => steve_store::notify::NoticeCloseReason::Dismissed,
+                    _ => steve_store::notify::NoticeCloseReason::Resolved,
+                };
                 steve_store::thread::close_open_notices_by_causal_key(
                     w,
                     &d.workspace_id,
                     &causal,
-                    choice,
+                    close_reason,
                     crate::util::now(),
                 )?;
                 steve_store::DecisionRows(w)
@@ -7675,7 +7680,7 @@ impl Tx<'_> {
             }
         };
         if mode == SupplementMode::Steer && self.busy(&s.id) {
-            self.stop_now(&s.id);
+            self.stop_after_prompt(&s.id);
         }
         self.rt_prompt(&s.id, &format!("补充信息：{text}{suffix}"), "me", files)?;
         Ok(())
@@ -8054,7 +8059,7 @@ impl Tx<'_> {
             self.db().session_patch(sid, patch![status: "idle"])?;
         }
         if interrupt && self.busy(sid) {
-            self.stop_now(sid);
+            self.stop_after_prompt(sid);
         }
         self.rt_prompt(sid, text, "me", files)
     }
@@ -8136,9 +8141,10 @@ impl Tx<'_> {
             )));
         }
         let ev = |interrupted: bool| json!({"id": qid, "text": q.text, "interrupted": interrupted});
-        // a cancel while the adapter is still starting goes right after its prompt; false means the
-        // turn ended just now (and took the queue, or left it for the flush below)
-        if self.busy(sid) && self.stop_now(sid) {
+        // A follow-up send-now keeps a pending/starting/preparing turn's prompt ahead of its cancel
+        // so the agent sees the task before moving on; false means the turn ended just now (and took
+        // the queue, or left it for the flush below).
+        if self.busy(sid) && self.stop_after_prompt(sid) {
             self.db().event_add(sid, "queued_sent_now", ev(true))?;
             self.reactivate(s.item_id.as_deref())?;
             return Ok(SendNow::Interrupted);

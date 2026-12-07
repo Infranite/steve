@@ -1,6 +1,7 @@
 //! Startup and restart reconciliation with the Node: stream catch-up, ledger comparison,
 //! released sessions, orphaned permission cards and stranger Node work (D7).
 
+use super::send::ReceiptOutcome;
 use super::*;
 use steve_store::node_commands::{self, reconcile as commands};
 use steve_store::node_sessions::reconcile as sessions;
@@ -102,18 +103,29 @@ impl NodeRuntime {
             .flat_map(|e| e.pending.iter().map(|r| r.id.to_string()))
             .collect();
         let mut ends: Vec<End> = vec![];
-        let changed = self
+        let (changed, held, cancel_upgrades) = self
             .write(|tx| {
                 let mut changed = 0;
-                self.reconcile_commands_in(tx, &entries, &mut ends, &mut changed)?;
+                let mut cancel_upgrades = 0u64;
+                self.reconcile_commands_in(
+                    tx,
+                    &entries,
+                    &mut ends,
+                    &mut changed,
+                    &mut cancel_upgrades,
+                )?;
                 self.reconcile_sessions_in(tx, &views, &mut changed)?;
                 self.reconcile_permissions_in(tx, &waiting, &mut changed)?;
                 let held = self.hold_stranger_work_in(tx, &entries, &mut changed)?;
-                Ok((changed, held))
+                Ok((changed, held, cancel_upgrades))
             })
             .map_err(internal)?;
-        let (changed, held) = changed;
         *self.held.lock().unwrap() = held;
+        if cancel_upgrades > 0 {
+            metrics::counter!("steve_hub_node_cancel_upgrade_dispatched_total")
+                .increment(cancel_upgrades);
+            self.wake_send.notify_one();
+        }
         for end in ends {
             self.tell_end(end);
         }
@@ -127,6 +139,7 @@ impl NodeRuntime {
         entries: &HashMap<String, SnapshotEntry>,
         ends: &mut Vec<End>,
         changed: &mut usize,
+        cancel_upgrades: &mut u64,
     ) -> Result<(), StoreError> {
         // 1. commands: what the Node says of each one in flight
         let cmds = self
@@ -170,8 +183,15 @@ impl NodeRuntime {
             let before = self
                 .store
                 .read(|r| commands::required_state(r, self.node_id.as_str(), &op))?;
-            if let Some(end) = self.receipt_in(tx, &receipt)? {
+            let ReceiptOutcome {
+                end,
+                cancel_upgraded,
+            } = self.receipt_in(tx, &receipt)?;
+            if let Some(end) = end {
                 ends.push(end);
+            }
+            if cancel_upgraded {
+                *cancel_upgrades += 1;
             }
             let after = self
                 .store

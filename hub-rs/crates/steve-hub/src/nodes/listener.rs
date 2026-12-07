@@ -548,7 +548,7 @@ pub async fn install_link(
         return None;
     }
     // two parties with one key take the link from each other (M4): the Node takes no new work
-    // until its owner looks, rotates the key or revokes it
+    // until its owner resumes or revokes it in Devices (rotating the key alone leaves it paused)
     let paused = if !paused && svc.registry.taken_over_often(node.as_str()) {
         suspect_takeover(svc, node).await || paused
     } else {
@@ -592,15 +592,18 @@ async fn suspect_takeover(svc: &NodeService, node: &NodeId) -> bool {
                 );
                 let params = serde_json::json!({ "name": name });
                 tx.scope(|w| {
-                    steve_store::notify::notify_in_with_code(
+                    steve_store::notify::post_coded_in(
                         w,
                         steve_store::WS,
                         "system",
-                        "fail",
+                        steve_store::notify::NoticeClass::itemless_fail(
+                            steve_store::notify::NoticeCause::NodeTakeoverSuspected {
+                                node_id: &id,
+                            },
+                        ),
                         &text,
                         "hub.node.takeover_suspected",
                         &params,
-                        None,
                     )
                 })?;
             }
