@@ -131,6 +131,7 @@ export type RNodeUpgradeRun = {
   version: string
   from_version?: string | null
   phase: string
+  cancelled_from?: string | null
   error?: string | null
   failure?: NodeUpgradeFailure | null
   requested_by: string

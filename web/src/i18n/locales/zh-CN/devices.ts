@@ -881,6 +881,7 @@ export default {
     retryResumeNote: "节点上已下载的部分会保留，重试会从断点接着下。",
     cancel: "取消升级",
     cancelled: "已取消升级",
+    cancelledNote: "上次升级到 {{version}} 已取消。",
     cancelledResumeNote: "上次升级到 {{version}} 已取消；节点上已下载的部分会保留，再试时接着下。",
     rateLimitTitle: "下载限速",
     rateLimitSub: "Hub 向这台节点发送升级包时的最大带宽",

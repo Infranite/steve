@@ -18,6 +18,8 @@ import { useNow } from "@/lib/use-now"
 import {
   agoText,
   canCancelUpgradePhase,
+  canResumeCancelledUpgrade,
+  canResumeUpgradeFailure,
   formatUpgradeRateLimit,
   isUpgradeOnlyLink,
   localDrainLongWait,
@@ -184,8 +186,16 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
             <span className="flex min-w-0 flex-col gap-1">
               <span>{t("devices:upgrade.outdatedNote", { from: c.from ?? "?", health: health ? span(health * 1000) : "—" })}</span>
               {c.lastCancelled && (
-                <span className="type-footnote text-muted-foreground" data-upgrade-cancelled-hint>
-                  {t("devices:upgrade.cancelledResumeNote", { version: c.lastCancelled.version })}
+                <span
+                  className="type-footnote text-muted-foreground"
+                  data-upgrade-cancelled-hint={canResumeCancelledUpgrade(c.lastCancelled) ? "resume" : "plain"}
+                >
+                  {t(
+                    canResumeCancelledUpgrade(c.lastCancelled)
+                      ? "devices:upgrade.cancelledResumeNote"
+                      : "devices:upgrade.cancelledNote",
+                    { version: c.lastCancelled.version },
+                  )}
                 </span>
               )}
             </span>
@@ -237,9 +247,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
         })()}
         {c.kind === "failed" && (() => {
           const reason = upgradeFailureReason(c.run.failure)
-          const showResumeHint = c.run.failure?.step === "staging"
-            && c.run.failure.code !== "checksum_mismatch"
-            && c.run.failure.code !== "size_mismatch"
+          const showResumeHint = canResumeUpgradeFailure(c.run.failure)
           return (
             <div
               className="mx-5 flex gap-2.5 rounded-lg bg-destructive/8 px-3.5 py-3 type-callout"

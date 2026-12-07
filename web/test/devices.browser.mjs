@@ -52,7 +52,7 @@ await page.route("**/*", async route => {
             can: true,
             reason: "outdated",
             transfer: null,
-            latest: n.upgrade.latest ? { ...n.upgrade.latest, phase: "abandoned", updated: Date.now() } : null,
+            latest: n.upgrade.latest ? { ...n.upgrade.latest, phase: "abandoned", cancelled_from: n.upgrade.latest.phase, updated: Date.now() } : null,
           },
         }
       : n)
@@ -230,8 +230,45 @@ try {
   await detail.locator("[data-node-upgrade-cancel]").click()
   for (let i = 0; i < 100 && writes.at(-1) !== "POST /api/nodes/fixture-remote/upgrade/cancel"; i++) await page.waitForTimeout(50)
   assert.equal(writes.at(-1), "POST /api/nodes/fixture-remote/upgrade/cancel")
-  await detail.locator('[data-node-upgrade="outdated"] [data-upgrade-cancelled-hint]').waitFor()
+  await detail.locator('[data-node-upgrade="outdated"] [data-upgrade-cancelled-hint="resume"]').waitFor()
   await detail.locator('[data-node-upgrade-start][data-node-upgrade-retry="true"]').waitFor()
+
+  // Cancelled during draining must NOT show resume wording.
+  nodes = nodes.map(n => n.node_id === remote.node_id ? {
+    ...n,
+    node_version: "0.2.111",
+    upgrade: { ...n.upgrade, can: true, reason: "outdated", transfer: null, latest: { ...staging, phase: "abandoned", cancelled_from: "draining", updated: Date.now() } },
+  } : n)
+  await reread()
+  const plainCancelHint = await detail.locator('[data-node-upgrade="outdated"] [data-upgrade-cancelled-hint="plain"]').textContent()
+  assert.ok(plainCancelHint && !/接着下|resume/i.test(plainCancelHint), `unexpected resume wording: ${plainCancelHint}`)
+
+  // Failed unpack must NOT show resume hint.
+  nodes = nodes.map(n => n.node_id === remote.node_id ? {
+    ...n,
+    node_version: "0.2.111",
+    upgrade: {
+      ...n.upgrade,
+      can: true,
+      reason: "outdated",
+      transfer: null,
+      latest: {
+        operation_id: "nup_fixture_unpack_fail",
+        version: "0.2.112",
+        from_version: "0.2.111",
+        phase: "failed",
+        error: "unpack failed",
+        failure: { step: "staging", code: "unpack_failed", switched: false },
+        requested_by: "owner",
+        force: false,
+        created: Date.now() - 60_000,
+        updated: Date.now() - 10_000,
+      },
+    },
+  } : n)
+  await reread()
+  await detail.locator('[data-node-upgrade="failed"]').waitFor()
+  assert.equal(await detail.locator('[data-node-upgrade="failed"] [data-upgrade-resume-hint]').count(), 0)
 
   // Switching phase cannot be cancelled; failed staging transfer displays auto-retry & resume hints and supports explicit Retry
   nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, node_version: "0.2.111", upgrade: { ...n.upgrade, can: false, reason: "busy", transfer: null, latest: { ...staging, phase: "switching" } } } : n)

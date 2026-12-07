@@ -908,6 +908,7 @@ export default {
     retryResumeNote: "Downloaded bytes stay cached on the Node; retrying resumes from where it stopped.",
     cancel: "Cancel upgrade",
     cancelled: "Upgrade cancelled",
+    cancelledNote: "Previous attempt to {{version}} was cancelled.",
     cancelledResumeNote: "Previous attempt to {{version}} was cancelled. Downloaded bytes stay cached on the Node and resume if you try again.",
     rateLimitTitle: "Download speed limit",
     rateLimitSub: "Maximum bandwidth the Hub uses when sending upgrade packages to this Node",

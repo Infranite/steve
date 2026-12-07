@@ -215,6 +215,44 @@ impl ServiceUpgrader {
             staging_cancels: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
+
+    /// Marks an unfinished pre-switch record (`staging` or `staged`) abandoned locally: signals
+    /// any active download task to abort (keeping `.partial`) or removes an unpacked candidate dir.
+    fn abandon_record(&self, r: &mut Record) -> bool {
+        match r.state.phase.as_str() {
+            "staging" => {
+                if let Some(cancel_tx) = self
+                    .staging_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(r.state.operation.as_str())
+                {
+                    let _ = cancel_tx.send(true);
+                }
+                set_phase(&self.home, r, "abandoned", None, None);
+                metrics::counter!(
+                    "steve_node_upgrade_abandoned_total",
+                    "from_phase" => "staging",
+                )
+                .increment(1);
+                true
+            }
+            "staged" => {
+                let staged = r.release.clone().unwrap_or_default();
+                if staged.starts_with(self.home.join("releases")) && staged != self.release {
+                    let _ = std::fs::remove_dir_all(&staged);
+                }
+                set_phase(&self.home, r, "abandoned", None, None);
+                metrics::counter!(
+                    "steve_node_upgrade_abandoned_total",
+                    "from_phase" => "staged",
+                )
+                .increment(1);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The release the Node's service record (`steve node install`) names, when this very process runs
@@ -313,8 +351,24 @@ impl Upgrader for ServiceUpgrader {
             }
             return Ok(r.state);
         }
-        if records(&self.home).iter().any(|r| !r.state.is_terminal()) {
+        let open_records = records(&self.home);
+        if open_records.iter().any(|r| {
+            !r.state.is_terminal() && !matches!(r.state.phase.as_str(), "staging" | "staged")
+        }) {
             return Err(err(Code::Busy, "another upgrade is unfinished"));
+        }
+        // Hub enforces at most one open upgrade per Node, so receiving a new operation means any
+        // leftover pre-switch record (`staging`/`staged`) whose abandon RPC never arrived is obsolete.
+        for mut old in open_records
+            .into_iter()
+            .filter(|r| matches!(r.state.phase.as_str(), "staging" | "staged"))
+        {
+            let prev_op = old.state.operation.as_str().to_string();
+            let prev_phase = old.state.phase.clone();
+            tracing::info!(
+                "superseding unfinished pre-switch node upgrade {prev_op} ({prev_phase}) with {op}"
+            );
+            self.abandon_record(&mut old);
         }
         check_request(&self.build, &u)?;
         let cfg_home = Home(self.home.clone());
@@ -421,39 +475,8 @@ impl Upgrader for ServiceUpgrader {
             .map_err(|e| err(Code::Internal, e.to_string()))?
             .ok_or_else(|| err(Code::Invalid, "no such upgrade"))?;
         if s.abandon {
-            match r.state.phase.as_str() {
-                "staging" => {
-                    if let Some(cancel_tx) = self
-                        .staging_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&op)
-                    {
-                        let _ = cancel_tx.send(true);
-                    }
-                    set_phase(&self.home, &mut r, "abandoned", None, None);
-                    metrics::counter!(
-                        "steve_node_upgrade_abandoned_total",
-                        "from_phase" => "staging",
-                    )
-                    .increment(1);
-                    return Ok(r.state);
-                }
-                "staged" => {
-                    let staged = r.release.clone().unwrap_or_default();
-                    if staged.starts_with(self.home.join("releases")) && staged != self.release {
-                        let _ = std::fs::remove_dir_all(&staged);
-                    }
-                    set_phase(&self.home, &mut r, "abandoned", None, None);
-                    metrics::counter!(
-                        "steve_node_upgrade_abandoned_total",
-                        "from_phase" => "staged",
-                    )
-                    .increment(1);
-                    return Ok(r.state);
-                }
-                _ => return Ok(r.state),
-            }
+            let _ = self.abandon_record(&mut r);
+            return Ok(r.state);
         }
         if r.state.phase != "staged" {
             return Ok(r.state);
@@ -1248,20 +1271,6 @@ enum FetchStep {
 enum StageOutcome {
     Staged(PathBuf),
     Abandoned,
-}
-
-#[cfg(test)]
-/// Fetch, check, unpack and verify; the staged release's directory.
-async fn stage_release(
-    home: &Path,
-    cfg: &UpgradeDownloadConfig,
-    u: &NodeUpgrade,
-) -> Result<PathBuf, StageError> {
-    let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    match stage_release_with_cancel(home, cfg, u, cancel_rx).await? {
-        StageOutcome::Staged(dir) => Ok(dir),
-        StageOutcome::Abandoned => Err(stage_conflict_error(0, u.size)),
-    }
 }
 
 /// Fetch, check, unpack and verify, cancelling promptly when `cancel_rx` turns `true` while
@@ -2312,6 +2321,22 @@ fn rollback_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn stage_release(
+        home: &Path,
+        cfg: &UpgradeDownloadConfig,
+        u: &NodeUpgrade,
+    ) -> Result<PathBuf, StageError> {
+        // Keep `_tx` alive across the await because `await_or_cancel` treats a closed channel as
+        // cancelled.
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        match stage_release_with_cancel(home, cfg, u, cancel_rx).await? {
+            StageOutcome::Staged(dir) => Ok(dir),
+            StageOutcome::Abandoned => {
+                unreachable!("unexpected StageOutcome::Abandoned without cancel signal")
+            }
+        }
+    }
 
     fn build(v: &str) -> BuildIdentity {
         BuildIdentity {
@@ -4688,5 +4713,138 @@ mod tests {
             saw_ranges.lock().unwrap().as_slice(),
             &[Some(format!("bytes={cut}-"))]
         );
+    }
+
+    #[tokio::test]
+    async fn stage_supersedes_unfinished_staged_record_and_rejects_switching() {
+        let home = tempfile::tempdir().unwrap();
+        let (id, _) = test_identity();
+        let bytes = archive("1.2.19", &info("1.2.19"), None);
+        let u_new = request("nup_new_1219", "1.2.19", &bytes);
+        let sha_new = u_new.sha256.clone();
+        let payload_new = bytes.clone();
+        let srv = start_http_server(move |_idx, req, stream| {
+            if req.method == "POST" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+            write_archive_response(stream, req, &payload_new, &sha_new, None);
+        });
+        let cfg_home = Home(home.path().to_path_buf());
+        cfg_home
+            .save_pairing(&crate::config::Pairing {
+                hub_url: srv.url.clone(),
+                hub_id: "hub-test".into(),
+                node_id: "n_test".into(),
+                pin: None,
+                loopback: true,
+                hub_key: None,
+                name: "node".into(),
+            })
+            .unwrap();
+        id.save(&cfg_home.identity()).unwrap();
+
+        let old_dir = home.path().join("releases/1.1.0");
+        std::fs::create_dir_all(old_dir.join("bin")).unwrap();
+        std::fs::write(old_dir.join("bin/steve-node"), b"old").unwrap();
+        let u_old = request("nup_old_staged", "1.1.0", b"old-archive");
+        save(
+            home.path(),
+            &Record {
+                state: NodeUpgradeState {
+                    operation: u_old.operation.clone(),
+                    phase: "staged".into(),
+                    version: "1.1.0".into(),
+                    previous: Some("1.0.0".into()),
+                    error: None,
+                    failure: None,
+                    updated: Timestamp(1),
+                },
+                request: u_old,
+                release: Some(old_dir.clone()),
+                previous_release: None,
+            },
+        )
+        .unwrap();
+
+        let upgrader = ServiceUpgrader {
+            home: home.path().into(),
+            build: build("1.0.0"),
+            release: home.path().join("releases/current"),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            staging_cancels: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let node = LocalNode::open(steve_node::NodeConfig {
+            node: NodeId::new("fixture").unwrap(),
+            home: home.path().join("journal"),
+            roots: vec![],
+            capacity: Capacity {
+                sessions: 0,
+                jobs: 0,
+                execs: 0,
+            },
+            storage: Default::default(),
+            ceiling: Default::default(),
+            acp: steve_acp::AcpConfig {
+                adapters: Default::default(),
+                declared: Default::default(),
+                node: "/usr/bin/false".into(),
+                claude_executable: "/usr/bin/false".into(),
+                claude_config_dir: None,
+                steve_home: home.path().join("steve"),
+                codex_home: home.path().join("codex"),
+                user_home: home.path().into(),
+                version: "test".into(),
+            },
+        })
+        .unwrap();
+
+        let staged_new = upgrader.stage(&node, u_new).await.unwrap();
+        assert_eq!(staged_new.phase, "staging");
+        let old_after = load(home.path(), "nup_old_staged").unwrap().unwrap();
+        assert_eq!(old_after.state.phase, "abandoned");
+        assert!(!old_dir.exists(), "superseded staged dir must be removed");
+
+        // Wait for the spawned staging task to settle before mutating the next fixture record.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = load(home.path(), "nup_new_1219").unwrap().unwrap();
+            if cur.state.phase == "staged" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "new upgrade did not finish staging: {:?}",
+                cur.state
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Switching records are past pre-switch cancellation and must still return Busy.
+        let u_switching = request("nup_switching_cur", "1.2.20", b"switch-archive");
+        save(
+            home.path(),
+            &Record {
+                state: NodeUpgradeState {
+                    operation: u_switching.operation.clone(),
+                    phase: "switching".into(),
+                    version: "1.2.20".into(),
+                    previous: Some("1.0.0".into()),
+                    error: None,
+                    failure: None,
+                    updated: Timestamp(2),
+                },
+                request: u_switching,
+                release: Some(home.path().join("releases/1.2.20")),
+                previous_release: None,
+            },
+        )
+        .unwrap();
+        let u_blocked = request("nup_blocked", "1.2.21", &bytes);
+        let busy = upgrader.stage(&node, u_blocked).await.unwrap_err();
+        assert_eq!(busy.code, Code::Busy);
+        node.shutdown().await;
     }
 }

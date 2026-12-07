@@ -987,6 +987,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_reconcile_total",
+        Count,
+        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, status_error, abandon_error, timeout).",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_upgrade_auto_retries_total",
         Count,
         "Automatic Node upgrade retries evaluated after staging transfer failures. Label: outcome (started, start_failed, exhausted).",

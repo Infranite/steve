@@ -1628,16 +1628,17 @@ pub enum LocalPolicyRpcResponse {
 /// Requester sentinel stored in `node_upgrades.requested_by` when auto-upgrade initiates a run.
 pub const NODE_UPGRADE_REQUESTER_HUB: &str = "hub";
 
-/// Lower bound for per-Node Hub-enforced upgrade download pacing (`64 KiB/s`): keeps every chunk
-/// well under the Node's 60 s HTTP read timeout and the Hub's 10 min transfer stall window.
+/// Lower bound for per-Node Hub-enforced upgrade download pacing (`64 KiB/s`): bounds total
+/// archive transfer duration so even a large (~93 MB) release finishes within ~25 minutes instead
+/// of stalling for hours when throttling is configured.
 pub const NODE_UPGRADE_RATE_LIMIT_MIN_BPS: i64 = 64 * 1024;
 
 /// Upper bound for per-Node Hub-enforced upgrade download pacing (`1 GiB/s`): bounds virtual-clock
 /// pacing arithmetic while covering full LAN throughput before disabling throttling (`None`).
 pub const NODE_UPGRADE_RATE_LIMIT_MAX_BPS: i64 = 1024 * 1024 * 1024;
 
-/// Maximum automatic upgrade attempts per `(node_id, version, commit_sha)` when `staging` stops
-/// from a transfer interruption (`auto` policy).
+/// Maximum non-abandoned attempts per `(node_id, version, commit_sha)` (including the initial run
+/// and manual retries; under `auto`, at most two automatic retries follow the first failure).
 pub const NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS: usize = 3;
 
 /// Delivery channel carrying an upgrade archive to a Node during `staging`.
@@ -1840,17 +1841,20 @@ impl NodeUpgradeFailure {
         }
         match self.code {
             NodeUpgradeFailureCode::StageStall => true,
-            NodeUpgradeFailureCode::DownloadStall => matches!(
-                self.transient_error,
-                None | Some(
+            NodeUpgradeFailureCode::DownloadStall => match self.transient_error {
+                None
+                | Some(
                     NodeUpgradeTransientError::TunnelFailed
-                        | NodeUpgradeTransientError::ConnectFailed
-                        | NodeUpgradeTransientError::ReadTimeout
-                        | NodeUpgradeTransientError::RateLimited
-                        | NodeUpgradeTransientError::ServerError
-                        | NodeUpgradeTransientError::StreamInterrupted
-                )
-            ),
+                    | NodeUpgradeTransientError::ConnectFailed
+                    | NodeUpgradeTransientError::ReadTimeout
+                    | NodeUpgradeTransientError::RateLimited
+                    | NodeUpgradeTransientError::ServerError
+                    | NodeUpgradeTransientError::StreamInterrupted,
+                ) => true,
+                Some(NodeUpgradeTransientError::TlsError | NodeUpgradeTransientError::Unknown) => {
+                    false
+                }
+            },
             NodeUpgradeFailureCode::PrepareFailed
             | NodeUpgradeFailureCode::StageRefused
             | NodeUpgradeFailureCode::UnpackTimeout

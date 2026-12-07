@@ -541,13 +541,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 }
             }
             if let Some(up) = &up {
-                v["upgrade"] = up.view_with_attempts(
-                    &n,
-                    &default,
-                    latest.as_ref(),
-                    requester.as_ref(),
-                    attempts,
-                );
+                v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref(), attempts);
                 // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
                 if linked && !n.local && up.seen(&n.node_id).is_none() {
                     up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());

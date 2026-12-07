@@ -358,6 +358,8 @@ pub struct UpgradeRow {
     /// `preparing` | `staging` | `staged` | `draining` | `switching` | `succeeded` | `failed` |
     /// `rolled_back` | `abandoned` | `unknown`.
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_from: Option<String>,
     pub error: Option<String>,
     pub failure: Option<steve_types::devices::NodeUpgradeFailure>,
     pub created: i64,
@@ -367,7 +369,7 @@ pub struct UpgradeRow {
 /// Phases after which nothing more happens to an upgrade.
 pub const UPGRADE_DONE: &[&str] = &["succeeded", "failed", "rolled_back", "abandoned", "unknown"];
 
-const UCOLS: &str = "operation_id,node_id,version,commit_sha,target,from_version,artifact,file,sha256,size,requested_by,force,phase,error,created,updated,failure";
+const UCOLS: &str = "operation_id,node_id,version,commit_sha,target,from_version,artifact,file,sha256,size,requested_by,force,phase,error,created,updated,failure,cancelled_from";
 
 fn upgrade_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UpgradeRow> {
     let operation_id: String = r.get(0)?;
@@ -403,6 +405,7 @@ fn upgrade_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UpgradeRow> {
         created: r.get(14)?,
         updated: r.get(15)?,
         failure,
+        cancelled_from: r.get(17)?,
     })
 }
 
@@ -425,7 +428,7 @@ pub fn upgrade_insert(tx: &mut W<'_>, u: &UpgradeRow) -> Result<bool> {
     }
     let failure_json = u.failure.as_ref().map(serde_json::to_string).transpose()?;
     tx.conn.execute(
-        &format!("INSERT INTO node_upgrades ({UCOLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
+        &format!("INSERT INTO node_upgrades ({UCOLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"),
         params![
             u.operation_id,
             u.node_id,
@@ -443,7 +446,8 @@ pub fn upgrade_insert(tx: &mut W<'_>, u: &UpgradeRow) -> Result<bool> {
             u.error,
             u.created,
             u.updated,
-            failure_json
+            failure_json,
+            u.cancelled_from
         ],
     )?;
     changed(tx, &u.node_id)?;
@@ -578,7 +582,7 @@ pub fn upgrade_cancel(tx: &mut W<'_>, node_id: &str, now: i64) -> Result<Upgrade
         return Ok(UpgradeCancelTransition::AlreadySwitching);
     }
     let n = tx.conn.execute(
-        "UPDATE node_upgrades SET phase='abandoned', error=NULL, failure=NULL, updated=?2
+        "UPDATE node_upgrades SET phase='abandoned', cancelled_from=phase, error=NULL, failure=NULL, updated=?2
          WHERE operation_id=?1 AND phase IN ('preparing','staging','staged','draining')",
         params![row.operation_id, now],
     )?;
@@ -1159,6 +1163,7 @@ mod tests {
             requested_by: "usr_1".into(),
             force: false,
             phase: "staging".into(),
+            cancelled_from: None,
             error: None,
             failure: None,
             created: 1,
@@ -1346,6 +1351,39 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.read(|r| upgrade_rate_limit(r, "n_1")).unwrap(), None);
+        // SQLite CHECK constraint matches API min/max constants even on direct writes.
+        store
+            .fixture_write(|c| {
+                for bad in [
+                    1i64,
+                    steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MIN_BPS - 1,
+                    steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MAX_BPS + 1,
+                ] {
+                    assert!(
+                        c.execute(
+                            "UPDATE nodes SET upgrade_rate_limit_bps=?1 WHERE node_id='n_1'",
+                            [bad]
+                        )
+                        .is_err(),
+                        "out-of-range bps {bad} must violate CHECK"
+                    );
+                }
+                for ok in [
+                    steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MIN_BPS,
+                    steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MAX_BPS,
+                ] {
+                    c.execute(
+                        "UPDATE nodes SET upgrade_rate_limit_bps=?1 WHERE node_id='n_1'",
+                        [ok],
+                    )?;
+                }
+                c.execute(
+                    "UPDATE nodes SET upgrade_rate_limit_bps=NULL WHERE node_id='n_1'",
+                    [],
+                )?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
 
         // 2. Cancel transitions, attempt counting (excluding abandoned & distinct commits), live bundles.
         let mk =
@@ -1363,6 +1401,7 @@ mod tests {
                 requested_by: "u1".into(),
                 force: false,
                 phase: phase.into(),
+                cancelled_from: None,
                 error: None,
                 failure: None,
                 created,
@@ -1403,7 +1442,22 @@ mod tests {
             );
             let done = store.read(|rd| upgrade_get(rd, &op)).unwrap().unwrap();
             assert_eq!(done.phase, "abandoned");
+            assert_eq!(done.cancelled_from.as_deref(), Some(phase));
             assert_eq!(done.error, None);
+            assert!(
+                !store
+                    .write(|tx| upgrade_phase(tx, &op, "switching", None, None, 25 + i as i64))
+                    .unwrap(),
+                "abandoned upgrade must refuse subsequent transition to switching"
+            );
+            assert_eq!(
+                store
+                    .read(|rd| upgrade_get(rd, &op))
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                "abandoned"
+            );
             assert!(
                 store
                     .read(|rd| upgrade_live_bundles(rd))

@@ -357,6 +357,18 @@ export function upgradeFailureSteps(run: Pick<RNodeUpgradeRun, "phase" | "failur
   return UPGRADE_STEPS.map((_, i) => (i < idx ? "done" : i === idx ? "bad" : "todo"))
 }
 
+const RESUMABLE_FAILURE_CODES = new Set<string>(["stage_stall", "download_stall", "stage_conflict"])
+
+/** Allowlist of staging failures where the Node still keeps `.partial-<sha256>` on disk for resume. */
+export function canResumeUpgradeFailure(failure: RNodeUpgradeRun["failure"] | null | undefined): boolean {
+  return failure?.step === "staging" && RESUMABLE_FAILURE_CODES.has(failure.code)
+}
+
+/** True only when the owner cancelled during `staging` (`.partial-<sha256>` preserved on disk). */
+export function canResumeCancelledUpgrade(run: Pick<RNodeUpgradeRun, "phase" | "cancelled_from"> | null | undefined): boolean {
+  return run?.phase === "abandoned" && run.cancelled_from === "staging"
+}
+
 /** What a Node's version card says, one of: built into the Hub; an upgrade under way (and its step); offline (its last
  *  version); the last upgrade failed (rolled back or stopped pre-switch); behind and upgradable from here; upgraded only on its own machine;
  *  on the Hub's build; or nothing to say (a development Hub, not asked yet). A failed run reads as in

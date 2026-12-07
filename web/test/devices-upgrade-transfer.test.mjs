@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   canCancelUpgradePhase,
+  canResumeCancelledUpgrade,
+  canResumeUpgradeFailure,
   formatUpgradeRateLimit,
   nodeAlerts,
   nodeStatus,
@@ -502,4 +504,34 @@ test("cancel eligibility, rate-limit formatting, retry hints, and cancelled outd
   if (newerTargetCard.kind === "outdated") {
     assert.equal(newerTargetCard.lastCancelled, undefined)
   }
+
+  // Resume hints use a strict allowlist on failed staging runs and require cancelled_from === "staging".
+  for (const code of ["stage_stall", "download_stall", "stage_conflict"]) {
+    assert.equal(canResumeUpgradeFailure({ step: "staging", code, switched: false }), true)
+  }
+  for (const code of [
+    "unpack_failed",
+    "unpack_timeout",
+    "checksum_mismatch",
+    "size_mismatch",
+    "stage_refused",
+    "auth_refused",
+    "clock_skew",
+    "redirect_refused",
+    "local_storage",
+    "download_failed",
+    "unknown",
+  ]) {
+    assert.equal(canResumeUpgradeFailure({ step: "staging", code, switched: false }), false, code)
+  }
+  assert.equal(canResumeUpgradeFailure({ step: "draining", code: "drain_timeout", switched: false }), false)
+  assert.equal(canResumeUpgradeFailure({ step: "draining", code: "stage_stall", switched: false }), false)
+  assert.equal(canResumeUpgradeFailure(null), false)
+  assert.equal(canResumeUpgradeFailure(undefined), false)
+
+  assert.equal(canResumeCancelledUpgrade({ phase: "abandoned", cancelled_from: "staging" }), true)
+  for (const cancelled_from of ["draining", "staged", "preparing", null, undefined]) {
+    assert.equal(canResumeCancelledUpgrade({ phase: "abandoned", cancelled_from }), false, String(cancelled_from))
+  }
+  assert.equal(canResumeCancelledUpgrade({ phase: "failed", cancelled_from: "staging" }), false)
 })
