@@ -223,6 +223,7 @@ export type { ProjectNodeBindingStatus } from "./ProjectNodeBindingStatus";
 export type { ProjectNodeBindingsResponse } from "./ProjectNodeBindingsResponse";
 export type { ProjectNodeCandidate } from "./ProjectNodeCandidate";
 export type { ProposalTeam } from "./ProposalTeam";
+export type { ProposeProjectNodeBindingRequest } from "./ProposeProjectNodeBindingRequest";
 export type { ProtectedAccess } from "./ProtectedAccess";
 export type { ProtectedLocation } from "./ProtectedLocation";
 export type { PruneProjectNodeBindingsResponse } from "./PruneProjectNodeBindingsResponse";
