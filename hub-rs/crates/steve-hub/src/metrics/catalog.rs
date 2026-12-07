@@ -982,6 +982,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_http_rate_limited_total",
+        Count,
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_upgrade_http_requests_total",
         Count,
         "Requests handled by GET /node/upgrades/{operation}. Labels: status (200, 206, 403, 409, 416, 429), reason.",
