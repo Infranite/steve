@@ -281,7 +281,11 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
           </div>
         )}
         <div className="border-t border-border/70">
-          <DRow title={t("device:upgrade.policyTitle")} sub={t("devices:upgrade.policySub")} className="flex-wrap">
+          <DRow
+            title={t("device:upgrade.policyTitle")}
+            sub={t("devices:upgrade.policySub")}
+            className="flex-wrap [&>span:first-child]:basis-48 [&>span:last-child]:max-w-full [&>span:last-child]:justify-start sm:[&>span:last-child]:justify-end"
+          >
             <Select align="end" testId="node-upgrade-policy" label={t("device:upgrade.policyTitle")} value={u.own_policy ?? "default"} onChange={(p) => void actions.setUpgradePolicy(p)} disabled={!editable}
               options={[{ v: "default", l: t("device:upgrade.followDefault", { policy: t(`device:upgrade.policy.${upgradeDefault?.policy ?? u.policy}`) }) }, ...policies]} />
           </DRow>
@@ -296,9 +300,14 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
               { v: "custom", l: t("devices:upgrade.rateLimitCustom") },
             ]
             return (
-              <DRow title={t("devices:upgrade.rateLimitTitle")} sub={t("devices:upgrade.rateLimitSub")} className="flex-wrap" data-node-upgrade-rate-limit={storedRate != null ? String(storedRate) : "unlimited"}>
+              <DRow
+                title={t("devices:upgrade.rateLimitTitle")}
+                sub={t("devices:upgrade.rateLimitSub")}
+                className="flex-wrap [&>span:first-child]:basis-48 [&>span:last-child]:max-w-full [&>span:last-child]:justify-start sm:[&>span:last-child]:justify-end"
+                data-node-upgrade-rate-limit={storedRate != null ? String(storedRate) : "unlimited"}
+              >
                 {editable ? (
-                  <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+                  <div className="flex max-w-full flex-wrap items-center justify-start gap-2 sm:justify-end">
                     <Select
                       align="end"
                       testId="node-upgrade-rate-limit-select"
@@ -339,7 +348,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
                           error={!customValid ? t("devices:upgrade.rateLimitInvalid", { min: RATE_MIN_KB, max: RATE_MAX_KB }) : undefined}
                           disabled={actions.rateLimitBusy}
                           aria-label={t("devices:upgrade.rateLimitCustomLabel")}
-                          className="w-40 max-w-full"
+                          className="w-48 max-w-full sm:w-44"
                           data-node-upgrade-rate-limit-input
                         />
                         <Button size="xs" type="submit" disabled={actions.rateLimitBusy || !customDirty} data-node-upgrade-rate-limit-save>
