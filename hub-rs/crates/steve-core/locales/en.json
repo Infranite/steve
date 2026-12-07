@@ -35,6 +35,7 @@
   "core.decision.handled": "This decision has already been handled",
   "core.decision.not_found": "No such decision",
   "core.decision.not_undoable": "This decision cannot be undone",
+  "core.decision.project_binding_requires_hub": "Project node binding decisions require live access verification through the Hub.",
   "core.decision.stall_owner": "Only you can resolve the stalled turn.",
   "core.decision.stall_stop_unconfirmed": "The Node has not confirmed the stop. Wait for reconciliation before continuing.",
   "core.decision.undo_closed": "The item has ended, so this decision can no longer be undone; start a new cycle if you need to",

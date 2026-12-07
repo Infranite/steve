@@ -1823,10 +1823,15 @@ fn forbid_real_hosts() -> bool {
     })
 }
 
-/// Whether a push may go to `url`: a local path or `file://` always; any other URL only on a
+/// Whether a push may go to `url`: a local path or `file:` URI always; any other URL only on a
 /// loopback host while `forbid` (the test guard) is on.
 pub(crate) fn target_allowed(forbid: bool, url: &str) -> bool {
-    if !forbid || url.starts_with('/') || url.starts_with("file://") {
+    if !forbid
+        || url.starts_with('/')
+        || url
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:/"))
+    {
         return true;
     }
     let Some((_, rest)) = url.split_once("://") else {

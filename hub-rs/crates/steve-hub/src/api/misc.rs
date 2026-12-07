@@ -1178,6 +1178,16 @@ async fn settle_decision(
     revision: Option<i64>,
     command: steve_core::DecisionCommand,
 ) -> Result<Obj, ApiError> {
+    let command = match crate::wire::project_access::ProjectAccessService::from_state(st)
+        .try_settle_decision(c, &id, revision, command)
+        .await?
+    {
+        crate::wire::project_access::SettleOutcome::Handled(mut out) => {
+            super::slim::strip_decision_obj_fences(&mut out);
+            return Ok(out);
+        }
+        crate::wire::project_access::SettleOutcome::Unhandled(cmd) => cmd,
+    };
     let caller = steve_modules::Caller {
         ws: c.ws.clone(),
         me: c.me.clone(),

@@ -772,6 +772,39 @@ pub enum DecisionPrompt {
         reason: String,
     },
     WorkflowSingleSessionOverride,
+    ProjectNodeAccessAlert {
+        project_id: ProjectId,
+        project_name: String,
+        node_id: NodeId,
+        node_name: String,
+        mode: crate::ProjectNodeBindingMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        path: Option<String>,
+        reason: crate::ProjectNodeAccessReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        detail: Option<String>,
+    },
+    ProjectNodeBindingProposal {
+        project_id: ProjectId,
+        project_name: String,
+        node_id: NodeId,
+        node_name: String,
+        mode: crate::ProjectNodeBindingMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        proposed_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        last_error: Option<crate::ProjectNodeAccessReason>,
+    },
     /// Deterministic Hub health watch alert (`subject_type = "health_alert"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),

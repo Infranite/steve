@@ -1,7 +1,6 @@
 /* English strings for the "vault" namespace: the same keys as ../zh-CN/vault.ts. Conventions: web/src/i18n/index.ts */
 export default {
   title: "Vault",
-  backAccounts: "Accounts",
   /* the template ids' names until the API's names load */
   tpl: {
     login: "Login",
@@ -45,20 +44,15 @@ export default {
     note: "Turning it on creates a recovery code that is shown only once. Be ready to write it down or print it.",
     ownerOnly: "Only this workspace's owner can enable the vault.",
   },
-  keychainBanner: "The vault can't be opened right now: {{state}}",
-  recoverWithCode: "Recover with the recovery code",
   home: {
-    sub: "Passwords, tokens, bank cards and IDs. Values are encrypted; bots never see them and can only request to use them, injected by Steve at run time",
     entriesLabel: "Items · {{n}}",
     entriesNote: "Values are encrypted. Bots never see raw values and can only request to use them, injected at run time; viewing requires local verification (registered under Mine · My devices).",
-    settings: "Settings",
     newItem: "New item",
     noMatch: "No matching items",
     noItems: "No items yet",
     noItemsSub: "Use “New item” at the top right to save your first password or token.",
     noItemsLockedSub: "Items can be added once the vault opens again.",
     recentUses: "Recent use",
-    noUses: "No use yet",
     rules: "Rules",
     ruleBotTitle: "Bots using items",
     ruleBotSub: "Each use needs your approval by default; normal and sensitive items can be granted to a bot for a project directory or site, for up to 24 hours",

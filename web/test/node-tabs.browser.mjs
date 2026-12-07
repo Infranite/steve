@@ -194,6 +194,8 @@ await page.route("**/*", async (route) => {
   if (p === "/api/node-context") return json(route, { owner_context: "off" })
   if (p === "/api/node-tags") return json(route, { tags: { "n-auth": ["mac"] } })
   if (p === "/api/access") return json(route, { tokens: [], clients: [], current: null })
+  if (p === "/api/vault/status") return json(route, { initialized: false })
+  if (p === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: HUB, web_version: HUB })
   return json(route, {}, 404)
 })
 

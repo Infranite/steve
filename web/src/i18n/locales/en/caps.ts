@@ -2,7 +2,6 @@
 export default {
   page: {
     title: "Capabilities",
-    sub: "MCP servers, skills and remote agents are defined here once, then chosen for each bot on its Capabilities tab.",
     tab_mcp: "MCP servers",
     tab_skills: "Skills",
     tab_a2a: "A2A",
@@ -282,6 +281,7 @@ export default {
     debug: "Read an item's diagnostic snapshot and recorded events (read-only)",
     upgrade: "Check for new Steve releases and request an upgrade for you to approve",
     devices: "List the devices that can run work and choose the next one",
+    projectBindPropose: "Propose binding a project to a device node for owner approval",
     replySource: "Post progress or a result back to the chat the item came from",
     eventGet: "Read the original email, message or alert an item came from",
     imRead: "Read a group or direct chat over a time range (read-only)",

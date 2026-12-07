@@ -2,7 +2,7 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItems, isClosedReportItem } from "@/store"
+import { getItem, getItems, isClosedReportItem } from "@/store"
 import { partitionDoneAndReports } from "@/analysis-report"
 import type { RFile } from "@/api"
 import type { ItemRelationKind, ThreadRef } from "@/gen"
@@ -17,13 +17,14 @@ import {
   isChatTargetExpired,
   readStoredChatTargetEntry,
   reconcileSelectedChatTarget,
+  targetFromItemId,
   targetFromTodoRow,
   writeStoredChatTarget,
   type ChatRightTab,
   type SelectedChatTarget,
 } from "@/thread/chat-right-model"
 import { ChatTodosPane, safeSessionStorage, type ChatTodosSummary } from "@/thread/chat-todos"
-import type { ChatTodoRow } from "@/thread/chat-todos-model"
+import { isMemDecision, type ChatTodoRow } from "@/thread/chat-todos-model"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
 import { Markdown, preloadMarkdown } from "@/components/markdown"
@@ -57,6 +58,7 @@ import { cn } from "cn"
 import { ArrowDownIcon, ListChecksIcon, MessageCircleIcon, MessageSquareReplyIcon, RouteIcon, Undo2Icon } from "lucide-react"
 import { Component, lazy, memo, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { lang, t as tr, useT } from "@/i18n"
+import { reducedMotion } from "@/lib/motion"
 import { hubBase } from "@/hub"
 
 
@@ -427,6 +429,8 @@ export const ChatView = memo(function ChatView() {
   const storage = safeSessionStorage()
   const [initialTargetEntry] = useState(() => readStoredChatTargetEntry(storage, wsId, Date.now()))
   const [selectedTarget, setSelectedTarget] = useState<SelectedChatTarget | null>(initialTargetEntry.target)
+  const selectedTargetRef = useRef<SelectedChatTarget | null>(selectedTarget)
+  selectedTargetRef.current = selectedTarget
   const selectedTargetSetAtRef = useRef<number | null>(initialTargetEntry.savedAt)
   const [loadedTargetWs, setLoadedTargetWs] = useState<string | null>(wsId)
   const [todoSummary, setTodoSummary] = useState<ChatTodosSummary>({
@@ -438,6 +442,7 @@ export const ChatView = memo(function ChatView() {
 
   useEffect(() => {
     clearNoticesRequest()
+    return () => clearNoticesRequest()
   }, [wsId])
 
   useEffect(() => {
@@ -469,15 +474,49 @@ export const ChatView = memo(function ChatView() {
     writeStoredChatTarget(storage, wsId, null, Date.now())
   }, [storage, wsId])
 
-  const handleOpenNotices = useCallback(() => {
+  const handleOpenNotices = useCallback((noticeRef?: string) => {
     clearSelectedTarget()
-    showNotices()
+    showNotices(noticeRef)
   }, [clearSelectedTarget])
+
+  const handleOpenNoticeItem = useCallback((itemId: string) => {
+    const existing = getItem(itemId)
+    if (!existing) {
+      go("#/items/" + itemId)
+      return
+    }
+    const openDec = openDecisions().find(
+      (d) =>
+        d.item_id === itemId &&
+        d.status === "open" &&
+        d.tier === "decide" &&
+        !isMemDecision(d),
+    )
+    const at = Date.now()
+    selectedTargetSetAtRef.current = at
+    clearNoticesRequest()
+    const next = targetFromItemId(itemId, {
+      decisionId: openDec?.id ?? null,
+      sessionId: existing.ss?.[0] ?? null,
+      doneToday: existing.st === "done",
+      previous: selectedTargetRef.current,
+    })
+    selectedTargetRef.current = next
+    setSelectedTarget(next)
+    writeStoredChatTarget(storage, wsId, next, at)
+    openRail()
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-chat-todo-row="${CSS.escape(next.key)}"]`)
+        ?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" })
+    })
+  }, [storage, wsId])
 
   const handleSelectRow = useCallback(
     (row: ChatTodoRow) => {
       const at = Date.now()
       selectedTargetSetAtRef.current = at
+      clearNoticesRequest()
       setSelectedTarget((prev) => {
         const next = targetFromTodoRow(row, prev)
         writeStoredChatTarget(storage, wsId, next, at)
@@ -791,7 +830,7 @@ export const ChatView = memo(function ChatView() {
             const at = m.created
             const day = !!at && (!before?.created || new Date(before.created).toDateString() !== new Date(at).toDateString())
             const id = m.id
-            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} onOpenNotices={handleOpenNotices} />
+            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} onOpenNotices={handleOpenNotices} onOpenNoticeItem={handleOpenNoticeItem} />
           }} /></ReadingPosition>}
           <LiveTail memory={processMemory} />
           {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
@@ -816,7 +855,7 @@ export const ChatView = memo(function ChatView() {
         <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId, _how, itemRefs) => { bottom(); return chatSend(t, files, refs, mentions, clientId, itemRefs) }} onStop={stopReply}
           onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
       </div>
-    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} tz={todayTz} /></div>
+    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} onOpenItem={handleOpenNoticeItem} tz={todayTz} /></div>
   )
 })
 
@@ -873,8 +912,8 @@ function LiveReply({ mid }: { mid: string }) {
   return text ? <SteveSays still><Markdown text={text} streaming /></SteveSays> : null
 }
 
-const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, onOpenNotices }: {
-  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; onOpenNotices: () => void
+const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, onOpenNotices, onOpenNoticeItem }: {
+  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; onOpenNotices: (noticeRef?: string) => void; onOpenNoticeItem: (itemId: string) => void
 }) {
   const m = useThreadMessage(id)
   const drafted = useChatLive((s) => !!id && s.drafted === id)
@@ -904,7 +943,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
       </div>
     </>
   }
-  if (m.notice) return <>{dayLabel}<NoticeLine m={m} onOpen={onOpenNotices} /></>
+  if (m.notice) return <>{dayLabel}<NoticeLine m={m} onOpen={onOpenNotices} onOpenItem={onOpenNoticeItem} /></>
   return <>
     {dayLabel}
     <div tabIndex={-1}

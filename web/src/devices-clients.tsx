@@ -1,4 +1,4 @@
-/* Devices · Clients (#/settings/mydevices/clients, formerly 设置 · 访问与客户端): this client, the other clients signed in to the
+/* Settings · My devices · Clients (#/settings/mydevices/clients): this client, the other clients signed in to the
  * Hub (the instance owner sees every member's) with the route each last came by, the signed-out ones folded away,
  * and the access tokens command lines and scripts sign in with. A token's text is shown once, when it is made. */
 import { useEffect, useState, type ReactNode } from "react"
@@ -18,7 +18,6 @@ import { access, type AccessClient, type AccessToken, type AccessView } from "@/
 import { toast } from "@/store"
 import { Loading, Notice, openSheet } from "@/ui"
 import { ageOf, agoText, clientKind, routeLabel, type ClientKind } from "@/device-model"
-import { clientKey, clientOnline } from "@/device-map-model"
 import { useDevices } from "@/devices-data"
 import { Chip, DCard, DRow } from "@/devices-ui"
 import { cn } from "cn"
@@ -26,7 +25,13 @@ import { cn } from "cn"
 const ICON: Record<ClientKind, typeof GlobeIcon> = { browser: GlobeIcon, phone: SmartphoneIcon, mac: AppWindowMacIcon, cli: SquareTerminalIcon, other: MonitorSmartphoneIcon }
 const DAY = 86_400_000
 
-/** the sign-ins of one client: the same name, kind, platform, route and person (a browser signed in again and again);
+/** A client holds the live connection to the Hub now. */
+const clientOnline = (c: AccessClient) => c.online
+
+/** One client as a person sees it: same name, kind, platform, route, user, and token. */
+const clientKey = (c: AccessClient) => [c.user_id, c.name, c.kind, c.platform, c.last_route, c.token_id].join("\u0000")
+
+/** The sign-ins of one client: the same name, kind, platform, route and person (a browser signed in again and again);
  *  this client always alone. Signing a group out signs out every sign-in in it. */
 type Group = { key: string; clients: AccessClient[]; head: AccessClient }
 function groups(v: AccessView, live: boolean): Group[] {
@@ -39,9 +44,9 @@ function groups(v: AccessView, live: boolean): Group[] {
   return [...m].map(([key, clients]) => ({ key, clients, head: clients[0] }))
 }
 
-/** `focus`: a client to bring into view (from the map), its row lit for a moment.
- *  `stacked`: single-column settings layout with an optional `middleSlot` (Passkeys) between clients and tokens. */
-export function ClientsTab({ focus, stacked = false, middleSlot }: { focus?: string; stacked?: boolean; middleSlot?: ReactNode }) {
+/** `focus`: a client to bring into view, its row lit for a moment.
+ *  `middleSlot`: optional Passkeys section between clients and tokens in Settings · My devices. */
+export function ClientsTab({ focus, middleSlot }: { focus?: string; middleSlot?: ReactNode }) {
   const t = useT(), { access: v, accessError, reloadAccess } = useDevices(), currentUser = useMe()
   const [confirm, setConfirm] = useState<Group | null>(null)
   const ready = !!v
@@ -83,7 +88,7 @@ export function ClientsTab({ focus, stacked = false, middleSlot }: { focus?: str
     </DRow>
   }
   return (
-    <div className={stacked ? "flex min-w-0 flex-col gap-8" : "grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"} data-access-pane>
+    <div className="flex min-w-0 flex-col gap-8" data-access-pane>
       <div className="flex min-w-0 flex-col gap-4">
         <DCard title={t("devices:clients.this")} sub={t("devices:clients.thisSub")} data-access-hub>
           <div className="border-t border-border/70">
@@ -108,12 +113,11 @@ export function ClientsTab({ focus, stacked = false, middleSlot }: { focus?: str
               sub={<><span>{t("devices:clients.revokedAgo", { ago: agoText(c.revoked!, now) })}</span>{c.last_seen && <span>{t("devices:clients.lastVisit", { ago: agoText(c.last_seen, now) })}</span>}{c.last_route && <span>{routeLabel(c.last_route)}</span>}</>} /> })}</div>
           </details>}
         </DCard>
-        {stacked && <p className="px-1 type-footnote text-muted-foreground" data-clients-note>{t("devices:clients.onlineNote")}</p>}
+        <p className="px-1 type-footnote text-muted-foreground" data-clients-note>{t("devices:clients.onlineNote")}</p>
       </div>
-      {stacked && middleSlot}
+      {middleSlot}
       <div className="flex min-w-0 flex-col gap-4">
         <Tokens v={v} reload={reloadAccess} />
-        {!stacked && <p className="px-1 type-footnote text-muted-foreground" data-clients-note>{t("devices:clients.onlineNote")}</p>}
       </div>
       {confirm && <RevokeClient v={v} group={confirm} onClose={() => setConfirm(null)} onDone={reloadAccess} />}
     </div>

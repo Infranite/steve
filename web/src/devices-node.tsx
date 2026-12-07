@@ -1,4 +1,4 @@
-/* Devices · a Node (#/settings/mydevices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
+/* Settings · My devices · Node detail (#/settings/mydevices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
  * - Overview: can this Node take work right now? Needs-your-attention pinned at top, live snapshot, 4 module gateways.
  * - Harness: per-Node probes, local runtime setup/install, and CLI/ACP updates.
  * - Work & Resources: active/waiting sessions, token & network & disk usage, 24h charts, dispatch rules.
@@ -23,7 +23,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { SetSelect } from "@/settings-controls"
 import { st, toast, refresh, useStore, deviceWorkEvidence } from "@/store"
 import { api, type AddHarnessModes, type AddHarnessProperties } from "@/api"
-import { go, Page, Empty, Loading } from "@/ui"
+import { go, Empty, Loading } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { OwnerChip } from "@/people/owner-chip"
 import { useT } from "@/i18n"
@@ -51,22 +51,18 @@ import { cn } from "cn"
 
 const BACK = "#/settings/mydevices"
 
-export function NodePage({ id, tab = "overview", embedded = false }: { id: string; tab?: NodeTab; embedded?: boolean }) {
+export function NodePage({ id, tab = "overview" }: { id: string; tab?: NodeTab }) {
   const t = useT(), { views, nodesRead, devicesError } = useDevices()
   const v = findNode(views, id)
-  const back: [string, string] = embedded
-    ? ["#/settings/mydevices", t("core:settingsEntry.myDevices")]
-    : [BACK, t("devices:node.back")]
+  const back: [string, string] = [BACK, t("core:settingsEntry.myDevices")]
   if (!v) {
     const inner = nodesRead || devicesError ? <Empty title={t("devices:node.notFound")} /> : <Loading />
-    return embedded
-      ? <SettingsFrame title={t("core:settingsEntry.myDevices")} back={back} wide paneId="mydevices">{inner}</SettingsFrame>
-      : <Page title={t("devices:title")} back={back}>{inner}</Page>
+    return <SettingsFrame title={t("core:settingsEntry.myDevices")} back={back} wide paneId="mydevices">{inner}</SettingsFrame>
   }
-  return <NodeDetail key={v.id} v={v} tab={tab} embedded={embedded} />
+  return <NodeDetail key={v.id} v={v} tab={tab} />
 }
 
-function NodeDetail({ v, tab, embedded }: { v: NodeView; tab: NodeTab; embedded: boolean }) {
+function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
   const t = useT(), { hubVersion, harnesses, harnessesError, reloadNodes } = useDevices()
   const { value: vit } = useNodeVitals(v.id)
   useStore()
@@ -117,15 +113,8 @@ function NodeDetail({ v, tab, embedded }: { v: NodeView; tab: NodeTab; embedded:
     [v, actionItems, activeSessions, harnessReadyCount],
   )
 
-  const back: [string, string] = embedded
-    ? ["#/settings/mydevices", t("core:settingsEntry.myDevices")]
-    : [BACK, t("devices:node.back")]
+  const back: [string, string] = [BACK, t("core:settingsEntry.myDevices")]
   const switchTab = (next: NodeTab) => {
-    if (embedded) {
-      const base = `#/settings/mydevices/nodes/${encodeURIComponent(v.id)}`
-      go(next === "overview" ? base : `${base}/${next}`)
-      return
-    }
     go(nodeHref(v.id, next))
   }
   const revoke = async () => {
@@ -215,15 +204,9 @@ function NodeDetail({ v, tab, embedded }: { v: NodeView; tab: NodeTab; embedded:
 
   return (
     <div className="device-page h-full">
-      {embedded ? (
-        <SettingsFrame back={back} title={titleNode} sub={subNode} toolbar={toolbarNode} wide paneId="mydevices">
-          {body}
-        </SettingsFrame>
-      ) : (
-        <Page max={1040} back={back} toolbarTop title={titleNode} sub={subNode} toolbar={toolbarNode}>
-          {body}
-        </Page>
-      )}
+      <SettingsFrame back={back} title={titleNode} sub={subNode} toolbar={toolbarNode} wide paneId="mydevices">
+        {body}
+      </SettingsFrame>
     </div>
   )
 }

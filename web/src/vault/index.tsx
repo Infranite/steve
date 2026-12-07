@@ -7,13 +7,13 @@ import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Spinner } from "@/components/ui/spinner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
-import { go, Page, Row, Segmented, Meta, Empty, Chips, Panel, Section, Note, Blank, Notice, Pill, Tile, Chevron, Loading, LIFT } from "@/ui"
+import { go, Row, Segmented, Meta, Empty, Chips, Panel, Section, Note, Blank, Pill, Tile, Chevron, Loading, LIFT } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { cn } from "cn"
 import { Select } from "@/view-shared"
 import { isWorkspaceOwner, st, tm, botName, toast, useShellStore } from "@/store"
 import { accountsApi, type RAccount } from "@/api/accounts"
-import { vaultApi, keyStoreState, SENS_LABEL, MODE_LABEL, USE_STATUS, type RItem, type RField, type RUse, type RVaultStatus, type Sensitivity } from "@/api/vault"
+import { vaultApi, SENS_LABEL, MODE_LABEL, USE_STATUS, type RItem, type RField, type RUse, type Sensitivity } from "@/api/vault"
 import { useBusy, report } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { NewVaultDialog } from "@/vault/new-item"
@@ -26,14 +26,13 @@ import { date } from "@/i18n/format"
 const TPL_I: Record<string, any> = { login: LogInIcon, bank_card: CreditCardIcon, api_credential: KeyRoundIcon, id_document: IdCardIcon, secure_note: FileTextIcon, ssh_key: TerminalIcon, recovery_codes: ShieldIcon }
 /** a section with nothing in it yet: one quiet line, not a page-sized empty state */
 const Quiet = Blank
-const back = (): [string, string] => ["#/settings/connections", tr("vault:backAccounts")]
 const backVault = (): [string, string] => ["#/settings/vault", tr("vault:title")]
 /** the vault's templates have Chinese names in the API; here the ids map to the prototype's names, in the UI language */
 const TPL_IDS = ["login", "bank_card", "api_credential", "id_document", "secure_note", "ssh_key", "recovery_codes"] as const
 const tplName = (id: string) => ((TPL_IDS as readonly string[]).includes(id) ? tr(`vault:tpl.${id as (typeof TPL_IDS)[number]}`) : id)
 
-export function VaultRoute({ id, embedded = false }: { id?: string; embedded?: boolean }) {
-  return id ? <VaultItemView key={id} id={id} embedded={embedded} /> : embedded ? <VaultUnifiedPane /> : <VaultView />
+export function VaultRoute({ id }: { id?: string }) {
+  return id ? <VaultItemView key={id} id={id} /> : <VaultUnifiedPane />
 }
 
 function VaultRow({ v }: { v: RItem }) {
@@ -92,56 +91,9 @@ export function EnableVault({ onDone }: { onDone: () => void }) {
     </div>
   )
 }
-function KeychainBanner({ s }: { s: RVaultStatus }) {
-  const t = useT()
-  useShellStore()
-  const wsOwner = isWorkspaceOwner()
-  return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && (wsOwner ? <> · <a className="font-medium steve-link" href="#/settings/vault">{t("vault:recoverWithCode")}</a></> : <> · {t("vault:settings.ownerOnly")}</>)}</Notice> : null
-}
-
-/* ═════════ 保险箱首页 ═════════ */
+/* ═════════ 保险箱首页 (Settings 统一视图) ═════════ */
 /* the filters survive leaving the page; vtpl is a template name as shown, "" for all */
 let vtab: "all" | "personal" | "shared" = "all", vtpl = ""
-function VaultView() {
-  const t = useT()
-  const [, f] = useState(0); const r = () => f((x) => x + 1)
-  const [newItem, setNewItem] = useState(false)
-  const L = useHubQuery(["vault", "home"], async () => {
-    const status = await vaultApi.status()
-    if (!status.initialized) return { status, items: [] as RItem[], uses: null as RUse[] | null }
-    const [items, uses] = await Promise.all([vaultApi.items(), vaultApi.uses({ limit: 6 })])
-    return { status, items, uses }
-  }, { events: ["vault_config"] })
-  if (L.loading) return <Page title={t("vault:title")} back={back()}><Loading /></Page>
-  if (L.error || !L.data) return <Page title={t("vault:title")} back={back()}><Empty title={L.error?.message ?? ""} /></Page>
-  const { status, items, uses } = L.data
-  const sub = t("vault:home.sub")
-  if (!status.initialized) return <Page title={t("vault:title")} back={back()} sub={sub} max={640}><EnableVault onDone={() => void L.reload()} /></Page>
-  const scope = vtab === "all" ? null : vtab
-  const tpls = [...new Set(items.map((v) => v.template))]
-  const allTpl = t("vault:scope.all"), tplOpts = [allTpl, ...tpls.map(tplName)]
-  const curTpl = vtpl && tplOpts.includes(vtpl) ? vtpl : allTpl
-  const xs = items.filter((v) => (!scope || v.vault.scope === scope) && (curTpl === allTpl || tplName(v.template) === curTpl))
-  return (
-    <Page title={t("vault:title")} back={back()} sub={sub} max={760}
-      actions={<><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/settings/vault")} data-vault-settings>{t("vault:home.settings")}</Button><Button size="sm" onClick={() => setNewItem(true)} disabled={status.keychain !== "ok"} data-new-vault><PlusIcon />{t("vault:home.newItem")}</Button></>}
-      toolbar={<Segmented value={vtab} onChange={(v) => { vtab = v; r() }} options={[["all", t("vault:scope.all")], ["personal", t("vault:scope.personal")], ["shared", t("vault:scope.shared")]] as const} />}>
-      {newItem && <NewVaultDialog onClose={() => setNewItem(false)} />}
-      <KeychainBanner s={status} />
-      <div className="flex flex-col gap-8">
-        <div>{tpls.length > 1 && <Chips className="mb-4" value={curTpl} onChange={(v) => { vtpl = v === allTpl ? "" : v; r() }} options={tplOpts} />}
-          {xs.length ? <Panel>{xs.map((v) => <VaultRow key={v.id} v={v} />)}</Panel> : <Empty title={items.length ? t("vault:home.noMatch") : t("vault:home.noItems")} sub={items.length ? undefined : status.keychain === "ok" ? t("vault:home.noItemsSub") : t("vault:home.noItemsLockedSub")} />}</div>
-        {uses && <Section label={t("vault:home.recentUses")}>{uses.length ? <Panel>{uses.map((u) => <UseRow key={u.id} u={u} showItem />)}</Panel> : <Quiet>{t("vault:home.noUses")}</Quiet>}</Section>}
-        <Section label={t("vault:home.rules")}><Panel>
-          <Row title={t("vault:home.ruleBotTitle")} sub={t("vault:home.ruleBotSub")} />
-          <Row title={t("vault:home.ruleHighTitle")} sub={t("vault:home.ruleHighSub")} />
-          <Row title={t("vault:home.ruleViewTitle")} sub={status.passkeys ? t("vault:home.ruleViewSub") : t("vault:home.ruleViewSubNoPasskey")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
-          <Row icon={<Tile I={LinkIcon} />} title={<span className="text-muted-foreground">{t("vault:home.externalTitle")}</span>} sub={t("vault:home.externalSub")}><Pill>{t("vault:home.reserved")}</Pill></Row>
-        </Panel></Section>
-      </div>
-    </Page>
-  )
-}
 
 /** Unified 设置 · 工作空间 · 保险箱 (settings-vault-1512-full.png): items, recent uses, master key & recovery,
  *  and usage rules. Passkeys live solely in 设置 · 我的 · 我的设备 (Appendix D). */
@@ -211,7 +163,7 @@ export function VaultUnifiedPane() {
 }
 
 /* ═════════ 条目 ═════════ */
-function VaultItemView({ id, embedded = false }: { id: string; embedded?: boolean }) {
+function VaultItemView({ id }: { id: string }) {
   const t = useT()
   const L = useHubQuery(["vault", "item", id], async () => {
     const [item, uses] = await Promise.all([vaultApi.item(id), vaultApi.uses({ item: id, limit: 50 })])
@@ -225,9 +177,7 @@ function VaultItemView({ id, embedded = false }: { id: string; embedded?: boolea
   const used = useCallback(() => void reload(), [reload])
   const R = useReveal(id, used)
   const wrap = (props: { title: string; sub?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode }) =>
-    embedded
-      ? <SettingsFrame title={props.title} sub={props.sub} actions={props.actions} back={backVault()} paneId="vault">{props.children}</SettingsFrame>
-      : <Page title={props.title} sub={props.sub} actions={props.actions} back={backVault()} max={680}>{props.children}</Page>
+    <SettingsFrame title={props.title} sub={props.sub} actions={props.actions} back={backVault()} paneId="vault">{props.children}</SettingsFrame>
   if (L.loading) return wrap({ title: t("vault:title"), children: <Loading /> })
   if (L.error || !L.data) return wrap({ title: t("vault:title"), children: <Empty title={L.status === 404 ? t("vault:item.notFound") : (L.error?.message ?? "")} /> })
   const { item: v, uses } = L.data
