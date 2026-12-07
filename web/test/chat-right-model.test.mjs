@@ -15,6 +15,7 @@ import {
   reconcileSelectedChatTarget,
   splitUnifiedDiffHunks,
   summarizeFoldedHunks,
+  targetFromItemId,
   targetFromTodoRow,
   writeStoredChatTarget,
 } from "../src/thread/chat-right-model.ts"
@@ -558,4 +559,40 @@ test("today timeline preserves side-by-side and short min-height meeting layout 
   assert.notEqual(evColLong?.col, evColShort?.col)
   assert.ok(evShort15 && evShort15.heightPx >= chatRightModel.TIMELINE_EVENT_MIN_HEIGHT_PX)
   assert.ok(evShort15 && evShort15.heightPx < chatRightModel.TIMELINE_EVENT_COMPACT_HEIGHT_PX)
+})
+
+test("targetFromItemId builds item/decision/doneToday keys and preserves tab only on same key", () => {
+  const openItem = targetFromItemId("ST-10")
+  assert.deepEqual(openItem, {
+    key: "item:ST-10",
+    entityKind: "item",
+    entityId: "ST-10",
+    itemId: "ST-10",
+    sessionId: null,
+    tab: "overview",
+  })
+
+  const withChangesTab = { ...openItem, tab: "changes" }
+  assert.equal(targetFromItemId("ST-10", { previous: withChangesTab }).tab, "changes")
+  assert.equal(targetFromItemId("ST-11", { previous: withChangesTab }).tab, "overview")
+
+  const decideItem = targetFromItemId("ST-10", {
+    decisionId: "dec_9",
+    sessionId: "sess_9",
+    previous: withChangesTab,
+  })
+  assert.deepEqual(decideItem, {
+    key: "decision:dec_9",
+    entityKind: "decision",
+    entityId: "dec_9",
+    itemId: "ST-10",
+    sessionId: "sess_9",
+    tab: "overview",
+  })
+
+  const doneItem = targetFromItemId("ST-12", { doneToday: true })
+  assert.equal(doneItem.key, "done:item:ST-12")
+  assert.equal(doneItem.entityKind, "item")
+  assert.equal(doneItem.entityId, "ST-12")
+  assert.equal(doneItem.itemId, "ST-12")
 })

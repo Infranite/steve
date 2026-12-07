@@ -12,11 +12,13 @@ function Fixture() {
     window.addEventListener("hashchange", change)
     return () => window.removeEventListener("hashchange", change)
   }, [])
-  /* `#/settings/connections/accounts/<id>` or `#/settings/connections/<provider>`, as App.tsx passes them */
-  const parts = hash.replace(/^#\/?/, "").split("/")
-  const isAccount = parts[2] === "accounts"
+  const parts = hash.replace(/^#\/?/, "").split("?")[0].split("/")
+  const isConnections = parts[0] === "settings" && parts[1] === "connections"
+  const isAccount = isConnections && parts[2] === "accounts"
+  const accountId = isAccount ? parts[3] : undefined
+  const providerId = isConnections && !isAccount ? parts[2] : undefined
   return <SidebarProvider><main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">
-    {isAccount ? <AccountsRoute route="accounts" id={parts[3]} /> : <IntegrationsRoute id={parts[2]} />}
+    {isAccount ? <AccountsRoute route={hash} id={accountId} /> : <IntegrationsRoute id={providerId} />}
   </main></SidebarProvider>
 }
 void mountFixture(<Fixture />)

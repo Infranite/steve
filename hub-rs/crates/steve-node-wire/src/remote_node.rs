@@ -624,6 +624,19 @@ impl WorkspaceExecutor for RemoteNode {
         }
         self.go(MCP_STDIO_SWEEP, &req, None, false).await
     }
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        if !self
+            .ensure_capabilities()
+            .await?
+            .supports_repo_access_check()
+        {
+            return Err(self.capability_unavailable(WORKSPACE_CHECK_REPO_ACCESS));
+        }
+        self.go(WORKSPACE_CHECK_REPO_ACCESS, &q, None, false).await
+    }
 }
 
 #[async_trait]

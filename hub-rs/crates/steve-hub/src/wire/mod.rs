@@ -41,6 +41,7 @@ pub mod outside_mcp;
 pub mod ports;
 pub mod preflight;
 pub mod principal;
+pub mod project_access;
 pub mod release_exec;
 pub mod research;
 pub mod research_mcp;

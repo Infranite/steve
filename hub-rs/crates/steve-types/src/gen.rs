@@ -114,6 +114,7 @@ fn bindings_match() {
         ProjectNodeBindingsResponse,
         PruneProjectNodeBindingsResponse,
         UpsertProjectNodeBindingRequest,
+        ProposeProjectNodeBindingRequest,
         Param,
         Params,
         Reason,

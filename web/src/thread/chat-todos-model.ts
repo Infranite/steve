@@ -325,7 +325,7 @@ function visibleHarness(
   return bot.harness?.trim() || null
 }
 
-function isMemDecision(d: DecisionView): boolean {
+export function isMemDecision(d: DecisionView): boolean {
   return d.kind === "confirm" && d.subject_type === "mem"
 }
 
@@ -603,7 +603,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
   })
 
-  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4. 待推进（active 但 idle） & 5b. 今日已完成事项 */
+  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4. 没人在做（active 但 idle） & 5b. 今日已完成事项 */
   const running: ChatTodoRow[] = []
   const idle: ChatTodoRow[] = []
 
