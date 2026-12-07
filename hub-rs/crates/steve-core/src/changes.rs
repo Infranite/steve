@@ -674,7 +674,6 @@ fn choice_shown(s: String) -> String {
         "跟随 Steve" => steve_i18n::t!("core.draft.value.follow"),
         "自动开始" => steve_i18n::t!("core.draft.value.deps_auto"),
         "提醒我开始" => steve_i18n::t!("core.draft.value.deps_remind"),
-        "关闭" => steve_i18n::t!("core.draft.value.closed"),
         "不发" => steve_i18n::t!("core.draft.value.no_send"),
         "标准" => steve_i18n::t!("core.draft.value.font_standard"),
         "大" => steve_i18n::t!("core.draft.value.font_large"),
@@ -987,6 +986,9 @@ fn project_fields(p: &crate::repo::Project, bs: &[Bot]) -> Vec<FieldSpec> {
 fn setting_code_value_shown(key: &str, v: &Value) -> Option<String> {
     let s = v.as_str()?;
     match (key, s) {
+        (ws_settings::QUIET_HOURS_KEY, ws_settings::QUIET_HOURS_OFF) => {
+            Some(steve_i18n::t!("core.draft.value.closed"))
+        }
         ("quotaAutoHandoff", "on") => Some(steve_i18n::t!("core.draft.value.on")),
         ("quotaAutoHandoff", "off") => Some(steve_i18n::t!("core.draft.value.off")),
         ("quotaWaitMinutes", "0") => Some(steve_i18n::t!("core.draft.value.no_wait")),

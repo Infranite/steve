@@ -17,6 +17,7 @@ import * as itemState from "../src/item-state.ts"
 import * as analysisReport from "../src/analysis-report.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsAccess from "../src/settings-access.ts"
 import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
@@ -110,6 +111,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
   const env = {
     require: (id) => {
       if (id === "@/thread/chat-progress") return chatProgress
+      if (id === "@/settings-access") return settingsAccess
       if (id === "@/channels/live-state" || id === "./channels/live-state") return channelLive
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
@@ -1075,6 +1077,16 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
   assert.equal(s.proposalMemberSettingLocked(bobAwayDraft), true)
   assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
   assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+  assert.equal("WORKSPACE_OWNER_SETTINGS" in s, false, "removed WORKSPACE_OWNER_SETTINGS alias stays absent")
+  for (const spec of Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA).flat()) {
+    assert.equal(
+      s.touchesWorkspaceOwnerSetting({ [spec.key]: spec.def }),
+      spec.editor === "workspace_owner",
+      `touchesWorkspaceOwnerSetting(${spec.key}) matches schema editor`,
+    )
+  }
+  assert.equal(s.touchesWorkspaceOwnerSetting({ unknownKey: "x" }), false)
   assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
 
   for (const creator of ["", "  ", "me", "steve", "Steve"]) {

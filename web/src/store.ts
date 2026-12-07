@@ -1,5 +1,6 @@
 import { isResearchSnapshot, liveRunFromSnapshot, researchEvent, researchProgressEvent } from "@/thread/chat-progress"
 export type { LiveRun } from "@/thread/chat-progress"
+import { MEMBER_SCOPED_SETTINGS, settingRequiresWorkspaceOwner } from "@/settings-access"
 import type { ThreadLiveThought, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { debounceMax } from "./live-utils"
 import { appendTranscript, getTranscript, recoverTranscripts, resetTranscripts, useTranscripts } from "./data/transcript"
@@ -24,7 +25,6 @@ import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificatio
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemAnalysisReport, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
-import { WORKSPACE_SETTINGS_SCHEMA } from "./gen/settings-schema"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -715,16 +715,9 @@ function proposalTarget(p: ProposalTargetCarrier | null | undefined) {
   return p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
 }
 
-export const WORKSPACE_OWNER_SETTINGS = new Set(["quiet", "noExecutor"])
+export { MEMBER_SCOPED_SETTINGS }
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
-  !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
-type WorkspaceSettingSchemaEntry = { readonly key: string; readonly scope: string }
-export const MEMBER_SCOPED_SETTINGS: ReadonlySet<string> = new Set(
-  (Object.values(WORKSPACE_SETTINGS_SCHEMA) as ReadonlyArray<ReadonlyArray<WorkspaceSettingSchemaEntry>>)
-    .flat()
-    .filter((spec) => spec.scope === "member")
-    .map((spec) => spec.key),
-)
+  !!patch && Object.keys(patch).some((k) => settingRequiresWorkspaceOwner(k))
 export const touchesMemberScopedSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MEMBER_SCOPED_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
