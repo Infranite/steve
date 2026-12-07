@@ -164,45 +164,47 @@ fn migration_181_prunes_retired_nav_telemetry_and_rewrites_changeset_hrefs() {
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
-    store
-        .read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT metric, label, value FROM telemetry_daily ORDER BY metric, label",
-            )?;
-            let rows: Vec<(String, String, i64)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(
-                rows,
-                vec![
-                    ("web.nav.open".into(), "settings".into(), 5),
-                    ("web.nav.other".into(), "devices".into(), 9),
-                ]
-            );
-
-            for (id, _, expected_href) in href_cases {
-                let got: String =
-                    c.query_row("SELECT href FROM changesets WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })?;
-                assert_eq!(got, expected_href, "mismatch for {id}");
-            }
-            Ok(())
-        })
-        .unwrap();
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
     drop(store);
+
+    {
+        let c = Connection::open(&path).unwrap();
+        let mut stmt = c
+            .prepare("SELECT metric, label, value FROM telemetry_daily ORDER BY metric, label")
+            .unwrap();
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("web.nav.open".into(), "settings".into(), 5),
+                ("web.nav.other".into(), "devices".into(), 9),
+            ]
+        );
+
+        for (id, _, expected_href) in href_cases {
+            let got: String = c
+                .query_row("SELECT href FROM changesets WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(got, expected_href, "mismatch for {id}");
+        }
+    }
 
     // Reopening the database is idempotent.
     let store2 = Store::open(&path, NoPublisher).unwrap();
-    store2
-        .read(|c| {
-            let got: String = c.query_row(
-                "SELECT href FROM changesets WHERE id = 'cs_dev_hub_sub'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(got, "#/settings/devices/upgrade");
-            Ok(())
-        })
+    drop(store2);
+    let c2 = Connection::open(&path).unwrap();
+    let got: String = c2
+        .query_row(
+            "SELECT href FROM changesets WHERE id = 'cs_dev_hub_sub'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
+    assert_eq!(got, "#/settings/devices/upgrade");
 }

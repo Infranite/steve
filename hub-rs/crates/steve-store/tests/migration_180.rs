@@ -104,110 +104,122 @@ fn migration_180_clears_verify_failed_without_touching_vault_or_grants() {
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
-    let updated_saved: i64 = store
-        .read(|c| {
-            let (state, err, kind, updated, dev_item, cred_item): (
-                String,
-                Option<String>,
-                Option<String>,
-                i64,
-                Option<String>,
-                Option<String>,
-            ) = c.query_row(
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
+    drop(store);
+
+    let updated_saved: i64 = {
+        let c = Connection::open(&path).unwrap();
+        let (state, err, kind, updated, dev_item, cred_item): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = c
+            .query_row(
                 "SELECT state, error, error_kind, updated, device_item, vault_item FROM chan_app_registrations WHERE id = 'reg_saved_vf'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )?;
-            assert_eq!(state, "credentials_saved");
-            assert_eq!(err, None);
-            assert_eq!(kind, None);
-            assert!(updated > 100, "updated timestamp should advance: {updated}");
-            assert_eq!(dev_item.as_deref(), Some("vi_dev_active"));
-            assert_eq!(cred_item.as_deref(), Some("vi_cred_active"));
+            )
+            .unwrap();
+        assert_eq!(state, "credentials_saved");
+        assert_eq!(err, None);
+        assert_eq!(kind, None);
+        assert!(updated > 100, "updated timestamp should advance: {updated}");
+        assert_eq!(dev_item.as_deref(), Some("vi_dev_active"));
+        assert_eq!(cred_item.as_deref(), Some("vi_cred_active"));
 
-            let (term_state, term_err, term_kind, term_updated): (
-                String,
-                Option<String>,
-                Option<String>,
-                i64,
-            ) = c.query_row(
+        let (term_state, term_err, term_kind, term_updated): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = c
+            .query_row(
                 "SELECT state, error, error_kind, updated FROM chan_app_registrations WHERE id = 'reg_cancelled_vf'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            assert_eq!(term_state, "cancelled");
-            assert_eq!(term_err, None);
-            assert_eq!(term_kind, None);
-            assert!(term_updated > 100);
+            )
+            .unwrap();
+        assert_eq!(term_state, "cancelled");
+        assert_eq!(term_err, None);
+        assert_eq!(term_kind, None);
+        assert!(term_updated > 100);
 
-            let (sp_state, sp_err, sp_kind, sp_updated): (
-                String,
-                Option<String>,
-                Option<String>,
-                i64,
-            ) = c.query_row(
+        let (sp_state, sp_err, sp_kind, sp_updated): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = c
+            .query_row(
                 "SELECT state, error, error_kind, updated FROM chan_app_registrations WHERE id = 'reg_saved_specific'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            assert_eq!(sp_state, "credentials_saved");
-            assert_eq!(sp_err.as_deref(), Some("app secret rejected"));
-            assert_eq!(sp_kind.as_deref(), Some("verify_token_rejected"));
-            assert_eq!(sp_updated, 100);
+            )
+            .unwrap();
+        assert_eq!(sp_state, "credentials_saved");
+        assert_eq!(sp_err.as_deref(), Some("app secret rejected"));
+        assert_eq!(sp_kind.as_deref(), Some("verify_token_rejected"));
+        assert_eq!(sp_updated, 100);
 
-            for (id, expected_ext) in [
-                ("vi_cred_active", Some("ext_1")),
-                ("vi_dev_active", None),
-                ("vi_cred_other", Some("ext_2")),
-                ("vi_unrelated", None),
-            ] {
-                let (status, got_dek, kek_v, ext_ref): (
-                    String,
-                    Option<Vec<u8>>,
-                    Option<i64>,
-                    Option<String>,
-                ) = c.query_row(
+        for (id, expected_ext) in [
+            ("vi_cred_active", Some("ext_1")),
+            ("vi_dev_active", None),
+            ("vi_cred_other", Some("ext_2")),
+            ("vi_unrelated", None),
+        ] {
+            let (status, got_dek, kek_v, ext_ref): (
+                String,
+                Option<Vec<u8>>,
+                Option<i64>,
+                Option<String>,
+            ) = c
+                .query_row(
                     "SELECT status, dek_wrapped, kek_version, external_ref FROM vault_items WHERE id = ?1",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?;
-                assert_eq!(status, "active", "{id}");
-                assert_eq!(got_dek.as_deref(), Some(dek.as_slice()), "{id}");
-                assert_eq!(kek_v, Some(1), "{id}");
-                assert_eq!(ext_ref.as_deref(), expected_ext, "{id}");
+                )
+                .unwrap();
+            assert_eq!(status, "active", "{id}");
+            assert_eq!(got_dek.as_deref(), Some(dek.as_slice()), "{id}");
+            assert_eq!(kek_v, Some(1), "{id}");
+            assert_eq!(ext_ref.as_deref(), expected_ext, "{id}");
 
-                let (v_plain, v_ct, hint): (Option<String>, Option<Vec<u8>>, String) = c.query_row(
+            let (v_plain, v_ct, hint): (Option<String>, Option<Vec<u8>>, String) = c
+                .query_row(
                     "SELECT value_plain, value_ct, hint FROM vault_fields WHERE item_id = ?1",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                assert_eq!(v_plain.as_deref(), Some("plain-keep"), "{id}");
-                assert_eq!(v_ct.as_deref(), Some(ciphertext.as_slice()), "{id}");
-                assert_eq!(hint, "••••1234", "{id}");
+                )
+                .unwrap();
+            assert_eq!(v_plain.as_deref(), Some("plain-keep"), "{id}");
+            assert_eq!(v_ct.as_deref(), Some(ciphertext.as_slice()), "{id}");
+            assert_eq!(hint, "••••1234", "{id}");
 
-                let revoked: Option<i64> = c.query_row(
+            let revoked: Option<i64> = c
+                .query_row(
                     "SELECT revoked FROM grants WHERE resource_id = ?1",
                     [id],
                     |r| r.get(0),
-                )?;
-                assert_eq!(revoked, None, "grant for {id} must stay active");
-            }
-            Ok(updated)
-        })
-        .unwrap();
-    drop(store);
+                )
+                .unwrap();
+            assert_eq!(revoked, None, "grant for {id} must stay active");
+        }
+        updated
+    };
 
     // Reopening the database must be idempotent and leave timestamps untouched.
     let store2 = Store::open(&path, NoPublisher).unwrap();
-    store2
-        .read(|c| {
-            let reopen_updated: i64 = c.query_row(
-                "SELECT updated FROM chan_app_registrations WHERE id = 'reg_saved_vf'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(reopen_updated, updated_saved);
-            Ok(())
-        })
+    drop(store2);
+    let c2 = Connection::open(&path).unwrap();
+    let reopen_updated: i64 = c2
+        .query_row(
+            "SELECT updated FROM chan_app_registrations WHERE id = 'reg_saved_vf'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
+    assert_eq!(reopen_updated, updated_saved);
 }
