@@ -130,11 +130,9 @@ pub(crate) fn plan_in(
         sender_name: name.unwrap_or_default(),
         act: Act::Reply,
         rule: None,
-        muted: set.muted,
+        participation_mode: set.participation_mode,
         trigger: None,
         burst_message_ids: Vec::new(),
-        proposal_prompt: None,
-        proposal_draft: None,
     })
 }
 

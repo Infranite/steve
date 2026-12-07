@@ -12,7 +12,7 @@ fn started(k: &Kit) -> (String, String) {
             ws: WS.into(),
             goal: "g".into(),
             title: "标题".into(),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let s = k.db().sessions_of_item(&i.id).unwrap().pop().unwrap();

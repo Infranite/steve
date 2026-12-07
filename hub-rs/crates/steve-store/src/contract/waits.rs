@@ -143,14 +143,7 @@ pub fn default_decision_contract(
         ("chan_message", "approve") => limit_ms(r, &d.workspace_id, WaitKind::ChannelDraft)?,
         ("mail_draft", _) => limit_ms(r, &d.workspace_id, WaitKind::MailDraft)?,
         ("flow_step", _) => limit_ms(r, &d.workspace_id, WaitKind::FlowWait)?,
-        ("item", "propose")
-            if matches!(
-                d.question_template,
-                Some(steve_types::DecisionPrompt::BotNoticeProposal(_))
-            ) =>
-        {
-            steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS
-        }
+        (steve_types::ITEM_PROPOSAL_SUBJECT_TYPE, "propose") => steve_types::ITEM_PROPOSAL_WAIT_MS,
         _ => limit_ms(r, &d.workspace_id, WaitKind::Decision)?,
     };
     WaitContract::bounded(WaitOwner::Owner, created, limit, WaitTimeoutAction::Close)

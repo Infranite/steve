@@ -1,106 +1,117 @@
-//! 184: remove automatic GitHub PR review and issue triage analysis settings, links,
-//! template flows, source type entries, open approvals, and `gh_deliveries.automation` (#1204).
+//! 184: unify space participation/intake switches, backfill typed item origins + `item_proposals`,
+//! strip `mode` from rules and non-schedule flows, clamp open inferred `item/propose` cards, and
+//! strip deleted `bot_notice_proposal` templates so historical rows remain readable.
 
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
-use steve_store::{NoPublisher, Store, db};
-use steve_types::ItemPhase;
+use steve_store::testkit::SqliteFixtures;
+use steve_store::{NoPublisher, Store, Views, db, decision_repo};
+
+const START: i64 = 1_700_000_000_000;
+const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
 
 #[test]
-fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_closed() {
-    let idx = db::MIGRATIONS
+fn migration_184_backfills_enforces_triggers_and_is_idempotent() {
+    let before = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("DROP COLUMN automation"))
-        .expect("184.sql migration registered");
+        .position(|sql| sql.contains("CREATE TABLE IF NOT EXISTS item_proposals"))
+        .expect("184.sql registered in MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_184.sqlite3");
-    db::testkit::migrate_to(&path, idx).unwrap();
+    db::testkit::migrate_to(&path, before).unwrap();
 
-    let created = 1_796_000_000_000_i64;
-    let resolved = created + 5_000;
     {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(
-            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
-             INSERT INTO parties(id,workspace_id,type,name,aliases,rels,visibility,created_by,created,updated,status)
-               VALUES('p_bot','default','contact','Bot','[]','[]','workspace','steve',1,1,'active');
-             INSERT INTO accounts(id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,source,created,updated)
-               VALUES('acc_gh','default','github','github_user','p_bot','personal','octocat','octocat','Octocat','connect',1,1);
-             INSERT INTO connections(id,workspace_id,account_id,adapter,auth,created_by,created,updated)
-               VALUES('con_gh','default','acc_gh','github','oauth','usr_1',1,1);
-             INSERT INTO gh_repos(id,workspace_id,connection_id,gh_id,owner,name,full_name,default_branch,private,settings,created,updated)
-               VALUES('ghr_legacy','default','con_gh',101,'acme','app','acme/app','main',0,'{\"merge_method\":\"squash\",\"delete_branch\":true,\"ci_fail\":\"supplement\",\"pr_review\":true,\"pr_review_scope\":\"external\",\"issue_triage\":true,\"required_checks\":[\"ci/test\"]}',1,1),
-                     ('ghr_clean','default','con_gh',102,'acme','lib','acme/lib','main',0,'{\"merge_method\":\"rebase\",\"delete_branch\":false,\"ci_fail\":\"signal\"}',1,1),
-                     ('ghr_bad_json','default','con_gh',103,'acme','bad','acme/bad','main',0,'not-json',1,1);
-             INSERT INTO items(id,workspace_id,no,title,phase,outcome,closed_at,closed_reason,created,updated)
-               VALUES('ST-10','default',10,'PR #42 fix auth','closed','completed',100,'GitHub analysis recorded',10,100);
-             INSERT INTO links(workspace_id,subject_type,subject_id,predicate,object_type,object_id,props,source,confidence,created)
-               VALUES('default','item','ST-10','github_analysis','event','ev_1','{\"report\":\"LGTM\"}','github',1.0,50),
-                     ('default','item','ST-10','github_analysis_target','gh_pr_review','ghr_legacy:42','{}','github',1.0,50),
-                     ('default','item','ST-10','github_analysis_repo','gh_repo','ghr_legacy','{}','github',1.0,50),
-                     ('default','item','ST-10','github_pr_review_carrier','gh_pr_review','ghr_legacy:42','{}','github',1.0,50),
-                     ('default','item','ST-10','from','event','ev_keep','{}','github',1.0,50);
-             INSERT INTO flows(id,workspace_id,name,enabled,graph,version,origin,created_by,created,updated)
-               VALUES('f_pr','default','GitHub PR 评审',1,'{}',1,'template:github-pr-review','steve',1,1),
-                     ('f_issue','default','GitHub Issue 初筛',1,'{}',1,'template:github-issue-triage','steve',1,1),
-                     ('f_ci','default','PR 检查失败',1,'{}',1,'template:github','steve',1,1);
-             INSERT INTO flow_versions(flow_id,workspace_id,version,graph,author,created)
-               VALUES('f_pr','default',1,'{}','steve',1),
-                     ('f_issue','default',1,'{}','steve',1),
-                     ('f_ci','default',1,'{}','steve',1);
-             INSERT INTO flow_triggers(id,workspace_id,flow_id,node_id,kind,source,enabled)
-               VALUES('t_pr','default','f_pr','n1','event','github',1),
-                     ('t_issue','default','f_issue','n1','event','github',1),
-                     ('t_ci','default','f_ci','n1','event','github',1);
-             INSERT INTO source_settings(connection_id,workspace_id,types,updated)
-               VALUES('con_gh','default','{\"github.check_failed\":{\"on\":true},\"github.pr_review\":{\"on\":true},\"github.issue_triage\":{\"on\":true}}',1);",
-        )
-        .unwrap();
+            "INSERT INTO workspaces (id, name, created) VALUES ('default', '个人', 1);
+             INSERT INTO systems (id, workspace_id, name, kind, family, created)
+               VALUES ('feishu', '*', 'Feishu', 'comm', 'feishu', 1);
+             INSERT INTO parties (id, workspace_id, type, name, created_by, created, updated)
+               VALUES ('p_me', 'default', 'person', 'Me', 'usr_dev', 1, 1);
+             INSERT INTO accounts (id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated)
+               VALUES ('acc_1', 'default', 'feishu', 'feishu_user', 'p_me', 'personal', 'ou_1', 'Me', 'connect', 1, 1);
+             INSERT INTO connections (id, workspace_id, account_id, adapter, auth, config, created_by, created, updated)
+               VALUES ('con_1', 'default', 'acc_1', 'feishu_user', 'oauth', '{}', 'usr_dev', 1, 1);
+             INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, has_external, created, updated) VALUES
+               ('sp_off', 'default', 'feishu', 'con_1', 'group', 'oc_off', 'Off Group', 0, 1, 1),
+               ('sp_muted', 'default', 'feishu', 'con_1', 'group', 'oc_muted', 'Muted Group', 1, 1, 1),
+               ('sp_rec', 'default', 'feishu', 'con_1', 'group', 'oc_rec', 'Record Group', 0, 1, 1),
+               ('sp_dm_rec', 'default', 'feishu', 'con_1', 'dm', 'oc_dm_rec', 'Alert Bot DM', 0, 1, 1),
+               ('sp_grp_bn', 'default', 'feishu', 'con_1', 'group', 'oc_grp_bn', 'Group With Old BN', 0, 1, 1),
+               ('sp_active', 'default', 'feishu', 'con_1', 'group', 'oc_active', 'Active Group', 0, 1, 1);
+             -- Seed 5 spaces in `space_settings`; deliberately omit `sp_dm_rec` from `space_settings`
+             -- so 184.sql must backfill a missing row from `space_prefs`.
+             INSERT INTO space_settings (space_id, workspace_id, disclosure, muted, updated) VALUES
+               ('sp_off', 'default', 'conclusion', 0, 10),
+               ('sp_muted', 'default', 'reasoning', 1, 10),
+               ('sp_rec', 'default', 'conclusion', 0, 10),
+               ('sp_grp_bn', 'default', 'conclusion', 0, 10),
+               ('sp_active', 'default', 'conclusion', 0, 10);
+             INSERT INTO space_prefs (space_id, workspace_id, reply_as_you, bot_notices, updated) VALUES
+               ('sp_off', 'default', 'off', 'auto', 11),
+               ('sp_muted', 'default', 'draft', 'item', 11),
+               ('sp_rec', 'default', 'record', 'auto', 11),
+               ('sp_dm_rec', 'default', 'draft', 'record', 12),
+               ('sp_grp_bn', 'default', 'draft', 'record', 11),
+               ('sp_active', 'default', 'draft', 'auto', 11);
 
-        c.execute(
-            "INSERT INTO decisions
-             (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-             VALUES('dec_open_ana','default','approve','gh_comment','ghp_1','ST-10','Post review?','draft','[\"yes\",\"no\"]','open','github_analysis',?1,'owner',?1,?2,'close')",
-            params![created, created + 86_400_000],
+             -- Items spanning requested, derived, and inferred origins.
+             INSERT INTO items (id, workspace_id, no, kind, title, phase, source, parent, requested_by, created, updated) VALUES
+               ('ST-REQ-USER', 'default', 1, 'task', 'User task', 'active', '[\"对话\",\"chat\"]', NULL, 'usr_dev', 1, 1),
+               ('ST-DERIVED', 'default', 2, 'task', 'Forked task', 'active', '[\"派生\",\"fork\"]', '{\"item\":\"ST-REQ-USER\"}', NULL, 2, 2),
+               ('ST-INF-CHAN', 'default', 3, 'task', 'Inferred chan', 'paused', '[\"消息\",\"chan\"]', NULL, NULL, 3, 3),
+               ('ST-INF-SIG', 'default', 4, 'task', 'Inferred sig', 'active', '[\"邮件\",\"sig\"]', NULL, NULL, 4, 4),
+               ('ST-INF-PROP', 'default', 5, 'task', 'Inferred proposal', 'paused', '[\"建议\",\"chat_proposal\"]', NULL, NULL, 5, 5);
+
+             -- Rules with create_item mode alongside other actions.
+             INSERT INTO channel_settings (connection_id, workspace_id, mode, rules, updated) VALUES
+               ('con_1', 'default', 'self', '[{\"when\":\"always\",\"act\":\"create_item\",\"mode\":\"start\"},{\"when\":\"mention\",\"act\":\"reply\",\"mode\":\"keep\"}]', 10);
+             UPDATE space_settings
+                SET rules = '[{\"when\":\"intent\",\"act\":\"create_item\",\"mode\":\"propose\"},{\"when\":\"always\",\"act\":\"record\"}]'
+              WHERE space_id = 'sp_active';
+
+             -- Non-schedule flow and schedule flow + flow_versions.
+             INSERT INTO flows (id, workspace_id, kind, name, graph, enabled, version, origin, created_by, created, updated) VALUES
+               ('fl_event', 'default', 'flow', 'Mail Flow', '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\",\"title\":\"T\"}},{\"id\":\"n2\",\"config\":{\"action\":\"item.link\",\"fallback\":\"create\",\"mode\":\"propose\"}}]}', 1, 1, 'me', 'usr_dev', 1, 1),
+               ('fl_sched', 'default', 'schedule', 'Daily Cron', '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\",\"title\":\"Digest\"}}]}', 1, 1, 'me', 'usr_dev', 1, 1);
+             INSERT INTO flow_versions (flow_id, workspace_id, version, graph, author, created) VALUES
+               ('fl_event', 'default', 1, '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"propose\"}},{\"id\":\"n2\",\"config\":{\"action\":\"reply\",\"mode\":\"keep\"}}]}', 'usr_dev', 1),
+               ('fl_sched', 'default', 1, '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\"}}]}', 'usr_dev', 1);
+
+             -- Open propose decisions: inferred vs requested, plus deleted bot_notice_proposal rows.
+             INSERT INTO decisions
+               (id, workspace_id, kind, subject_type, subject_id, item_id, question, draft, options, status, requested_by, created, wait_owner, wait_started_at, wait_deadline, wait_on_timeout)
+             VALUES
+               ('d_inf_open', 'default', 'propose', 'item', 'ST-INF-CHAN', 'ST-INF-CHAN', 'Create inferred?', '{}', '[\"create\",\"dismiss\"]', 'open', 'steve', 100, 'owner', 100, 100 + 604800000, 'close'),
+               ('d_req_open', 'default', 'propose', 'item', 'ST-REQ-USER', 'ST-REQ-USER', 'Confirm requested?', '{}', '[\"create\",\"dismiss\"]', 'open', 'usr_dev', 100, 'owner', 100, 100 + 604800000, 'close'),
+               ('d_bn_open', 'default', 'propose', 'item', 'ST-INF-PROP', 'ST-INF-PROP', '', 'body', '[\"start\",\"dismiss\"]', 'open', 'steve', 100, 'owner', 100, 100 + 86400000, 'close'),
+               ('d_bn_closed', 'default', 'propose', 'item', 'ST-INF-SIG', 'ST-INF-SIG', '', 'body', '[\"start\",\"dismiss\"]', 'resolved', 'steve', 100, 'owner', 100, 100 + 86400000, 'close');
+            ",
         )
         .unwrap();
+        let bn_tpl = serde_json::json!({
+            "code": "bot_notice_proposal",
+            "space_id": "sp_dm_rec",
+            "space_name": "Alert Bot DM",
+            "sender_id": "bot_1",
+            "sender_name": "AlertBot",
+            "kind_key": "alarm",
+            "bot_notices": "auto",
+            "total_count": 2,
+            "first_at": START,
+            "last_at": START + 100,
+            "recent": []
+        })
+        .to_string();
+        for did in ["d_bn_open", "d_bn_closed"] {
+            c.execute(
+                "UPDATE decisions SET question_template = ?2 WHERE id = ?1",
+                params![did, bn_tpl],
+            )
+            .unwrap();
+        }
         c.execute(
-            "INSERT INTO decisions
-             (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,result,requested_by,created,resolved,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-             VALUES('dec_res_ana','default','approve','gh_comment','ghp_2','ST-10','Post triage?','draft','[\"yes\",\"no\"]','resolved','{\"choice\":\"no\"}','github_analysis',?1,?2,'owner',?1,?3,'close')",
-            params![created, resolved, created + 86_400_000],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO decisions
-             (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-             VALUES('dec_open_bot','default','approve','gh_comment','ghp_3','ST-99','Post PR comment?','draft','[\"yes\",\"grant_8h\",\"no\"]','open','dev',?1,'owner',?1,?2,'close')",
-            params![created, created + 86_400_000],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO decisions
-             (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-             VALUES('dec_eff_pend','default','approve','gh_comment','ghp_4','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close'),
-                   ('dec_eff_unk','default','approve','gh_comment','ghp_5','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close'),
-                   ('dec_eff_done','default','approve','gh_comment','ghp_6','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close')",
-            params![created, created + 86_400_000],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO gh_effects
-             (id,workspace_id,decision_id,kind,state,attempts,next_at,last_error,result,created,updated)
-             VALUES('ghe_ana_pend','default','dec_eff_pend','comment','pending',0,?1,NULL,'{}',?1,?1),
-                   ('ghe_ana_unk','default','dec_eff_unk','comment','unknown',1,?1,'network_timeout','{\"tried\":true}',?1,?1),
-                   ('ghe_ana_done','default','dec_eff_done','comment','done',1,NULL,NULL,'{\"comment\":123}',?1,?1),
-                   ('ghe_bot_pend','default','dec_open_bot','comment','pending',0,?1,NULL,'{}',?1,?1)",
-            params![created],
-        )
-        .unwrap();
-        c.execute_batch(
-            "INSERT INTO gh_deliveries(delivery_id,workspace_id,repo_id,event,action,status,received,automation)
-               VALUES('del_1','default','ghr_legacy','pull_request','opened','ok',100,'{\"state\":\"matched\",\"event_id\":\"ev_1\",\"key\":\"k1\"}'),
-                     ('del_2','default','ghr_legacy','issues','opened','ok',200,NULL);",
+            "UPDATE decisions SET wait_deadline = ?1 WHERE id IN ('d_inf_open', 'd_req_open')",
+            params![START + SEVEN_DAYS_MS],
         )
         .unwrap();
     }
@@ -108,301 +119,172 @@ fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_clo
     let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    let c = Connection::open(&path).unwrap();
-    db::migrate(&c).unwrap();
-    let integrity: String = c
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(integrity, "ok");
-    let fk_violations: Vec<String> = c
-        .prepare("PRAGMA foreign_key_check")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(
-        fk_violations.is_empty(),
-        "unexpected foreign key violations: {fk_violations:?}"
-    );
+    // Integrity & FK checks.
+    store
+        .fixture_write(|c| {
+            let ic: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            assert_eq!(ic, "ok");
+            let fks: i64 = c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            assert_eq!(fks, 0);
 
-    // 1. Repository settings: retired analysis keys stripped, remaining keys preserved.
-    let legacy_settings: String = c
-        .query_row(
-            "SELECT settings FROM gh_repos WHERE id = 'ghr_legacy'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&legacy_settings).unwrap(),
-        json!({
-            "merge_method": "squash",
-            "delete_branch": true,
-            "ci_fail": "supplement",
-            "required_checks": ["ci/test"],
-        })
-    );
-    let clean_settings: String = c
-        .query_row(
-            "SELECT settings FROM gh_repos WHERE id = 'ghr_clean'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&clean_settings).unwrap(),
-        json!({
-            "merge_method": "rebase",
-            "delete_branch": false,
-            "ci_fail": "signal",
-        })
-    );
-    let bad_settings: String = c
-        .query_row(
-            "SELECT settings FROM gh_repos WHERE id = 'ghr_bad_json'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(bad_settings, "not-json");
+            // 1. Verify participation_mode backfill across all 5 cases + missing space_settings row.
+            let mode_of = |sp: &str| -> (String, String) {
+                c.query_row(
+                    "SELECT participation_mode, disclosure FROM space_settings WHERE space_id = ?1",
+                    [sp],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            };
+            assert_eq!(mode_of("sp_off").0, "off");
+            assert_eq!(mode_of("sp_muted").0, "record");
+            assert_eq!(mode_of("sp_rec").0, "record");
+            assert_eq!(mode_of("sp_dm_rec"), ("record".into(), "reasoning".into()));
+            assert_eq!(mode_of("sp_grp_bn").0, "active");
+            assert_eq!(mode_of("sp_active").0, "active");
 
-    // 2. Analysis links removed; ordinary links and historical closed report item preserved.
-    let predicates: Vec<String> = c
-        .prepare("SELECT predicate FROM links WHERE subject_id = 'ST-10' ORDER BY predicate")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(predicates, ["from"]);
-    let item = store
-        .items()
-        .get("ST-10")
-        .unwrap()
-        .expect("historical report item must stay in store");
-    assert_eq!(item.phase, ItemPhase::Closed);
-    assert!(item.is_completed());
-
-    // 3. Retired template flows disabled + soft-deleted with triggers removed; CI template intact.
-    for (flow_id, want_enabled, want_deleted) in [("f_pr", 0, 1), ("f_issue", 0, 1), ("f_ci", 1, 0)]
-    {
-        let row: (i64, i64) = c
-            .query_row(
-                "SELECT enabled, deleted FROM flows WHERE id = ?1",
-                [flow_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(row, (want_enabled, want_deleted), "flow {flow_id}");
-    }
-    let trigger_flows: Vec<String> = c
-        .prepare("SELECT flow_id FROM flow_triggers ORDER BY flow_id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(trigger_flows, ["f_ci"]);
-
-    // 4. source_settings.types keeps remaining GitHub event types and strips retired keys.
-    let types_json: String = c
-        .query_row(
-            "SELECT types FROM source_settings WHERE connection_id = 'con_gh'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&types_json).unwrap(),
-        json!({"github.check_failed": {"on": true}})
-    );
-
-    // 5. Open github_analysis decision dismissed with {"dismissed":true}; settled history & bot gh_comment decisions intact.
-    let open_ana: (String, Option<String>, Option<i64>) = c
-        .query_row(
-            "SELECT status, result, resolved FROM decisions WHERE id = 'dec_open_ana'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        open_ana,
-        (
-            "dismissed".to_string(),
-            Some("{\"dismissed\":true}".to_string()),
-            Some(created)
-        )
-    );
-    let res_ana: (String, Option<String>, Option<i64>) = c
-        .query_row(
-            "SELECT status, result, resolved FROM decisions WHERE id = 'dec_res_ana'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        res_ana,
-        (
-            "resolved".to_string(),
-            Some("{\"choice\":\"no\"}".to_string()),
-            Some(resolved)
-        )
-    );
-    let open_bot: String = c
-        .query_row(
-            "SELECT status FROM decisions WHERE id = 'dec_open_bot'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(open_bot, "open");
-
-    // 6. Pending github_analysis comment effects fail; unknown keeps state with cleared schedule & retired error.
-    let effect_row = |id: &str| -> (String, Option<i64>, Option<String>) {
-        c.query_row(
-            "SELECT state, next_at, last_error FROM gh_effects WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        effect_row("ghe_ana_pend"),
-        (
-            "failed".to_string(),
-            None,
-            Some("github_analysis_retired".to_string())
-        )
-    );
-    assert_eq!(
-        effect_row("ghe_ana_unk"),
-        (
-            "unknown".to_string(),
-            None,
-            Some("github_analysis_retired".to_string())
-        )
-    );
-    assert_eq!(effect_row("ghe_ana_done"), ("done".to_string(), None, None));
-    assert_eq!(
-        effect_row("ghe_bot_pend"),
-        ("pending".to_string(), Some(created), None)
-    );
-
-    // 7. gh_deliveries loses its automation column and expression indexes while preserving receipts.
-    let cols: Vec<String> = c
-        .prepare("PRAGMA table_info(gh_deliveries)")
-        .unwrap()
-        .query_map([], |r| r.get(1))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(!cols.iter().any(|col| col == "automation"), "{cols:?}");
-    let indexes: Vec<String> = c
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'gh_deliveries'",
-        )
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(
-        !indexes
-            .iter()
-            .any(|name| name.contains("gh_deliveries_automation")),
-        "{indexes:?}"
-    );
-    let delivery_count: i64 = c
-        .query_row("SELECT COUNT(*) FROM gh_deliveries", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(delivery_count, 2);
-}
-
-#[test]
-fn migration_184_handles_empty_tables_and_json_edge_cases() {
-    let idx = db::MIGRATIONS
-        .iter()
-        .position(|sql| sql.contains("DROP COLUMN automation"))
-        .expect("184.sql migration registered");
-
-    // Empty database upgrades cleanly through migration 184 and stays idempotent.
-    let empty_dir = tempfile::tempdir().unwrap();
-    let empty_path = empty_dir.path().join("steve_184_empty.sqlite3");
-    db::testkit::migrate_to(&empty_path, idx).unwrap();
-    let store = Store::open(&empty_path, NoPublisher).unwrap();
-    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
-    let c = Connection::open(&empty_path).unwrap();
-    db::migrate(&c).unwrap();
-    let integrity: String = c
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(integrity, "ok");
-
-    // JSON edge cases: empty object, explicit null retired keys, and non-object/invalid source_settings.types.
-    let edge_dir = tempfile::tempdir().unwrap();
-    let edge_path = edge_dir.path().join("steve_184_edges.sqlite3");
-    db::testkit::migrate_to(&edge_path, idx).unwrap();
-    {
-        let c = Connection::open(&edge_path).unwrap();
-        c.execute_batch(
-            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
-             INSERT INTO parties(id,workspace_id,type,name,aliases,rels,visibility,created_by,created,updated,status)
-               VALUES('p_bot','default','contact','Bot','[]','[]','workspace','steve',1,1,'active');
-             INSERT INTO accounts(id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,source,created,updated)
-               VALUES('acc_1','default','github','github_user','p_bot','personal','octocat1','octocat1','Octocat 1','connect',1,1),
-                     ('acc_2','default','github','github_user','p_bot','personal','octocat2','octocat2','Octocat 2','connect',1,1),
-                     ('acc_3','default','github','github_user','p_bot','personal','octocat3','octocat3','Octocat 3','connect',1,1);
-             INSERT INTO connections(id,workspace_id,account_id,adapter,auth,created_by,created,updated)
-               VALUES('con_1','default','acc_1','github','oauth','usr_1',1,1),
-                     ('con_2','default','acc_2','github','oauth','usr_1',1,1),
-                     ('con_3','default','acc_3','github','oauth','usr_1',1,1);
-             INSERT INTO gh_repos(id,workspace_id,connection_id,gh_id,owner,name,full_name,default_branch,private,settings,created,updated)
-               VALUES('ghr_empty','default','con_1',201,'acme','empty','acme/empty','main',0,'{}',1,1),
-                     ('ghr_nulls','default','con_1',202,'acme','nulls','acme/nulls','main',0,'{\"pr_review\":null,\"issue_triage\":null,\"pr_review_scope\":null,\"ci_fail\":\"signal\"}',1,1);
-             INSERT INTO source_settings(connection_id,workspace_id,types,updated)
-               VALUES('con_1','default','not-json',1),
-                     ('con_2','default','[]',1),
-                     ('con_3','default','{}',1);",
-        )
-        .unwrap();
-    }
-
-    let edge_store = Store::open(&edge_path, NoPublisher).unwrap();
-    assert_eq!(
-        edge_store.schema_compat().unwrap().schema,
-        db::SCHEMA_VERSION
-    );
-    let c = Connection::open(&edge_path).unwrap();
-    let empty_settings: String = c
-        .query_row(
-            "SELECT settings FROM gh_repos WHERE id = 'ghr_empty'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(empty_settings, "{}");
-
-    let nulls_settings: String = c
-        .query_row(
-            "SELECT settings FROM gh_repos WHERE id = 'ghr_nulls'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&nulls_settings).unwrap(),
-        json!({"ci_fail": "signal"})
-    );
-
-    for (conn_id, expected) in [("con_1", "not-json"), ("con_2", "[]"), ("con_3", "{}")] {
-        let actual: String = c
-            .query_row(
-                "SELECT types FROM source_settings WHERE connection_id = ?1",
-                [conn_id],
+            // 2. Verify space_prefs.bot_notices normalized to 'auto' and trigger rejects 'record'.
+            let bn_dm: String = c.query_row(
+                "SELECT bot_notices FROM space_prefs WHERE space_id = 'sp_dm_rec'",
+                [],
                 |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(actual, expected, "{conn_id}");
-    }
+            )?;
+            let bn_muted: String = c.query_row(
+                "SELECT bot_notices FROM space_prefs WHERE space_id = 'sp_muted'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(bn_dm, "auto");
+            assert_eq!(bn_muted, "item");
+            assert!(
+                c.execute(
+                    "INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated) VALUES ('sp_x', 'default', 'record', 1)",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                c.execute(
+                    "UPDATE space_prefs SET bot_notices = 'record' WHERE space_id = 'sp_active'",
+                    [],
+                )
+                .is_err()
+            );
+
+            // 3. Items origin backfill + trigger enforcement.
+            let origin_of = |id: &str| -> String {
+                c.query_row("SELECT origin FROM items WHERE id = ?1", [id], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(origin_of("ST-REQ-USER"), "requested");
+            assert_eq!(origin_of("ST-DERIVED"), "derived");
+            assert_eq!(origin_of("ST-INF-CHAN"), "inferred");
+            assert_eq!(origin_of("ST-INF-SIG"), "inferred");
+            assert_eq!(origin_of("ST-INF-PROP"), "inferred");
+
+            // Updating unrelated columns on historical inferred item succeeds.
+            c.execute(
+                "UPDATE items SET title = 'Renamed inferred' WHERE id = 'ST-INF-CHAN'",
+                [],
+            )?;
+            // Bare inferred insert without proposal_id / origin_source_ref aborts.
+            assert!(
+                c.execute(
+                    "INSERT INTO items (id, workspace_id, no, kind, title, origin, created, updated) VALUES ('ST-BAD-INS', 'default', 99, 'task', 'Bad', 'inferred', 1, 1)",
+                    [],
+                )
+                .is_err()
+            );
+            // Updating origin to inferred without proposal_id / origin_source_ref aborts.
+            assert!(
+                c.execute(
+                    "UPDATE items SET origin = 'inferred' WHERE id = 'ST-REQ-USER'",
+                    [],
+                )
+                .is_err()
+            );
+
+            // 4. Rules and non-schedule flows stripped `mode` with real JSON arrays intact.
+            let conn_rules: String = c.query_row(
+                "SELECT rules FROM channel_settings WHERE connection_id = 'con_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            let conn_val: serde_json::Value = serde_json::from_str(&conn_rules).unwrap();
+            assert!(conn_val[0].get("mode").is_none());
+            assert_eq!(conn_val[1]["mode"], "keep");
+
+            let sp_rules: String = c.query_row(
+                "SELECT rules FROM space_settings WHERE space_id = 'sp_active'",
+                [],
+                |r| r.get(0),
+            )?;
+            let sp_val: serde_json::Value = serde_json::from_str(&sp_rules).unwrap();
+            assert!(sp_val[0].get("mode").is_none());
+
+            let (ev_graph_type, ev_graph): (String, String) = c.query_row(
+                "SELECT json_type(graph, '$.nodes'), graph FROM flows WHERE id = 'fl_event'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(ev_graph_type, "array");
+            let ev_val: serde_json::Value = serde_json::from_str(&ev_graph).unwrap();
+            assert!(ev_val["nodes"][0]["config"].get("mode").is_none());
+            assert!(ev_val["nodes"][1]["config"].get("mode").is_none());
+
+            let (fv_type, fv_graph): (String, String) = c.query_row(
+                "SELECT json_type(graph, '$.nodes'), graph FROM flow_versions WHERE flow_id = 'fl_event' AND version = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(fv_type, "array");
+            let fv_val: serde_json::Value = serde_json::from_str(&fv_graph).unwrap();
+            assert!(fv_val["nodes"][0]["config"].get("mode").is_none());
+            assert_eq!(fv_val["nodes"][1]["config"]["mode"], "keep");
+
+            let sched_graph: String = c.query_row(
+                "SELECT graph FROM flows WHERE id = 'fl_sched'",
+                [],
+                |r| r.get(0),
+            )?;
+            let sched_val: serde_json::Value = serde_json::from_str(&sched_graph).unwrap();
+            assert_eq!(sched_val["nodes"][0]["config"]["mode"], "start");
+
+            // 5. Inferred open `item/propose` clamped while requested open `item/propose` preserved.
+            let (inf_start, inf_dead): (i64, i64) = c.query_row(
+                "SELECT wait_started_at, wait_deadline FROM decisions WHERE id = 'd_inf_open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(inf_dead, inf_start);
+            let req_dead: i64 = c.query_row(
+                "SELECT wait_deadline FROM decisions WHERE id = 'd_req_open'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(req_dead, START + SEVEN_DAYS_MS);
+
+            Ok(())
+        })
+        .unwrap();
+
+    // 6. Historical `bot_notice_proposal` rows decode cleanly through both DecisionRows and DecisionViews.
+    store
+        .read(|r| {
+            let open = decision_repo::get(r, "d_bn_open")?.expect("d_bn_open");
+            assert!(open.question_template.is_none());
+            assert_eq!(open.question, "Alert Bot DM：机器人消息建议");
+            let closed = decision_repo::get(r, "d_bn_closed")?.expect("d_bn_closed");
+            assert!(closed.question_template.is_none());
+            assert_eq!(closed.question, "Alert Bot DM：机器人消息建议");
+            let views = r.decision_views().open()?;
+            assert!(views.iter().any(|d| d.id.as_str() == "d_bn_open"));
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    drop(store);
+    // 7. Reopening Store is idempotent.
+    let reopened = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 }

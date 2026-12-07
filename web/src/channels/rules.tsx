@@ -32,7 +32,7 @@ export function ruleText(r: Rule, self: boolean) {
   const cond = w.kind === "keyword" ? t("channels:rules.keywordCond", { words: w.words.join(t("channels:rules.wordSep")) }) : w.kind === "intent" ? t("channels:rules.intentCond", { text: w.text })
     : w.kind === "hours" ? t("channels:rules.hoursCond", { side: t(w.outside ? "channels:rules.outside" : "channels:rules.inside"), start: w.start, end: w.end })
     : w.kind === "member" ? t("channels:rules.memberCond", { count: w.parties.length + w.teams.length }) : whenLabel(w.kind, self)
-  const act = r.act === "create_item" ? t(r.mode === "propose" ? "channels:rules.act.propose" : "channels:rules.act.createStart") : actLabel(r.act)
+  const act = actLabel(r.act)
   return t("channels:rules.sentence", { cond, act })
 }
 
@@ -122,8 +122,7 @@ export function Rules({ rules, onChange, self = false, note }: { rules: Rule[]; 
             <span className="type-footnote text-muted-foreground">{t("channels:rules.whenWord")}</span>
             <Select testId={"when-" + n} value={r.when.kind} onChange={(v) => set(n, { ...r, when: fresh(v as Kind, r.when) })} options={(KINDS.includes(r.when.kind) ? KINDS : [...KINDS, r.when.kind]).map((k) => ({ v: k, l: whenLabel(k, self) }))} />
             <span className="type-footnote text-muted-foreground">{t("channels:rules.thenWord")}</span>
-            <Select testId={"act-" + n} value={r.act} onChange={(v) => set(n, { when: r.when, act: v as Act, ...(v === "create_item" ? { mode: r.mode ?? "start" } : {}) })} options={acts.map((a) => ({ v: a, l: actLabel(a) }))} />
-            {r.act === "create_item" && <Select testId={"mode-" + n} value={r.mode ?? "start"} onChange={(v) => set(n, { ...r, mode: v as "start" | "propose" })} options={[{ v: "start", l: t("channels:rules.modeStart") }, { v: "propose", l: t("channels:rules.modePropose") }]} />}
+            <Select testId={"act-" + n} value={r.act} onChange={(v) => set(n, { when: r.when, act: v as Act })} options={acts.map((a) => ({ v: a, l: actLabel(a) }))} />
             <span className="flex-1" />
             <Button variant="ghost" size="icon-xs" aria-label={t("channels:rules.remove", { n: n + 1 })} className="text-muted-foreground" onClick={() => onChange(rules.filter((_, j) => j !== n))}><XIcon /></Button>
           </div>

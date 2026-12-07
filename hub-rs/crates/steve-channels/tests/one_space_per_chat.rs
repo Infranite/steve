@@ -825,7 +825,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &dm_space))
         .expect("dm settings restored");
     assert_eq!(dm_settings.disclosure, "reasoning");
-    assert!(!dm_settings.muted);
+    assert_eq!(
+        dm_settings.participation_mode,
+        steve_types::ParticipationMode::Active
+    );
     let dm_row = h
         .env
         .store()
@@ -850,7 +853,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &ext_space))
         .expect("external group settings restored");
     assert_eq!(ext_settings.disclosure, "reasoning");
-    assert!(!ext_settings.muted);
+    assert_eq!(
+        ext_settings.participation_mode,
+        steve_types::ParticipationMode::Active
+    );
     let ext_row = h
         .env
         .store()
@@ -875,7 +881,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .store()
         .read(|r| spaces::settings(r, &bot_grp_space))
         .expect("bot group settings restored");
-    assert!(bot_grp_settings.muted);
+    assert_eq!(
+        bot_grp_settings.participation_mode,
+        steve_types::ParticipationMode::Record
+    );
     assert_eq!(bot_grp_settings.disclosure, "conclusion");
     let bot_grp_row = h
         .env
@@ -906,8 +915,9 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &dm_space))
         .expect("bot dm settings restored");
     assert_eq!(bot_dm_settings.disclosure, "reasoning");
-    assert!(
-        !bot_dm_settings.muted,
+    assert_eq!(
+        bot_dm_settings.participation_mode,
+        steve_types::ParticipationMode::Active,
         "rejoining a DM as a bot must not mute it"
     );
 }

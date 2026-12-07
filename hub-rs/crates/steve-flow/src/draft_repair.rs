@@ -485,7 +485,7 @@ mod tests {
         let mut g = json!({
             "nodes": [
                 {"id": "t", "kind": "trigger", "config": {"source": "github"}},
-                {"id": "a", "kind": "action", "title": "建事项交给前端 Bot", "note": "原来的说明", "config": {"action": "item.create", "mode": "start", "accept": "manual"}},
+                {"id": "a", "kind": "action", "title": "建事项交给前端 Bot", "note": "原来的说明", "config": {"action": "item.create", "accept": "manual"}},
                 {"id": "l", "kind": "action", "title": "关联", "config": {"action": "item.link", "by": "branch", "fallback": "create", "accept": "review"}}
             ],
             "edges": [{"from": "t", "to": "a"}, {"from": "a", "to": "l"}]

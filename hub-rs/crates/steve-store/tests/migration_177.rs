@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, params};
 use steve_store::{NoPublisher, Store, db};
-use steve_types::{BOT_NOTICE_PROPOSAL_WAIT_MS, GH_CI_RERUN};
+use steve_types::{GH_CI_RERUN, ITEM_PROPOSAL_WAIT_MS};
 
 const START: i64 = 1_700_000_000_000;
 const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
@@ -416,14 +416,11 @@ fn migration_177_marks_stale_open_cards_due_and_is_idempotent() {
             .unwrap()
         };
 
-        assert_eq!(
-            deadline_of("d_bot_auto"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
-        );
+        assert_eq!(deadline_of("d_bot_auto"), START + ITEM_PROPOSAL_WAIT_MS);
         assert_eq!(deadline_of("d_bot_auto_short"), dead_short);
         assert_eq!(
             deadline_of("d_bot_item_long"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
+            START + ITEM_PROPOSAL_WAIT_MS
         );
         assert_eq!(deadline_of("d_bot_item_short"), dead_short);
 

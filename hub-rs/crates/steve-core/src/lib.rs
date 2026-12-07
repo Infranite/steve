@@ -28,6 +28,7 @@ pub mod gateway;
 pub mod git;
 pub mod harnesses;
 pub mod housekeeping;
+pub mod intake;
 pub mod kinds;
 pub mod lifecycle;
 mod marks;
@@ -67,6 +68,7 @@ pub use context_handoff::{
 };
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
+pub use intake::{CoreItemOrigin, ItemCandidate};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
     CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,

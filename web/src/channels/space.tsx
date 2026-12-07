@@ -13,12 +13,12 @@ import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { go, Page, Group, Row, SectionLabel, Segmented, Meta, Empty, Panel, Section, Note, Notice, Blank, Disclosure } from "@/ui"
 import { Select } from "@/view-shared"
-import { botName, st, tm } from "@/store"
+import { botName, isWorkspaceOwnerRole, st, tm } from "@/store"
 import { useBusy, report } from "@/accounts/load"
 import { fetchSharedPersonas } from "@/data/personas"
 import { useHubQuery } from "@/data/use-hub-query"
 import { matchesSpaceViewEvent } from "@/channels/space-events"
-import { channelsApi, ATTENTION, BOT_NOTICES, LEVEL, MSG_STATUS, REPLY_AS_YOU, ROLE, attentionOf, spaceTitle, type Attention, type BotNotices, type ChanMessage, type Level, type ReplyAsYou, type Rule, type SpacePatch } from "@/api/channels"
+import { channelsApi, ATTENTION, BOT_NOTICES, ITEM_INTAKE, LEVEL, MSG_STATUS, PARTICIPATION_MODE, ROLE, attentionOf, spaceTitle, type Attention, type BotNotices, type ChanMessage, type ItemIntakeMode, type Level, type ParticipationMode, type Rule, type SpacePatch } from "@/api/channels"
 import { Conflicts, SpaceAvatar, kindLine } from "@/channels/space-bits"
 import { Rules, ruleText, ruleOk } from "@/channels/rules"
 import { BasisView } from "@/channels/basis"
@@ -64,6 +64,10 @@ export function SpaceView({ id }: { id: string }) {
   const kind = kindLine(s)
   /* replies waiting for you here, newest first */
   const waiting = recent.filter((m) => m.direction === "out" && m.decision_id && (m.status === "draft" || m.status === "pending"))
+  const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
+  const isOwner = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
+  const participation = s.participation_mode ?? "record"
+  const itemIntake = s.item_intake ?? "propose"
   const shownMsgs = allMsgs ? recent : recent.slice(0, MSG_PREVIEW)
   const personaOwn = !!s.persona && !s.persona.inherited
   return (
@@ -72,11 +76,11 @@ export function SpaceView({ id }: { id: string }) {
       <div className="flex flex-col gap-8" data-space={s.id}>
         {(!s.configured || waiting.length > 0) && <div className="flex flex-col gap-2">
           {!s.configured && <Notice tone="info" data-space-new>
-            <div>{t(s.muted ? "channels:space.newSilentNote" : "channels:space.newNote", { kind: kind.split(" · ")[0] })}</div>
+            <div>{t(participation !== "active" ? "channels:space.newSilentNote" : "channels:space.newNote", { kind: kind.split(" · ")[0] })}</div>
             {s.suggest_quiet && <span className="mt-1 block text-muted-foreground">{t("channels:space.suggestQuiet", { reason: s.suggest_quiet })}</span>}
             <div className="mt-2 flex flex-wrap gap-1.5" data-space-new-actions>
-              {s.muted && <Button size="xs" variant="default" disabled={busy} onClick={() => void save({ muted: false }, t("channels:space.mutedOff"))} data-space-new-enable>{t("channels:space.enableRules")}</Button>}
-              <Button size="xs" variant="outline" disabled={busy} onClick={() => void save({ muted: true }, t("channels:space.mutedOn"))} data-space-new-record>{t(s.muted ? "channels:space.keepRecord" : "channels:word.recordOnly")}</Button>
+              {participation !== "active" && <Button size="xs" variant="default" disabled={busy} onClick={() => void save({ participation_mode: "active" }, t("channels:space.participationSaved", { level: PARTICIPATION_MODE.active[0] }))} data-space-new-enable>{t("channels:space.enableRules")}</Button>}
+              <Button size="xs" variant="outline" disabled={busy} onClick={() => void save({ participation_mode: "record" }, t("channels:space.participationSaved", { level: PARTICIPATION_MODE.record[0] }))} data-space-new-record>{t(participation === "record" ? "channels:space.keepRecord" : "channels:word.recordOnly")}</Button>
               <Button size="xs" variant="outline" disabled={busy} onClick={() => setAttention("quiet")} data-space-new-quiet>{t("channels:space.quietAction")}</Button>
               <Button size="xs" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => setAttention("blocked")} data-space-new-block>{t("channels:space.blockAction")}</Button>
             </div>
@@ -88,8 +92,10 @@ export function SpaceView({ id }: { id: string }) {
             {s.attention !== undefined && <Row title={t("channels:bits.disturb")} sub={ATTENTION[att][1]} data-attention>
               <Segmented size="sm" value={att} onChange={(v) => v !== att && setAttention(v)} options={(Object.keys(ATTENTION) as Attention[]).map((a) => [a, ATTENTION[a][0]] as const)} /></Row>}
             {s.role && <Row title={t("channels:space.role")} sub={att !== "realtime" ? t("channels:space.roleOff", { attention: ATTENTION[att][0] }) : ROLE[s.role]?.[1]}><span className="type-callout text-muted-foreground" data-role-value={s.role}>{ROLE[s.role]?.[0] ?? s.role}</span></Row>}
-            {s.reply_as_you !== undefined && s.voice?.mode === "self" && <Row title={t("channels:space.replyAsYou")} sub={REPLY_AS_YOU[s.reply_as_you][1]} data-reply-as-you>
-              <Segmented size="sm" value={s.reply_as_you} onChange={(v: ReplyAsYou) => v !== s.reply_as_you && void save({ reply_as_you: v }, t("channels:space.replyAsYouSaved", { level: REPLY_AS_YOU[v][0] }))} options={(Object.keys(REPLY_AS_YOU) as ReplyAsYou[]).map((a) => [a, REPLY_AS_YOU[a][0]] as const)} /></Row>}
+            {s.participation_mode !== undefined && <Row title={t("channels:space.participationMode")} sub={PARTICIPATION_MODE[participation][1]} data-participation-mode>
+              <Segmented size="sm" value={participation} onChange={(v: ParticipationMode) => v !== participation && void save({ participation_mode: v }, t("channels:space.participationSaved", { level: PARTICIPATION_MODE[v][0] }))} options={(Object.keys(PARTICIPATION_MODE) as ParticipationMode[]).map((a) => [a, PARTICIPATION_MODE[a][0]] as const)} /></Row>}
+            {s.item_intake !== undefined && <Row title={t("channels:space.itemIntake")} sub={[ITEM_INTAKE[itemIntake][1], participation !== "active" ? t("channels:space.itemIntakePaused") : "", !isOwner ? t("channels:space.itemIntakeOwnerOnly") : ""].filter(Boolean).join(" · ")} data-item-intake>
+              <Segmented size="sm" value={itemIntake} disabled={busy || (!isOwner && itemIntake !== "direct")} onChange={(v: ItemIntakeMode) => { if (v === itemIntake || (v === "direct" && !isOwner)) return; void save({ item_intake: v }, t("channels:space.itemIntakeSaved", { level: ITEM_INTAKE[v][0] })) }} options={(Object.keys(ITEM_INTAKE) as ItemIntakeMode[]).map((a) => [a, ITEM_INTAKE[a][0]] as const)} /></Row>}
             {s.bot_notices !== undefined && s.voice?.mode === "self" && s.counterpart?.is_bot && <Row title={t("channels:space.botNotices")} sub={BOT_NOTICES[s.bot_notices][1]} data-bot-notices>
               <Segmented size="sm" value={s.bot_notices} onChange={(v: BotNotices) => v !== s.bot_notices && void save({ bot_notices: v }, t("channels:space.botNoticesSaved", { level: BOT_NOTICES[v][0] }))} options={(Object.keys(BOT_NOTICES) as BotNotices[]).map((a) => [a, BOT_NOTICES[a][0]] as const)} /></Row>}
             {s.voice?.mode === "self" && <Row title={t("channels:space.aiMark")} sub={t(s.effective_ai_mark === false ? "channels:space.aiMarkOffSub" : "channels:space.aiMarkOnSub")} data-space-ai-mark>
@@ -99,7 +105,6 @@ export function SpaceView({ id }: { id: string }) {
                   if (next !== (s.ai_mark ?? null)) void save({ ai_mark: next }, t("common:state.saved"))
                 }}
                 options={[["follow", t("channels:space.aiMarkFollow")], ["on", t("channels:space.aiMarkOn")], ["off", t("channels:space.aiMarkOff")]] as const} /></Row>}
-            <Row title={t("channels:word.recordOnly")} sub={t("channels:space.mutedSub")}><Switch checked={s.muted} disabled={busy} onCheckedChange={(v) => void save({ muted: v }, t(v ? "channels:space.mutedOn" : "channels:space.mutedOff"))} aria-label={t("channels:word.recordOnly")} data-space-on /></Row>
             {me ? <Row icon={<ActorAvatar actorId="me" size={32} />} title={t("channels:word.you")} sub={t("channels:space.selfSub")} data-space-persona-row />
               : <Row icon={<ActorAvatar actorId={persona?.bot_id ?? "me"} size={32} />} controls onClick={persona ? () => go("#/channels/personas/" + persona.id) : undefined} data-space-persona-row
                 title={<span className="flex min-w-0 items-center gap-1"><span className="truncate">{s.persona?.name ?? "—"}</span>{persona && <ChevronRightIcon className="size-3.5 shrink-0 text-tertiary" aria-label={t("channels:word.editPersona")} />}</span>}
@@ -110,7 +115,7 @@ export function SpaceView({ id }: { id: string }) {
               <Select align="end" testId="space-voice" value={s.voice?.chosen ? s.voice.connection_id : "__auto"} onChange={(v) => void save({ voice: v === "__auto" ? null : v }, t("channels:space.voiceChanged"))}
                 options={[{ v: "__auto", l: s.voice && !s.voice.chosen ? t("channels:space.autoNamed", { name: s.voice.name }) : t("channels:space.auto") }, ...ids.map((i) => ({ v: i.connection_id, l: t(i.mode === "self" ? "channels:space.voiceSelf" : "channels:space.voiceBot", { name: i.name }) }))]} /></Row>}
           </Panel>
-          <Conflicts items={s.conflicts} keys={["trigger", "voice", "reply_as_you"]} />
+          <Conflicts items={s.conflicts} keys={["trigger", "voice"]} />
           {!me && s.has_external && persona?.reveal.steve && <Note>{t("channels:space.revealsSteve", { name: persona.name })}</Note>}
         </Section>
         <section><SectionLabel right={recent.length > MSG_PREVIEW && !allMsgs && <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setAllMsgs(true)} data-all-msgs>{t("channels:space.allMessages", { count: recent.length })}</Button>}>{t("channels:space.recent")}</SectionLabel>

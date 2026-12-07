@@ -92,6 +92,7 @@ pub mod events;
 pub mod flow;
 pub mod hooks;
 pub mod issues;
+pub mod item_source;
 pub mod link;
 pub mod manifest;
 pub mod mcp;

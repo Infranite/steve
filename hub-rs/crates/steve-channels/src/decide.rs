@@ -6,7 +6,8 @@
 //! - G0 a bot or the system: recorded ([`crate::inbound`] `LABEL_BOT`). A bot's notice becomes a
 //!   proposed item only by its structure or your setting, never by its words ([`bot_notice`]): in a
 //!   private chat with the bot, a card that carries an action link, or any message of a bot whose
-//!   space you set to `item` (`steve_types::BotNotices`); the same link is proposed once.
+//!   space you set to `item` (`steve_types::BotNotices`); the same link is proposed once, and
+//!   active participation is enforced by the intake gate.
 //! - G1, G2 you answered, or you are chatting there ([`crate::presence`]);
 //! - G3 the sender is still going on: their messages are answered as one turn
 //!   ([`crate::presence::take_turn`]);
@@ -41,7 +42,7 @@
 use serde_json::{Value, json};
 use steve_store::base::DecisionKind;
 use steve_store::{DecisionRows, NewDecision, W, channel_message_repo as repo};
-use steve_types::{BOT_NOTICE_FOLD_WINDOW_MS, BotNotices, DecisionStatus};
+use steve_types::{BotNotices, ParticipationMode};
 use url::Url;
 
 use crate::ChannelResult;
@@ -67,10 +68,9 @@ pub const OPEN_QUESTION_MS: i64 = context::SEGMENT_GAP_MS;
 pub const BOT_NOTICE_DEDUPE_MS: i64 = 7 * 86_400_000;
 /// Maximum recent bot-notice rows scanned for exact link/key deduplication.
 pub const BOT_NOTICE_DEDUPE_SCAN_LIMIT: u64 = 200;
-/// Rolling rate-limit window (1 hour) for new bot DM notice proposals per DM space.
-pub const BOT_NOTICE_RATE_WINDOW_MS: i64 = 3_600_000;
-/// Maximum new bot DM notice proposals allowed per DM space within [`BOT_NOTICE_RATE_WINDOW_MS`].
-pub const BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW: usize = 5;
+/// Maximum new bot DM notice proposals allowed per DM space within [`steve_types::ITEM_PROPOSAL_RATE_WINDOW_MS`].
+pub const BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW: usize =
+    steve_types::ITEM_PROPOSAL_MAX_PER_SOURCE_PER_HOUR;
 const BOT_NOTICE_SUMMARY_CHARS: usize = 160;
 
 /// The head of a card about a starred contact's message.
@@ -1072,28 +1072,7 @@ pub fn notice_sample_summary(text: &str, attachments: &Value) -> String {
 pub enum BotNotice {
     /// Recorded only.
     Record,
-    /// Structurally identical to an open bot-notice proposal within [`BOT_NOTICE_FOLD_WINDOW_MS`];
-    /// folded onto that card instead of creating another card.
-    Fold {
-        key: String,
-        kind: BotNoticeKind,
-        setting: BotNotices,
-        url: Option<String>,
-        summary: String,
-        decision_id: String,
-        item_id: String,
-    },
-    /// This bot DM exceeded [`BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW`] within
-    /// [`BOT_NOTICE_RATE_WINDOW_MS`]; recorded only with an hourly summary notice.
-    RateLimited {
-        key: String,
-        kind: BotNoticeKind,
-        url: Option<String>,
-        summary: String,
-        count: usize,
-        limit: usize,
-    },
-    /// Proposed as an item; `key` is what makes it the same notice (its action link, else its text).
+    /// Candidate inferred item to pass to `steve-core`'s intake gate.
     Item {
         key: String,
         kind: BotNoticeKind,
@@ -1111,26 +1090,28 @@ fn notice_key(text: &str, attachments: &Value) -> String {
 }
 
 /// G0 for a bot's stored message `message` in `space` on your own account: by its structure (a
-/// private chat with the bot and a card with an action link) under `auto`, any message under `item`,
-/// nothing under `record` ([`BotNotices`]); exact repeats within [`BOT_NOTICE_DEDUPE_MS`] once,
-/// structural repeats folded into an open card within [`BOT_NOTICE_FOLD_WINDOW_MS`], and per-DM
-/// new proposals rate-limited to [`BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW`] per hour.
+/// private chat with the bot and a card with an action link) under `auto`, any message under
+/// `item`, suppressed when participation is `record`/`off`; exact repeats within
+/// [`BOT_NOTICE_DEDUPE_MS`] once. Folding and hourly rate-limiting run atomically inside
+/// `steve-core::intake::submit_item_candidate`.
 pub fn bot_notice(
     r: &mut impl steve_store::Read,
     space: &spaces::SpaceRow,
     message: &str,
     now: i64,
 ) -> ChannelResult<BotNotice> {
-    let setting = steve_store::channel_spaces::preferences::bot_notices(r, &space.id)?
-        .as_deref()
-        .and_then(BotNotices::parse)
-        .unwrap_or_default();
+    let set = spaces::settings(r, &space.id)?;
+    if set.participation_mode != ParticipationMode::Active
+        || set.attention >= crate::spaces::Attention::Quiet
+    {
+        return Ok(BotNotice::Record);
+    }
+    let setting = set.bot_notices;
     let source = steve_store::channel_message_repo::media::get(r, message)?
         .ok_or_else(|| steve_modules::ApiError::not_found("消息"))?;
     let text = source.text.unwrap_or_default();
     let att = source.attachments;
     let key = match setting {
-        BotNotices::Record => return Ok(BotNotice::Record),
         BotNotices::Auto if space.kind != "dm" => return Ok(BotNotice::Record),
         BotNotices::Auto => match action_link(&att) {
             Some(l) => l,
@@ -1161,57 +1142,6 @@ pub fn bot_notice(
     );
     let url = action_link(&att);
     let summary = notice_sample_summary(&text, &att);
-
-    // Check open proposals in this workspace first: folding into an open card creates no new
-    // proposal and stays allowed even if the hourly new-proposal limit is already reached.
-    // Note (TOCTOU scope): two simultaneous new-item decisions may both read `BotNotice::Item`
-    // before either item commits, but `steve_core::orchestrator::create_item_in` re-folds
-    // atomically by `(space_id, kind_key)` inside its write transaction;
-    // `recent_bot_notice_proposal_count` enforces the rolling 5/h cap over DB-committed inbound
-    // `work_item_id` links.
-    let fold_since = now.saturating_sub(BOT_NOTICE_FOLD_WINDOW_MS);
-    if let Some((decision_id, item_id)) =
-        steve_store::decision_repo::recent_templated_proposals(r, &source.ws, "item", 0)?
-            .into_iter()
-            .find_map(|d| {
-                if d.status != DecisionStatus::Open {
-                    return None;
-                }
-                let item_id = d.item_id?;
-                let prompt = d.question_template.as_ref()?.bot_notice_proposal()?;
-                (prompt.space_id == space.id
-                    && prompt.kind_key == kind.key
-                    && prompt.first_at >= fold_since)
-                    .then_some((d.id, item_id))
-            })
-    {
-        return Ok(BotNotice::Fold {
-            key,
-            kind,
-            setting,
-            url,
-            summary,
-            decision_id,
-            item_id,
-        });
-    }
-
-    let window_since = now.saturating_sub(BOT_NOTICE_RATE_WINDOW_MS);
-    let count = steve_store::channel_message_repo::transcript::recent_bot_notice_proposal_count(
-        r,
-        &space.id,
-        window_since,
-    )?;
-    if count >= BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW {
-        return Ok(BotNotice::RateLimited {
-            key,
-            kind,
-            url,
-            summary,
-            count,
-            limit: BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW,
-        });
-    }
 
     Ok(BotNotice::Item {
         key,
