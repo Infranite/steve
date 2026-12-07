@@ -421,22 +421,17 @@ async fn same_name_and_signature_org_gives_a_proposal() {
     let mp = got.proposal.clone().expect("proposal");
 
     let proposal = fixtures::proposal(t.store(), &mp).unwrap();
-    let (from, into, acc, reason, conf, status, dec) = (
+    let (from, into, reason, conf, status, dec) = (
         proposal.from_id,
         proposal.into_id,
-        proposal.account.unwrap(),
         proposal.reason,
         proposal.confidence,
         proposal.status,
         proposal.decision.unwrap(),
     );
     assert_eq!(
-        (from.as_str(), into.as_str(), acc.as_str()),
-        (
-            got.party_id.as_str(),
-            a.sarah.as_str(),
-            got.account_id.as_str()
-        )
+        (from.as_str(), into.as_str()),
+        (got.party_id.as_str(), a.sarah.as_str())
     );
     let expected_reason = MergeProposalReason::SignatureSameOrg {
         display_name: "Sarah Chen".into(),
@@ -2286,8 +2281,11 @@ async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_i
         .iter()
         .find(|p| p["id"] == "mp_short")
         .expect("merge proposal");
-    assert_eq!(proposal["from_nameless"], true);
     assert_eq!(proposal["from_label"], "未知飞书用户");
+    assert_eq!(proposal["from_card"]["system_name"], "飞书");
+    assert_eq!(proposal["from_card"]["handle_opaque"], true);
+    assert!(proposal.get("from_nameless").is_none());
+    assert!(proposal.get("account").is_none());
 }
 
 #[tokio::test]
@@ -2591,7 +2589,7 @@ async fn duplicate_name_across_different_orgs_suppresses_all_name_proposals() {
     let a = acme(&r).await;
     // A second confirmed contact named "Sarah Chen" in another org makes the name ambiguous.
     let globex = id(&ok(
-        r_ref(&r),
+        &r,
         "POST",
         "/orgs",
         json!({ "name": "Globex", "kind": "customer", "domains": ["globex.com"] }),
@@ -2628,13 +2626,12 @@ async fn duplicate_name_across_different_orgs_suppresses_all_name_proposals() {
     assert_eq!(fixtures::proposal_count(t.store()).unwrap(), 0);
 }
 
-fn r_ref(r: &Router) -> &Router {
-    r
-}
-
 #[tokio::test]
 async fn sequential_namesakes_second_suppresses_and_expires_first_name_proposal() {
-    let t = env();
+    let t = TestEnv::new(|r| {
+        accounts::register(r);
+        contacts::merge::register(r, &accounts::ports());
+    });
     let r = app(&t);
     let org = id(&ok(
         &r,
@@ -2658,24 +2655,43 @@ async fn sequential_namesakes_second_suppresses_and_expires_first_name_proposal(
         .unwrap()
         .decision
         .unwrap();
+    let pending_before = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending_before["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp1),
+        "unique namesake proposal must appear in GET /merges: {pending_before}"
+    );
 
     // Incoming #2 with the same name sees >=2 active humans named "林北":
-    // no proposal for #2, distinct contacts, and #1's stale name proposal + decision expire.
+    // no proposal for #2, distinct contacts, #1 vanishes from GET /merges, and confirming #1 expires it.
     let second = ident(&t, "mail", "lin2@future.io", &named("林北")).unwrap();
     assert!(second.proposal.is_none());
     assert_ne!(second.party_id, first.party_id);
     assert_ne!(second.party_id, known);
 
+    let pending_after = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        !pending_after["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp1),
+        "ambiguous proposal must not be listed in GET /merges: {pending_after}"
+    );
+
+    let settled = steve_modules::decisions::dispatch(&t.modules, &me(), &dec1, "merge", "")
+        .expect("registered")
+        .unwrap();
+    assert_eq!(settled.status, DecisionStatus::Expired);
     assert_eq!(
         fixtures::proposal(t.store(), &mp1).unwrap().status,
         "expired"
     );
-    let d1 = t
-        .store()
-        .read(|r| steve_store::DecisionRows(r).get(&dec1))
-        .unwrap()
-        .unwrap();
-    assert_eq!(d1.status, DecisionStatus::Expired);
+    assert_eq!(party(&t, &first.party_id).status, "active");
+    assert_eq!(party(&t, &known).status, "active");
 }
 
 #[tokio::test]

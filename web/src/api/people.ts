@@ -43,11 +43,9 @@ export type MergeProposal = {
   id: string
   from: ContactBrief
   from_label?: string
-  from_nameless?: boolean
   from_card: MergePartyCard
   into: ContactBrief
   into_card: MergePartyCard
-  account: { id: string; handle: string; opaque?: boolean; system: string; system_name?: string } | null
   reason: MergeProposalReason
   decision_id: string | null
 }

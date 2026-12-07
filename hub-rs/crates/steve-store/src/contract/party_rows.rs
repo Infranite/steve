@@ -470,8 +470,18 @@ impl Contacts<'_, W<'_>> {
     }
 }
 
-/// Number of active human contact rows queried to distinguish uniqueness (`1`) from ambiguity (`>= 2`).
-pub const AMBIGUOUS_NAME_MATCH_LIMIT: u64 = 2;
+/// Canonical comparison key for human contact names and aliases (Unicode trim + lowercase).
+pub fn normalize_human_name(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// Typed outcome of matching a normalized human name across active non-bot/non-virtual contacts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NameMatch {
+    None,
+    One(Box<Party>),
+    Many,
+}
 
 /// Filters of the contact list. Zero limit returns no rows; a negative limit returns every match.
 #[derive(Debug, Clone, Default)]
@@ -772,36 +782,55 @@ impl<C: Read> Contacts<'_, C> {
         self.0.all(&q, party)
     }
 
-    /// Returns up to [`AMBIGUOUS_NAME_MATCH_LIMIT`] active non-bot/non-virtual contact rows in
-    /// `ws` whose trimmed name or alias matches `name_lower` (across all visibility scopes,
-    /// including `unconfirmed` and `"me"`), so callers can tell whether a name is unique or ambiguous.
-    pub fn active_humans_matching_name(
+    /// Matches `raw_name` across active non-bot/non-virtual contacts in `ws` (all visibility
+    /// scopes, including `unconfirmed` and `"me"`, skipping `exclude_ids`) using Unicode
+    /// trim + lowercase on names and aliases.
+    pub fn match_active_human_name(
         &mut self,
         ws: &str,
-        name_lower: &str,
-    ) -> Result<Vec<Party>> {
-        let dialect = self.0.db().dialect();
-        let name_eq = Func::lower(Func::cust("trim").arg(Expr::col(("p", "name")))).eq(name_lower);
-        let alias_eq =
-            Func::lower(Func::cust("trim").arg(Expr::col(("arr", "value")))).eq(name_lower);
+        raw_name: &str,
+        exclude_ids: &[&str],
+    ) -> Result<NameMatch> {
+        let key = normalize_human_name(raw_name);
+        if key.is_empty() {
+            return Ok(NameMatch::None);
+        }
         let mut q = Query::select();
-        q.from_as("parties", "p")
-            .columns(PARTY_COLUMNS.map(|col| ("p", col)))
-            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
-            .and_where(Expr::col(("p", "type")).eq("contact"))
-            .and_where(Expr::col(("p", "status")).eq("active"))
+        q.from("parties")
+            .columns(["id", "name", "aliases"])
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("type").eq("contact"))
+            .and_where(Expr::col("status").eq("active"))
             .and_where(
-                Func::coalesce([Expr::col(("p", "contact_kind")), Expr::value("")])
+                Func::coalesce([Expr::col("contact_kind"), Expr::value("")])
                     .is_not_in(["bot", "virtual"]),
             )
-            .cond_where(
-                Cond::any()
-                    .add(name_eq)
-                    .add(json_match(dialect, "aliases", alias_eq)),
-            )
-            .order_by(("p", "id"), Order::Asc)
-            .limit(AMBIGUOUS_NAME_MATCH_LIMIT);
-        self.0.all(&q, party)
+            .order_by("id", Order::Asc);
+        let rows: Vec<(String, String, Option<String>)> = self
+            .0
+            .all(&q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let mut matched_id: Option<String> = None;
+        for (id, name, aliases_raw) in rows {
+            if exclude_ids.contains(&id.as_str()) {
+                continue;
+            }
+            let aliases: Vec<String> = json_or(aliases_raw, Vec::new());
+            let hits = normalize_human_name(&name) == key
+                || aliases.iter().any(|a| normalize_human_name(a) == key);
+            if !hits {
+                continue;
+            }
+            if matched_id.is_some() {
+                return Ok(NameMatch::Many);
+            }
+            matched_id = Some(id);
+        }
+        Ok(match matched_id {
+            Some(id) => self
+                .party(&id)?
+                .map_or(NameMatch::None, |p| NameMatch::One(Box::new(p))),
+            None => NameMatch::None,
+        })
     }
 }
 
@@ -811,26 +840,26 @@ mod tests {
     use crate::{NoPublisher, Store};
 
     #[test]
-    fn active_humans_matching_name_counts_all_human_contacts_across_visibility_and_excludes_bots() {
+    fn match_active_human_name_handles_unicode_exclusions_visibility_and_ambiguity() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db.sqlite"), NoPublisher).unwrap();
         store.ensure_workspace().unwrap();
-        store
+        let (real_id, unc_id) = store
             .write(|w| {
-                let mut real = NewParty::new("contact", "  Alex Chen ", "usr_a");
+                let mut real = NewParty::new("contact", "  \u{3000}Élodie Martin ", "usr_a");
                 real.contact_kind = Some("real".into());
                 real.visibility = Visibility::Private;
-                let _p_real = w.contacts().insert("default", &real)?;
+                let p_real = w.contacts().insert("default", &real)?;
 
-                let mut bot = NewParty::new("contact", "Alex Chen", "usr_a");
+                let mut bot = NewParty::new("contact", "élodie martin", "usr_a");
                 bot.contact_kind = Some("bot".into());
                 w.contacts().insert("default", &bot)?;
 
-                let mut virt = NewParty::new("contact", "Alex Chen", "usr_a");
+                let mut virt = NewParty::new("contact", "Élodie Martin", "usr_a");
                 virt.contact_kind = Some("virtual".into());
                 w.contacts().insert("default", &virt)?;
 
-                let mut merged = NewParty::new("contact", "Alex Chen", "usr_a");
+                let mut merged = NewParty::new("contact", "Élodie Martin", "usr_a");
                 merged.contact_kind = Some("real".into());
                 let m = w.contacts().insert("default", &merged)?;
                 w.contacts().set_merged_into(&m.id, Some("other"))?;
@@ -841,40 +870,86 @@ mod tests {
                         .and_where(Expr::col("id").eq(m.id)),
                 )?;
 
-                Ok::<_, crate::StoreError>(())
+                Ok::<_, crate::StoreError>((p_real.id, String::new()))
             })
             .unwrap();
+        let _ = unc_id;
 
-        let one = store
-            .read(|r| {
-                r.contacts()
-                    .active_humans_matching_name("default", "alex chen")
-            })
-            .unwrap();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].contact_kind.as_deref(), Some("real"));
+        assert!(matches!(
+            store
+                .read(|r| {
+                    r.contacts()
+                        .match_active_human_name("default", "élodie martin", &[])
+                })
+                .unwrap(),
+            NameMatch::One(p) if p.id == real_id && p.contact_kind.as_deref() == Some("real")
+        ));
+        assert!(matches!(
+            store
+                .read(|r| {
+                    r.contacts().match_active_human_name(
+                        "default",
+                        "élodie martin",
+                        &[real_id.as_str()],
+                    )
+                })
+                .unwrap(),
+            NameMatch::None
+        ));
 
-        // Adding an unconfirmed contact with matching alias brings count to 2 (capped at AMBIGUOUS_NAME_MATCH_LIMIT).
-        store
+        // Adding an unconfirmed contact with matching Unicode alias triggers NameMatch::Many,
+        // while excluding both proposal endpoints yields NameMatch::None until a third exists.
+        let unc_id = store
             .write(|w| {
                 let mut unc = NewParty::new("contact", "Stranger", "usr_b");
                 unc.contact_kind = Some("unconfirmed".into());
-                unc.aliases = vec!["ALEX CHEN".into()];
-                w.contacts().insert("default", &unc)?;
+                unc.aliases = vec!["ÉLODIE MARTIN".into()];
+                let p_unc = w.contacts().insert("default", &unc)?;
+                Ok::<_, crate::StoreError>(p_unc.id)
+            })
+            .unwrap();
 
-                let mut real2 = NewParty::new("contact", "alex chen", "usr_b");
+        assert!(matches!(
+            store
+                .read(|r| {
+                    r.contacts()
+                        .match_active_human_name("default", "élodie martin", &[])
+                })
+                .unwrap(),
+            NameMatch::Many
+        ));
+        assert!(matches!(
+            store
+                .read(|r| {
+                    r.contacts().match_active_human_name(
+                        "default",
+                        "élodie martin",
+                        &[real_id.as_str(), unc_id.as_str()],
+                    )
+                })
+                .unwrap(),
+            NameMatch::None
+        ));
+
+        store
+            .write(|w| {
+                let mut real2 = NewParty::new("contact", "Élodie Martin", "usr_b");
                 real2.contact_kind = Some("real".into());
                 w.contacts().insert("default", &real2)?;
                 Ok::<_, crate::StoreError>(())
             })
             .unwrap();
-
-        let two = store
-            .read(|r| {
-                r.contacts()
-                    .active_humans_matching_name("default", "alex chen")
-            })
-            .unwrap();
-        assert_eq!(two.len(), AMBIGUOUS_NAME_MATCH_LIMIT as usize);
+        assert!(matches!(
+            store
+                .read(|r| {
+                    r.contacts().match_active_human_name(
+                        "default",
+                        "élodie martin",
+                        &[real_id.as_str(), unc_id.as_str()],
+                    )
+                })
+                .unwrap(),
+            NameMatch::One(_)
+        ));
     }
 }

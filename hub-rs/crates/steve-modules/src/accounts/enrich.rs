@@ -443,9 +443,6 @@ impl Enriching<'_, '_> {
                 let src = if e.directory { "sync" } else { "chat" };
                 tx.contacts().set_source(&party.id, src)?;
             }
-            if let Some(n) = &patch.name {
-                super::identify::expire_ambiguous_name_proposals(tx, ws, &[n.as_str()])?;
-            }
         }
 
         Ok(name)

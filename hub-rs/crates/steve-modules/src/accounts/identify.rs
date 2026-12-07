@@ -2,10 +2,11 @@
 //! directory sync with whatever handle they saw; always ends with an account and a party:
 //!
 //! 1. an exact handle (`account_handles`, primary or extra) → its owner, following merges;
-//! 2. an email whose local part matches exactly one owner's email under the same organization's domains
-//!    (the `email_prefix` rule) → that owner;
-//! 3. a display name equal to a visible contact's name or alias, in the same organization (by domain or
-//!    by the mail signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
+//! 2. an email whose local part matches one non-"me" owner's email under the same organization's
+//!    domains (the `email_prefix` rule) → that owner (never auto-attaches to `"me"`);
+//! 3. a display name matching the single workspace-wide active human contact's name or alias (across
+//!    all visibility scopes, when visible, `real`, not `"me"`, and sharing an org by domain or
+//!    signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
 //! 4. otherwise a new unconfirmed contact, working at the domain's organization when there is one.
 
 use std::collections::BTreeSet;
@@ -15,12 +16,11 @@ use serde_json::json;
 use steve_store::base::links::{self, NewLink};
 use steve_store::base::{DecisionKind, ObjRef, Viewer, Visibility};
 use steve_store::{
-    Accounts, Connections, ContactMerges, DecisionRows, MatchRules, MergeProposals, NewDecision,
-    NewMergeProposal, Systems, W, uid,
+    Accounts, Connections, ContactMerges, Contacts, DecisionRows, MatchRules, MergeProposals,
+    NameMatch, NewDecision, NewMergeProposal, Systems, W, normalize_human_name, uid,
 };
 use steve_types::{
-    AvatarRef, DecisionPrompt, DecisionStatus, MergePartyCard, MergeProposalReason,
-    PartyMergePrompt,
+    AvatarRef, DecisionPrompt, MergePartyCard, MergeProposalReason, PartyMergePrompt,
 };
 
 use super::repo::{Account, NewAccount, System};
@@ -33,7 +33,8 @@ use crate::{ApiError, ApiResult};
 pub const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// Accounts attached by the `email_prefix` rule.
 pub const PREFIX_CONFIDENCE: f64 = 0.9;
-/// Minimum normalized character length required before fuzzy name proposals are considered.
+/// Minimum normalized character length required before fuzzy name proposals are considered;
+/// single-character names are far too ambiguous to link by name alone.
 pub const MIN_FUZZY_NAME_CHARS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,15 +290,10 @@ pub fn identify(
         });
     }
 
-    // 3. a fuzzy clue: unique human name + same organization → proposal;
-    //    2+ active human namesakes → suppress & expire stale name proposals; 4. else unconfirmed contact.
+    // 3. a fuzzy clue: workspace-wide unique human name + same organization → proposal;
+    //    2+ active human namesakes → suppress proposal; 4. else unconfirmed contact.
     let viewer = Viewer::bare(ws, actor);
-    let same_match = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
-    let (clue, ambiguous_name) = match same_match {
-        SameNameMatch::Unique(pair) => (Some(*pair), false),
-        SameNameMatch::Ambiguous => (None, true),
-        SameNameMatch::None => (None, false),
-    };
+    let clue = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
     let contact = new_contact(w, ws, actor, &name, org.as_deref(), hints)?;
     let (verified, confidence) = if clue.is_some() {
         (false, PROPOSAL_CONFIDENCE)
@@ -309,9 +305,6 @@ pub fn identify(
         &new_account.for_party(&contact.id, verified, confidence, &source, &label),
     )?;
     created(w, ws, actor, &a, &system, hints)?;
-    if ambiguous_name {
-        expire_ambiguous_name_proposals(w, ws, &[display_name.as_str()])?;
-    }
     let proposal = match clue {
         Some((into, reason)) => {
             let prop = propose(w, ws, &contact, &into, &a, &reason)?;
@@ -593,10 +586,8 @@ fn by_prefix(w: &mut W<'_>, ws: &str, email: &str, org: Option<&str>) -> ApiResu
     })
 }
 
-enum SameNameMatch {
-    None,
-    Ambiguous,
-    Unique(Box<(Party, MergeProposalReason)>),
+pub(crate) fn record_name_proposal_expired() {
+    record_name_outcome(NameProposalOutcome::ExpiredOnNamesake);
 }
 
 fn is_me_party(p: &Party) -> bool {
@@ -604,8 +595,8 @@ fn is_me_party(p: &Party) -> bool {
 }
 
 /// Step 3: the unique active human contact across the workspace whose trimmed name or alias matches
-/// `display_name` (case-insensitive, ≥2 characters), provided it is visible, confirmed (`real`),
-/// not `"me"`, and works at `org` or `signature_org`. Two or more matching human contacts
+/// `display_name` (case-insensitive Unicode, ≥2 characters), provided it is visible, confirmed
+/// (`real`), not `"me"`, and works at `org` or `signature_org`. Two or more matching human contacts
 /// (including unconfirmed contacts or `"me"`) suppress all fuzzy name proposals.
 fn same_name(
     w: &mut W<'_>,
@@ -613,26 +604,25 @@ fn same_name(
     display_name: &str,
     org: Option<&str>,
     hints: &Hints,
-) -> ApiResult<SameNameMatch> {
+) -> ApiResult<Option<(Party, MergeProposalReason)>> {
     let trimmed = display_name.trim();
     if trimmed.chars().count() < MIN_FUZZY_NAME_CHARS {
-        return Ok(SameNameMatch::None);
+        return Ok(None);
     }
-    let key = trimmed.to_lowercase();
-    let mut matches = w.contacts().active_humans_matching_name(&viewer.ws, &key)?;
-    if matches.len() >= 2 {
-        record_name_outcome(NameProposalOutcome::SuppressedAmbiguous);
-        return Ok(SameNameMatch::Ambiguous);
-    }
-    let Some(p) = matches.pop() else {
-        return Ok(SameNameMatch::None);
+    let p = match Contacts::new(w).match_active_human_name(&viewer.ws, trimmed, &[])? {
+        NameMatch::Many => {
+            record_name_outcome(NameProposalOutcome::SuppressedAmbiguous);
+            return Ok(None);
+        }
+        NameMatch::None => return Ok(None),
+        NameMatch::One(p) => *p,
     };
     if is_me_party(&p) {
         record_name_outcome(NameProposalOutcome::SuppressedTargetIsMe);
-        return Ok(SameNameMatch::None);
+        return Ok(None);
     }
     if p.contact_kind.as_deref() != Some("real") || !viewer.sees(&p.visibility, &p.created_by) {
-        return Ok(SameNameMatch::None);
+        return Ok(None);
     }
     let sig = hints
         .signature_org
@@ -670,75 +660,49 @@ fn same_name(
             }
         }
     }
-    Ok(match why {
-        Some(reason) => SameNameMatch::Unique(Box::new((p, reason))),
-        None => SameNameMatch::None,
-    })
+    Ok(why.map(|reason| (p, reason)))
 }
 
-/// Expires open name-based proposals (`SameNameSameOrg` / `SignatureSameOrg`) when two or more
-/// active human contacts in `ws` match one of `names`. Unique-ID proposals are untouched.
-pub(crate) fn expire_ambiguous_name_proposals(
-    w: &mut W<'_>,
+/// Whether a name-based proposal (`SameNameSameOrg` / `SignatureSameOrg`) has become ambiguous
+/// because at least one active human contact other than `(from_id, into_id)` now matches its
+/// normalized display name or target contact name. Unique-ID proposals always return `false`.
+pub(crate) fn is_name_proposal_ambiguous(
+    r: &mut impl steve_store::Read,
     ws: &str,
-    names: &[&str],
-) -> ApiResult<usize> {
-    let keys: BTreeSet<String> = names
-        .iter()
-        .map(|n| n.trim().to_lowercase())
-        .filter(|k| k.chars().count() >= MIN_FUZZY_NAME_CHARS)
-        .collect();
-    if keys.is_empty() {
-        return Ok(0);
-    }
-    let mut ambiguous = BTreeSet::new();
-    for key in keys {
-        if w.contacts().active_humans_matching_name(ws, &key)?.len() >= 2 {
-            ambiguous.insert(key);
+    from_id: &str,
+    into_id: &str,
+    reason: &MergeProposalReason,
+) -> ApiResult<bool> {
+    let names: [&str; 2] = match reason {
+        MergeProposalReason::SameNameSameOrg {
+            display_name,
+            contact_name,
+            ..
         }
-    }
-    if ambiguous.is_empty() {
-        return Ok(0);
-    }
-    let mut expired = 0;
-    for prop in MergeProposals(w).pending(ws)? {
-        let name_hit = match &prop.reason {
-            MergeProposalReason::SameNameSameOrg {
-                display_name,
-                contact_name,
-                ..
-            }
-            | MergeProposalReason::SignatureSameOrg {
-                display_name,
-                contact_name,
-                ..
-            } => {
-                ambiguous.contains(&display_name.trim().to_lowercase())
-                    || ambiguous.contains(&contact_name.trim().to_lowercase())
-            }
-            MergeProposalReason::VerifiedSelfHandle { .. }
-            | MergeProposalReason::ExternalHandleMatch { .. }
-            | MergeProposalReason::MeEmail { .. } => false,
-        };
-        if !name_hit {
+        | MergeProposalReason::SignatureSameOrg {
+            display_name,
+            contact_name,
+            ..
+        } => [display_name.as_str(), contact_name.as_str()],
+        MergeProposalReason::VerifiedSelfHandle { .. }
+        | MergeProposalReason::ExternalHandleMatch { .. }
+        | MergeProposalReason::MeEmail { .. } => return Ok(false),
+    };
+    let mut checked = BTreeSet::new();
+    let exclude = [from_id, into_id];
+    for raw in names {
+        let key = normalize_human_name(raw);
+        if key.chars().count() < MIN_FUZZY_NAME_CHARS || !checked.insert(key.clone()) {
             continue;
         }
-        MergeProposals(w).set_status(&prop.id, "expired")?;
-        if let Some(did) = prop.decision
-            && let Some(d) = DecisionRows(w).get(&did)?
-            && d.status == DecisionStatus::Open
-        {
-            DecisionRows(w).apply(
-                &d,
-                steve_store::decision_repo::DecisionChange::Expire,
-                &json!({"expired": true}),
-                None,
-            )?;
+        if !matches!(
+            Contacts::new(r).match_active_human_name(ws, &key, &exclude)?,
+            NameMatch::None
+        ) {
+            return Ok(true);
         }
-        record_name_outcome(NameProposalOutcome::ExpiredOnNamesake);
-        expired += 1;
     }
-    Ok(expired)
+    Ok(false)
 }
 
 /// A new `unconfirmed` contact, with a `works_at` link when the organization is known.

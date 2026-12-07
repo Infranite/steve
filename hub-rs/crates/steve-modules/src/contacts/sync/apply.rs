@@ -595,10 +595,6 @@ fn person(
         }
         touched.insert(p.id.clone());
     }
-    if new || patch.name.is_some() {
-        let effective_name = patch.name.as_deref().unwrap_or(&p.name);
-        crate::accounts::identify::expire_ambiguous_name_proposals(tx, ws, &[effective_name])?;
-    }
     // emails become mail accounts of the contact unless someone already has them
     if !u.emails.is_empty() {
         let mail = asvc::own_system(tx, ws, "mail")?;

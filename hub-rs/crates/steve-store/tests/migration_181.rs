@@ -1,19 +1,19 @@
-//! 179: drop pre-typed / removed / card-less open merge proposals, expire their linked open
-//! `party_merge` decisions via normal wait-deadline sweep, clear `undo` on closed `party_merge`
-//! decisions, and detach unverified `rule:email_prefix` accounts attached onto `"me"` parties.
+//! 181: drop open merge proposals, expire open `party_merge` decisions via wait-deadline sweep,
+//! clear `undo` on closed `party_merge` decisions, and detach `rule:email_prefix` accounts attached
+//! onto `"me"` parties together with their historical records and audit entries.
 
 use rusqlite::{Connection, params};
 use steve_store::{Accounts, DecisionRows, MergeProposals, NoPublisher, Store, db, wait_repo};
 use steve_types::DecisionStatus;
 
 #[test]
-fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accounts() {
+fn migration_181_cleans_open_proposals_and_detaches_me_prefix_accounts_and_records() {
     let before = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("DELETE FROM merge_proposals"))
-        .expect("179.sql migration registered");
+        .position(|sql| sql.contains("account.detach_from_self"))
+        .expect("181.sql migration registered");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_179.sqlite3");
+    let path = dir.path().join("steve_181.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
     let created = 1_796_000_000_000_i64;
@@ -27,17 +27,13 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
                      ('usr_me_bad','default','sub_me_bad','BadAlias','bad@verified.example','member',1);
              INSERT INTO parties(id,workspace_id,type,name,aliases,rels,user_id,visibility,created_by,created,updated,status)
                VALUES('p_from','default','contact','From','[]','[]',NULL,'workspace','steve',1,1,'active'),
-                     ('p_from_me_domain','default','contact','FromMeDom','[]','[]',NULL,'workspace','steve',1,1,'active'),
-                     ('p_from_same_name','default','contact','FromSameName','[]','[]',NULL,'workspace','steve',1,1,'active'),
-                     ('p_from_no_cards','default','contact','FromNoCards','[]','[]',NULL,'workspace','steve',1,1,'active'),
-                     ('p_from_typed','default','contact','Lee','[]','[]',NULL,'workspace','steve',1,1,'active'),
                      ('p_rej','default','contact','Rej','[]','[]',NULL,'workspace','steve',1,1,'active'),
                      ('p_me_bad_alias','default','contact','BadAlias','not-json','[\"me\"]','usr_me_bad','workspace','steve',1,1,'active'),
                      ('p_me','default','contact','Lee','[\"lee.alias@corp.example\"]','[\"me\"]','usr_me','workspace','steve',1,1,'active');",
         )
         .unwrap();
 
-        // 1. Pre-typed open party_merge decision (`question_template IS NULL`) + receipt (ON DELETE CASCADE).
+        // 1. Open party_merge decision + receipt (ON DELETE CASCADE).
         c.execute(
             "INSERT INTO decisions
              (id,workspace_id,kind,subject_type,subject_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
@@ -52,7 +48,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         )
         .unwrap();
 
-        // 2. Open pre-typed orphan party_merge decision (proposal row already absent).
+        // 2. Open orphan party_merge decision (proposal row already absent).
         c.execute(
             "INSERT INTO decisions
              (id,workspace_id,kind,subject_type,subject_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
@@ -61,66 +57,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         )
         .unwrap();
 
-        // 3. Removed `me_name_and_domain`, ambiguous `same_name_same_org`, and card-less open decisions.
-        let expired_templates = [
-            (
-                "dec_me_domain",
-                "mp_me_domain",
-                "p_from_me_domain",
-                r#"{"code":"party_merge","handle":"x@corp.example","into_name":"Lee","reason":{"code":"me_name_and_domain","name":"Lee","domain":"corp.example","me_name":"Lee"}}"#,
-                r#"{"code":"me_name_and_domain","name":"Lee","domain":"corp.example","me_name":"Lee"}"#,
-            ),
-            (
-                "dec_same_name",
-                "mp_same_name",
-                "p_from_same_name",
-                r#"{"code":"party_merge","handle":"s@acme.example","into_name":"Sam","reason":{"code":"same_name_same_org","display_name":"Sam","org_name":"Acme","contact_name":"Sam"},"from":{"party_id":"p_from_same_name","name":"Sam"},"into":{"party_id":"p_me","name":"Sam"}}"#,
-                r#"{"code":"same_name_same_org","display_name":"Sam","org_name":"Acme","contact_name":"Sam"}"#,
-            ),
-            (
-                "dec_no_cards",
-                "mp_no_cards",
-                "p_from_no_cards",
-                r#"{"code":"party_merge","handle":"a@example.com","into_name":"A","reason":{"code":"external_handle_match","name":"A"}}"#,
-                r#"{"code":"external_handle_match","name":"A"}"#,
-            ),
-        ];
-        for (did, mid, from_id, tmpl, reason) in expired_templates {
-            c.execute(
-                "INSERT INTO decisions
-                 (id,workspace_id,kind,subject_type,subject_id,question,question_template,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-                 VALUES(?1,'default','propose','party_merge',?2,'',?3,'','[\"merge\",\"not_same\"]','open','steve',?4,'owner',?4,?5,'close')",
-                params![did, mid, tmpl, created, future_deadline],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO merge_proposals
-                 (id,workspace_id,from_id,into_id,account_id,reason,confidence,decision_id,status,created)
-                 VALUES(?1,'default',?2,'p_me','acc_1',?3,0.6,?4,'open',?5)",
-                params![mid, from_id, reason, did, created],
-            )
-            .unwrap();
-        }
-
-        // 4. Valid open typed unique-ID `party_merge` decision + proposal WITH `from`/`into` cards: must survive.
-        let valid_tmpl = r#"{"code":"party_merge","handle":"lee@verified.example","into_name":"Lee","reason":{"code":"me_email","email":"lee@verified.example","me_name":"Lee"},"from":{"party_id":"p_from_typed","name":"Lee"},"into":{"party_id":"p_me","name":"Lee"}}"#;
-        let valid_reason = r#"{"code":"me_email","email":"lee@verified.example","me_name":"Lee"}"#;
-        c.execute(
-            "INSERT INTO decisions
-             (id,workspace_id,kind,subject_type,subject_id,question,question_template,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-             VALUES('dec_typed','default','propose','party_merge','mp_typed','',?1,'','[\"merge\",\"not_same\"]','open','steve',?2,'owner',?2,?3,'close')",
-            params![valid_tmpl, created, future_deadline],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO merge_proposals
-             (id,workspace_id,from_id,into_id,account_id,reason,confidence,decision_id,status,created)
-             VALUES('mp_typed','default','p_from_typed','p_me','acc_1',?1,0.6,'dec_typed','open',?2)",
-            params![valid_reason, created],
-        )
-        .unwrap();
-
-        // 5. Unrelated open decision must not be touched.
+        // 3. Unrelated open decision must not be touched.
         c.execute(
             "INSERT INTO decisions
              (id,workspace_id,kind,subject_type,subject_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
@@ -129,7 +66,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         )
         .unwrap();
 
-        // 6. Closed party_merge decision with active undo state: undo must be cleared; rejected proposal kept.
+        // 4. Closed party_merge decision with active undo state: undo must be cleared; rejected proposal kept.
         c.execute(
             "INSERT INTO decisions
              (id,workspace_id,kind,subject_type,subject_id,question,draft,options,status,requested_by,created,resolved,undo,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
@@ -153,7 +90,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         )
         .unwrap();
 
-        // 7. Accounts for rule:email_prefix deterministic cleanup on `"me"`.
+        // 5. Accounts for rule:email_prefix deterministic cleanup on `"me"`.
         let insert_acc = "INSERT INTO accounts
              (id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,verified,confidence,source,source_label,status,revision,created,updated)
              VALUES(?1,'default','mail','email',?2,'work_email',?3,?3,?4,?5,0.9,?6,'','active',1,?7,?7)";
@@ -254,18 +191,70 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
             ],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO connections(id,workspace_id,account_id,adapter,auth,status,created_by,created,updated)
+             VALUES('con_mail','default','acc_keep_me_src','gmail','oauth','ok','usr_me',?1,?1)",
+            params![created],
+        )
+        .unwrap();
+
+        // 6. Historical records produced under `"me"` across all 4 attribution tables.
+        c.execute(
+            "INSERT INTO mail_threads(id,workspace_id,connection_id,thread_key,subject,last_at,created_by,created,updated)
+             VALUES('th_1','default','con_mail','tk_1','Thread',?1,'usr_me',?1,?1)",
+            params![created],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO mail_messages(id,workspace_id,connection_id,thread_id,ext_id,direction,from_addr,date,created,from_account_id,from_party_id)
+             VALUES('mm_detach','default','con_mail','th_1','ext_1','in','lee@other.example',?1,?1,'acc_detach','p_me'),
+                   ('mm_keep_me','default','con_mail','th_1','ext_2','in','lee.oauth@other.example',?1,?1,'acc_keep_me_src','p_me'),
+                   ('mm_keep_conn','default','con_mail','th_1','ext_3','in','lee@conn.example',?1,?1,'acc_keep_conn','p_me')",
+            params![created],
+        )
+        .unwrap();
+
+        c.execute(
+            "INSERT INTO ext_events(id,workspace_id,source,type,dedupe_key,actor_account_id,actor_party_id,occurred,received,summary)
+             VALUES('ev_detach','default','mail','mail.new','dk_1','acc_detach','p_me',?1,?1,'from impostor'),
+                   ('ev_keep_me','default','mail','mail.new','dk_2','acc_keep_me_src','p_me',?1,?1,'from me')",
+            params![created],
+        )
+        .unwrap();
+
+        c.execute(
+            "INSERT INTO spaces(id,workspace_id,system_id,connection_id,kind,external_id,name,created,updated)
+             VALUES('sp_1','default','mail','con_mail','group','sp_ext_1','Ops',?1,?1)",
+            params![created],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chan_messages(id,workspace_id,space_id,direction,sender_account_id,sender_party_id,created)
+             VALUES('cm_detach','default','sp_1','in','acc_detach','p_me',?1),
+                   ('cm_keep_me','default','sp_1','in','acc_keep_me_src','p_me',?1)",
+            params![created],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chan_trigger_receipts(message_id,connection_id,sender_account_id,sender_party_id,from_self)
+             VALUES('cm_detach','con_mail','acc_detach','p_me',0),
+                   ('cm_keep_me','con_mail','acc_keep_me_src','p_me',1)",
+            [],
+        )
+        .unwrap();
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    // 1. Legacy/removed/card-less open proposals dropped; valid unique-ID carded proposal preserved;
-    //    rejected legacy proposal retained without decoding reason.
+    // 1. All open proposals dropped; rejected legacy proposal retained without decoding reason.
     let pending = store
         .read(|r| MergeProposals(r).pending("default"))
         .unwrap();
-    assert_eq!(pending.len(), 1, "only mp_typed must survive: {pending:?}");
-    assert_eq!(pending[0].id, "mp_typed");
+    assert!(
+        pending.is_empty(),
+        "all open proposals cleared: {pending:?}"
+    );
     assert!(
         store
             .read(|r| MergeProposals(r).rejected("default", "p_rej", "p_me"))
@@ -278,7 +267,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         .expect("get_meta must read retained rejected row without decoding reason");
     assert_eq!(rej_meta.status, "rejected");
 
-    // 2. Expiry wait deadlines applied cleanly, receipts preserved, valid carded & other decisions untouched.
+    // 2. Expiry wait deadlines applied cleanly, receipts preserved, unrelated decisions untouched.
     let open_dec = store
         .read(|r| DecisionRows(r).get("dec_open"))
         .unwrap()
@@ -286,12 +275,6 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
     assert_eq!(open_dec.status, DecisionStatus::Open);
     assert_eq!(open_dec.wait.started_at.0, created);
     assert_eq!(open_dec.wait.deadline.0, created);
-
-    let typed_dec = store
-        .read(|r| DecisionRows(r).get("dec_typed"))
-        .unwrap()
-        .expect("dec_typed must remain");
-    assert_eq!(typed_dec.wait.deadline.0, future_deadline);
 
     let receipt_count: i64 = Connection::open(&path)
         .unwrap()
@@ -306,22 +289,12 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
     let due = store
         .read(|r| wait_repo::due_decisions(r, created + 1, 20))
         .unwrap();
-    for expected_due in [
-        "dec_open",
-        "dec_orphan",
-        "dec_me_domain",
-        "dec_same_name",
-        "dec_no_cards",
-    ] {
+    for expected_due in ["dec_open", "dec_orphan"] {
         assert!(
             due.iter().any(|d| d.id == expected_due),
             "{expected_due} must appear in due_decisions"
         );
     }
-    assert!(
-        !due.iter().any(|d| d.id == "dec_typed"),
-        "valid carded party_merge decision must keep its future deadline"
-    );
     assert!(
         !due.iter().any(|d| d.id == "dec_other"),
         "unrelated open decision must keep its future deadline"
@@ -335,7 +308,7 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
     assert!(closed_dec.undo.is_none(), "undo must be cleared");
     assert!(closed_dec.undo_until().is_none());
 
-    // 4. `rule:email_prefix` deterministic cleanup on `"me"`.
+    // 4. `rule:email_prefix` deterministic cleanup on `"me"` + audit entries.
     store
         .read(|r| {
             let detached = Accounts(r).get("acc_detach")?.expect("acc_detach");
@@ -378,10 +351,72 @@ fn migration_179_cleans_legacy_proposals_and_detaches_unverified_me_prefix_accou
         })
         .unwrap();
 
-    // 5. Re-running 179.sql SQL directly is strictly idempotent (zero revision bump or duplicate rows).
-    let sql_179 = db::MIGRATIONS[before];
+    // 5. Historical records across all 4 tables follow the detached contact while `"me"` stays intact.
     let c = Connection::open(&path).unwrap();
-    c.execute_batch(sql_179).unwrap();
+    let party_of = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        party_of("SELECT from_party_id FROM mail_messages WHERE id = 'mm_detach'"),
+        "ct_detach_acc_detach"
+    );
+    assert_eq!(
+        party_of("SELECT from_party_id FROM mail_messages WHERE id = 'mm_keep_me'"),
+        "p_me"
+    );
+    assert_eq!(
+        party_of("SELECT from_party_id FROM mail_messages WHERE id = 'mm_keep_conn'"),
+        "p_me"
+    );
+    assert_eq!(
+        party_of("SELECT actor_party_id FROM ext_events WHERE id = 'ev_detach'"),
+        "ct_detach_acc_detach"
+    );
+    assert_eq!(
+        party_of("SELECT actor_party_id FROM ext_events WHERE id = 'ev_keep_me'"),
+        "p_me"
+    );
+    assert_eq!(
+        party_of("SELECT sender_party_id FROM chan_messages WHERE id = 'cm_detach'"),
+        "ct_detach_acc_detach"
+    );
+    assert_eq!(
+        party_of("SELECT sender_party_id FROM chan_messages WHERE id = 'cm_keep_me'"),
+        "p_me"
+    );
+    assert_eq!(
+        party_of(
+            "SELECT sender_party_id FROM chan_trigger_receipts WHERE message_id = 'cm_detach'"
+        ),
+        "ct_detach_acc_detach"
+    );
+    assert_eq!(
+        party_of(
+            "SELECT sender_party_id FROM chan_trigger_receipts WHERE message_id = 'cm_keep_me'"
+        ),
+        "p_me"
+    );
+    let audit_count: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'account.detach_from_self'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(audit_count, 2);
+
+    // 6. Re-running 181.sql SQL directly is strictly idempotent (zero revision bump or duplicate rows).
+    let sql_181 = db::MIGRATIONS[before];
+    c.execute_batch(sql_181).unwrap();
+    let audit_after: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'account.detach_from_self'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        audit_after, 2,
+        "idempotent rerun must not duplicate audit rows"
+    );
     store
         .read(|r| {
             assert!(MergeProposals(r).rejected("default", "p_rej", "p_me")?);

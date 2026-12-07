@@ -88,6 +88,11 @@ impl<C: Read> MergeProposals<'_, C> {
         )
     }
 
+    pub fn get_one(&mut self, id: &str) -> Result<Option<Proposal>> {
+        self.0
+            .one(proposals().and_where(Expr::col("id").eq(id)), proposal)
+    }
+
     pub fn pending(&mut self, ws: &str) -> Result<Vec<Proposal>> {
         let order = self.0.db().dialect().insertion_order(None);
         self.0.all(

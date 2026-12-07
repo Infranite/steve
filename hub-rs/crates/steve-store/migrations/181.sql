@@ -1,66 +1,29 @@
--- 1. Expire open party_merge decisions that are pre-typed, use removed/ambiguous name-based
---    reason variants, or lack distinguishing `from`/`into` party cards (preserving decision rows
---    and ON DELETE CASCADE choice receipts).
+-- 1. Expire all open party_merge decisions via normal wait sweep (pre-181 deployed DBs only carry
+--    plain-text legacy proposals without distinguishing party cards, so every open party_merge
+--    decision is drained while keeping receipts intact).
 UPDATE decisions
    SET wait_deadline = wait_started_at
  WHERE subject_type = 'party_merge'
-   AND status = 'open'
-   AND (
-     question_template IS NULL
-     OR json_valid(question_template) = 0
-     OR CASE
-          WHEN json_valid(question_template) = 1 THEN
-            json_extract(question_template, '$.reason.code') IN (
-              'me_name_and_domain',
-              'same_name_same_org',
-              'signature_same_org'
-            )
-            OR json_extract(question_template, '$.from') IS NULL
-            OR json_extract(question_template, '$.into') IS NULL
-          ELSE 1
-        END
-   );
+   AND status = 'open';
 
--- 2. Clear undo on already-settled party_merge decisions: undoing would reopen the proposal row
---    (PartyMerge::before_undo), whose removed reason variant or pre-typed plain-text `reason`
---    would fail strict JSON decoding and break pending-contact reads and contact merges with HTTP 500.
+-- 2. Clear undo on already-settled party_merge decisions (only affects decisions still inside the
+--    24-hour undo window; operators can still split via POST /merges/:id/split afterward). Unlinking
+--    undo avoids decoding pre-181 plain-text reason rows on PartyMerge::before_undo.
 UPDATE decisions
    SET undo = NULL
  WHERE subject_type = 'party_merge'
    AND status <> 'open'
    AND undo IS NOT NULL;
 
--- 3. Drop open merge proposals that are malformed, use removed/name-based reasons, or lack a
---    matching open card-backed party_merge decision. Only `rejected` proposal rows are retained for
---    pair-dedupe history; historical merged and expired rows are left unread.
+-- 3. Drop all open merge proposals so Pending only shows freshly generated card-backed proposals;
+--    retain historical merged/rejected/expired rows for dedupe and merge history.
 DELETE FROM merge_proposals
- WHERE status = 'open'
-   AND (
-     json_valid(reason) = 0
-     OR CASE
-          WHEN json_valid(reason) = 1 THEN
-            json_extract(reason, '$.code') IN (
-              'me_name_and_domain',
-              'same_name_same_org',
-              'signature_same_org'
-            )
-          ELSE 1
-        END
-     OR NOT EXISTS (
-          SELECT 1
-            FROM decisions d
-           WHERE d.id = merge_proposals.decision_id
-             AND d.status = 'open'
-             AND json_valid(d.question_template) = 1
-             AND json_extract(d.question_template, '$.from') IS NOT NULL
-             AND json_extract(d.question_template, '$.into') IS NOT NULL
-        )
-   );
+ WHERE status = 'open';
 
 -- 4. Deterministically detach active `rule:email_prefix` accounts that were auto-attached onto a
 --    `"me"` party (`p.user_id IS NOT NULL`) when there is no non-revoked connection on the account
 --    and its email does not match the user's verified login email or `"me"` aliases.
-INSERT OR IGNORE INTO parties (
+INSERT INTO parties (
     id,
     workspace_id,
     type,
@@ -115,6 +78,118 @@ SELECT 'ct_detach_' || a.id,
          ELSE 0
        END = 0;
 
+-- 5. Re-attribute historical records produced by detached accounts while they pointed at `"me"`
+--    so mail, external events, channel messages, and trigger receipts follow the detached contact.
+UPDATE mail_messages
+   SET from_party_id = 'ct_detach_' || from_account_id
+ WHERE EXISTS (
+         SELECT 1
+           FROM accounts a
+           JOIN parties dp
+             ON dp.id = 'ct_detach_' || a.id
+            AND dp.workspace_id = a.workspace_id
+            AND dp.source = 'identify'
+            AND dp.source_ref = a.id
+           JOIN parties me
+             ON me.id = a.party_id
+            AND me.workspace_id = a.workspace_id
+            AND me.user_id IS NOT NULL
+          WHERE a.id = mail_messages.from_account_id
+            AND a.workspace_id = mail_messages.workspace_id
+            AND a.source = 'rule:email_prefix'
+            AND a.status = 'active'
+            AND mail_messages.from_party_id = a.party_id
+       );
+
+UPDATE ext_events
+   SET actor_party_id = 'ct_detach_' || actor_account_id
+ WHERE EXISTS (
+         SELECT 1
+           FROM accounts a
+           JOIN parties dp
+             ON dp.id = 'ct_detach_' || a.id
+            AND dp.workspace_id = a.workspace_id
+            AND dp.source = 'identify'
+            AND dp.source_ref = a.id
+           JOIN parties me
+             ON me.id = a.party_id
+            AND me.workspace_id = a.workspace_id
+            AND me.user_id IS NOT NULL
+          WHERE a.id = ext_events.actor_account_id
+            AND a.workspace_id = ext_events.workspace_id
+            AND a.source = 'rule:email_prefix'
+            AND a.status = 'active'
+            AND ext_events.actor_party_id = a.party_id
+       );
+
+UPDATE chan_messages
+   SET sender_party_id = 'ct_detach_' || sender_account_id
+ WHERE EXISTS (
+         SELECT 1
+           FROM accounts a
+           JOIN parties dp
+             ON dp.id = 'ct_detach_' || a.id
+            AND dp.workspace_id = a.workspace_id
+            AND dp.source = 'identify'
+            AND dp.source_ref = a.id
+           JOIN parties me
+             ON me.id = a.party_id
+            AND me.workspace_id = a.workspace_id
+            AND me.user_id IS NOT NULL
+          WHERE a.id = chan_messages.sender_account_id
+            AND a.workspace_id = chan_messages.workspace_id
+            AND a.source = 'rule:email_prefix'
+            AND a.status = 'active'
+            AND chan_messages.sender_party_id = a.party_id
+       );
+
+UPDATE chan_trigger_receipts
+   SET sender_party_id = 'ct_detach_' || sender_account_id
+ WHERE EXISTS (
+         SELECT 1
+           FROM accounts a
+           JOIN parties dp
+             ON dp.id = 'ct_detach_' || a.id
+            AND dp.workspace_id = a.workspace_id
+            AND dp.source = 'identify'
+            AND dp.source_ref = a.id
+           JOIN parties me
+             ON me.id = a.party_id
+            AND me.workspace_id = a.workspace_id
+            AND me.user_id IS NOT NULL
+          WHERE a.id = chan_trigger_receipts.sender_account_id
+            AND a.source = 'rule:email_prefix'
+            AND a.status = 'active'
+            AND chan_trigger_receipts.sender_party_id = a.party_id
+       );
+
+-- 6. Audit each detached account before flipping accounts.party_id away from `"me"`.
+INSERT INTO audit (workspace_id, ts, actor, action, target, detail)
+SELECT a.workspace_id,
+       CAST(strftime('%s', 'now') AS INTEGER) * 1000,
+       'steve',
+       'account.detach_from_self',
+       a.id,
+       json_object(
+         'from_party_id', a.party_id,
+         'to_party_id', 'ct_detach_' || a.id,
+         'source', a.source,
+         'migration', 181
+       )
+  FROM accounts a
+  JOIN parties dp
+    ON dp.id = 'ct_detach_' || a.id
+   AND dp.workspace_id = a.workspace_id
+   AND dp.source = 'identify'
+   AND dp.source_ref = a.id
+  JOIN parties me
+    ON me.id = a.party_id
+   AND me.workspace_id = a.workspace_id
+   AND me.user_id IS NOT NULL
+ WHERE a.source = 'rule:email_prefix'
+   AND a.status = 'active';
+
+-- 7. Detach those accounts from `"me"` onto their newly created unconfirmed contacts.
 UPDATE accounts
    SET party_id = 'ct_detach_' || id,
        verified = 0,
@@ -123,27 +198,16 @@ UPDATE accounts
    AND status = 'active'
    AND EXISTS (
          SELECT 1
-           FROM parties p
-          WHERE p.id = accounts.party_id
-            AND p.workspace_id = accounts.workspace_id
-            AND p.user_id IS NOT NULL
-            AND lower(trim(accounts.handle)) <> lower(trim(coalesce(
-                  (SELECT u.email FROM users u WHERE u.id = p.user_id),
-                  ''
-                )))
-            AND CASE
-                  WHEN json_valid(p.aliases) = 1 AND json_type(p.aliases) = 'array' THEN
-                    EXISTS (
-                      SELECT 1
-                        FROM json_each(p.aliases) al
-                       WHERE lower(trim(CAST(al.value AS TEXT))) = lower(trim(accounts.handle))
-                    )
-                  ELSE 0
-                END = 0
+           FROM parties me
+          WHERE me.id = accounts.party_id
+            AND me.workspace_id = accounts.workspace_id
+            AND me.user_id IS NOT NULL
        )
-   AND NOT EXISTS (
+   AND EXISTS (
          SELECT 1
-           FROM connections c
-          WHERE c.account_id = accounts.id
-            AND c.status <> 'revoked'
+           FROM parties dp
+          WHERE dp.id = 'ct_detach_' || accounts.id
+            AND dp.workspace_id = accounts.workspace_id
+            AND dp.source = 'identify'
+            AND dp.source_ref = accounts.id
        );

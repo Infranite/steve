@@ -374,7 +374,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/179.sql"),
     // 180: per-Node Hub-enforced upgrade download rate limit and cancelled pre-switch phase.
     include_str!("../migrations/180.sql"),
-    // 181: drop open merge proposals, expire open party_merge decisions, and detach unverified/rule:email_prefix accounts from me.
+    // 181: drop open merge proposals, expire open party_merge decisions, and detach mismatched rule:email_prefix accounts and their records from me.
     include_str!("../migrations/181.sql"),
 ];
 

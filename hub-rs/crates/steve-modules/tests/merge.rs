@@ -542,10 +542,12 @@ async fn proposal_merge_through_the_decision_and_undo() {
     assert_eq!(ps[0]["from"]["id"], json!(from));
     assert_eq!(ps[0]["into"]["id"], json!(sarah));
     assert_eq!(
-        ps[0]["account"]["handle"],
+        ps[0]["from_card"]["handle"],
         json!("sarah.c.design@gmail.com")
     );
-    assert_eq!(ps[0]["account"]["system"], json!("mail"));
+    assert_eq!(ps[0]["from_card"]["system_name"], json!("邮件"));
+    assert!(ps[0].get("account").is_none());
+    assert!(ps[0].get("from_nameless").is_none());
     assert_eq!(ps[0]["decision_id"], json!(d));
     assert_eq!(
         pending["unconfirmed"]
@@ -986,14 +988,14 @@ async fn creating_second_namesake_expires_open_name_proposal_but_keeps_me_email_
         json!({ "name": "Acme", "domains": ["acme.com"] }),
     )
     .await);
-    ok(
+    let sarah_x = id(&ok(
         &r,
         "POST",
         "/contacts",
         json!({ "name": "Sarah Chen", "org_id": org }),
     )
-    .await;
-    let (mp_name, d_name, _from) = propose(&t);
+    .await);
+    let (mp_name, d_name, from_id) = propose(&t);
 
     // Also open a verified-email MeEmail proposal that must survive namesake creation.
     let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
@@ -1014,7 +1016,7 @@ async fn creating_second_namesake_expires_open_name_proposal_but_keeps_me_email_
                 "mail",
                 "sarah.me@corp.example",
                 &Hints {
-                    display_name: Some("Sarah Chen".into()),
+                    display_name: Some("Sarah Me".into()),
                     ..Default::default()
                 },
             )
@@ -1034,13 +1036,189 @@ async fn creating_second_namesake_expires_open_name_proposal_but_keeps_me_email_
         })
         .unwrap()
         .expect("me email proposal");
+    let d_me = fixture::proposal_decision(t.store(), &mp_me).unwrap();
 
-    // Creating a second contact named "Sarah Chen" expires mp_name + d_name, while keeping mp_me open.
+    // Before adding a third "Sarah Chen", both mp_name and mp_me must remain open and listed.
+    let before = ok(&r, "GET", "/merges", Value::Null).await;
+    let before_ids: Vec<&str> = before["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(before_ids.contains(&mp_name.as_str()), "{before}");
+    assert!(before_ids.contains(&mp_me.as_str()), "{before}");
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_name).unwrap(),
+        "open"
+    );
+    assert_eq!(decision(&t, &d_name).status.as_str(), "open");
+
+    // Creating a third contact named "Sarah Chen" hides mp_name from GET /merges and causes
+    // resolving d_name("merge") to expire both without merging, while keeping mp_me alive.
     ok(&r, "POST", "/contacts", json!({ "name": "Sarah Chen" })).await;
+    let after = ok(&r, "GET", "/merges", Value::Null).await;
+    let after_ids: Vec<&str> = after["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(!after_ids.contains(&mp_name.as_str()), "{after}");
+    assert!(after_ids.contains(&mp_me.as_str()), "{after}");
+
+    let settled_name = resolve(&t, &d_name, "merge").unwrap();
+    assert_eq!(settled_name.status.as_str(), "expired");
     assert_eq!(
         fixture::proposal_status(t.store(), &mp_name).unwrap(),
         "expired"
     );
     assert_eq!(decision(&t, &d_name).status.as_str(), "expired");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    let p_x = t
+        .store()
+        .read(|r| r.contacts().party(&sarah_x))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "active");
+    assert_eq!(p_x.status, "active");
+
     assert_eq!(fixture::proposal_status(t.store(), &mp_me).unwrap(), "open");
+    let settled_me = resolve(&t, &d_me, "merge").unwrap();
+    assert_eq!(settled_me.status.as_str(), "resolved");
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_me).unwrap(),
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn editing_target_alias_preserves_unique_name_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let sarah_x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let (mp, d_id, from_id) = propose(&t);
+
+    // Updating the target contact with an alias must NOT self-invalidate its own unique proposal.
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{sarah_x}"),
+        json!({ "name": "Sarah Chen", "aliases": ["S. Chen"], "note": "verified alias" }),
+    )
+    .await;
+    let pending = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "unique proposal must remain in GET /merges after alias edit: {pending}"
+    );
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "open");
+    assert_eq!(decision(&t, &d_id).status.as_str(), "open");
+
+    let settled = resolve(&t, &d_id, "merge").unwrap();
+    assert_eq!(settled.status.as_str(), "resolved");
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "merged");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "merged");
+    assert_eq!(p_from.merged_into.as_deref(), Some(sarah_x.as_str()));
+}
+
+#[tokio::test]
+async fn split_restoring_namesake_blocks_open_name_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let sarah_x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let sarah_old_dup = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await);
+    let merged = ok(
+        &r,
+        "POST",
+        &format!("/contacts/{sarah_old_dup}/merge"),
+        json!({ "into": sarah_x }),
+    )
+    .await;
+    let merge_id = merged["merge_id"].as_str().unwrap().to_string();
+
+    // Only one active "Sarah Chen" exists now, so incoming message opens a valid unique proposal.
+    let (mp, d_id, from_id) = propose(&t);
+    let pending_before = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending_before["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "{pending_before}"
+    );
+
+    // Splitting the earlier merge restores a third active "Sarah Chen", blocking mp.
+    ok(
+        &r,
+        "POST",
+        &format!("/merges/{merge_id}/split"),
+        Value::Null,
+    )
+    .await;
+    let pending_after = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        !pending_after["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp),
+        "{pending_after}"
+    );
+
+    let settled = resolve(&t, &d_id, "merge").unwrap();
+    assert_eq!(settled.status.as_str(), "expired");
+    assert_eq!(fixture::proposal_status(t.store(), &mp).unwrap(), "expired");
+    let p_from = t
+        .store()
+        .read(|r| r.contacts().party(&from_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_from.status, "active");
 }

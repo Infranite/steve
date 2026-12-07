@@ -693,14 +693,6 @@ pub fn create_contact(m: &Modules, who: &Caller, b: NewContact) -> ApiResult<Con
         p.contact_kind = Some(b.kind.clone().unwrap_or_else(|| "real".into()));
         p.visibility = vis;
         let p = Contacts::new(tx).insert(&who.ws, &p)?;
-        if !matches!(p.contact_kind.as_deref(), Some("bot" | "virtual")) {
-            let mut names: Vec<&str> = Vec::with_capacity(1 + p.aliases.len());
-            names.push(p.name.as_str());
-            for a in &p.aliases {
-                names.push(a.as_str());
-            }
-            crate::accounts::identify::expire_ambiguous_name_proposals(tx, &who.ws, &names)?;
-        }
         if let Some(o) = org {
             let mut l = NewLink::new(pref(&p.id), "works_at", pref(&o.id), "manual");
             l.props = job_props(b.title.as_deref(), None, None);
@@ -808,19 +800,6 @@ pub fn patch_contact(m: &Modules, who: &Caller, id: &str, b: ContactPatch) -> Ap
                 &json!({ "fields": fields }),
             )?;
             tx.emit(crate::accounts::service::party_changed(&who.ws, &p.id));
-            let kind = patch.contact_kind.as_deref().or(p.contact_kind.as_deref());
-            if !matches!(kind, Some("bot" | "virtual"))
-                && (patch.name.is_some() || patch.aliases.is_some() || patch.contact_kind.is_some())
-            {
-                let effective_name = patch.name.as_deref().unwrap_or(&p.name);
-                let effective_aliases = patch.aliases.as_deref().unwrap_or(&p.aliases);
-                let mut names: Vec<&str> = Vec::with_capacity(1 + effective_aliases.len());
-                names.push(effective_name);
-                for a in effective_aliases {
-                    names.push(a.as_str());
-                }
-                crate::accounts::identify::expire_ambiguous_name_proposals(tx, &who.ws, &names)?;
-            }
         }
         Ok::<_, ApiError>(())
     })?;

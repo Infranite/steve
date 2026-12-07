@@ -590,23 +590,11 @@ pub struct Proposal {
     /// Human-readable label for `from` (placeholder like “未知飞书用户” while `from.name` is a raw
     /// handle or qualified `:value` tail).
     pub from_label: String,
-    /// `true` when `from.name` is still a raw/opaque handle rather than a real display name.
-    pub from_nameless: bool,
     pub from_card: steve_types::MergePartyCard,
     pub into: ContactBrief,
     pub into_card: steve_types::MergePartyCard,
-    pub account: Option<ProposalAccount>,
     pub reason: steve_types::MergeProposalReason,
     pub decision_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProposalAccount {
-    pub id: String,
-    pub handle: String,
-    pub opaque: bool,
-    pub system: String,
-    pub system_name: String,
 }
 
 /// `GET /merges`: `{proposals, unconfirmed, quiet}` (需要你判断).
@@ -754,38 +742,35 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 ) else {
                     continue;
                 };
+                if crate::accounts::identify::is_name_proposal_ambiguous(
+                    r, &viewer.ws, &f.id, &i.id, &reason,
+                )? {
+                    continue;
+                }
                 let acc_row = match account {
                     Some(a) => steve_store::Accounts(r).get(&a)?,
                     None => None,
                 };
-                let account = match acc_row.as_ref() {
+                let mut is_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
+                let system_name = match acc_row.as_ref() {
                     Some(a) => {
                         let sys = platforms.resolve_system(r, a)?;
-                        let opaque =
-                            crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
-                        Some(ProposalAccount {
-                            id: a.id.clone(),
-                            handle: a.handle_display.clone(),
-                            opaque,
-                            system: sys.id,
-                            system_name: sys.name,
-                        })
+                        if !is_nameless {
+                            let extra = steve_store::Accounts(r).handles_of(&a.id)?;
+                            if crate::accounts::matches_raw_handle(
+                                &f.name,
+                                std::iter::once(a.handle_display.as_str())
+                                    .chain(extra.iter().map(|(h, _)| h.as_str())),
+                            ) {
+                                is_nameless = true;
+                            }
+                        }
+                        Some(sys.name)
                     }
                     None => None,
                 };
-                let mut from_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
-                if !from_nameless && let Some(pa) = account.as_ref() {
-                    let extra = steve_store::Accounts(r).handles_of(&pa.id)?;
-                    if crate::accounts::matches_raw_handle(
-                        &f.name,
-                        std::iter::once(pa.handle.as_str())
-                            .chain(extra.iter().map(|(h, _)| h.as_str())),
-                    ) {
-                        from_nameless = true;
-                    }
-                }
-                let from_label = if from_nameless {
-                    unknown_label(account.as_ref().map(|a| a.system_name.as_str()))
+                let from_label = if is_nameless {
+                    unknown_label(system_name.as_deref())
                 } else {
                     f.name.clone()
                 };
@@ -803,11 +788,9 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     id,
                     from: svc::brief(r, &viewer, ports, &f)?,
                     from_label,
-                    from_nameless,
                     from_card,
                     into: svc::brief(r, &viewer, ports, &i)?,
                     into_card,
-                    account,
                     reason,
                     decision_id,
                 });
@@ -949,6 +932,22 @@ impl DecisionHandler for PartyMerge {
         let mut result = decisions::choice_result(cx);
         match cx.choice {
             "merge" => {
+                if let Some(prop) = MergeProposals(tx).get_one(&d.subject_id)?
+                    && crate::accounts::identify::is_name_proposal_ambiguous(
+                        tx,
+                        &ws,
+                        &from,
+                        &into,
+                        &prop.reason,
+                    )?
+                {
+                    set_proposal(tx, &d.subject_id, "expired")?;
+                    crate::accounts::identify::record_name_proposal_expired();
+                    return Ok(DecisionOutcome::Expired(json!({
+                        "expired": true,
+                        "reason": "ambiguous_namesake"
+                    })));
+                }
                 // Marked first so that merge_tx leaves this decision to the dispatcher.
                 set_proposal(tx, &d.subject_id, "merged")?;
                 let viewer = Viewer::bare(&ws, cx.actor);

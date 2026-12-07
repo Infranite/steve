@@ -136,12 +136,12 @@ pub use contract::{
     HUB_ADMIN_ROLE, WORKSPACE_OWNER_ROLE, is_hub_admin_role, is_workspace_owner_role,
 };
 pub use contract::{MembershipRow, SyncedTeam, TeamDetails, TeamRef, Teams};
-pub use contract::{Steward, StewardKey, Stewards};
 pub use contract::{
-    accounts, bots, connections, decisions as decision_repo, files as file_repo,
-    flows as flow_repo, github, grants, items as item_repo, links as link_repo, mail, parties,
-    projects, sessions as session_repo, settings, sources,
+    NameMatch, accounts, bots, connections, decisions as decision_repo, files as file_repo,
+    flows as flow_repo, github, grants, items as item_repo, links as link_repo, mail,
+    normalize_human_name, parties, projects, sessions as session_repo, settings, sources,
 };
+pub use contract::{Steward, StewardKey, Stewards};
 pub use ingest::*;
 #[cfg(feature = "testkit")]
 pub use instrumentation::count_queries;
