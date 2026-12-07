@@ -374,7 +374,7 @@ export default {
     actionPending: "This Node is waiting for fingerprint confirmation before it can take work.",
     actionOffline: "{{status}} · {{why}}. Sessions assigned to it queue until it reconnects.",
     actionUnconfined:
-      "This computer is unconfined ({{reason}}): jobs and host-side Git operations on this Node still run normally without OS sandbox isolation.",
+      "This computer is unconfined ({{reason}}): jobs and local host-side Git operations on this Node still run normally without OS sandbox isolation.",
     actionFileAccess: "macOS protected folder access is missing ({{locations}}). Grant access on that Mac, then recheck.",
     actionFileAccessPlain: "macOS file access is required. Grant access on that Mac, then recheck.",
     actionHarnessAuth: "{{names}} needs authentication. Configure credentials on this Node, then probe again.",
@@ -446,9 +446,9 @@ export default {
       unknown: "Not reported",
     },
     confinementConfinedDesc:
-      "Supported commands, jobs, and host-side Git operations run inside the {{backend}} OS sandbox.",
+      "Supported commands, jobs, and local host-side Git operations (inspections, worktrees, rebase, and housekeeping) run inside the {{backend}} OS sandbox; remote operations (fetch, ls-remote, and clone) run outside the sandbox to use host Git credentials.",
     confinementUnconfinedDesc:
-      "This computer is unconfined ({{reason}}): jobs and host-side Git operations still run normally without OS sandbox isolation. On Linux, installing bubblewrap is recommended.",
+      "This computer is unconfined ({{reason}}): jobs and local host-side Git operations still run normally without OS sandbox isolation. On Linux, installing bubblewrap is recommended.",
     confinementUnknownDesc: "Confinement state will appear after this Node reports host capabilities.",
     execPolicyTitle: "Execution policy (policy.json)",
     execPolicyState: {

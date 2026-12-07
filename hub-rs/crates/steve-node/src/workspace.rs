@@ -172,16 +172,20 @@ pub(crate) fn record_host_git_security_refusal(err: &steve_confine::HostGitConfi
     Error::new(Code::Forbidden, err.to_string())
 }
 
+static HOST_GIT_UNCONFINED_WARNED: std::sync::Once = std::sync::Once::new();
+
 pub(crate) fn warn_if_host_git_unconfined(
     op: &'static str,
     wrapped: &steve_confine::WrappedHostGit,
 ) {
-    if let Some(reason) = wrapped.unconfined_reason.as_deref() {
-        tracing::warn!(
-            op,
-            reason,
-            "host-side git sandbox unavailable; running unconfined"
-        );
+    if let Some(reason) = wrapped.unconfined_reason.as_ref() {
+        HOST_GIT_UNCONFINED_WARNED.call_once(|| {
+            tracing::warn!(
+                first_op = op,
+                reason = %reason,
+                "host-side git sandbox unavailable; running local host git unconfined (subsequent operations are counted by steve_node_host_git_total)"
+            );
+        });
     }
 }
 
@@ -206,7 +210,17 @@ enum GitLaunch<'a> {
     },
     /// Networked remote Git lookup/fetch (`ls-remote`, `fetch`) using either an empty isolated
     /// staging `GIT_DIR` or an audited shadow `GIT_DIR`, never parsing untrusted repository config.
-    IsolatedRemote { git_dir: &'a Path },
+    IsolatedRemote { git_dir: &'a Path, op: &'static str },
+}
+
+impl GitLaunch<'_> {
+    fn op_name(&self) -> &'static str {
+        match self {
+            Self::ReadOnlyAudited(_) => "workspace_read",
+            Self::WriteAudited { .. } => "workspace_write",
+            Self::IsolatedRemote { op, .. } => op,
+        }
+    }
 }
 
 pub(crate) struct Commands {
@@ -597,15 +611,6 @@ impl Commands {
         Ok(())
     }
 
-    fn is_relative_local_remote(target: &str) -> bool {
-        !target.starts_with('/')
-            && !target.contains("://")
-            && !target.contains("::")
-            && target
-                .split_once(':')
-                .is_none_or(|(before, _)| before.contains('/'))
-    }
-
     /// Read `remote.<remote>.url` through the read-only audited sandbox and validate it with
     /// [`steve_node_api::validate_git_remote`].
     pub(crate) fn audited_remote_url(
@@ -647,7 +652,7 @@ impl Commands {
         };
         let target = validate_git_remote(&target)
             .map_err(|e| Error::new(Code::Invalid, format!("disallowed git remote URL: {e:?}")))?;
-        if Self::is_relative_local_remote(&target) {
+        if steve_node_api::is_relative_local_git_remote(&target) {
             let homes = self.host_git_homes();
             let roots = self.inner.roots();
             let repo_root = discover_git_root_within(dir, Some(&roots), Some(homes))
@@ -668,8 +673,22 @@ impl Commands {
         cap: usize,
         deadline: std::time::Duration,
     ) -> ApiResult<Ran> {
-        let target = self.audited_remote_url(dir, remote, deadline)?;
-        let empty_tmp = self.create_staging_tempdir(".steve-ls-remote-")?;
+        const OP: &str = "ls_remote_tags";
+        let started = std::time::Instant::now();
+        let target = match self.audited_remote_url(dir, remote, deadline) {
+            Ok(t) => t,
+            Err(e) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(e);
+            }
+        };
+        let empty_tmp = match self.create_staging_tempdir(".steve-ls-remote-") {
+            Ok(d) => d,
+            Err(e) => {
+                record_host_git_metrics(OP, "error", "none", started);
+                return Err(e);
+            }
+        };
         let unused_git_dir = empty_tmp.path().join("unused-git-dir");
         let r = self
             .run_full_with_launch(
@@ -682,6 +701,7 @@ impl Commands {
                 false,
                 GitLaunch::IsolatedRemote {
                     git_dir: &unused_git_dir,
+                    op: OP,
                 },
             )
             .map_err(Failed::into_api_error)?;
@@ -701,12 +721,29 @@ impl Commands {
         tags: bool,
         deadline: std::time::Duration,
     ) -> ApiResult<Ran> {
-        let target = self.audited_remote_url(dir, remote, deadline)?;
+        const OP: &str = "fetch_remote";
+        let started = std::time::Instant::now();
+        let target = match self.audited_remote_url(dir, remote, deadline) {
+            Ok(t) => t,
+            Err(e) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(e);
+            }
+        };
         let homes = self.host_git_homes();
         let roots = self.inner.roots();
-        let repo_root = discover_git_root_within(dir, Some(&roots), Some(homes))?
-            .ok_or_else(|| Error::new(Code::Invalid, "not a git repository"))?;
-        let shadow = AuditedShadowGitDir::build_for_repo_with_options(
+        let repo_root = match discover_git_root_within(dir, Some(&roots), Some(homes)) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(Error::new(Code::Invalid, "not a git repository"));
+            }
+            Err(e) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(e);
+            }
+        };
+        let shadow = match AuditedShadowGitDir::build_for_repo_with_options(
             &repo_root,
             homes,
             self.user_home(),
@@ -714,8 +751,20 @@ impl Commands {
                 allow_host_ssh: true,
                 ..Default::default()
             },
-        )?;
-        let empty_cwd = self.create_staging_tempdir(".steve-fetch-cwd-")?;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(e);
+            }
+        };
+        let empty_cwd = match self.create_staging_tempdir(".steve-fetch-cwd-") {
+            Ok(d) => d,
+            Err(e) => {
+                record_host_git_metrics(OP, "error", "none", started);
+                return Err(e);
+            }
+        };
         let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
         let mut args = vec!["fetch", "--quiet"];
         if tags {
@@ -738,6 +787,7 @@ impl Commands {
                 false,
                 GitLaunch::IsolatedRemote {
                     git_dir: &shadow.shadow_dir,
+                    op: OP,
                 },
             )
             .map_err(Failed::into_api_error)?;
@@ -755,8 +805,22 @@ impl Commands {
         remote: &str,
         deadline: std::time::Duration,
     ) -> ApiResult<Option<String>> {
-        let target = self.audited_remote_url(dir, remote, deadline)?;
-        let empty_tmp = self.create_staging_tempdir(".steve-symref-")?;
+        const OP: &str = "resolve_remote_default_branch";
+        let started = std::time::Instant::now();
+        let target = match self.audited_remote_url(dir, remote, deadline) {
+            Ok(t) => t,
+            Err(e) => {
+                record_host_git_metrics(OP, "rejected", "none", started);
+                return Err(e);
+            }
+        };
+        let empty_tmp = match self.create_staging_tempdir(".steve-symref-") {
+            Ok(d) => d,
+            Err(e) => {
+                record_host_git_metrics(OP, "error", "none", started);
+                return Err(e);
+            }
+        };
         let unused_git_dir = empty_tmp.path().join("unused-git-dir");
         let r = self
             .run_full_with_launch(
@@ -769,6 +833,7 @@ impl Commands {
                 false,
                 GitLaunch::IsolatedRemote {
                     git_dir: &unused_git_dir,
+                    op: OP,
                 },
             )
             .map_err(Failed::into_api_error)?;
@@ -955,6 +1020,8 @@ impl Commands {
             feeding,
             mut out,
             mut err,
+            metric,
+            wall_started,
         } = self.open_git_pipes(dir, args, env, input, &session, launch)?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1001,17 +1068,25 @@ impl Commands {
             let _ = drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
         }
         if !crate::procs::wait_gone(pid, started).gone() {
+            record_host_git_metrics(metric.0, "error", metric.1, wall_started);
             return Err(Failed::Pipe("git group stop uncertain".into()));
         }
-        self.inner
-            .j
-            .tx(|t| t.drop_proc(&session, pid))
-            .map_err(|e| Failed::Pipe(e.to_string()))?;
+        if let Err(e) = self.inner.j.tx(|t| t.drop_proc(&session, pid)) {
+            record_host_git_metrics(metric.0, "error", metric.1, wall_started);
+            return Err(Failed::Pipe(e.to_string()));
+        }
         if let Some(f) = feeding {
             let _ = f.join();
         }
+        let code = status.map(|s| s.code().unwrap_or(-1));
+        record_host_git_metrics(
+            metric.0,
+            if code == Some(0) { "ok" } else { "error" },
+            metric.1,
+            wall_started,
+        );
         Ok(Ran {
-            code: status.map(|s| s.code().unwrap_or(-1)),
+            code,
             stdout,
             truncated,
             stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
@@ -1032,13 +1107,18 @@ impl Commands {
         use std::io::Write;
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         use std::process::Stdio;
+        let wall_started = std::time::Instant::now();
+        let launch_op = launch.op_name();
         let path_env = std::env::var_os("PATH");
         let git_bin = steve_runtime::process::resolve_program(
             std::ffi::OsStr::new("git"),
             path_env.as_deref(),
             None,
         )
-        .map_err(|e| Failed::Pipe(e.to_string()))?;
+        .map_err(|e| {
+            record_host_git_metrics(launch_op, "error", "none", wall_started);
+            Failed::Pipe(e.to_string())
+        })?;
         let work_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let user_home = Some(self.inner.cfg.acp.user_home.as_path());
 
@@ -1054,10 +1134,8 @@ impl Commands {
             sh_args
         };
 
-        let mut audited_metric: Option<(&'static str, &'static str)> = None;
-        let mut cmd = match launch {
+        let (mut cmd, confine_label) = match launch {
             GitLaunch::ReadOnlyAudited(shadow) => {
-                let op = "workspace_read";
                 let sh_args = build_sh_args(LOCAL_ISOLATED_SAFE_CONFIG);
                 let mut readable = shadow.readable_paths();
                 if work_dir != shadow.work_tree {
@@ -1075,16 +1153,10 @@ impl Commands {
                         user_home,
                     )
                     .map_err(|e| {
-                        metrics::counter!(
-                            "steve_node_host_git_total",
-                            "op" => op,
-                            "outcome" => "refused",
-                            "confine" => "confined",
-                        )
-                        .increment(1);
+                        record_host_git_metrics(launch_op, "refused", "confined", wall_started);
                         Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
                     })?;
-                warn_if_host_git_unconfined(op, &wrapped);
+                warn_if_host_git_unconfined(launch_op, &wrapped);
                 let confine_label = wrapped.confine_label();
                 let prog = steve_runtime::process::resolve_program(
                     wrapped.program.as_os_str(),
@@ -1092,13 +1164,7 @@ impl Commands {
                     None,
                 )
                 .map_err(|e| {
-                    metrics::counter!(
-                        "steve_node_host_git_total",
-                        "op" => op,
-                        "outcome" => "error",
-                        "confine" => confine_label,
-                    )
-                    .increment(1);
+                    record_host_git_metrics(launch_op, "error", confine_label, wall_started);
                     Failed::Pipe(e.to_string())
                 })?;
                 let mut c = Command::new(&prog);
@@ -1116,11 +1182,9 @@ impl Commands {
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .env("LC_ALL", "C");
-                audited_metric = Some((op, confine_label));
-                c
+                (c, confine_label)
             }
             GitLaunch::WriteAudited { shadow, writable } => {
-                let op = "workspace_write";
                 let sh_args = build_sh_args(LOCAL_ISOLATED_SAFE_CONFIG);
                 let mut readable = shadow.readable_paths();
                 if work_dir != shadow.work_tree {
@@ -1140,16 +1204,10 @@ impl Commands {
                         user_home,
                     )
                     .map_err(|e| {
-                        metrics::counter!(
-                            "steve_node_host_git_total",
-                            "op" => op,
-                            "outcome" => "refused",
-                            "confine" => "confined",
-                        )
-                        .increment(1);
+                        record_host_git_metrics(launch_op, "refused", "confined", wall_started);
                         Failed::Forbidden(record_host_git_security_refusal(&e).safe_detail)
                     })?;
-                warn_if_host_git_unconfined(op, &wrapped);
+                warn_if_host_git_unconfined(launch_op, &wrapped);
                 let confine_label = wrapped.confine_label();
                 let prog = steve_runtime::process::resolve_program(
                     wrapped.program.as_os_str(),
@@ -1157,13 +1215,7 @@ impl Commands {
                     None,
                 )
                 .map_err(|e| {
-                    metrics::counter!(
-                        "steve_node_host_git_total",
-                        "op" => op,
-                        "outcome" => "error",
-                        "confine" => confine_label,
-                    )
-                    .increment(1);
+                    record_host_git_metrics(launch_op, "error", confine_label, wall_started);
                     Failed::Pipe(e.to_string())
                 })?;
                 let mut c = Command::new(&prog);
@@ -1181,10 +1233,9 @@ impl Commands {
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .env("LC_ALL", "C");
-                audited_metric = Some((op, confine_label));
-                c
+                (c, confine_label)
             }
-            GitLaunch::IsolatedRemote { git_dir } => {
+            GitLaunch::IsolatedRemote { git_dir, .. } => {
                 let sh_args = build_sh_args(HOST_GIT_SAFE_CONFIG);
                 let mut c = Command::new("/bin/sh");
                 c.args(&sh_args).current_dir(&work_dir);
@@ -1198,7 +1249,7 @@ impl Commands {
                     .env("GIT_ATTR_NOSYSTEM", "1")
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .env("LC_ALL", "C");
-                c
+                (c, "none")
             }
         };
         for (name, _) in std::env::vars_os() {
@@ -1215,28 +1266,9 @@ impl Commands {
             .stderr(Stdio::piped())
             .spawn()
         {
-            Ok(child) => {
-                if let Some((op, confine)) = audited_metric {
-                    metrics::counter!(
-                        "steve_node_host_git_total",
-                        "op" => op,
-                        "outcome" => "ok",
-                        "confine" => confine,
-                    )
-                    .increment(1);
-                }
-                child
-            }
+            Ok(child) => child,
             Err(e) => {
-                if let Some((op, confine)) = audited_metric {
-                    metrics::counter!(
-                        "steve_node_host_git_total",
-                        "op" => op,
-                        "outcome" => "error",
-                        "confine" => confine,
-                    )
-                    .increment(1);
-                }
+                record_host_git_metrics(launch_op, "error", confine_label, wall_started);
                 return Err(Failed::Pipe(e.to_string()));
             }
         };
@@ -1255,6 +1287,7 @@ impl Commands {
             drop(child.stdin.take());
             let _ = child.kill();
             let _ = child.wait();
+            record_host_git_metrics(launch_op, "error", confine_label, wall_started);
             return Err(Failed::Pipe(e.to_string()));
         }
         let mut pipe = child.stdin.take().expect("pipe");
@@ -1280,6 +1313,7 @@ impl Commands {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                record_host_git_metrics(launch_op, "error", confine_label, wall_started);
                 return Err(Failed::Pipe(
                     "cannot bound git pipes; process evidence retained".into(),
                 ));
@@ -1293,6 +1327,8 @@ impl Commands {
             feeding,
             out,
             err,
+            metric: (launch_op, confine_label),
+            wall_started,
         })
     }
 }
@@ -1306,6 +1342,8 @@ struct GitPipes {
     feeding: Option<std::thread::JoinHandle<()>>,
     out: std::process::ChildStdout,
     err: std::process::ChildStderr,
+    metric: (&'static str, &'static str),
+    wall_started: std::time::Instant,
 }
 
 /// Minimum `poll(2)` timeout (ms) when draining git pipes so we never busy-spin on sub-millisecond remainders.
@@ -3362,8 +3400,9 @@ fn run_untrusted_readonly_git(
 
 /// Safely check whether an untrusted Git checkout (standalone or linked worktree when
 /// `require_standalone == false`) has uncommitted or untracked changes (`git status --porcelain
-/// --ignore-submodules=all`), isolating repository config inside an audited shadow `GIT_DIR` +
-/// fail-closed read-only no-network OS sandbox.
+/// --ignore-submodules=all`), isolating repository config inside an audited shadow `GIT_DIR` and
+/// wrapping execution inside a read-only no-network OS sandbox when available (running unconfined
+/// when unavailable).
 pub(crate) fn untrusted_dirty_check_mode(
     dir: &Path,
     require_standalone: bool,
@@ -3388,8 +3427,8 @@ pub(crate) fn untrusted_dirty_check_mode(
 
 /// Safely check whether an untrusted standalone Git checkout at `dir` has uncommitted or untracked
 /// changes (`git status --porcelain --ignore-submodules=all`), refusing symlinked `.git` and
-/// isolating repository config inside an audited shadow `GIT_DIR` + fail-closed read-only
-/// no-network OS sandbox.
+/// isolating repository config inside an audited shadow `GIT_DIR` + read-only no-network OS
+/// sandbox when available (running unconfined when unavailable).
 pub fn untrusted_dirty_check(
     dir: &Path,
     confine: &steve_confine::Confine,
@@ -3400,9 +3439,9 @@ pub fn untrusted_dirty_check(
 }
 
 /// Safely read `HEAD` (`git rev-parse HEAD`) for an untrusted workspace directory (including
-/// repository subdirectories within allowed `roots`) using [`AuditedShadowGitDir`] + fail-closed
-/// read-only no-network OS sandbox. Returns `Ok(None)` when no repository exists within bounds;
-/// refuses symlinked `.git` with `Forbidden`.
+/// repository subdirectories within allowed `roots`) using [`AuditedShadowGitDir`] and a
+/// read-only no-network OS sandbox when available (running unconfined when unavailable). Returns
+/// `Ok(None)` when no repository exists within bounds; refuses symlinked `.git` with `Forbidden`.
 #[allow(clippy::too_many_arguments)]
 pub fn untrusted_head_of_within(
     dir: &Path,
@@ -3476,8 +3515,8 @@ pub(crate) fn fingerprint(dir: &Path) -> Option<Revision> {
 }
 
 /// [`fingerprint`] using the Node's active [`steve_confine::Confine`] handle and homes so host-side
-/// `git status` on Agent-writable directories never parses untrusted `.git/config` or escapes the
-/// fail-closed read-only no-network sandbox.
+/// `git status` on Agent-writable directories never parses untrusted `.git/config` and runs inside
+/// the read-only no-network sandbox when available (running unconfined when unavailable).
 pub fn fingerprint_in(
     dir: &Path,
     confine: &steve_confine::Confine,

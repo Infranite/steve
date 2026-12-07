@@ -671,7 +671,8 @@ export default {
     setupSaving: "正在登记项目…",
     setupInterrupted: "未收到最终结果；操作可能仍在 Hub 上进行。请先查看项目列表和目标目录，再决定是否重试。",
     cloneRemote: "Git 仓库地址",
-    cloneHint: "支持 HTTPS 和 SSH；请勿把密码或令牌写进地址。使用 Hub Node 已有的 Git 凭据，仅首次克隆，不自动拉取或推送。",
+    cloneHint:
+      "支持 HTTPS、HTTP、SSH、file:// 和本地绝对路径（禁止 ext::）；建议不要把密码或令牌写进地址。使用 Hub Node 已有的 Git 凭据，仅首次克隆，不自动拉取或推送。",
     cloneBranch: "分支（可选）",
     cloneDefault: "留空使用远端默认分支",
     cloneCreate: "克隆并新建",

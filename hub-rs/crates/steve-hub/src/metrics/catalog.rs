@@ -1390,12 +1390,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_host_git_seconds",
         Seconds,
         Buckets::Default,
-        "Duration of one host-side Git operation on an untrusted workspace. Label: op.",
+        "Duration of one host-side Git operation. Label: op.",
     ),
     MetricSpec::counter(
         "steve_node_host_git_total",
         Count,
-        "Host-side Git operations on untrusted workspaces. Labels: op, outcome (ok, rejected, refused, error), confine (confined, unavailable, none).",
+        "Host-side Git operations (local audited probes/writes and remote fetch, ls-remote, and clone). Labels: op, outcome (ok, rejected, refused, error), confine (confined, unavailable, none).",
     ),
     MetricSpec::counter(
         "steve_node_ingest_commits_total",

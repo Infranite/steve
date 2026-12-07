@@ -74,6 +74,24 @@ impl std::fmt::Display for HostGitConfineError {
 
 impl std::error::Error for HostGitConfineError {}
 
+/// Why a host-side Git invocation ran without an OS sandbox wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostGitUnconfinedReason {
+    /// Confinement backend is disabled or unavailable on this host.
+    BackendUnavailable(String),
+    /// Seatbelt backend was selected without both Steve and Node home paths configured.
+    MissingHomeDirs,
+}
+
+impl std::fmt::Display for HostGitUnconfinedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BackendUnavailable(why) => f.write_str(why),
+            Self::MissingHomeDirs => f.write_str("host git sandbox requires Steve and Node homes"),
+        }
+    }
+}
+
 /// Outcome of wrapping a host-side Git invocation against the Node's OS sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedHostGit {
@@ -81,7 +99,7 @@ pub struct WrappedHostGit {
     pub args: Vec<OsString>,
     /// `None` when confined in an active OS sandbox; `Some(reason)` when running unconfined
     /// because no sandbox backend or required home directory is available.
-    pub unconfined_reason: Option<String>,
+    pub unconfined_reason: Option<HostGitUnconfinedReason>,
 }
 
 impl WrappedHostGit {
@@ -429,8 +447,10 @@ impl Confine {
     /// network-disabled OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) when available,
     /// hiding Steve/Node control planes and sensitive user-home directories and optionally opening
     /// ONLY the single validated `shadow_git_dir` (direct child of `<node_home>/staging/`)
-    /// read-only. When confinement or Steve/Node homes are unavailable, returns an unconfined
-    /// [`WrappedHostGit`] with `unconfined_reason` set; still rejects invalid `shadow_git_dir`.
+    /// read-only. When an active sandbox backend with configured homes is used, an invalid
+    /// `shadow_git_dir` is rejected with [`HostGitConfineError::InvalidShadowDir`]; when
+    /// confinement or Steve/Node homes are unavailable, returns an unconfined [`WrappedHostGit`]
+    /// without validating `shadow_git_dir`.
     #[allow(clippy::too_many_arguments)]
     pub fn wrap_readonly_host_git(
         &self,
@@ -445,7 +465,7 @@ impl Confine {
             Backend::Off(why) => Ok(WrappedHostGit {
                 program,
                 args,
-                unconfined_reason: Some(why.clone()),
+                unconfined_reason: Some(HostGitUnconfinedReason::BackendUnavailable(why.clone())),
             }),
             Backend::Seatbelt {
                 rules,
@@ -456,9 +476,7 @@ impl Confine {
                     return Ok(WrappedHostGit {
                         program,
                         args,
-                        unconfined_reason: Some(
-                            "host git sandbox requires Steve and Node homes".into(),
-                        ),
+                        unconfined_reason: Some(HostGitUnconfinedReason::MissingHomeDirs),
                     });
                 };
                 if shadow_git_dir.is_some()
@@ -524,8 +542,10 @@ impl Confine {
     /// housekeeping cleanup, branch deletion) inside a network-disabled OS sandbox when available,
     /// hiding Steve/Node control planes and sensitive user-home directories while permitting writes
     /// strictly to validated non-protected `writable` paths and an optional single
-    /// `shadow_git_dir`. When confinement is unavailable, returns an unconfined [`WrappedHostGit`]
-    /// with `unconfined_reason` set; still rejects invalid `shadow_git_dir`.
+    /// `shadow_git_dir`. When an active sandbox backend with configured homes is used, an invalid
+    /// `shadow_git_dir` is rejected with [`HostGitConfineError::InvalidShadowDir`]; when
+    /// confinement or Steve/Node homes are unavailable, returns an unconfined [`WrappedHostGit`]
+    /// without validating `shadow_git_dir`.
     #[allow(clippy::too_many_arguments)]
     pub fn wrap_confined_host_git_write(
         &self,
@@ -542,7 +562,7 @@ impl Confine {
             Backend::Off(why) => Ok(WrappedHostGit {
                 program,
                 args,
-                unconfined_reason: Some(why.clone()),
+                unconfined_reason: Some(HostGitUnconfinedReason::BackendUnavailable(why.clone())),
             }),
             Backend::Seatbelt {
                 rules,
@@ -553,9 +573,7 @@ impl Confine {
                     return Ok(WrappedHostGit {
                         program,
                         args,
-                        unconfined_reason: Some(
-                            "host git sandbox requires Steve and Node homes".into(),
-                        ),
+                        unconfined_reason: Some(HostGitUnconfinedReason::MissingHomeDirs),
                     });
                 };
                 if shadow_git_dir.is_some()
@@ -4803,7 +4821,10 @@ fn host_git_wrappers_return_unconfined_when_off_and_reject_invalid_shadow() {
             .expect("readonly host git falls back unconfined");
         assert!(!ro.is_confined());
         assert_eq!(ro.confine_label(), "unavailable");
-        assert!(ro.unconfined_reason.is_some());
+        assert!(matches!(
+            ro.unconfined_reason,
+            Some(HostGitUnconfinedReason::BackendUnavailable(_))
+        ));
         assert_eq!(ro.program, PathBuf::from("/usr/bin/git"));
         assert_eq!(ro.args, ro_args);
 
@@ -4821,7 +4842,10 @@ fn host_git_wrappers_return_unconfined_when_off_and_reject_invalid_shadow() {
             .expect("write host git falls back unconfined");
         assert!(!wr.is_confined());
         assert_eq!(wr.confine_label(), "unavailable");
-        assert!(wr.unconfined_reason.is_some());
+        assert!(matches!(
+            wr.unconfined_reason,
+            Some(HostGitUnconfinedReason::BackendUnavailable(_))
+        ));
         assert_eq!(wr.program, PathBuf::from("/usr/bin/git"));
         assert_eq!(wr.args, wr_args);
     }
