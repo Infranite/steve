@@ -4030,13 +4030,15 @@ async fn b46_owner_pr_infra_auto_reruns_within_budget_and_opens_one_card_past_bu
         })
         .collect();
     assert_eq!(rerun_audits.len(), 3, "expected 3 auto-rerun audit entries");
-    for used in 1..=3u64 {
+    for (idx, used) in (1..=3u64).enumerate() {
+        let expected_run = run_ids[idx];
         assert!(
-            rerun_audits
-                .iter()
-                .any(|e| e.detail["budget_used"] == json!(used)
-                    && e.detail["outcome"] == json!("done")),
-            "missing audit for budget_used={used}: {:?}",
+            rerun_audits.iter().any(|e| {
+                e.detail["budget_used"] == json!(used)
+                    && e.detail["outcome"] == json!("done")
+                    && e.detail["rerun_done"] == json!([expected_run])
+            }),
+            "missing audit for budget_used={used} run={expected_run}: {:?}",
             rerun_audits
         );
     }
@@ -4219,7 +4221,57 @@ async fn b46_owner_pr_infra_auto_reruns_within_budget_and_opens_one_card_past_bu
     assert_eq!(open3.len(), 1);
     assert_eq!(open3[0].subject_type, steve_types::GH_CI_RERUN);
 
-    // Closing the PR must clear persisted `poll_state["owner_pr_auto_reruns"]` for that PR.
+    // A stale "closed" webhook must not clear persisted `owner_pr_auto_reruns` state or expire the open card.
+    let stale_closed_json = h.fake.with(|w| {
+        let mut stale = w
+            .pulls
+            .iter()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake")
+            .clone();
+        stale.state = "closed".into();
+        stale.updated -= 120;
+        stale.closed_at = Some(stale.updated);
+        w.pull_json(&stale)
+    });
+    let stale_close_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": stale_closed_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit stale pull_request close");
+    assert_eq!(stale_close_res.status, 202);
+    settle_all(&h).await;
+    let poll_after_stale_close = h
+        .env
+        .store()
+        .read(|r| {
+            steve_store::github::Repositories::new(r)
+                .poll_state(&h.repo)
+                .map(|opt| opt.unwrap_or(Value::Null))
+        })
+        .expect("read poll_state after stale close");
+    assert!(
+        poll_after_stale_close["owner_pr_auto_reruns"]
+            .get(&pr_id)
+            .is_some(),
+        "stale closed PR webhook must preserve owner_pr_auto_reruns: {poll_after_stale_close}"
+    );
+    assert_eq!(
+        h.env.store().decisions().open(WS).unwrap().len(),
+        1,
+        "stale closed PR webhook must leave open gh_ci_rerun card open"
+    );
+
+    // Closing the PR freshly must clear persisted `poll_state["owner_pr_auto_reruns"]` for that PR.
     h.fake.with(|w| {
         let pull = w
             .pulls
@@ -4257,7 +4309,10 @@ async fn b46_owner_pr_infra_auto_reruns_within_budget_and_opens_one_card_past_bu
                 .is_none(),
         "closing PR must clear poll_state owner_pr_auto_reruns: {poll_after_close}"
     );
-    let _ = run_ids;
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "fresh closed PR webhook must expire remaining gh_ci_rerun card"
+    );
 }
 
 async fn emit_two_infra_failures(h: &H, branch: &str, sha_a: &str, sha_b: &str) {

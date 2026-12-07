@@ -111,7 +111,7 @@ pub(crate) struct Effects {
     /// PR owner CI-failure chat notice outcomes recorded after commit.
     pub(crate) notice_metrics: Vec<&'static str>,
     /// Automatic owner-PR CI rerun reservation outcomes recorded after commit.
-    pub(crate) auto_rerun_metrics: Vec<&'static str>,
+    pub(crate) auto_rerun_metrics: Vec<crate::after::AutoRerunOutcome>,
     /// Typed GitHub thread-notice lifecycle metrics recorded after commit.
     pub(crate) github_notice_metrics: Vec<crate::ci_triage::NoticeMetric>,
 }
@@ -738,8 +738,7 @@ impl GitHub {
             record_ci_owner_notice(outcome);
         }
         for outcome in auto_rerun_metrics {
-            metrics::counter!("steve_github_ci_auto_rerun_total", "outcome" => outcome)
-                .increment(1);
+            outcome.record_metric();
         }
         for metric in github_notice_metrics {
             metric.record();
@@ -2158,7 +2157,12 @@ impl GitHub {
                 .collect()
         });
         let is_open = row.state == "open";
-        if assignees_opt.is_some() || !is_open {
+        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
+            (Some(p), Some(t)) => t >= p.updated,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if assignees_opt.is_some() || (!is_open && is_fresh_pr_view) {
             let mut repos = steve_store::github::Repositories::new(tx);
             if let Some(mut st) = repos.poll_state(&repo.id)? {
                 let mut dirty = false;
@@ -2167,7 +2171,7 @@ impl GitHub {
                         &mut st, &row.id, is_open, assignees,
                     );
                 }
-                if !is_open {
+                if !is_open && is_fresh_pr_view {
                     dirty |= crate::ci_triage::clear_pr_auto_rerun_state(&mut st, &row.id);
                 }
                 if dirty {
@@ -2175,11 +2179,6 @@ impl GitHub {
                 }
             }
         }
-        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
-            (Some(p), Some(t)) => t >= p.updated,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
         if !is_open && is_fresh_pr_view {
             crate::ci_triage::expire_stale_ci_decisions(
                 tx,
@@ -2975,7 +2974,8 @@ impl GitHub {
                                         && classification.category
                                             == CiFailureCategory::Infrastructure
                                     {
-                                        fx.auto_rerun_metrics.push("budget_exhausted");
+                                        fx.auto_rerun_metrics
+                                            .push(crate::after::AutoRerunOutcome::BudgetExhausted);
                                     }
                                     open_or_merge_ci_rerun_decision(
                                         tx,

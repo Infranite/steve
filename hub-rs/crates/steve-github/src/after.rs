@@ -12,6 +12,39 @@ use crate::sync::Effects;
 
 pub const TOPIC: &str = "github.after";
 pub const VERSION: i64 = 1;
+/// Maximum characters retained in `github.ci_auto_rerun` signal summaries.
+const AUTO_RERUN_SUMMARY_MAX_CHARS: usize = 200;
+
+/// Typed outcome labels recorded for `steve_github_ci_auto_rerun_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoRerunOutcome {
+    Done,
+    Reconciled,
+    Partial,
+    Failed,
+    Unknown,
+    SkippedStale,
+    BudgetExhausted,
+}
+
+impl AutoRerunOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Reconciled => "reconciled",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::SkippedStale => "skipped_stale",
+            Self::BudgetExhausted => "budget_exhausted",
+        }
+    }
+
+    pub(crate) fn record_metric(self) {
+        metrics::counter!("steve_github_ci_auto_rerun_total", "outcome" => self.as_str())
+            .increment(1);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct After {
@@ -285,7 +318,7 @@ impl GitHub {
                 connection,
                 r,
                 pr_opt.as_ref(),
-                "skipped_stale",
+                AutoRerunOutcome::SkippedStale,
                 &summary,
                 Vec::new(),
                 None,
@@ -311,7 +344,7 @@ impl GitHub {
                 connection,
                 r,
                 pr_opt.as_ref(),
-                "failed",
+                AutoRerunOutcome::Failed,
                 &summary,
                 Vec::new(),
                 Some(&err),
@@ -326,11 +359,7 @@ impl GitHub {
             Err(f) => match f.why {
                 crate::effects::Why::Wait => return Err(f.message),
                 crate::effects::Why::Unknown => {
-                    metrics::counter!(
-                        "steve_github_ci_auto_rerun_total",
-                        "outcome" => "unknown"
-                    )
-                    .increment(1);
+                    AutoRerunOutcome::Unknown.record_metric();
                     return Err(f.message);
                 }
                 crate::effects::Why::Refused | crate::effects::Why::Stuck => {
@@ -347,7 +376,7 @@ impl GitHub {
                         connection,
                         r,
                         pr_opt.as_ref(),
-                        "failed",
+                        AutoRerunOutcome::Failed,
                         &summary,
                         Vec::new(),
                         Some(&f.message),
@@ -366,7 +395,7 @@ impl GitHub {
 
         let update_exec = |f: &dyn Fn(&mut crate::ci_triage::OwnerPrAutoRerunExec)| {
             let ts = self.now();
-            let _ = self.store().write(|tx| {
+            if let Err(err) = self.store().write(|tx| {
                 let mut repos = steve_store::github::Repositories::new(tx);
                 if let Some(mut st) = repos.poll_state(&r.repo_id)?
                     && crate::ci_triage::update_owner_pr_auto_rerun_exec(
@@ -381,7 +410,15 @@ impl GitHub {
                     repos.set_poll_state(&r.repo_id, &st)?;
                 }
                 Ok::<_, steve_store::StoreError>(())
-            });
+            }) {
+                tracing::warn!(
+                    repo = %r.repo_full_name,
+                    pr = r.pr_number,
+                    external_id = %r.external_id,
+                    error = %err,
+                    "failed to persist auto-rerun execution checkpoint"
+                );
+            }
         };
 
         match crate::accept::execute_rerun_failed_jobs(
@@ -408,11 +445,7 @@ impl GitHub {
                 update_exec(&|e| {
                     e.error = Some(error.clone());
                 });
-                metrics::counter!(
-                    "steve_github_ci_auto_rerun_total",
-                    "outcome" => "unknown"
-                )
-                .increment(1);
+                AutoRerunOutcome::Unknown.record_metric();
                 Err(error)
             }
             crate::accept::RerunExecOutcome::Failed { error } => {
@@ -429,7 +462,7 @@ impl GitHub {
                     connection,
                     r,
                     pr_opt.as_ref(),
-                    "failed",
+                    AutoRerunOutcome::Failed,
                     &summary,
                     Vec::new(),
                     Some(&error),
@@ -445,7 +478,7 @@ impl GitHub {
             } => {
                 let (outcome, summary) = if let Some(ref err) = partial_error {
                     (
-                        "partial",
+                        AutoRerunOutcome::Partial,
                         steve_i18n::t!(
                             "github.ci.auto_rerun_partial",
                             number = r.pr_number,
@@ -458,7 +491,11 @@ impl GitHub {
                     )
                 } else {
                     (
-                        if reconciled { "reconciled" } else { "done" },
+                        if reconciled {
+                            AutoRerunOutcome::Reconciled
+                        } else {
+                            AutoRerunOutcome::Done
+                        },
                         steve_i18n::t!(
                             "github.ci.auto_rerun_done",
                             number = r.pr_number,
@@ -493,20 +530,21 @@ impl GitHub {
         connection: &str,
         r: &AutoRerun,
         pr: Option<&steve_store::github::PrRow>,
-        outcome: &'static str,
+        outcome: AutoRerunOutcome,
         summary: &str,
         done: Vec<i64>,
         error: Option<&str>,
         now: i64,
     ) -> Result<(), String> {
         let link_key = format!("{connection}:{}", r.external_id);
+        let outcome_str = outcome.as_str();
         let detail = serde_json::json!({
             "repo": r.repo_full_name,
             "pr_number": r.pr_number,
             "head_sha": r.head_sha,
             "runs": r.run_ids,
             "rerun_done": done,
-            "outcome": outcome,
+            "outcome": outcome_str,
             "budget_used": r.budget_used,
             "budget_limit": r.budget_limit,
             "summary": summary,
@@ -553,7 +591,7 @@ impl GitHub {
                         now,
                         |exec| {
                             exec.audit_written = true;
-                            exec.outcome = Some(outcome.to_owned());
+                            exec.outcome = Some(outcome_str.to_owned());
                             exec.summary = Some(summary.to_owned());
                             exec.error = error.map(ToOwned::to_owned);
                             exec.finished = true;
@@ -568,7 +606,7 @@ impl GitHub {
         if !claimed {
             return Ok(());
         }
-        metrics::counter!("steve_github_ci_auto_rerun_total", "outcome" => outcome).increment(1);
+        outcome.record_metric();
         let ev = SignalEvent {
             type_key: "github.ci_auto_rerun".into(),
             external_id: format!("auto_rerun:{}", r.external_id),
@@ -585,7 +623,7 @@ impl GitHub {
                 "head_sha": r.head_sha,
                 "runs": r.run_ids,
                 "rerun_done": detail["rerun_done"],
-                "outcome": outcome,
+                "outcome": outcome_str,
                 "budget_used": r.budget_used,
                 "budget_limit": r.budget_limit,
                 "error": error,
@@ -610,10 +648,13 @@ impl GitHub {
 }
 
 fn truncate_summary(s: &str) -> String {
-    if s.chars().count() <= 200 {
+    if s.chars().count() <= AUTO_RERUN_SUMMARY_MAX_CHARS {
         return s.to_owned();
     }
-    let mut out: String = s.chars().take(199).collect();
+    let mut out: String = s
+        .chars()
+        .take(AUTO_RERUN_SUMMARY_MAX_CHARS.saturating_sub(1))
+        .collect();
     out.push('…');
     out
 }
