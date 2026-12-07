@@ -82,7 +82,7 @@ pub struct Space<'a> {
     pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
     pub disclosure: &'a str,
-    pub muted: bool,
+    pub participation_mode: steve_types::ParticipationMode,
     pub platform: Option<&'a str>,
     pub now: i64,
 }
@@ -141,12 +141,19 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
             |row| row.get::<String>(0),
         )? {
             see(w, n.ws, &existing, n.connection, n.platform, n.now)?;
-            ensure_settings(w, n.ws, &existing, n.disclosure, n.muted, n.now)?;
+            ensure_settings(
+                w,
+                n.ws,
+                &existing,
+                n.disclosure,
+                n.participation_mode,
+                n.now,
+            )?;
         }
         return Ok(false);
     }
     see(w, n.ws, &id, n.connection, n.platform, n.now)?;
-    ensure_settings(w, n.ws, &id, n.disclosure, n.muted, n.now)?;
+    ensure_settings(w, n.ws, &id, n.disclosure, n.participation_mode, n.now)?;
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: n.ws.into(),
@@ -162,7 +169,7 @@ pub fn ensure_settings(
     ws: &str,
     space: &str,
     disclosure: &str,
-    muted: bool,
+    participation_mode: steve_types::ParticipationMode,
     now: i64,
 ) -> Result<bool> {
     Ok(w.exec(
@@ -172,7 +179,7 @@ pub fn ensure_settings(
                 "space_id",
                 "workspace_id",
                 "disclosure",
-                "muted",
+                "participation_mode",
                 "item_defaults",
                 "updated",
             ])
@@ -180,7 +187,7 @@ pub fn ensure_settings(
                 space.into(),
                 ws.into(),
                 disclosure.into(),
-                i64::from(muted).into(),
+                participation_mode.code().into(),
                 json!({"tags": [], "project_id": null, "bot_id": null})
                     .to_string()
                     .into(),

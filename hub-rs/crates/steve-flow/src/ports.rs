@@ -6,12 +6,18 @@
 //! `Modules::gateway`).
 
 use async_trait::async_trait;
+use steve_store::PendingLinkSpec;
+use steve_types::{
+    CiFailureProposalData, IntakeOutcome, ItemIntakePath, ItemProposalSample, SourceRef,
+};
 
-/// An item a schedule creates (steve-core `CreateItem`).
+/// An item a schedule or explicit owner action creates (steve-core `CreateItem`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemRequest {
     /// Explicit requester of a personal schedule; None retains workspace service semantics.
     pub requester: Option<String>,
+    /// Required explicit origin for the created work item (never guessed downstream).
+    pub requested_by: steve_types::RequestedBy,
     pub ws: String,
     pub title: String,
     pub goal: String,
@@ -33,27 +39,6 @@ pub struct ItemRequest {
     pub accept_auto: bool,
     /// The flow run that asked for it (for logs; the `from` link is written by this module).
     pub run_id: String,
-}
-
-impl Default for ItemRequest {
-    fn default() -> Self {
-        Self {
-            requester: None,
-            ws: String::new(),
-            title: String::new(),
-            goal: String::new(),
-            bot: None,
-            node_tag: None,
-            project: None,
-            tag_ids: Vec::new(),
-            source: (String::new(), steve_types::ItemSourceKind::Sched),
-            propose: false,
-            proposal_prompt: None,
-            proposal_draft: None,
-            accept_auto: false,
-            run_id: String::new(),
-        }
-    }
 }
 
 /// Request to atomically create/reopen a daily digest parent and create a child batch item (#1202).
@@ -85,6 +70,35 @@ pub struct DigestBatchCreated {
     pub batch_no: i64,
 }
 
+/// An inferred item candidate produced by an event/channel/mail/GitHub path that must pass
+/// through `steve-core`'s intake gate ([`Core::submit_item_candidate`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemCandidateRequest {
+    pub ws: String,
+    pub title: String,
+    pub goal: String,
+    pub bot: Option<String>,
+    pub node_tag: Option<String>,
+    pub project: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub source: (String, steve_types::ItemSourceKind),
+    pub accept_auto: bool,
+    pub run_id: String,
+    pub title_fallback: bool,
+    pub path: ItemIntakePath,
+    pub source_ref: SourceRef,
+    pub source_label: String,
+    pub sender_name: Option<String>,
+    pub space_id: Option<String>,
+    pub summary: String,
+    pub link_host: Option<String>,
+    pub sample: Option<ItemProposalSample>,
+    pub fold_key_override: Option<String>,
+    pub ci_failure: Option<CiFailureProposalData>,
+    pub links: Vec<PendingLinkSpec>,
+    pub tier_decide: Option<bool>,
+}
+
 /// Typed failure returned by [`Core::supplement`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SupplementError {
@@ -103,6 +117,11 @@ pub enum SupplementError {
 pub trait Core: Send + Sync {
     /// `createItem(...)` (+ `accept_mode=auto` when asked); returns the item id (`ST-12`).
     async fn create_item(&self, req: ItemRequest) -> Result<String, String>;
+    /// Submits an inferred item candidate through `steve-core`'s intake gate.
+    async fn submit_item_candidate(
+        &self,
+        req: ItemCandidateRequest,
+    ) -> Result<IntakeOutcome, String>;
     /// `itemAction(id, "pause", "steve")`.
     async fn pause_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
     /// `itemAction(id, "resume", "steve")`.

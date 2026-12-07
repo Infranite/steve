@@ -152,8 +152,17 @@ fn create_item(store: &Store, ws: &str, title: &str, goal: &str) -> steve_store:
                 title: title.into(),
                 goal: goal.into(),
                 bot_id,
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![tag],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -387,7 +396,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                         membership_verified_conn: None,
                         has_external: false,
                         disclosure: "public",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("feishu"),
                         now,
                     },
@@ -589,7 +598,10 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         let settings = store
             .read(|r| steve_channels::spaces::settings(r, &space_id))
             .unwrap();
-        assert!(settings.muted);
+        assert_eq!(
+            settings.participation_mode,
+            steve_types::ParticipationMode::Record
+        );
     }
 
     // 3. flow_run (module)

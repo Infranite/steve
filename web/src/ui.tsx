@@ -7,7 +7,7 @@ import { ActorAvatar } from "@/components/actor-avatar"
 import { MineButton } from "@/mine"
 import { LANGS, lang, setLang, useT, type Lang } from "@/i18n"
 import { cn } from "cn"
-import { itemDisplayState, itemDisplayStatus } from "@/store"
+import { itemDisplayStatus } from "@/store"
 import { ScrollArea } from "@/components/affect/scroll-area-clean"
 import { ChevronLeftIcon, ListTodoIcon, MoonIcon, SearchIcon, SunIcon, MonitorIcon, XIcon, CircleCheckIcon, ChevronRightIcon, CircleAlertIcon, InfoIcon, TriangleAlertIcon, CircleAlertIcon as RelFailIcon, CircleCheckIcon as RelOkIcon, MegaphoneIcon as RelRunIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -22,7 +22,6 @@ import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { ANALYSIS_REPORT_UNREADABLE_KEY, analysisReportDotStatus, analysisReportLabelKey, analysisReportShortKey, closedAnalysisReportDisplay } from "@/analysis-report"
 import { emit, ST, SS, tagCatLabel, tagLabel, tagDesc, botName, tag, isKind, sortTags, type Rel } from "@/store"
 import "@/themes" /* the appearance chosen on this device, on <html> before the first paint */
 import { nativeBridge } from "@/hub"
@@ -642,14 +641,10 @@ export function useCommandShortcut(enabled: boolean) {
 }
 
 export function ItemRef({ id }: { id: string }) {
-  const t = useT()
   const i = getItem(id)
   if (!i) return null
   const bot = botName(i.b)
   const progress = i.progress.trim()
-  const reportDisplay = closedAnalysisReportDisplay(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport)
-  const closedReport = reportDisplay?.kind === "report" ? reportDisplay.report : undefined
-  const unreadableReport = reportDisplay?.kind === "unreadable"
   return (
     <UIItem variant="outline" size="sm" render={<button type="button" onClick={() => go("#/items/" + id)} />} data-item-ref={id} className="mt-3 w-full max-w-md rounded-xl border-transparent bg-card text-left shadow-[var(--lift)] hover:bg-card hover:shadow-[var(--lift-hover)] anim-in">
       <ItemMedia variant="icon" className="rounded-lg bg-muted text-muted-foreground"><ListTodoIcon className="size-4" strokeWidth={1.5} /></ItemMedia>
@@ -662,27 +657,7 @@ export function ItemRef({ id }: { id: string }) {
         </ItemDescription>
       </ItemContent>
       <ItemActions>
-        {closedReport ? (
-          <span
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote text-muted-foreground"
-            data-analysis-report-status={closedReport.state}
-            title={t(analysisReportLabelKey(closedReport))}
-          >
-            <StatusDot s={analysisReportDotStatus(closedReport.state)} />
-            {t(analysisReportShortKey(closedReport.state))}
-          </span>
-        ) : unreadableReport ? (
-          <span
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
-            data-analysis-report-status="unreadable"
-            title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-          >
-            <StatusDot s="idle" />
-            {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-          </span>
-        ) : (
-          <Status s={itemDisplayStatus(i)} />
-        )}
+        <Status s={itemDisplayStatus(i)} />
       </ItemActions>
     </UIItem>
   )

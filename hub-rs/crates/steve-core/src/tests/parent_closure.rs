@@ -9,15 +9,23 @@ fn child(k: &Kit, parent: &str) -> String {
         .item_create(
             WS,
             &NewItem {
-                tags: k.task_tags(WS),
                 title: "child".into(),
                 goal: "unfinished".into(),
                 bot_id: "dev".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
                 parent: Some(Parent {
                     item: Some(Some(parent.into())),
                     ..Default::default()
                 }),
-                ..Default::default()
+                tags: k.task_tags(WS),
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Derived {
+                    parent: parent.to_owned(),
+                },
             },
         )
         .unwrap()

@@ -450,9 +450,20 @@ mod tests {
                 &NewItem {
                     title: "对话整理 · 12-07".into(),
                     goal: "每日整理汇总".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Active),
                     source: Some(("定时整理".into(), steve_types::ItemSourceKind::DigestParent)),
-                    ..Default::default()
+                    parent: None,
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Schedule {
+                            flow_id: "flw_digest".into(),
+                        },
+                    },
                 },
             )
             .unwrap()
@@ -465,12 +476,21 @@ mod tests {
                 &NewItem {
                     title: "对话整理 · 12-07 · 第 1 批".into(),
                     goal: "第 1 批".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Closed),
+                    source: None,
                     parent: Some(Parent {
                         item: Some(Some(parent.id.clone())),
                         ..Default::default()
                     }),
-                    ..Default::default()
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Derived {
+                        parent: parent.id.clone(),
+                    },
                 },
             )
             .unwrap()
@@ -483,12 +503,21 @@ mod tests {
                 &NewItem {
                     title: "对话整理 · 12-07 · 第 2 批".into(),
                     goal: "第 2 批".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Active),
+                    source: None,
                     parent: Some(Parent {
                         item: Some(Some(parent.id.clone())),
                         ..Default::default()
                     }),
-                    ..Default::default()
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Derived {
+                        parent: parent.id.clone(),
+                    },
                 },
             )
             .unwrap()
@@ -657,8 +686,20 @@ mod tests {
                 &NewItem {
                     title: "对话整理 · 12-07".into(),
                     goal: "汇总".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Active),
-                    ..Default::default()
+                    source: None,
+                    parent: None,
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Schedule {
+                            flow_id: "flw_sec".into(),
+                        },
+                    },
                 },
             )
             .unwrap()
@@ -671,12 +712,21 @@ mod tests {
                 &NewItem {
                     title: "对话整理 · 12-07 · 第 1 批".into(),
                     goal: "第 1 批".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
                     phase: Some(ItemPhase::Active),
+                    source: None,
                     parent: Some(Parent {
                         item: Some(Some(parent.id.clone())),
                         ..Default::default()
                     }),
-                    ..Default::default()
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Derived {
+                        parent: parent.id.clone(),
+                    },
                 },
             )
             .unwrap()

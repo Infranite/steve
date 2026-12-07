@@ -110,8 +110,6 @@ pub enum NoticeCause<'a> {
         node_id: &'a str,
         harness_id: &'a str,
     },
-    /// Workspace GitHub analysis blocked because no usable harness is currently available.
-    GithubAnalysisHarnessBlocked,
     /// Rollback report in `releases/rollback.json` not bound to any tracked item.
     UnlinkedRollback { version: &'a str },
     /// Release report in `releases/result.json` not bound to any tracked item.
@@ -153,7 +151,6 @@ impl NoticeCause<'_> {
                 escape_key_part(normalize_key_part(node_id)),
                 escape_key_part(normalize_key_part(harness_id))
             ),
-            Self::GithubAnalysisHarnessBlocked => "github.analysis.harness_blocked".to_owned(),
             Self::UnlinkedRollback { version } => format!(
                 "release.rollback_unlinked:{}",
                 escape_key_part(normalize_key_part(version))

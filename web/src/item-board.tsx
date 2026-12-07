@@ -1,12 +1,11 @@
 /* The items board, on affectUI's Agent Inbox, with Steve's own data: every item's one state (item-state.ts via
  * itemDisplayState) decides its column the way the items page counts and filters it (item-lanes.ts).
  * Plan counts are projected with the list. The plan text is loaded when the item is opened. */
-import { partitionDoneAndReports } from "@/analysis-report"
 import { AgentInbox, type AgentTask } from "@/components/affect/agent-inbox"
 import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { besideState, laneOf } from "@/item-lanes"
 import { stepOf } from "@/running-pill"
-import { botName, isClosedReportItem, itemDisplayState, type Item } from "@/store"
+import { botName, itemDisplayState, type Item } from "@/store"
 import { go, Meta, Tags } from "@/ui"
 import { dueLabel, ProjectChip } from "@/view-shared"
 import { useT } from "@/i18n"
@@ -14,8 +13,7 @@ import { useT } from "@/i18n"
 /** `cap`: the Done column shows this many until you ask for all of them, as the list folds its closed groups */
 export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
   const t = useT()
-  const { done: boardItems, reports } = partitionDoneAndReports(excludeFoldedDigestChildren(xs), isClosedReportItem)
-  const tasks: AgentTask[] = boardItems.flatMap((i) => {
+  const tasks: AgentTask[] = excludeFoldedDigestChildren(xs).flatMap((i) => {
     const s = itemDisplayState(i), lane = laneOf(s)
     if (!lane) return []
     const said = t(`views:itemState.${s.kind}`)
@@ -40,11 +38,6 @@ export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
         labels={{ needs: t("views:board.needs"), running: t("views:board.running"), paused: t("views:board.paused"), done: t("views:board.done"), waitingState: t("views:board.waiting"), runningState: t("views:board.runningState"),
           doneState: t("views:board.doneState"), failedState: t("views:board.failed"), doneIn: t("views:board.doneIn"), empty: t("views:board.empty"), open: t("views:board.open"),
           showAll: t("views:board.showAll"), collapse: t("views:board.collapse"), summary: t("views:board.summary"), progress: t("views:board.progress") }} />
-      {reports.length > 0 && (
-        <div className="mt-3 px-1 type-footnote text-muted-foreground" data-board-reports={reports.length}>
-          {t("pages:chatTodos.autoReports", { count: reports.length })}
-        </div>
-      )}
     </div>
   )
 }

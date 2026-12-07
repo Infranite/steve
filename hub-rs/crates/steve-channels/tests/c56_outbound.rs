@@ -309,7 +309,7 @@ async fn setup_full(as_user: Option<Arc<dyn ActAsUser>>, decl: Option<ChannelDec
                         bot_count: None,
                         membership_verified_conn: None,
                         has_external: false,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: None,
                     },
@@ -1506,6 +1506,9 @@ async fn run_action(h: &H, a: &dyn Action, cfg: Value, context: Value) -> (NodeO
         dry_run: false,
         sender: Value::Null,
         effects: Default::default(),
+        pending_links: vec![],
+        source_ref_override: None,
+        path_override: None,
     };
     let o = a.run(&mut cx, &cfg, &Value::Null).await;
     let out = match &o {
@@ -2417,8 +2420,14 @@ async fn attention_quiet_and_blocked_against_trigger_words() {
     assert_eq!(i.next, Next::Handle);
     assert_eq!(i.response.expect("r").act, Act::Draft);
 
-    // 只记录 (muted) with drafting rules: the rules are shown as not applying, /bot still works
-    let v = req(&h.api, "PATCH", &path, Some(json!({"muted": true}))).await;
+    // 只记录 (participation_mode=record) with drafting rules: the rules are shown as not applying, /bot still works
+    let v = req(
+        &h.api,
+        "PATCH",
+        &path,
+        Some(json!({"participation_mode": "record"})),
+    )
+    .await;
     assert_eq!(v["role"], "record");
     assert!(has_conflict(&v, "rules", "conflict", "只记录"), "{v}");
     assert!(has_conflict(&v, "trigger", "info", "仍然生效"), "{v}");
@@ -4363,8 +4372,18 @@ async fn output_pipeline_real_source_reply_uses_existing_outbox_and_stable_ledge
                         .id,
                 ],
                 title: "update".into(),
+                goal: String::new(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -5781,7 +5800,7 @@ async fn recovery_cache_suppresses_only_automatic_replies_and_preserves_user_mut
         &h.api,
         "PATCH",
         &format!("/spaces/{space}"),
-        Some(json!({"muted":true})),
+        Some(json!({"participation_mode":"record"})),
     )
     .await;
     let muted = push(

@@ -6348,6 +6348,7 @@ dependencies = [
  "steve-node-api",
  "steve-runtime",
  "steve-store",
+ "steve-types",
  "tempfile",
  "tokio",
  "tracing",

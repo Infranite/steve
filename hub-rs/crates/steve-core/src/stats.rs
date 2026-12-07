@@ -359,6 +359,14 @@ mod tests {
             .create(
                 steve_store::WS,
                 &steve_store::NewItem {
+                    title: "bill".into(),
+                    goal: "bill".into(),
+                    bot_id: "owner".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![
                         s.tags()
                             .kinds(steve_store::WS)
@@ -368,10 +376,11 @@ mod tests {
                             .unwrap()
                             .id,
                     ],
-                    title: "bill".into(),
-                    goal: "bill".into(),
-                    bot_id: "owner".into(),
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "owner".into() },
+                    },
                 },
             )
             .unwrap()

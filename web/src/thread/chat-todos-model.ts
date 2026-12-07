@@ -1,13 +1,11 @@
 /* Pure data model for the Chat view's left-hand global todos pane (UX v2 Phase 1 C1).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
-import { isClosedAnalysisReport, partitionDoneAndReports } from "../analysis-report.ts"
 import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
 import { inboxDecisionHref } from "../inbox-link.ts"
 import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
-import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
 import type { ItemSourceKind } from "../gen/ItemSourceKind.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
@@ -57,8 +55,6 @@ export type ChatTodoItemInput = {
   hasQueued?: boolean
   dispatching?: boolean
   waitingSubtasks?: boolean
-  isAnalysisReport: boolean
-  analysisReport?: ItemAnalysisReport
   created: number
   updated: number
   ss?: readonly string[]
@@ -98,8 +94,6 @@ export type ChatTodoRow = {
   urgent: boolean
   urgentDetail?: string
   todo?: Todo
-  isAnalysisReport?: boolean
-  analysisReport?: ItemAnalysisReport
   sortAt: number
   priorityRank: number
 }
@@ -117,7 +111,6 @@ export type BuiltChatTodos = {
   running: ChatTodoRow[]
   idle: ChatTodoRow[]
   doneToday: ChatTodoRow[]
-  reportsToday: ChatTodoRow[]
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -134,9 +127,7 @@ export type FilteredGroup = {
 export type ChatTodosSnapshot = {
   groups: FilteredGroup[]
   doneToday: ChatTodoRow[]
-  reportsToday: ChatTodoRow[]
   doneTodayCount: number
-  reportsTodayCount: number
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -543,7 +534,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   /* 2. 我的待办 & 4a. 今日完成个人待办 */
   const openTodos: Todo[] = []
   const closedToday: ChatTodoRow[] = []
-  const closedReportKeys = new Set<string>()
   for (const td of todos ?? []) {
     if (td.kind !== "todo") continue
     if (td.state === "done") {
@@ -631,7 +621,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const state = itemState(item, live)
     if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
       const key = `done:item:${item.id}`
-      if (isClosedAnalysisReport(state.kind, item.isAnalysisReport)) closedReportKeys.add(key)
       const proj = projectInfo(item.project)
       closedToday.push({
         key,
@@ -649,8 +638,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         time: { kind: "hm", at: item.updated },
         dueUrgent: false,
         urgent: false,
-        ...(item.isAnalysisReport ? { isAnalysisReport: true } : {}),
-        ...(item.isAnalysisReport && item.analysisReport ? { analysisReport: item.analysisReport } : {}),
         sortAt: item.updated,
         priorityRank: 0,
       })
@@ -746,13 +733,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   running.sort(byRecent)
   idle.sort(byRecent)
 
-  const { done: doneToday, reports: reportsToday } = partitionDoneAndReports(
-    closedToday,
-    (row) => closedReportKeys.has(row.key),
-  )
   const byClosedDesc = (a: ChatTodoRow, b: ChatTodoRow) => b.sortAt - a.sortAt || a.key.localeCompare(b.key)
-  doneToday.sort(byClosedDesc)
-  reportsToday.sort(byClosedDesc)
+  const doneToday = [...closedToday].sort(byClosedDesc)
 
   /* Project counts across all 4 open groups — fixed alphabetical order regardless of count */
   const openRows = [...decide, ...todo, ...running, ...idle]
@@ -779,7 +761,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     running,
     idle,
     doneToday,
-    reportsToday,
     projects: projectOptions,
     unattachedOpenCount,
     totalOpenCount: openRows.length,
@@ -834,14 +815,11 @@ export function applyProjectFilterAndCap(
   })
 
   const doneTodayCount = built.doneToday.length
-  const reportsTodayCount = built.reportsToday.length
 
   return {
     groups,
     doneToday: built.doneToday,
-    reportsToday: built.reportsToday,
     doneTodayCount,
-    reportsTodayCount,
     projects: built.projects,
     unattachedOpenCount: built.unattachedOpenCount,
     totalOpenCount: built.totalOpenCount,

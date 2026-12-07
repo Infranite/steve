@@ -4935,6 +4935,190 @@ impl WorkspaceExecutor for LocalNode {
         self.0.stdio_mcp.sweep(&req.live);
         Ok(())
     }
+
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        let started = std::time::Instant::now();
+        let (mode_label, resp) = match q.target {
+            RepoAccessTarget::Directory { path, require_git } => {
+                let res = if !self.allows_project_ops() {
+                    CheckRepoAccessResponse::denied(
+                        RepoAccessFailureCode::NodeExecDisabled,
+                        "directory access verification requires exec permission on this node",
+                    )
+                } else {
+                    let inner = self.0.clone();
+                    blocking(move || Ok(verify_directory_access(&inner, &path, require_git)))
+                        .await?
+                };
+                ("directory", res)
+            }
+            RepoAccessTarget::RemoteGit { remote_url, branch } => {
+                let res = if !self.allows_project_ops() {
+                    CheckRepoAccessResponse::denied(
+                        RepoAccessFailureCode::NodeExecDisabled,
+                        "remote git access requires exec permission on this node",
+                    )
+                } else {
+                    workspace::check_remote_git_access(
+                        &self.0.cfg.home,
+                        &remote_url,
+                        branch.as_deref(),
+                    )
+                    .await
+                };
+                ("remote_git", res)
+            }
+        };
+        let reason_label = resp.reason.map_or("none", RepoAccessFailureCode::as_str);
+        metrics::counter!(
+            "steve_node_repo_access_check_total",
+            "mode" => mode_label,
+            "outcome" => resp.outcome.as_str(),
+            "reason" => reason_label
+        )
+        .increment(1);
+        metrics::histogram!("steve_node_repo_access_check_seconds", "mode" => mode_label)
+            .record(started.elapsed().as_secs_f64());
+        Ok(resp)
+    }
+}
+
+const OUTSIDE_OR_SENSITIVE_DETAIL: &str = "path is outside allowed directories on this node";
+
+fn outside_roots_denied() -> CheckRepoAccessResponse {
+    CheckRepoAccessResponse::denied(
+        RepoAccessFailureCode::OutsideRoots,
+        OUTSIDE_OR_SENSITIVE_DETAIL,
+    )
+}
+
+fn verify_directory_access(
+    inner: &Inner,
+    raw_path: &str,
+    require_git: bool,
+) -> CheckRepoAccessResponse {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::InvalidTarget,
+            "project directory path is empty or invalid",
+        );
+    }
+    let boundary = inner.dir_boundary();
+    let expanded = if boundary.host_ops {
+        project_setup::normalize(&project_setup::expand(trimmed))
+    } else {
+        project_setup::normalize(trimmed)
+    };
+    let path = PathBuf::from(&expanded);
+    if !path.is_absolute() {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::InvalidTarget,
+            "project directory path must be absolute",
+        );
+    }
+    let canon = match std::fs::canonicalize(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            // Authorize the nearest existing ancestor BEFORE leaking any filesystem condition
+            // (NotFound vs PermissionDenied vs ENOTDIR) outside configured RW roots or inside
+            // protected/sensitive paths.
+            let resolved = project_setup::DirBoundary::nearest_existing_canonical_with_tail(&path);
+            let authorized = if boundary.host_ops {
+                !boundary.is_sensitive_path(&path)
+                    && matches!(resolved, Some((_, ref eff)) if !boundary.is_sensitive_path(eff))
+            } else {
+                matches!(
+                    resolved,
+                    Some((ref anc, ref eff))
+                        if boundary.check_write(anc).is_ok() && !boundary.is_sensitive_path(eff)
+                )
+            };
+            if !authorized {
+                return outside_roots_denied();
+            }
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return CheckRepoAccessResponse::denied(
+                    RepoAccessFailureCode::AuthFailed,
+                    "permission denied accessing project directory",
+                );
+            }
+            return CheckRepoAccessResponse::denied(
+                RepoAccessFailureCode::DirMissing,
+                "project directory does not exist",
+            );
+        }
+    };
+    if boundary.check_write(&canon).is_err() {
+        return outside_roots_denied();
+    }
+    if !canon.is_dir() {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::DirMissing,
+            "project path is not a directory",
+        );
+    }
+    if std::fs::read_dir(&canon).is_err() || !workspace::usable(&canon) {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::AuthFailed,
+            "project directory is not readable and writable by this node",
+        );
+    }
+    let Some(canon_str) = canon.to_str().map(str::to_owned) else {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::InvalidTarget,
+            "project path is not valid UTF-8",
+        );
+    };
+    let homes = (inner.cfg.acp.steve_home.as_path(), inner.cfg.home.as_path());
+    match workspace::verify_untrusted_git_repo(
+        &canon,
+        &inner.confine,
+        homes,
+        Some(&boundary.user_home),
+    ) {
+        Ok(true) => CheckRepoAccessResponse::verified_dir(canon_str, true),
+        Ok(false) if require_git => CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::RepoNotFound,
+            "directory is not a git repository",
+        ),
+        Ok(false) => CheckRepoAccessResponse::verified_dir(canon_str, false),
+        Err(err) => map_verify_untrusted_git_error(err, canon_str, require_git),
+    }
+}
+
+fn map_verify_untrusted_git_error(
+    err: Error,
+    canon_str: String,
+    require_git: bool,
+) -> CheckRepoAccessResponse {
+    match err.code {
+        Code::Forbidden => CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::OutsideRoots,
+            "git metadata points outside allowed boundaries",
+        ),
+        Code::Timeout => CheckRepoAccessResponse::error(
+            RepoAccessFailureCode::Timeout,
+            "git repository metadata verification timed out",
+        ),
+        Code::Invalid => {
+            if require_git {
+                CheckRepoAccessResponse::denied(
+                    RepoAccessFailureCode::RepoNotFound,
+                    "directory is not a valid git repository",
+                )
+            } else {
+                CheckRepoAccessResponse::verified_dir(canon_str, false)
+            }
+        }
+        _ => CheckRepoAccessResponse::error(
+            RepoAccessFailureCode::GitUnavailable,
+            "git repository metadata could not be verified",
+        ),
+    }
 }
 
 /// A scan's place among the kept scans while it walks: given back when dropped.
@@ -5330,6 +5514,7 @@ impl Discovery for LocalNode {
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
                     FEATURE_EXEC_POLICY_CONTRACT.into(),
+                    FEATURE_REPO_ACCESS_CHECK.into(),
                 ];
                 if self.0.policy.is_configurable() {
                     f.push(FEATURE_POLICY_CONTROL.into());
@@ -6348,5 +6533,40 @@ mod fit_tests {
             before,
             "shutdown must not wait out deliver_loop backoff sleep"
         );
+    }
+
+    #[test]
+    fn verify_untrusted_git_errors_map_transient_failures_to_error_not_denied() {
+        let timeout = map_verify_untrusted_git_error(
+            Error::new(Code::Timeout, "timed out"),
+            "/tmp/repo".into(),
+            true,
+        );
+        assert_eq!(timeout.outcome, RepoAccessOutcome::Error);
+        assert_eq!(timeout.reason, Some(RepoAccessFailureCode::Timeout));
+
+        let internal = map_verify_untrusted_git_error(
+            Error::new(Code::Internal, "spawn failed"),
+            "/tmp/repo".into(),
+            true,
+        );
+        assert_eq!(internal.outcome, RepoAccessOutcome::Error);
+        assert_eq!(internal.reason, Some(RepoAccessFailureCode::GitUnavailable));
+
+        let not_git = map_verify_untrusted_git_error(
+            Error::new(Code::Invalid, "not a repo"),
+            "/tmp/dir".into(),
+            false,
+        );
+        assert_eq!(not_git.outcome, RepoAccessOutcome::Verified);
+        assert!(!not_git.is_git);
+
+        let need_git = map_verify_untrusted_git_error(
+            Error::new(Code::Invalid, "not a repo"),
+            "/tmp/dir".into(),
+            true,
+        );
+        assert_eq!(need_git.outcome, RepoAccessOutcome::Denied);
+        assert_eq!(need_git.reason, Some(RepoAccessFailureCode::RepoNotFound));
     }
 }

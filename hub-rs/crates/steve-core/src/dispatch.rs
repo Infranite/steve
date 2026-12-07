@@ -909,7 +909,7 @@ mod tests {
                 title: "Solo work".into(),
                 goal: "Implement solo task".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(solo.bot_id.as_deref(), Some("dev"));
@@ -932,7 +932,7 @@ mod tests {
                 goal: "Review PR".into(),
                 bot: Some("review".into()),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(explicit.bot_id.as_deref(), Some("review"));
@@ -965,7 +965,7 @@ mod tests {
                 goal: "Review session token validation".into(),
                 project: Some(None),
                 opening: Some("Please audit the auth diff.".into()),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(item.bot_id, None);
@@ -1026,7 +1026,7 @@ mod tests {
                 title: "Check error handling".into(),
                 goal: "Investigate timeout".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert!(k.core.drain_dispatch_once().await.unwrap());
@@ -1072,7 +1072,7 @@ mod tests {
                 title: "Retry dispatch task".into(),
                 goal: "Check retry path".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert!(k.core.drain_dispatch_once().await.unwrap());
@@ -1118,7 +1118,7 @@ mod tests {
                 title: "Race test".into(),
                 goal: "Owner reassigns before Steve finishes".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         // Claim job so it is in-flight (`running`).
@@ -1168,7 +1168,7 @@ mod tests {
                 goal: "Do not fall back to main".into(),
                 project: Some(None),
                 opening: Some("initial brief".into()),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(item.bot_id, None);
@@ -1249,7 +1249,7 @@ mod tests {
                 title: "Panic recovery".into(),
                 goal: "Must never stay stuck dispatching".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert!(k.core.drain_dispatch_once().await.unwrap());
@@ -1356,7 +1356,7 @@ mod tests {
                 project: None,
                 node: Some("local".into()),
                 required_specialties: vec!["rust".into()],
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(item.project_id, None);
@@ -1485,7 +1485,7 @@ mod tests {
                 title: "Cancel in flight".into(),
                 goal: "Owner takes over immediately".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job = db
@@ -1542,7 +1542,7 @@ mod tests {
                 goal: "Finish first".into(),
                 bot: Some("dev".into()),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let dependent = k
@@ -1554,7 +1554,7 @@ mod tests {
                 project: Some(None),
                 deps: vec![prereq.id.clone()],
                 opening: Some("initial dep brief".into()),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(dependent.bot_id, None);
@@ -1703,7 +1703,7 @@ mod tests {
                 title: "ST-346 truthful dispatch".into(),
                 goal: "Must not silently fall back from unbound Studio-Mac to local".into(),
                 project: Some(Some(proj.id.clone())),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job1 = k
@@ -1758,7 +1758,7 @@ mod tests {
                 title: "Invalid tag choice".into(),
                 goal: "Reject malformed node_tags without mutating item_node_tags".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job2 = k
@@ -1821,7 +1821,7 @@ mod tests {
                 title: "Valid Studio-Mac choice".into(),
                 goal: "Run on Studio-Mac once bound".into(),
                 project: Some(Some(proj.id.clone())),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job3 = k
@@ -1885,7 +1885,7 @@ mod tests {
                 title: "Shared workspace prompt filter".into(),
                 goal: "Do not leak private remote node IDs".into(),
                 project: Some(Some(proj.id.clone())),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job4 = k
@@ -1970,7 +1970,7 @@ mod tests {
                 title: "Disjoint bindings".into(),
                 goal: "Intersection is empty".into(),
                 project: Some(Some(proj.id.clone())),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert_eq!(item.bot_id, None);
@@ -2000,7 +2000,7 @@ mod tests {
                 title: "Tolerate malformed optional dispatch metadata".into(),
                 goal: "Check lenient parse".into(),
                 project: Some(None),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         assert!(k.core.drain_dispatch_once().await.unwrap());
@@ -2054,7 +2054,7 @@ mod tests {
                 goal: "Must not let model switch to mbp".into(),
                 project: Some(None),
                 node: Some("local".into()),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap();
         let job = k

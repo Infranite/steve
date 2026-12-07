@@ -312,7 +312,7 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
         last_delivery: NOW - 600_000,
         project: { id: "prj_1", name: "支付后台" },
         connection: { id: "con_gh_app", kind: "app", account: "steve-ops" },
-        settings: { merge_method: "squash", delete_branch: true, ci_fail: "supplement", pr_review: true, issue_triage: false },
+        settings: { merge_method: "squash", delete_branch: true, ci_fail: "supplement" },
         revision: 1,
       },
     ],

@@ -13,7 +13,7 @@ import {
   type ItemHierarchyRow,
 } from "@/items-hierarchy"
 import { laneOf } from "@/item-lanes"
-import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isClosedReportItem, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
+import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
 import { BotName, Chips, Empty, go, Group, KindTag, openSheet, Page, SectionLabel, Segmented, StatusDot } from "@/ui"
 import { Count, ItemRow, itemShowsPlan, Select, selected } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
@@ -146,18 +146,14 @@ export function ItemsView() {
       {itemsView === "list" && (xs.length ? (arch || sortBy !== "updated"
         ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents, expandedParents)} scroll={scroll} render={rowOf} /></Group>
         : (() => {
-            type ItemListBucket = Item["st"] | "reports"
-            const buckets = groupHierarchyByStatus<ItemListBucket>(
+            const buckets = groupHierarchyByStatus<Item["st"]>(
               xs,
               collapsedParents,
               expandedParents,
-              (root) => {
-                const st = itemDisplayStatus(root)
-                return st === "done" && isClosedReportItem(root) ? "reports" : st
-              },
+              (root) => itemDisplayStatus(root),
             )
             const renderGroup = (
-              groupKey: ItemListBucket,
+              groupKey: Item["st"],
               dotStatus: Item["st"] | "idle",
               label: string,
               canFold: boolean,
@@ -204,15 +200,7 @@ export function ItemsView() {
             }
             return (
               <div className="flex flex-col gap-8">
-                {groups.map(([s, l]) => {
-                  if (s !== "done") return renderGroup(s, s, l, closedSt(s))
-                  return (
-                    <div key={s} className="contents">
-                      {renderGroup("done", "done", l, true)}
-                      {renderGroup("reports", "idle", t("views:items.groupReports"), true)}
-                    </div>
-                  )
-                })}
+                {groups.map(([s, l]) => renderGroup(s, s, l, closedSt(s)))}
               </div>
             )
           })())

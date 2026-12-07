@@ -125,8 +125,8 @@ pub use link::ItemFinder;
 pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
 pub use ports::{
-    Core, DigestBatchCreated, DigestBatchRequest, ItemRequest, ScheduleGate, ScheduleGuard,
-    SupplementError,
+    Core, DigestBatchCreated, DigestBatchRequest, ItemCandidateRequest, ItemRequest, ScheduleGate,
+    ScheduleGuard, SupplementError,
 };
 pub use scheduler::Scheduler;
 
@@ -151,6 +151,7 @@ pub enum Followup {
         ws: String,
         event_id: String,
         decision_id: String,
+        actor: String,
     },
 }
 

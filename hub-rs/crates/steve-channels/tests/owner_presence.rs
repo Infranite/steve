@@ -435,6 +435,7 @@ async fn your_own_message_closes_older_drafts_and_cards() {
                 &Viewer::bare(WS, ME),
                 &space,
                 &spaces::SpacePatch {
+                    participation_mode: Some("active".into()),
                     rules: Some(Some(
                         json!([{"when": {"kind": "mention_or_dm"}, "act": "handoff"}]),
                     )),
@@ -620,7 +621,7 @@ async fn set_reply(h: &H, space: &str, v: &str) -> (u16, Value) {
         Some(&caller(WS, ME)),
         "PATCH",
         &format!("/spaces/{space}"),
-        Some(&json!({"reply_as_you": v})),
+        Some(&json!({"participation_mode": v})),
     )
     .await
 }
@@ -643,7 +644,7 @@ async fn record_only_drafts_nothing_and_reads_nothing() {
     )
     .await
     .1;
-    assert_eq!(s["reply_as_you"], "record");
+    assert_eq!(s["participation_mode"], "record");
     assert_eq!(s["role"], "record");
     let r = push(&h, &me, msg(&h, "D_LI", "l1", "ulilei", "帮我看下", 0))
         .await
@@ -657,8 +658,8 @@ async fn record_only_drafts_nothing_and_reads_nothing() {
         "no model read it"
     );
 
-    // back to draft: drafted as before
-    assert_eq!(set_reply(&h, &space, "draft").await.0, 200);
+    // back to active: drafted as before
+    assert_eq!(set_reply(&h, &space, "active").await.0, 200);
     h.env.clock.advance(1_000);
     let r = push(&h, &me, msg(&h, "D_LI", "l2", "ulilei", "帮我看下这个", 0))
         .await
@@ -717,7 +718,7 @@ async fn off_leaves_the_space_alone_on_your_account() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_setting_does_not_apply_where_a_bot_speaks() {
+async fn participation_mode_off_also_applies_where_a_bot_speaks() {
     let h = setup().await;
     let oncall = h.oncall.clone();
     h.env.gateway.script(compose::H_SAFETY, REPLY);
@@ -730,7 +731,7 @@ async fn the_setting_does_not_apply_where_a_bot_speaks() {
             Some(&caller(WS, ME)),
             "PATCH",
             &format!("/spaces/{space}"),
-            Some(&json!({"muted": false})),
+            Some(&json!({"participation_mode": "active"})),
         )
         .await
         .0,
@@ -751,7 +752,7 @@ async fn the_setting_does_not_apply_where_a_bot_speaks() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["key"] == "reply_as_you" && c["level"] == "conflict"),
+            .any(|c| c["key"] == "rules" && c["level"] == "conflict"),
         "{s}"
     );
     let r = push(
@@ -762,8 +763,8 @@ async fn the_setting_does_not_apply_where_a_bot_speaks() {
     .await
     .response
     .unwrap();
-    assert_ne!(r.label, LABEL_REPLY_OFF);
-    assert!(r.out_message_id.is_some(), "{r:?}");
+    assert_eq!(r.label, LABEL_REPLY_OFF);
+    assert!(r.out_message_id.is_none(), "{r:?}");
 }
 
 // ---------------------------------------------------------------- only your own words, only your own account
@@ -787,6 +788,7 @@ fn handoff_here(h: &H, space: &str) {
                 &Viewer::bare(WS, ME),
                 space,
                 &spaces::SpacePatch {
+                    participation_mode: Some("active".into()),
                     rules: Some(Some(
                         json!([{"when": {"kind": "mention_or_dm"}, "act": "handoff"}]),
                     )),

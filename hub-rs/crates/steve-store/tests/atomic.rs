@@ -56,7 +56,18 @@ fn atomic_reads_uncommitted_writes_and_defers_events_until_outer_commit() {
                         bot_id: "steve".into(),
                         title: "atomic item".into(),
                         goal: "verify atomic commit".into(),
-                        ..Default::default()
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        requested_by: Some("usr_dev".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_dev".into(),
+                            },
+                        },
                     },
                 )?
                 .expect("created item");
@@ -177,7 +188,18 @@ fn atomic_rolls_back_all_tables_and_discards_events_on_err_and_panic() {
                     bot_id: "steve".into(),
                     title: "will rollback".into(),
                     goal: "goal".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )?
             .unwrap();
@@ -208,7 +230,18 @@ fn atomic_rolls_back_all_tables_and_discards_events_on_err_and_panic() {
                     bot_id: "steve".into(),
                     title: "panic item".into(),
                     goal: "panic goal".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )?;
             panic!("simulated mid-atomic panic");
@@ -241,7 +274,18 @@ fn atomic_rolls_back_all_tables_and_discards_events_on_err_and_panic() {
                 bot_id: "steve".into(),
                 title: "healthy after panic".into(),
                 goal: "ok".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -265,7 +309,18 @@ fn nested_savepoint_rollback_keeps_outer_writes_and_drops_inner_events() {
                         bot_id: "steve".into(),
                         title: "outer kept".into(),
                         goal: "outer".into(),
-                        ..Default::default()
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        requested_by: Some("usr_dev".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_dev".into(),
+                            },
+                        },
                     },
                 )?
                 .unwrap();
@@ -281,7 +336,18 @@ fn nested_savepoint_rollback_keeps_outer_writes_and_drops_inner_events() {
                             bot_id: "steve".into(),
                             title: "inner discarded".into(),
                             goal: "inner".into(),
-                            ..Default::default()
+                            project_id: None,
+                            kind: None,
+                            phase: None,
+                            source: None,
+                            parent: None,
+                            requested_by: Some("usr_dev".into()),
+                            title_fallback: false,
+                            origin: steve_types::ItemOrigin::Requested {
+                                by: steve_types::RequestedBy::Member {
+                                    id: "usr_dev".into(),
+                                },
+                            },
                         },
                     )?
                     .unwrap();
@@ -303,7 +369,18 @@ fn nested_savepoint_rollback_keeps_outer_writes_and_drops_inner_events() {
                         bot_id: "steve".into(),
                         title: "second kept".into(),
                         goal: "second".into(),
-                        ..Default::default()
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        requested_by: Some("usr_dev".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_dev".into(),
+                            },
+                        },
                     },
                 )?
                 .unwrap();
@@ -360,7 +437,18 @@ fn separate_store_instances_on_same_thread_do_not_cross_talk() {
                 bot_id: "steve".into(),
                 title: "in A".into(),
                 goal: "A".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )?;
         // `store_b` is NOT in an atomic scope: its write commits & publishes immediately, and stays in B.
@@ -371,7 +459,18 @@ fn separate_store_instances_on_same_thread_do_not_cross_talk() {
                 bot_id: "steve".into(),
                 title: "in B".into(),
                 goal: "B".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )?;
         assert!(events_a.lock().unwrap().is_empty());

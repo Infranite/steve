@@ -409,6 +409,72 @@ impl<A: Action> Action for WithMailLinks<A> {
         self.0.outcome()
     }
     async fn run(&self, cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -> NodeOutcome {
+        if matches!(self.0.name(), "item.create" | "item.link")
+            && let Ok((conn, mid)) = trigger_mail(cx.event())
+        {
+            let ws = cx.ws().to_string();
+            let folder_hint = cx.event()["scope_ext_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Ok(Some((m, adapter))) = cx.flow.store().read(|r| -> MailResult<_> {
+                let Some(m) = repo::message(r, &mid)?.filter(|m| m.workspace_id == ws) else {
+                    return Ok(None);
+                };
+                let adapter = steve_store::Connections(r).adapter(Some(&conn))?;
+                Ok(Some((m, adapter)))
+            }) {
+                let mut pending = vec![
+                    steve_store::PendingLinkSpec {
+                        predicate: "from".into(),
+                        object_kind: "mail_message".into(),
+                        object_id: m.id.clone(),
+                        props: json!({}),
+                        source: "sig".into(),
+                        confidence: 1.0,
+                    },
+                    steve_store::PendingLinkSpec {
+                        predicate: "about".into(),
+                        object_kind: "mail_thread".into(),
+                        object_id: m.thread_id.clone(),
+                        props: json!({}),
+                        source: "sig".into(),
+                        confidence: 1.0,
+                    },
+                ];
+                if m.direction == "in"
+                    && let Some(party_id) =
+                        m.from_party_id.as_ref().filter(|p| !p.trim().is_empty())
+                {
+                    pending.push(steve_store::PendingLinkSpec {
+                        predicate: "raised_by".into(),
+                        object_kind: "party".into(),
+                        object_id: party_id.clone(),
+                        props: json!({}),
+                        source: "sig".into(),
+                        confidence: 1.0,
+                    });
+                }
+                cx.pending_links.extend(pending);
+                let folder_ext_id = folder_hint
+                    .or_else(|| m.folders.first().cloned())
+                    .unwrap_or_default();
+                let sender_addr = (!m.from_addr.trim().is_empty()).then(|| m.from_addr.clone());
+                cx.source_ref_override = Some(steve_types::SourceRef::MailFolder {
+                    connection_id: conn,
+                    adapter: if adapter.is_empty() {
+                        "mail".into()
+                    } else {
+                        adapter
+                    },
+                    folder_ext_id,
+                    thread_id: Some(m.thread_id),
+                    sender_addr,
+                });
+                cx.path_override = Some(steve_types::ItemIntakePath::MailTriage);
+            }
+        }
         let out = self.0.run(cx, cfg, input).await;
         if let (NodeOutcome::Next { .. }, Some(item), Ok((_, mid))) =
             (&out, cx.effects.item_id.clone(), trigger_mail(cx.event()))

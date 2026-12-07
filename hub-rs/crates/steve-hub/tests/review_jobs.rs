@@ -202,7 +202,16 @@ fn seed_item(s: &Store) -> String {
                 title: "Job accounting review".into(),
                 goal: "contract".into(),
                 bot_id: "review".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

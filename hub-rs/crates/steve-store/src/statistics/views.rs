@@ -5,9 +5,7 @@ use sea_query::{
 use serde::Serialize;
 
 use super::items::decision_row;
-use super::reports::{
-    dimensions, exclude_analysis_reports, exclude_digest_batches, join_items, range,
-};
+use super::reports::{dimensions, exclude_digest_batches, join_items, range};
 use super::{
     DecisionReads, DecisionRow, Entity, ItemHistory, ItemStats, MarkReads, ReportScope,
     SessionReads, TurnReads, UsageReads,
@@ -155,7 +153,6 @@ pub(super) fn completed_at_query(scope: ReportScope<'_>) -> SelectStatement {
         .and_where(range(Expr::col(("m", "ts")), scope))
         .order_by(("m", "ts"), Order::Asc);
     join_items(&mut q, "m", scope);
-    exclude_analysis_reports(&mut q, "i");
     exclude_digest_batches(&mut q, "i");
     q
 }
@@ -344,7 +341,6 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(range(Expr::col(("s", "done_at")), scope))
             .and_where(Expr::col(("s", "lead_ms")).is_not_null());
         join_items(&mut q, "s", scope);
-        exclude_analysis_reports(&mut q, "i");
         exclude_digest_batches(&mut q, "i");
         self.0.all(&q, |r| Ok((r.get(0)?, r.get(1)?)))
     }
@@ -392,9 +388,6 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(Expr::col(("i", "kind")).eq("task"))
             .and_where(predicate);
         join_items(&mut q, "s", scope);
-        if only == Some("done") {
-            exclude_analysis_reports(&mut q, "i");
-        }
         exclude_digest_batches(&mut q, "i");
         self.0.all(&q, |r| {
             Ok(ItemView {

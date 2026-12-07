@@ -60,7 +60,7 @@ function detailOf(n: GNode, flows: { id: string; name: string }[]): Detail {
     case "bot": return String(c.instruction ?? "").trim() ? { text: clip(c.instruction), chips: c.branches ?? [] } : { ...warn(t("auto:builder.noInstruction")), chips: c.branches ?? [] }
     case "wait": return { text: said, mono: c.mode === "event" ? [c.match?.source, c.match?.type, c.match?.when].filter(Boolean).join(" · ") : c.mode === "until" ? c.until : c.delay }
     case "approve": return { text: clip(c.question) || said, chips: c.options ?? [] }
-    case "action": return { text: said, mono: clip(c.text ?? c.reason ?? (c.action === "item.create" ? (c.mode === "propose" ? t("auto:actionEd.propose") : t("auto:actionEd.start")) : c.action === "item.link" ? c.by : "")) || t("auto:builder.nothing") }
+    case "action": return { text: said, mono: clip(c.text ?? c.reason ?? (c.action === "item.create" ? (c.mode === "propose" ? t("auto:actionEd.propose") : c.mode === "start" ? t("auto:actionEd.start") : "") : c.action === "item.link" ? c.by : "")) || t("auto:builder.nothing") }
     default: return { text: said, mono: n.kind }
   }
 }

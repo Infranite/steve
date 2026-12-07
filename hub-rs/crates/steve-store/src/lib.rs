@@ -121,17 +121,19 @@ pub use contract::{
     AccountIdentity, AddedMemoryIndex, BlockedSignalRow, BotPrompt, BotRef, BotRows, Contacts,
     DecisionRows, DigestEntry, DigestNotes, DueTrigger, FileInfo, FileReads, FlowGrant, FlowRow,
     FlowRows, FlowSources, FlowTriggers, FlowWaits, GrantRows, HTTP_ALLOW_PRIVATE, IndexedRange,
-    ItemEvidence, MAX_BLOCKED_GROUPS, MemberSettings, Members, MemoryIndex, MemoryIndexData,
-    MemoryRange, MessageEvidence, NewCorrection, NewFlowRow, NewRun, NewSignal, NewStep,
-    NewTrigger, NewWait, ProjectRef, ProjectRows, R, Read, References, ReplyBot, Revisions,
+    ItemEvidence, ItemProposalRow, MAX_BLOCKED_GROUPS, MemberSettings, Members, MemoryIndex,
+    MemoryIndexData, MemoryRange, MessageEvidence, NewCorrection, NewFlowRow, NewItemProposal,
+    NewRun, NewSignal, NewStep, NewTrigger, NewWait, PendingChatOrigin, PendingLinkSpec,
+    ProjectRef, ProjectRows, ProposalStatus, R, Read, References, ReplyBot, Revisions,
     RunOutcomeMeta, RunRow, RunRows, RunStep, SchedulePatch, SessionEvidence, SignalFilter,
-    SignalListRows, SignalRow, SignalRows, SignalTriage, SourceConfig, StartupRecord, TagRows, W,
-    WorkspaceSettings, Workspaces,
+    SignalListRows, SignalRow, SignalRows, SignalTriage, SourceConfig, StartupRecord,
+    StoredProposalCandidate, TagRows, W, WorkspaceSettings, Workspaces,
 };
 pub use contract::{
     ActiveHumanNameIndex, NameMatch, accounts, bots, connections, decisions as decision_repo,
-    files as file_repo, flows as flow_repo, github, grants, items as item_repo, links as link_repo,
-    mail, normalize_human_name, parties, projects, sessions as session_repo, settings, sources,
+    files as file_repo, flows as flow_repo, github, grants, item_proposals as item_proposal_repo,
+    items as item_repo, links as link_repo, mail, normalize_human_name, parties, projects,
+    sessions as session_repo, settings, sources,
 };
 pub use contract::{AttrDef, AttrValue, Attributes, ContactQuery, NewDef, NewValue};
 pub use contract::{

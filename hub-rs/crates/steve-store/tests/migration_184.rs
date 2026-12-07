@@ -1,18 +1,20 @@
-//! 184: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
+//! 184: unify space participation/intake switches, backfill typed item origins + `item_proposals`,
+//! strip `mode` from rules and non-schedule flows, clamp open inferred `item/propose` cards, and
+//! strip deleted `bot_notice_proposal` templates so historical rows remain readable.
 
 use rusqlite::{Connection, params};
-use steve_store::auto_outputs::{self, AutoOutputError, NewAutoOutput};
-use steve_store::digest::{BatchRun, DailyParent, NewBatchRun, NewDailyParent};
-use steve_store::{NoPublisher, Store, db};
-use steve_types::{AskKind, AudienceKind, AutoOutputSeverity, InferredTodoKind, ProducerKind};
+use steve_store::testkit::SqliteFixtures;
+use steve_store::{NoPublisher, Store, Views, db, decision_repo};
+
+const START: i64 = 1_700_000_000_000;
+const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
 
 #[test]
-fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
-    let migration_sql = include_str!("../migrations/184.sql");
+fn migration_184_backfills_enforces_triggers_and_is_idempotent() {
     let before = db::MIGRATIONS
         .iter()
-        .position(|sql| *sql == migration_sql)
-        .expect("184.sql registered in db::MIGRATIONS");
+        .position(|sql| sql.contains("CREATE TABLE IF NOT EXISTS item_proposals"))
+        .expect("184.sql registered in MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_184.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
@@ -20,16 +22,96 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
     {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(
-            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
-             INSERT INTO bots(id,workspace_id,name,harness,updated)
-               VALUES('bot_digest','default','Digest Bot','codex',1);
-             INSERT INTO flows(id,workspace_id,kind,name,description,enabled,graph,version,origin,origin_label,deleted,created_by,created,updated)
-               VALUES('flw_digest','default','schedule','对话整理','',1,'{}',1,'me','',0,'owner',1,1);
-             INSERT INTO items(id,workspace_id,no,title,bot_id,phase,created,updated)
-               VALUES('ST-P','default',1,'对话整理 · 12-07',NULL,'active',1,1),
-                     ('ST-C','default',2,'对话整理 · 12-07 · 第 1 批','bot_digest','active',2,2);
-             INSERT INTO todos(id,workspace_id,owner,text,source,writer,created,updated)
-               VALUES('td_legacy','default','owner','Existing todo','you','owner',1,1);",
+            "INSERT INTO workspaces (id, name, created) VALUES ('default', '个人', 1);
+             INSERT INTO systems (id, workspace_id, name, kind, family, created)
+               VALUES ('feishu', '*', 'Feishu', 'comm', 'feishu', 1);
+             INSERT INTO parties (id, workspace_id, type, name, created_by, created, updated)
+               VALUES ('p_me', 'default', 'person', 'Me', 'usr_dev', 1, 1);
+             INSERT INTO accounts (id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated)
+               VALUES ('acc_1', 'default', 'feishu', 'feishu_user', 'p_me', 'personal', 'ou_1', 'Me', 'connect', 1, 1);
+             INSERT INTO connections (id, workspace_id, account_id, adapter, auth, config, created_by, created, updated)
+               VALUES ('con_1', 'default', 'acc_1', 'feishu_user', 'oauth', '{}', 'usr_dev', 1, 1);
+             INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, has_external, created, updated) VALUES
+               ('sp_off', 'default', 'feishu', 'con_1', 'group', 'oc_off', 'Off Group', 0, 1, 1),
+               ('sp_muted', 'default', 'feishu', 'con_1', 'group', 'oc_muted', 'Muted Group', 1, 1, 1),
+               ('sp_rec', 'default', 'feishu', 'con_1', 'group', 'oc_rec', 'Record Group', 0, 1, 1),
+               ('sp_dm_rec', 'default', 'feishu', 'con_1', 'dm', 'oc_dm_rec', 'Alert Bot DM', 0, 1, 1),
+               ('sp_grp_bn', 'default', 'feishu', 'con_1', 'group', 'oc_grp_bn', 'Group With Old BN', 0, 1, 1),
+               ('sp_active', 'default', 'feishu', 'con_1', 'group', 'oc_active', 'Active Group', 0, 1, 1);
+             -- Seed 5 spaces in `space_settings`; deliberately omit `sp_dm_rec` from `space_settings`
+             -- so 184.sql must backfill a missing row from `space_prefs`.
+             INSERT INTO space_settings (space_id, workspace_id, disclosure, muted, updated) VALUES
+               ('sp_off', 'default', 'conclusion', 0, 10),
+               ('sp_muted', 'default', 'reasoning', 1, 10),
+               ('sp_rec', 'default', 'conclusion', 0, 10),
+               ('sp_grp_bn', 'default', 'conclusion', 0, 10),
+               ('sp_active', 'default', 'conclusion', 0, 10);
+             INSERT INTO space_prefs (space_id, workspace_id, reply_as_you, bot_notices, updated) VALUES
+               ('sp_off', 'default', 'off', 'auto', 11),
+               ('sp_muted', 'default', 'draft', 'item', 11),
+               ('sp_rec', 'default', 'record', 'auto', 11),
+               ('sp_dm_rec', 'default', 'draft', 'record', 12),
+               ('sp_grp_bn', 'default', 'draft', 'record', 11),
+               ('sp_active', 'default', 'draft', 'auto', 11);
+
+             -- Items spanning requested, derived, and inferred origins.
+             INSERT INTO items (id, workspace_id, no, kind, title, phase, source, parent, requested_by, created, updated) VALUES
+               ('ST-REQ-USER', 'default', 1, 'task', 'User task', 'active', '[\"对话\",\"chat\"]', NULL, 'usr_dev', 1, 1),
+               ('ST-DERIVED', 'default', 2, 'task', 'Forked task', 'active', '[\"派生\",\"fork\"]', '{\"item\":\"ST-REQ-USER\"}', NULL, 2, 2),
+               ('ST-INF-CHAN', 'default', 3, 'task', 'Inferred chan', 'paused', '[\"消息\",\"chan\"]', NULL, NULL, 3, 3),
+               ('ST-INF-SIG', 'default', 4, 'task', 'Inferred sig', 'active', '[\"邮件\",\"sig\"]', NULL, NULL, 4, 4),
+               ('ST-INF-PROP', 'default', 5, 'task', 'Inferred proposal', 'paused', '[\"建议\",\"chat_proposal\"]', NULL, NULL, 5, 5);
+
+             -- Rules with create_item mode alongside other actions.
+             INSERT INTO channel_settings (connection_id, workspace_id, mode, rules, updated) VALUES
+               ('con_1', 'default', 'self', '[{\"when\":\"always\",\"act\":\"create_item\",\"mode\":\"start\"},{\"when\":\"mention\",\"act\":\"reply\",\"mode\":\"keep\"}]', 10);
+             UPDATE space_settings
+                SET rules = '[{\"when\":\"intent\",\"act\":\"create_item\",\"mode\":\"propose\"},{\"when\":\"always\",\"act\":\"record\"}]'
+              WHERE space_id = 'sp_active';
+
+             -- Non-schedule flow and schedule flow + flow_versions.
+             INSERT INTO flows (id, workspace_id, kind, name, graph, enabled, version, origin, created_by, created, updated) VALUES
+               ('fl_event', 'default', 'flow', 'Mail Flow', '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\",\"title\":\"T\"}},{\"id\":\"n2\",\"config\":{\"action\":\"item.link\",\"fallback\":\"create\",\"mode\":\"propose\"}}]}', 1, 1, 'me', 'usr_dev', 1, 1),
+               ('fl_sched', 'default', 'schedule', 'Daily Cron', '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\",\"title\":\"Digest\"}}]}', 1, 1, 'me', 'usr_dev', 1, 1);
+             INSERT INTO flow_versions (flow_id, workspace_id, version, graph, author, created) VALUES
+               ('fl_event', 'default', 1, '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"propose\"}},{\"id\":\"n2\",\"config\":{\"action\":\"reply\",\"mode\":\"keep\"}}]}', 'usr_dev', 1),
+               ('fl_sched', 'default', 1, '{\"nodes\":[{\"id\":\"n1\",\"config\":{\"action\":\"item.create\",\"mode\":\"start\"}}]}', 'usr_dev', 1);
+
+             -- Open propose decisions: inferred vs requested, plus deleted bot_notice_proposal rows.
+             INSERT INTO decisions
+               (id, workspace_id, kind, subject_type, subject_id, item_id, question, draft, options, status, requested_by, created, wait_owner, wait_started_at, wait_deadline, wait_on_timeout)
+             VALUES
+               ('d_inf_open', 'default', 'propose', 'item', 'ST-INF-CHAN', 'ST-INF-CHAN', 'Create inferred?', '{}', '[\"create\",\"dismiss\"]', 'open', 'steve', 100, 'owner', 100, 100 + 604800000, 'close'),
+               ('d_req_open', 'default', 'propose', 'item', 'ST-REQ-USER', 'ST-REQ-USER', 'Confirm requested?', '{}', '[\"create\",\"dismiss\"]', 'open', 'usr_dev', 100, 'owner', 100, 100 + 604800000, 'close'),
+               ('d_bn_open', 'default', 'propose', 'item', 'ST-INF-PROP', 'ST-INF-PROP', '', 'body', '[\"start\",\"dismiss\"]', 'open', 'steve', 100, 'owner', 100, 100 + 86400000, 'close'),
+               ('d_bn_closed', 'default', 'propose', 'item', 'ST-INF-SIG', 'ST-INF-SIG', '', 'body', '[\"start\",\"dismiss\"]', 'resolved', 'steve', 100, 'owner', 100, 100 + 86400000, 'close');
+            ",
+        )
+        .unwrap();
+        let bn_tpl = serde_json::json!({
+            "code": "bot_notice_proposal",
+            "space_id": "sp_dm_rec",
+            "space_name": "Alert Bot DM",
+            "sender_id": "bot_1",
+            "sender_name": "AlertBot",
+            "kind_key": "alarm",
+            "bot_notices": "auto",
+            "total_count": 2,
+            "first_at": START,
+            "last_at": START + 100,
+            "recent": []
+        })
+        .to_string();
+        for did in ["d_bn_open", "d_bn_closed"] {
+            c.execute(
+                "UPDATE decisions SET question_template = ?2 WHERE id = ?1",
+                params![did, bn_tpl],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "UPDATE decisions SET wait_deadline = ?1 WHERE id IN ('d_inf_open', 'd_req_open')",
+            params![START + SEVEN_DAYS_MS],
         )
         .unwrap();
     }
@@ -37,275 +119,172 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
     let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    // Pre-existing todos keep NULL inferred_kind.
-    let legacy_todo = store
-        .read(|r| steve_store::digest::Todos(r).get("default", "td_legacy"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(legacy_todo.inferred_kind, None);
+    // Integrity & FK checks.
+    store
+        .fixture_write(|c| {
+            let ic: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            assert_eq!(ic, "ok");
+            let fks: i64 = c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            assert_eq!(fks, 0);
 
-    // Contract rejects empty headline and missing owner ref.
-    let err_empty = store
-        .write(|w| {
-            auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Owner,
-                    audience_ref: Some("owner"),
-                    ask_kind: AskKind::Do,
-                    due: None,
-                    severity: AutoOutputSeverity::Normal,
-                    headline: "   ",
-                    source_conv: None,
-                    source_message_id: None,
-                    source_label: None,
-                    source_href: None,
-                    target_kind: None,
-                    target_id: None,
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: None,
-                    now: 10,
-                },
-            )
-        })
-        .unwrap_err();
-    assert!(matches!(err_empty, AutoOutputError::EmptyHeadline));
+            // 1. Verify participation_mode backfill across all 5 cases + missing space_settings row.
+            let mode_of = |sp: &str| -> (String, String) {
+                c.query_row(
+                    "SELECT participation_mode, disclosure FROM space_settings WHERE space_id = ?1",
+                    [sp],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            };
+            assert_eq!(mode_of("sp_off").0, "off");
+            assert_eq!(mode_of("sp_muted").0, "record");
+            assert_eq!(mode_of("sp_rec").0, "record");
+            assert_eq!(mode_of("sp_dm_rec"), ("record".into(), "reasoning".into()));
+            assert_eq!(mode_of("sp_grp_bn").0, "active");
+            assert_eq!(mode_of("sp_active").0, "active");
 
-    let err_owner = store
-        .write(|w| {
-            auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Owner,
-                    audience_ref: None,
-                    ask_kind: AskKind::Decide,
-                    due: None,
-                    severity: AutoOutputSeverity::Normal,
-                    headline: "Approval waiting",
-                    source_conv: None,
-                    source_message_id: None,
-                    source_label: None,
-                    source_href: None,
-                    target_kind: None,
-                    target_id: None,
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: None,
-                    now: 10,
-                },
-            )
-        })
-        .unwrap_err();
-    assert!(matches!(err_owner, AutoOutputError::MissingOwnerRef));
+            // 2. Verify space_prefs.bot_notices normalized to 'auto' and trigger rejects 'record'.
+            let bn_dm: String = c.query_row(
+                "SELECT bot_notices FROM space_prefs WHERE space_id = 'sp_dm_rec'",
+                [],
+                |r| r.get(0),
+            )?;
+            let bn_muted: String = c.query_row(
+                "SELECT bot_notices FROM space_prefs WHERE space_id = 'sp_muted'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(bn_dm, "auto");
+            assert_eq!(bn_muted, "item");
+            assert!(
+                c.execute(
+                    "INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated) VALUES ('sp_x', 'default', 'record', 1)",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                c.execute(
+                    "UPDATE space_prefs SET bot_notices = 'record' WHERE space_id = 'sp_active'",
+                    [],
+                )
+                .is_err()
+            );
 
-    // Parent/child repository CRUD + deduped auto_outputs.
-    let (ao1, ao_null_1, ao_null_2) = store
-        .write(|w| {
-            let parent_id = w.digest_batches().insert_daily_parent(&NewDailyParent {
-                ws: "default",
-                flow_id: "flw_digest",
-                local_day: "2026-12-07",
-                parent_item_id: "ST-P",
-                schedule_name: "对话整理",
-                backlog_initial: 50,
-                now: 10,
-            })?;
-            assert_eq!(parent_id, "ST-P");
-            let winning = w.digest_batches().insert_daily_parent(&NewDailyParent {
-                ws: "default",
-                flow_id: "flw_digest",
-                local_day: "2026-12-07",
-                parent_item_id: "ST-P-DUP",
-                schedule_name: "对话整理",
-                backlog_initial: 50,
-                now: 11,
-            })?;
-            assert_eq!(winning, "ST-P");
-            assert_eq!(w.digest_batches().next_batch_no("default", "ST-P")?, 1);
-            w.digest_batches().insert_batch_run(&NewBatchRun {
-                child_item_id: "ST-C",
-                parent_item_id: "ST-P",
-                ws: "default",
-                flow_id: "flw_digest",
-                flow_run_id: "run_1",
-                batch_no: 1,
-                backlog_at_start: 50,
-                now: 11,
-            })?;
-            assert_eq!(w.digest_batches().next_batch_no("default", "ST-P")?, 2);
-            let id = auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Owner,
-                    audience_ref: Some("owner"),
-                    ask_kind: AskKind::Do,
-                    due: None,
-                    severity: AutoOutputSeverity::SecurityExposure,
-                    headline: "Detected plaintext secret",
-                    source_conv: Some("chan:sp_1"),
-                    source_message_id: Some("m_1"),
-                    source_label: Some("General"),
-                    source_href: Some("#/channels/space/sp_1"),
-                    target_kind: Some("todo"),
-                    target_id: Some("td_1"),
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: Some("sec:m_1"),
-                    now: 12,
-                },
-            )
-            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
-            let dup = auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Owner,
-                    audience_ref: Some("owner"),
-                    ask_kind: AskKind::Do,
-                    due: None,
-                    severity: AutoOutputSeverity::SecurityExposure,
-                    headline: "Detected plaintext secret",
-                    source_conv: Some("chan:sp_1"),
-                    source_message_id: Some("m_1"),
-                    source_label: Some("General"),
-                    source_href: Some("#/channels/space/sp_1"),
-                    target_kind: Some("todo"),
-                    target_id: Some("td_1"),
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: Some("sec:m_1"),
-                    now: 13,
-                },
-            )
-            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
-            assert_eq!(id, dup);
-            let n1 = auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Record,
-                    audience_ref: None,
-                    ask_kind: AskKind::None,
-                    due: None,
-                    severity: AutoOutputSeverity::Normal,
-                    headline: "Summary packet 1",
-                    source_conv: None,
-                    source_message_id: None,
-                    source_label: None,
-                    source_href: None,
-                    target_kind: None,
-                    target_id: None,
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: None,
-                    now: 14,
-                },
-            )
-            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
-            let n2 = auto_outputs::insert(
-                w,
-                &NewAutoOutput {
-                    ws: "default",
-                    producer_kind: ProducerKind::Digest,
-                    producer_id: "flw_digest",
-                    audience_kind: AudienceKind::Record,
-                    audience_ref: None,
-                    ask_kind: AskKind::None,
-                    due: None,
-                    severity: AutoOutputSeverity::Normal,
-                    headline: "Summary packet 2",
-                    source_conv: None,
-                    source_message_id: None,
-                    source_label: None,
-                    source_href: None,
-                    target_kind: None,
-                    target_id: None,
-                    parent_item_id: Some("ST-P"),
-                    child_item_id: Some("ST-C"),
-                    dedupe_key: None,
-                    now: 15,
-                },
-            )
-            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
-            assert_ne!(n1, n2);
-            Ok::<_, steve_store::StoreError>((id, n1, n2))
+            // 3. Items origin backfill + trigger enforcement.
+            let origin_of = |id: &str| -> String {
+                c.query_row("SELECT origin FROM items WHERE id = ?1", [id], |r| r.get(0))
+                    .unwrap()
+            };
+            assert_eq!(origin_of("ST-REQ-USER"), "requested");
+            assert_eq!(origin_of("ST-DERIVED"), "derived");
+            assert_eq!(origin_of("ST-INF-CHAN"), "inferred");
+            assert_eq!(origin_of("ST-INF-SIG"), "inferred");
+            assert_eq!(origin_of("ST-INF-PROP"), "inferred");
+
+            // Updating unrelated columns on historical inferred item succeeds.
+            c.execute(
+                "UPDATE items SET title = 'Renamed inferred' WHERE id = 'ST-INF-CHAN'",
+                [],
+            )?;
+            // Bare inferred insert without proposal_id / origin_source_ref aborts.
+            assert!(
+                c.execute(
+                    "INSERT INTO items (id, workspace_id, no, kind, title, origin, created, updated) VALUES ('ST-BAD-INS', 'default', 99, 'task', 'Bad', 'inferred', 1, 1)",
+                    [],
+                )
+                .is_err()
+            );
+            // Updating origin to inferred without proposal_id / origin_source_ref aborts.
+            assert!(
+                c.execute(
+                    "UPDATE items SET origin = 'inferred' WHERE id = 'ST-REQ-USER'",
+                    [],
+                )
+                .is_err()
+            );
+
+            // 4. Rules and non-schedule flows stripped `mode` with real JSON arrays intact.
+            let conn_rules: String = c.query_row(
+                "SELECT rules FROM channel_settings WHERE connection_id = 'con_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            let conn_val: serde_json::Value = serde_json::from_str(&conn_rules).unwrap();
+            assert!(conn_val[0].get("mode").is_none());
+            assert_eq!(conn_val[1]["mode"], "keep");
+
+            let sp_rules: String = c.query_row(
+                "SELECT rules FROM space_settings WHERE space_id = 'sp_active'",
+                [],
+                |r| r.get(0),
+            )?;
+            let sp_val: serde_json::Value = serde_json::from_str(&sp_rules).unwrap();
+            assert!(sp_val[0].get("mode").is_none());
+
+            let (ev_graph_type, ev_graph): (String, String) = c.query_row(
+                "SELECT json_type(graph, '$.nodes'), graph FROM flows WHERE id = 'fl_event'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(ev_graph_type, "array");
+            let ev_val: serde_json::Value = serde_json::from_str(&ev_graph).unwrap();
+            assert!(ev_val["nodes"][0]["config"].get("mode").is_none());
+            assert!(ev_val["nodes"][1]["config"].get("mode").is_none());
+
+            let (fv_type, fv_graph): (String, String) = c.query_row(
+                "SELECT json_type(graph, '$.nodes'), graph FROM flow_versions WHERE flow_id = 'fl_event' AND version = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(fv_type, "array");
+            let fv_val: serde_json::Value = serde_json::from_str(&fv_graph).unwrap();
+            assert!(fv_val["nodes"][0]["config"].get("mode").is_none());
+            assert_eq!(fv_val["nodes"][1]["config"]["mode"], "keep");
+
+            let sched_graph: String = c.query_row(
+                "SELECT graph FROM flows WHERE id = 'fl_sched'",
+                [],
+                |r| r.get(0),
+            )?;
+            let sched_val: serde_json::Value = serde_json::from_str(&sched_graph).unwrap();
+            assert_eq!(sched_val["nodes"][0]["config"]["mode"], "start");
+
+            // 5. Inferred open `item/propose` clamped while requested open `item/propose` preserved.
+            let (inf_start, inf_dead): (i64, i64) = c.query_row(
+                "SELECT wait_started_at, wait_deadline FROM decisions WHERE id = 'd_inf_open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(inf_dead, inf_start);
+            let req_dead: i64 = c.query_row(
+                "SELECT wait_deadline FROM decisions WHERE id = 'd_req_open'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(req_dead, START + SEVEN_DAYS_MS);
+
+            Ok(())
         })
         .unwrap();
 
-    let (parent, batches, outputs): (Option<DailyParent>, Vec<BatchRun>, _) = store
+    // 6. Historical `bot_notice_proposal` rows decode cleanly through both DecisionRows and DecisionViews.
+    store
         .read(|r| {
-            Ok::<_, steve_store::StoreError>((
-                r.digest_batches()
-                    .daily_parent("default", "flw_digest", "2026-12-07")?,
-                r.digest_batches().batches_for_parent("default", "ST-P")?,
-                auto_outputs::list_for_parent(r, "default", "ST-P")?,
-            ))
+            let open = decision_repo::get(r, "d_bn_open")?.expect("d_bn_open");
+            assert!(open.question_template.is_none());
+            assert_eq!(open.question, "Alert Bot DM：机器人消息建议");
+            let closed = decision_repo::get(r, "d_bn_closed")?.expect("d_bn_closed");
+            assert!(closed.question_template.is_none());
+            assert_eq!(closed.question, "Alert Bot DM：机器人消息建议");
+            let views = r.decision_views().open()?;
+            assert!(views.iter().any(|d| d.id.as_str() == "d_bn_open"));
+            Ok::<_, steve_store::StoreError>(())
         })
         .unwrap();
-    assert_eq!(parent.unwrap().backlog_initial, 50);
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].batch_no, 1);
-    assert_eq!(outputs.len(), 3);
-    assert_eq!(outputs[0].id, ao1);
-    assert_eq!(outputs[0].severity, AutoOutputSeverity::SecurityExposure);
-    assert_eq!(outputs[1].id, ao_null_1);
-    assert_eq!(outputs[2].id, ao_null_2);
+
     drop(store);
-
-    // SQLite CHECK constraints reject invalid inferred_kind / blank headline directly.
-    {
-        let c = Connection::open(&path).unwrap();
-        let bad_kind = c
-            .execute(
-                "INSERT INTO todos(id,workspace_id,owner,text,source,writer,created,updated,inferred_kind)
-                 VALUES('td_bad','default','owner','x','steve','steve',1,1,'noise')",
-                [],
-            )
-            .unwrap_err();
-        assert!(
-            bad_kind.to_string().contains("CHECK constraint"),
-            "{bad_kind}"
-        );
-
-        let bad_headline = c
-            .execute(
-                "INSERT INTO auto_outputs(id,workspace_id,producer_kind,producer_id,audience_kind,audience_ref,ask_kind,severity,headline,created)
-                 VALUES('ao_bad','default','digest','flw_digest','record',NULL,'none','normal','   ',1)",
-                [],
-            )
-            .unwrap_err();
-        assert!(
-            bad_headline.to_string().contains("CHECK constraint"),
-            "{bad_headline}"
-        );
-
-        c.execute(
-            "INSERT INTO todos(id,workspace_id,owner,text,source,writer,created,updated,inferred_kind)
-             VALUES(?1,'default','owner','Please review','steve','steve',1,1,?2)",
-            params!["td_ok", InferredTodoKind::RequestToOwner.as_str()],
-        )
-        .unwrap();
-    }
-
-    // Reopening Store is idempotent.
+    // 7. Reopening Store is idempotent.
     let reopened = Store::open(&path, NoPublisher).unwrap();
-    let td = reopened
-        .read(|r| steve_store::digest::Todos(r).get("default", "td_ok"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(td.inferred_kind, Some(InferredTodoKind::RequestToOwner));
+    assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 }

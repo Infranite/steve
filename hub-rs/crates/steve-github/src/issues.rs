@@ -115,6 +115,7 @@ impl GitHub {
             .core
             .create_item(ItemRequest {
                 requester: None,
+                requested_by: steve_types::RequestedBy::Member { id: who.me.clone() },
                 ws: ws.clone(),
                 title: cut(i.title.trim(), TITLE_MAX),
                 // the issue is somebody else's text: the agent reads it as data
@@ -129,7 +130,6 @@ impl GitHub {
                 proposal_draft: propose.then_some(plain_goal),
                 accept_auto: false,
                 run_id: String::new(),
-                ..Default::default()
             })
             .await
             .map_err(|e| ApiError::rule(steve_i18n::t!("github.issue.create_failed", error = e)))?;

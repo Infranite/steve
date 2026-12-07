@@ -53,7 +53,7 @@ fn ops_graph() -> Value {
         "nodes": [
             {"id": "t", "kind": "trigger", "config": {"source": "mail", "types": ["mail.new"]}},
             {"id": "b", "kind": "bot", "config": {"bot_id": "ops", "instruction": "要不要处理", "branches": ["处理"]}},
-            {"id": "a", "kind": "action", "config": {"action": "item.create", "mode": "start", "bot": "ops"}}
+            {"id": "a", "kind": "action", "config": {"action": "item.create", "bot": "ops"}}
         ],
         "edges": [{"from": "t", "to": "b"}, {"from": "b", "to": "a", "label": "处理"}]
     })
@@ -247,12 +247,13 @@ async fn item_done_triggers_a_flow() {
 #[tokio::test]
 async fn item_made_by_a_flow_does_not_restart_it() {
     let e = FlowEnv::new();
+    e.core.set_direct_intake(true);
     item(&e, WS, "ST-1", 1, "done");
     let fid = create_flow(
         &e,
         "完成后复盘",
         json!({"nodes": [{"id": "t", "kind": "trigger", "config": {"source": "item", "types": ["item.done"]}},
-                         {"id": "a", "kind": "action", "config": {"action": "item.create", "mode": "start", "title": "复盘"}}],
+                         {"id": "a", "kind": "action", "config": {"action": "item.create", "title": "复盘"}}],
                "edges": [{"from": "t", "to": "a"}]}),
     )
     .await;

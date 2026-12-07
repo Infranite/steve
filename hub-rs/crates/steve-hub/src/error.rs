@@ -53,6 +53,15 @@ pub enum ApiError {
         offer_id: Option<String>,
         offer_title: Option<String>,
     },
+    /// Per-Node repository access verification refused or failed to complete.
+    #[error("{message}")]
+    ProjectAccess {
+        status: u16,
+        message: String,
+        access_status: steve_types::ProjectNodeAccessStatus,
+        access_reason: steve_types::ProjectNodeAccessReason,
+        access_detail: Option<String>,
+    },
     /// `{"error": msg}` with a status (explicit `c.json({error}, n)`, `own()` 404s, thrown errors as 500).
     #[error("{1}")]
     Json(u16, String),
@@ -159,6 +168,32 @@ impl IntoResponse for ApiError {
                         placement: blocked,
                         proposal: proposal.as_ref(),
                         offer_id: offer_id.as_deref(),
+                    }),
+                )
+                    .into_response()
+            }
+            ApiError::ProjectAccess {
+                status: code,
+                message,
+                access_status,
+                access_reason,
+                access_detail,
+            } => {
+                #[derive(serde::Serialize)]
+                struct Body {
+                    error: String,
+                    access_status: steve_types::ProjectNodeAccessStatus,
+                    access_reason: steve_types::ProjectNodeAccessReason,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    access_detail: Option<String>,
+                }
+                (
+                    status(code),
+                    axum::Json(Body {
+                        error: message,
+                        access_status,
+                        access_reason,
+                        access_detail,
                     }),
                 )
                     .into_response()

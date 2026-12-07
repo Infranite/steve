@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `GET /spaces?connection=&q=` | `Space[]` |
 //! | `GET /spaces/:id` | `Space` + `recent: ChanMessage[]` (latest 30) |
-//! | `PATCH /spaces/:id` | `{persona_id? (null = follow the account), duty?, rules? (null = follow the account), muted?, collab?, memory_scope?, disclosure?, item_defaults?}` → `Space` |
+//! | `PATCH /spaces/:id` | `{persona_id? (null = follow the account), duty?, rules? (null = follow the account), participation_mode?, item_intake?, collab?, memory_scope?, disclosure?, item_defaults?}` → `Space` |
 //! | `POST /spaces/:id/rules/to-flow` | the effective rules become a `kind=response` flow → `Space` (`flow_id`) |
 //! | `DELETE /spaces/:id/flow` | back to the rules (the flow is disabled, kept) → `Space` |
 //! | `GET /spaces/:id/messages?before=&limit=` | `ChanMessage[]` (limit ≤100; purged text is `null`) |
