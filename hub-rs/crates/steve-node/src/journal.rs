@@ -360,6 +360,17 @@ const CANCEL_NONE: i64 = 0;
 const CANCEL_IMMEDIATE: i64 = 1;
 const CANCEL_AFTER_PROMPT: i64 = 2;
 
+#[derive(Debug)]
+struct InvalidCancelMode(i64);
+
+impl std::fmt::Display for InvalidCancelMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid ops.cancel encoding: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidCancelMode {}
+
 const RETENTION_MS: i64 = 24 * 60 * 60_000;
 const PRUNE_BATCH: usize = 128;
 
@@ -1008,8 +1019,15 @@ impl Tx<'_> {
             workspace: workspace.map(|w| from(&w)).transpose()?,
             cancel: match r.get::<_, i64>(5)? {
                 CANCEL_NONE => None,
+                CANCEL_IMMEDIATE => Some(CancelMode::Immediate),
                 CANCEL_AFTER_PROMPT => Some(CancelMode::AfterPrompt),
-                _ => Some(CancelMode::Immediate),
+                other => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Integer,
+                        Box::new(InvalidCancelMode(other)),
+                    ));
+                }
             },
         })
     }

@@ -969,7 +969,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_hub_node_cancel_requested_total",
         Count,
-        "Turn cancellations recorded by the Hub NodeRuntime. Label: mode (after_prompt, immediate).",
+        "Turn cancellations recorded by the Hub NodeRuntime and item close. Label: mode (after_prompt, immediate).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_cancel_upgrade_dispatched_total",
+        Count,
+        "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",

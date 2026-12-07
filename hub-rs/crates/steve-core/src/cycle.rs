@@ -1176,130 +1176,147 @@ impl Tx<'_> {
         let (ws, id) = (i.workspace_id.clone(), i.id.clone());
         let cycle = i.cycle;
         let rev = i.delivery_revision;
-        let (committed, wf_finalized, cancelled_wf_runs) = self.db().store().write(|tx| {
-            steve_store::require_item_revision_in(tx, &id, cycle, i.cas_revision, i.phase)?;
-            if let Some(proof) = proof {
-                if !steve_store::item_delivery::record_proof(tx, &ws, proof)? {
-                    metrics::counter!("steve_item_stale_delivery_total").increment(1);
-                    return Ok::<_, CoreError>((false, None, Vec::new()));
+        let (committed, wf_finalized, cancelled_wf_runs, immediate_cancels) =
+            self.db().store().write(|tx| {
+                steve_store::require_item_revision_in(tx, &id, cycle, i.cas_revision, i.phase)?;
+                if let Some(proof) = proof {
+                    if !steve_store::item_delivery::record_proof(tx, &ws, proof)? {
+                        metrics::counter!("steve_item_stale_delivery_total").increment(1);
+                        return Ok::<_, CoreError>((false, None, Vec::new(), 0));
+                    }
                 }
-            }
-            if owner.is_none()
-                && c.kind == CloseKind::Complete
-                && steve_store::item_delivery::unsettled_github_writes(tx, &id)?
-            {
-                return Ok((false, None, Vec::new()));
-            }
-            if let Some(actor) = owner {
-                steve_store::finish_item_dispatch_in(tx, &id, cycle)?;
-                tx.audit(
-                    &ws,
-                    actor,
-                    "item.lifecycle.finish",
+                if owner.is_none()
+                    && c.kind == CloseKind::Complete
+                    && steve_store::item_delivery::unsettled_github_writes(tx, &id)?
+                {
+                    return Ok((false, None, Vec::new(), 0));
+                }
+                let mut immediate_cancels = 0_u64;
+                if let Some(actor) = owner {
+                    immediate_cancels = steve_store::finish_item_dispatch_in(tx, &id, cycle)?;
+                    tx.audit(
+                        &ws,
+                        actor,
+                        "item.lifecycle.finish",
+                        &id,
+                        &json!({
+                            "cycle": cycle, "revision": i.cas_revision,
+                        }),
+                    )?;
+                }
+                /* a cycle closes once: a repeated or concurrent commit changes nothing */
+                if !steve_store::item_cycle_add_in(
+                    tx,
                     &id,
-                    &json!({
-                        "cycle": cycle, "revision": i.cas_revision,
-                    }),
+                    cycle,
+                    rev,
+                    outcome,
+                    acceptance.as_deref(),
+                    Some(&reason),
+                    closed,
+                    owner.map(|_| i.cas_revision),
+                )? {
+                    return Ok((false, None, Vec::new(), 0));
+                }
+                if let Some(n) = &note {
+                    steve_store::item_repo::append_system_note(tx, &id, n)?;
+                }
+                let item = steve_store::lifecycle_write_in(tx, &id, &w)?
+                    .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
+                if outcome == "completed" {
+                    steve_store::item_repo::set_closed_plan(tx, &id, plan)?;
+                }
+                /* nothing productive runs any more: what was still open for this item is moot */
+                steve_store::decision_repo::expire_open_for_item(
+                    tx,
+                    &id,
+                    &json!({"closed": outcome}),
                 )?;
-            }
-            /* a cycle closes once: a repeated or concurrent commit changes nothing */
-            if !steve_store::item_cycle_add_in(
-                tx,
-                &id,
-                cycle,
-                rev,
-                outcome,
-                acceptance.as_deref(),
-                Some(&reason),
-                closed,
-                owner.map(|_| i.cas_revision),
-            )? {
-                return Ok((false, None, Vec::new()));
-            }
-            if let Some(n) = &note {
-                steve_store::item_repo::append_system_note(tx, &id, n)?;
-            }
-            let item = steve_store::lifecycle_write_in(tx, &id, &w)?
-                .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
-            if outcome == "completed" {
-                steve_store::item_repo::set_closed_plan(tx, &id, plan)?;
-            }
-            /* nothing productive runs any more: what was still open for this item is moot */
-            steve_store::decision_repo::expire_open_for_item(tx, &id, &json!({"closed": outcome}))?;
-            // Phase 2 of atomic WF-3 settlement (BEFORE ITEM_LIFECYCLE / ITEM_DONE outbox).
-            let wf_finalize_started = std::time::Instant::now();
-            let wf_finalized = if let Some(attempt) =
-                steve_store::WorkflowRuns(tx).attempt_by_child_item(&id)?
-                && attempt.status.is_active()
-            {
-                let is_review = steve_store::WorkflowRuns(tx)
-                    .get_call(&attempt.call_id)?
-                    .is_some_and(|call| call.is_review);
-                let run_is_running = steve_store::WorkflowRuns(tx)
-                    .get_run(&attempt.run_id)?
-                    .is_some_and(|r| r.status == steve_store::workflow_runs::WfRunStatus::Running);
-                let wf_outcome = match c.kind {
-                    CloseKind::Complete => steve_store::workflow_runs::WfChildOutcome::Completed,
-                    CloseKind::Fail => steve_store::workflow_runs::WfChildOutcome::Failed,
-                    CloseKind::Cancel => steve_store::workflow_runs::WfChildOutcome::Cancelled,
+                // Phase 2 of atomic WF-3 settlement (BEFORE ITEM_LIFECYCLE / ITEM_DONE outbox).
+                let wf_finalize_started = std::time::Instant::now();
+                let wf_finalized = if let Some(attempt) =
+                    steve_store::WorkflowRuns(tx).attempt_by_child_item(&id)?
+                    && attempt.status.is_active()
+                {
+                    let is_review = steve_store::WorkflowRuns(tx)
+                        .get_call(&attempt.call_id)?
+                        .is_some_and(|call| call.is_review);
+                    let run_is_running = steve_store::WorkflowRuns(tx)
+                        .get_run(&attempt.run_id)?
+                        .is_some_and(|r| {
+                            r.status == steve_store::workflow_runs::WfRunStatus::Running
+                        });
+                    let wf_outcome = match c.kind {
+                        CloseKind::Complete => {
+                            steve_store::workflow_runs::WfChildOutcome::Completed
+                        }
+                        CloseKind::Fail => steve_store::workflow_runs::WfChildOutcome::Failed,
+                        CloseKind::Cancel => steve_store::workflow_runs::WfChildOutcome::Cancelled,
+                    };
+                    steve_store::WorkflowRuns(tx)
+                        .finalize_attempt(&id, rev, wf_outcome, c.rule.as_deref(), Some(&reason))?
+                        .map(|fin| {
+                            (
+                                fin,
+                                attempt.attempt_no,
+                                is_review,
+                                run_is_running,
+                                wf_finalize_started.elapsed(),
+                            )
+                        })
+                } else {
+                    None
                 };
-                steve_store::WorkflowRuns(tx)
-                    .finalize_attempt(&id, rev, wf_outcome, c.rule.as_deref(), Some(&reason))?
-                    .map(|fin| {
-                        (
-                            fin,
-                            attempt.attempt_no,
-                            is_review,
-                            run_is_running,
-                            wf_finalize_started.elapsed(),
-                        )
-                    })
-            } else {
-                None
-            };
-            let cancelled_wf_runs =
-                steve_store::WorkflowRuns(tx).cancel_runs_for_parent_cycle(&id, cycle)?;
-            steve_store::WorkflowRuns(tx).clear_deferred_wakeup(&id, cycle)?;
-            steve_store::outbox::append(
-                tx,
-                &ws,
-                ITEM_LIFECYCLE,
-                ITEM_LIFECYCLE_V,
-                &serde_json::to_value(ItemLifecycle {
-                    item_id: id.clone(),
-                    cycle,
-                    revision: rev,
-                    transition: "closed".into(),
-                    phase: CLOSED.as_str().into(),
-                    outcome: Some(outcome.into()),
-                    acceptance: acceptance.clone(),
-                    reason: reason.clone(),
-                })?,
-            )?;
-            if outcome == "completed" {
-                let p = ItemDone {
-                    item_id: item.id.clone(),
-                    title: item.title.clone(),
-                    status: "done".into(),
-                    bot_id: item.bot_id.clone(),
-                    project_id: item.project_id.clone(),
-                    source: serde_json::to_value(&item.source)?,
-                    cycle,
-                    revision: rev,
-                    acceptance: acceptance.clone(),
-                };
+                let cancelled_wf_runs =
+                    steve_store::WorkflowRuns(tx).cancel_runs_for_parent_cycle(&id, cycle)?;
+                steve_store::WorkflowRuns(tx).clear_deferred_wakeup(&id, cycle)?;
                 steve_store::outbox::append(
                     tx,
                     &ws,
-                    ITEM_DONE,
-                    ITEM_DONE_V,
-                    &serde_json::to_value(p)?,
+                    ITEM_LIFECYCLE,
+                    ITEM_LIFECYCLE_V,
+                    &serde_json::to_value(ItemLifecycle {
+                        item_id: id.clone(),
+                        cycle,
+                        revision: rev,
+                        transition: "closed".into(),
+                        phase: CLOSED.as_str().into(),
+                        outcome: Some(outcome.into()),
+                        acceptance: acceptance.clone(),
+                        reason: reason.clone(),
+                    })?,
                 )?;
-            }
-            Ok((true, wf_finalized, cancelled_wf_runs))
-        })?;
+                if outcome == "completed" {
+                    let p = ItemDone {
+                        item_id: item.id.clone(),
+                        title: item.title.clone(),
+                        status: "done".into(),
+                        bot_id: item.bot_id.clone(),
+                        project_id: item.project_id.clone(),
+                        source: serde_json::to_value(&item.source)?,
+                        cycle,
+                        revision: rev,
+                        acceptance: acceptance.clone(),
+                    };
+                    steve_store::outbox::append(
+                        tx,
+                        &ws,
+                        ITEM_DONE,
+                        ITEM_DONE_V,
+                        &serde_json::to_value(p)?,
+                    )?;
+                }
+                Ok((true, wf_finalized, cancelled_wf_runs, immediate_cancels))
+            })?;
         if !committed {
             return Ok(false);
+        }
+        if immediate_cancels > 0 {
+            metrics::counter!(
+                "steve_hub_node_cancel_requested_total",
+                "mode" => steve_node_api::CancelMode::Immediate.metric_label()
+            )
+            .increment(immediate_cancels);
         }
         for run_id in cancelled_wf_runs {
             self.cancel_wf_run_and_children(&run_id, "parent", &reason)?;

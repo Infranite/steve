@@ -50,7 +50,8 @@ fn attempt(tx: &mut steve_store::W<'_>) -> Result<()> {
             operation: "op",
             execution: &json!({"attempt":"a"}),
             spec: &json!({"prompt":"hello"}),
-            digest: "digest"
+            digest: "digest",
+            cancel_mode: None,
         },
         2
     )?);
@@ -625,6 +626,118 @@ fn cancel_attempt_with_mode_is_monotonic_and_persists_after_prompt() {
             assert!(
                 err_pair.to_string().contains("CHECK"),
                 "CHECK must reject cancel_after_prompt=1 with cancel_requested=0: {err_pair}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn after_prompt_attempt_inserts_cleanly_stays_stall_visible_and_expedites_retry() {
+    use steve_node_api::CancelMode;
+
+    let t = fresh();
+    ready(&t);
+    t.store
+        .write::<_, StoreError>(|tx| {
+            claim_in(tx, "s", "t", 2)?;
+            assert!(insert_attempt_in(
+                steve_store::testkit::sqlite_writer(tx),
+                &NewAttempt {
+                    id: "a",
+                    turn: "t",
+                    ordinal: 0,
+                    node: "n",
+                    operation: "op",
+                    execution: &json!({"attempt": "a"}),
+                    spec: &json!({"prompt": "hello"}),
+                    digest: "digest",
+                    cancel_mode: Some(CancelMode::AfterPrompt),
+                },
+                2,
+            )?);
+            assert!(turn_cas_in(
+                tx,
+                "t",
+                0,
+                &TurnUpdate {
+                    state: "running",
+                    active_attempt: Some("a"),
+                    retry_ordinal: 0,
+                    applied: false,
+                },
+                2,
+            )?);
+            assert!(session_cas_in(
+                tx,
+                "s",
+                2,
+                &SessionUpdate {
+                    phase: "active",
+                    active_attempt: Some("a"),
+                    release_pending: false,
+                },
+                2,
+            )?);
+            assert!(attempt_cas_in(
+                steve_store::testkit::sqlite_writer(tx),
+                "a",
+                0,
+                "running",
+                None,
+                None,
+                3,
+            )?);
+
+            let mode = steve_store::node_turns::started_by(tx, "op")?
+                .unwrap()
+                .cancel_mode;
+            assert_eq!(mode, Some(CancelMode::AfterPrompt));
+
+            // Stall observation excludes Immediate cancels only; AfterPrompt remains observed.
+            let active = steve_store::node_write::stall::running(tx, "n")?;
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].attempt, "a");
+
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx,
+                "a",
+                1,
+                CancelMode::Immediate,
+                4,
+            )?);
+            assert!(steve_store::node_write::stall::running(tx, "n")?.is_empty());
+
+            // `expedite_start_turn` pulls future `retry_at` back to `now` without delaying past due.
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "op",
+                    node: "n",
+                    method: "start_turn",
+                    request: &json!({"op": "op"}),
+                    digest: "d_op",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                100,
+            )?);
+            steve_store::node_commands::dispatch::postpone(tx, "op", 50_000, 100)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 100)?,
+                Some(50_000)
+            );
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 200)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 200)?,
+                None,
+                "expedite_start_turn must make future retry immediately due"
+            );
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 999)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 150)?,
+                Some(200),
+                "expedite_start_turn must not push an already-due retry_at forward"
             );
             Ok(())
         })

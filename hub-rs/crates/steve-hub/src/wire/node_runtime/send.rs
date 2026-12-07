@@ -21,6 +21,21 @@ fn retry_at(lease: &rt::CommandLease, at: i64, retry: Retry) -> Option<i64> {
     (lease.generation < MAX_SENDS_PER_REVISION && due <= accept_before).then_some(due)
 }
 
+#[derive(Default)]
+pub(super) struct ReceiptOutcome {
+    pub end: Option<End>,
+    pub cancel_upgraded: bool,
+}
+
+impl ReceiptOutcome {
+    fn from_end(end: Option<End>) -> Self {
+        Self {
+            end,
+            cancel_upgraded: false,
+        }
+    }
+}
+
 impl NodeRuntime {
     // ── T2: sending ──
 
@@ -107,20 +122,24 @@ impl NodeRuntime {
             sent.as_ref().map(|_| ()).map_err(|e| e.code),
             sending.elapsed().as_secs_f64(),
         );
-        // a turn end to report, and a session whose configure was refused for a stale revision
+        // a turn end to report, a session whose configure was refused for a stale revision, and
+        // whether settling a cancel dispatched a queued Immediate upgrade.
         let r = self.send_tx(|tx| match &sent {
-            Ok(receipt) => self.receipt_in(tx, receipt).map(|end| (end, None)),
+            Ok(receipt) => {
+                let out = self.receipt_in(tx, receipt)?;
+                Ok((out.end, None, out.cancel_upgraded))
+            }
             Err(e) if (lease.maybe_sent || e.code == Code::OutcomeUnknown) && due.is_none() => {
                 // Leasing already persisted maybe_sent=1. Do not resend or call this a refusal:
                 // the Node may have executed it. A later receipt/reconcile can settle unknown.
-                self.receipt_in(
+                let out = self.receipt_in(
                     tx,
                     &Receipt {
                         operation: idv(lease.operation.clone())?,
                         state: Observed::Unknown { reason: said(e) },
                     },
-                )
-                .map(|end| (end, None))
+                )?;
+                Ok((out.end, None, out.cancel_upgraded))
             }
             Err(e) if let Some(due) = due => {
                 // not refused for good, or maybe accepted: the very same command again later
@@ -157,11 +176,11 @@ impl NodeRuntime {
                 {
                     self.stop_job_in(tx, &attempt)?;
                 }
-                Ok((None, None))
+                Ok((None, None, false))
             }
             Err(e) => {
                 if !rt::refused_before_acceptance_in(tx, &lease)? {
-                    return Ok((None, None));
+                    return Ok((None, None, false));
                 }
                 let e = &e.clone().retry(Retry::Never);
                 node_write::merge_receipt_in(
@@ -178,10 +197,16 @@ impl NodeRuntime {
                     .read(|r| steve_store::node_jobs::command_attempt(r, &lease.operation))?
                 {
                     self.job_refused_in(tx, &lease.method, &attempt, e)?;
-                    return Ok((None, None));
+                    return Ok((None, None, false));
                 }
+                let mut cancel_upgraded = false;
                 let end = match lease.method.as_str() {
                     "start_turn" => self.refused_attempt_in(tx, &lease.operation, e)?,
+                    "cancel" => {
+                        cancel_upgraded =
+                            self.upgrade_cancel_to_immediate_in(tx, &lease.operation)?;
+                        None
+                    }
                     "release_session" => {
                         let s = command_session_in(&self.store, &lease.operation)?;
                         self.released_in(tx, &s, &lease.operation, false)?;
@@ -205,7 +230,11 @@ impl NodeRuntime {
                         None
                     }
                     "configure_session" => {
-                        return Ok((None, self.refused_configure_in(tx, &lease.operation, e)?));
+                        return Ok((
+                            None,
+                            self.refused_configure_in(tx, &lease.operation, e)?,
+                            false,
+                        ));
                     }
                     "recover" => {
                         self.recover_failed_in(tx, &lease.operation, &e.safe_detail)?;
@@ -213,11 +242,16 @@ impl NodeRuntime {
                     }
                     _ => None,
                 };
-                Ok((end, None))
+                Ok((end, None, cancel_upgraded))
             }
         });
         match r {
-            Ok((end, stale)) => {
+            Ok((end, stale, cancel_upgraded)) => {
+                if cancel_upgraded {
+                    metrics::counter!("steve_hub_node_cancel_upgrade_dispatched_total")
+                        .increment(1);
+                    self.wake_send.notify_one();
+                }
                 if let Some(end) = end {
                     self.tell_end(end);
                 }
@@ -405,20 +439,38 @@ impl NodeRuntime {
         }
     }
 
+    /// Queues an `Immediate` cancel when an attempt was upgraded to `Immediate` while an earlier
+    /// `AfterPrompt` cancel command was still unsettled.
+    fn upgrade_cancel_to_immediate_in(&self, tx: &mut W<'_>, op: &str) -> Result<bool, StoreError> {
+        let Some(a) = node_turns::targeted_by(tx, op)? else {
+            return Ok(false);
+        };
+        if a.cancel_mode != Some(CancelMode::Immediate)
+            || matches!(a.state.as_str(), "finished" | "unknown")
+        {
+            return Ok(false);
+        }
+        let start_op = self
+            .attempt_row(&a.id)?
+            .ok_or_else(|| conflict("missing cancelled attempt"))?
+            .operation;
+        self.stop_command_mode_in(tx, &a.id, &start_op, "cancel", CancelMode::Immediate)
+    }
+
     /// What the Node says about a command, from its answer or its stream (the same either way):
     /// merged forward, and an open that finished makes the session ready (or released).
     pub(super) fn receipt_in(
         &self,
         tx: &mut W<'_>,
         receipt: &Receipt,
-    ) -> Result<Option<End>, StoreError> {
+    ) -> Result<ReceiptOutcome, StoreError> {
         let (state, success) = receipt_state(&receipt.state);
         let op = receipt.operation.as_str();
         let Some(method) = self
             .store
             .read(|r| dispatch::method(r, op, self.node_id.as_str()))?
         else {
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         };
         let moved = node_write::merge_receipt_in(
             tx,
@@ -429,14 +481,14 @@ impl NodeRuntime {
             self.clock.now(),
         )?;
         if !moved || !rt::is_intent_head_in(tx, op)? {
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         }
         if let Some(attempt) = self
             .store
             .read(|r| steve_store::node_jobs::command_attempt(r, op))?
         {
             self.job_receipt_in(tx, op, &method, &attempt, receipt)?;
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         }
         let detail = match &receipt.state {
             Observed::Finished { error: Some(e), .. } => said(e),
@@ -445,7 +497,7 @@ impl NodeRuntime {
         };
         if method == "recover" {
             self.recover_receipt_in(tx, op, state, success, &detail)?;
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         }
         // a target a recover retires: what follows comes with the recover's own end
         let interrupted = matches!(
@@ -456,7 +508,7 @@ impl NodeRuntime {
             }
         );
         if self.retiring_in(op, interrupted)? {
-            return Ok(None);
+            return Ok(ReceiptOutcome::default());
         }
         if method == "resolve_permission" && state == ReceiptState::Finished {
             let error = match &receipt.state {
@@ -470,7 +522,9 @@ impl NodeRuntime {
         }
         match (method.as_str(), state) {
             ("prepare_workspace", ReceiptState::Finished) => {
-                return self.prepared_in(tx, op, receipt, &detail);
+                return Ok(ReceiptOutcome::from_end(
+                    self.prepared_in(tx, op, receipt, &detail)?,
+                ));
             }
             ("tidy_workspace", ReceiptState::Finished) => {
                 self.tidied_in(tx, op, success, &detail)?;
@@ -482,14 +536,20 @@ impl NodeRuntime {
             ("open_session", ReceiptState::Finished) => {
                 let s = command_session_in(&self.store, op)?;
                 self.config_opened_in(tx, &s, op, success)?;
-                return self.opened_in(tx, &s, success, &detail);
+                return Ok(ReceiptOutcome::from_end(
+                    self.opened_in(tx, &s, success, &detail)?,
+                ));
             }
             ("abandon", ReceiptState::Finished) if !success => {
                 let error = match &receipt.state {
                     Observed::Finished { error, .. } => error.clone(),
                     _ => None,
                 };
-                return self.abandon_failed_in(tx, op, error.as_ref());
+                return Ok(ReceiptOutcome::from_end(self.abandon_failed_in(
+                    tx,
+                    op,
+                    error.as_ref(),
+                )?));
             }
             ("start_turn", ReceiptState::Accepted | ReceiptState::Active) => {
                 // a cancel held back while the start_turn's send was uncertain goes now
@@ -503,25 +563,14 @@ impl NodeRuntime {
                     self.stop_command_mode_in(tx, &attempt, op, "cancel", mode)?;
                 }
             }
-            ("cancel", ReceiptState::Finished) if success => {
-                // An Immediate cancel that arrived while the AfterPrompt cancel command was in
-                // flight upgrades once that first cancel succeeds.
-                if let Some(a) = node_turns::targeted_by(tx, op)?
-                    && a.cancel_mode == Some(CancelMode::Immediate)
-                    && !matches!(a.state.as_str(), "finished" | "unknown")
-                {
-                    let start_op = self
-                        .attempt_row(&a.id)?
-                        .ok_or_else(|| conflict("missing cancelled attempt"))?
-                        .operation;
-                    self.stop_command_mode_in(
-                        tx,
-                        &a.id,
-                        &start_op,
-                        "cancel",
-                        CancelMode::Immediate,
-                    )?;
-                }
+            ("cancel", ReceiptState::Finished | ReceiptState::Rejected) => {
+                // An Immediate cancel that arrived while an AfterPrompt cancel command was in
+                // flight upgrades once that first cancel settles.
+                let cancel_upgraded = self.upgrade_cancel_to_immediate_in(tx, op)?;
+                return Ok(ReceiptOutcome {
+                    end: None,
+                    cancel_upgraded,
+                });
             }
             ("start_turn", ReceiptState::Unknown) => {
                 // the Node cannot tell what the attempt did: it keeps its session until it is
@@ -586,7 +635,7 @@ impl NodeRuntime {
             }
             _ => {}
         }
-        Ok(None)
+        Ok(ReceiptOutcome::default())
     }
 
     /// A release is over: the session is let go, or (refused, failed) still open as it was. What

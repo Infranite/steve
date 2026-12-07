@@ -298,7 +298,7 @@ impl CancelMode {
         matches!(self, Self::Immediate)
     }
 
-    pub fn is_after_prompt(self) -> bool {
+    pub fn is_after_prompt(&self) -> bool {
         matches!(self, Self::AfterPrompt)
     }
 

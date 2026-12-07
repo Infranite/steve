@@ -259,10 +259,16 @@ pub struct NewAttempt<'a> {
     pub execution: &'a Value,
     pub spec: &'a Value,
     pub digest: &'a str,
+    pub cancel_mode: Option<steve_node_api::CancelMode>,
 }
 pub fn insert_attempt_in(tx: &rusqlite::Connection, a: &NewAttempt<'_>, now: i64) -> Result<bool> {
     let execution = to_json(a.execution)?;
     let spec = to_json(a.spec)?;
+    let (cancel_requested, cancel_after_prompt) = match a.cancel_mode {
+        None => (0_i64, 0_i64),
+        Some(steve_node_api::CancelMode::Immediate) => (1_i64, 0_i64),
+        Some(steve_node_api::CancelMode::AfterPrompt) => (1_i64, 1_i64),
+    };
     let same: Option<bool> = tx.query_row("SELECT turn_id=? AND ordinal=? AND node_id=? AND operation_id=? AND execution=? AND spec=? AND digest=? FROM runtime_attempts WHERE attempt_id=?",
         params![a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,a.id],|r|r.get(0)).optional()?;
     if let Some(same) = same {
@@ -275,8 +281,8 @@ pub fn insert_attempt_in(tx: &rusqlite::Connection, a: &NewAttempt<'_>, now: i64
     if !valid {
         return Err(conflict("attempt requires an open turn on its bound Node"));
     }
-    tx.execute("INSERT INTO runtime_attempts(attempt_id,turn_id,ordinal,node_id,operation_id,execution,spec,digest,state,created,updated) VALUES (?,?,?,?,?,?,?,?,'planned',?,?)",
-        params![a.id,a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,now,now])?;
+    tx.execute("INSERT INTO runtime_attempts(attempt_id,turn_id,ordinal,node_id,operation_id,execution,spec,digest,state,cancel_requested,cancel_after_prompt,created,updated) VALUES (?,?,?,?,?,?,?,?,'planned',?,?,?,?)",
+        params![a.id,a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,cancel_requested,cancel_after_prompt,now,now])?;
     Ok(true)
 }
 

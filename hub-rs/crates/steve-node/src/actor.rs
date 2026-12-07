@@ -428,6 +428,21 @@ enum Phase {
     Prompting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPhase {
+    AfterPrompt,
+    Prompting,
+}
+
+impl CancelPhase {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::AfterPrompt => "after_prompt",
+            Self::Prompting => "prompting",
+        }
+    }
+}
+
 /// Dropping an actor/run also stops its sampler; sender loss never starts a tail read.
 struct UsageTask(tokio::task::JoinHandle<()>);
 impl Drop for UsageTask {
@@ -1514,7 +1529,7 @@ impl Actor {
         })
         .await;
         if early.is_none() && self.persisted_cancel_mode().is_some() {
-            self.send_acp_cancel("after_prompt");
+            self.send_acp_cancel(CancelPhase::AfterPrompt);
         }
         let tx = self.tx.clone();
         self.children.spawn(async move {
@@ -1526,7 +1541,7 @@ impl Actor {
         });
     }
 
-    fn send_acp_cancel(&mut self, phase: &'static str) {
+    fn send_acp_cancel(&mut self, phase: CancelPhase) {
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -1536,8 +1551,11 @@ impl Actor {
                 l.conn
                     .notify("session/cancel", json!({"sessionId": l.acp_id}));
             }
-            metrics::counter!("steve_node_session_cancel_sent_total", "phase" => phase)
-                .increment(1);
+            metrics::counter!(
+                "steve_node_session_cancel_sent_total",
+                "phase" => phase.metric_label()
+            )
+            .increment(1);
         }
         self.expire_waits();
     }
@@ -1550,7 +1568,7 @@ impl Actor {
         run.cancel = Some(effective);
         match run.phase {
             Phase::Prompting => {
-                self.send_acp_cancel("prompting");
+                self.send_acp_cancel(CancelPhase::Prompting);
             }
             // Keep occupancy until the stage task has acknowledged cancellation. Dropping its
             // result alone cannot stop attachment writes or a concurrent spawn.
@@ -2099,6 +2117,7 @@ impl Actor {
         }
         let acted = run.acted;
         let stopped = run.stopped.clone();
+        let cancel_sent = run.cancel_sent;
         let completion = match result {
             Ok(resp) => {
                 let stop = resp
@@ -2124,12 +2143,9 @@ impl Actor {
                 }
                 match stopped {
                     Some((outcome, e)) => failure(outcome, e, acted),
+                    None if cancel_sent || stop == "cancelled" => cancelled_with_acted(acted),
                     None => Completion {
-                        outcome: if stop == "cancelled" {
-                            Outcome::Cancelled
-                        } else {
-                            Outcome::Succeeded
-                        },
+                        outcome: Outcome::Succeeded,
                         stop_reason: stop,
                         error: None,
                         result: vec![],
@@ -2159,6 +2175,7 @@ impl Actor {
                 }
                 match stopped {
                     Some((outcome, err)) => failure(outcome, err, acted),
+                    None if cancel_sent => cancelled_with_acted(acted),
                     None => {
                         let transient = !gone && !acted && steve_acp::is_transient(&e.message);
                         Completion {
@@ -3242,6 +3259,10 @@ fn failed_state(e: Error) -> Observed {
 }
 
 fn cancelled() -> Completion {
+    cancelled_with_acted(false)
+}
+
+fn cancelled_with_acted(acted: bool) -> Completion {
     Completion {
         outcome: Outcome::Cancelled,
         stop_reason: "cancelled".into(),
@@ -3249,7 +3270,7 @@ fn cancelled() -> Completion {
         result: vec![],
         continuation: None,
         transient: false,
-        acted: false,
+        acted,
         job: None,
     }
 }

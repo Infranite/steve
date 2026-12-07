@@ -234,6 +234,20 @@ pub fn schedule_turn_retry(w: &mut W<'_>, turn: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Pulls a waiting `start_turn` command's `retry_at` forward to `at` when its retry backoff is
+/// still in the future (e.g., when an `AfterPrompt` interrupt arrives during gateway backoff).
+pub fn expedite_start_turn(w: &mut W<'_>, op: &str, at: i64) -> Result<()> {
+    let mut q = Query::update();
+    q.table(TABLE)
+        .value("retry_at", at)
+        .and_where(Expr::col("operation_id").eq(op))
+        .and_where(Expr::col("method").eq("start_turn"))
+        .and_where(Expr::col("state").eq("pending"))
+        .and_where(Expr::col("retry_at").gt(at));
+    w.exec(&q)?;
+    Ok(())
+}
+
 pub fn start_state(c: &mut impl Read, op: &str) -> Result<Option<(String, bool)>> {
     c.one(
         Query::select()

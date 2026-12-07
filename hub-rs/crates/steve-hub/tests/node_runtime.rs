@@ -5217,7 +5217,12 @@ async fn immediate_cancel_upgrades_pending_after_prompt_cancel() {
     assert!(h1.rt.cancel_after_prompt(S).unwrap());
     assert_eq!(h1.cmd_state(&op_a), "pending");
     assert!(h1.rt.cancel(S).unwrap());
-    assert_eq!(h1.cmd_state(&op_a), "rejected");
+    // `cancel_after_prompt` expedites `op_a`, so the send worker may briefly hold `maybe_sent=1`
+    // on the expedited retry and settle `op_a` to `rejected` in `send_one` on refusal.
+    eventually_sync("immediate settles unsent start_turn to rejected", || {
+        h1.cmd_state(&op_a) == "rejected"
+    })
+    .await;
     assert_eq!(h1.commands("cancel"), 0);
     h1.node.refuse("start_turn", None);
     eventually_sync("unsent turn ended", || !h1.ends().is_empty()).await;
@@ -5374,39 +5379,92 @@ async fn session_not_open_reopen_under_after_prompt_carries_after_prompt_to_repl
 
 #[tokio::test]
 async fn gateway_retry_under_after_prompt_carries_after_prompt_to_retry_attempt() {
-    // 1) AfterPrompt + pre-action Retry::Later failure retries same turn with AfterPrompt cancel.
+    // 1) AfterPrompt arriving during gateway retry backoff expedites `start_turn` without waiting
+    //    for the retry delay, carries AfterPrompt to the retry attempt, and lets queued follow-up
+    //    work start once the cancelled retry settles.
     let h = hub();
     h.bind();
     let exec1 = h.running("hello").await;
-    assert!(h.rt.cancel_after_prompt(S).unwrap());
-    eventually_sync("first cancel sent", || h.count("cancel") == 1).await;
-
     h.transient_failure(&exec1).await;
     let exec2 = h.attempts()[1].clone();
     assert!(
         h.rt.same_turn(exec1.attempt().as_str(), exec2.attempt().as_str())
             .unwrap()
     );
-    assert!(h.ends().is_empty());
+    assert_eq!(
+        h.count("start_turn"),
+        1,
+        "retry must stay on gateway backoff before AfterPrompt arrives"
+    );
+    assert_eq!(h.rt.prompt(S, "two", "user", &[]).unwrap(), Planned::Busy);
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
 
-    steve_store::testkit::hub::node_fixtures::set_node_commands_retry_at(&h.store).unwrap();
-    eventually_sync("retry start_turn and AfterPrompt cancel sent", || {
-        h.count("start_turn") == 2 && h.count("cancel") == 2
-    })
+    eventually_sync(
+        "expedited retry start_turn and AfterPrompt cancel sent",
+        || h.count("start_turn") == 2 && h.count("cancel") == 1,
+    )
     .await;
     let op2 = node_checks::latest_command_operation_id_by_method(&h.store, "start_turn").unwrap();
     assert_eq!(
         h.node.cancel_mode(&OperationId::try_from(op2).unwrap()),
         Some(CancelMode::AfterPrompt)
     );
+
     let mut cancelled = build::done();
     cancelled.outcome = Outcome::Cancelled;
     cancelled.stop_reason = "cancelled".into();
-    h.node.finish(&exec2, cancelled).await.unwrap();
-    eventually_sync("cancelled end", || h.ends().len() == 1).await;
-    assert_eq!(h.ends()[0].1, "cancelled");
+    h.node.finish(&exec2, cancelled.clone()).await.unwrap();
+    eventually_sync("follow-up starts after cancelled retry", || {
+        h.count("start_turn") == 3
+    })
+    .await;
+    assert_eq!(h.attempts().len(), 3);
+    assert_eq!(h.turn_texts(), ["hello", "hello", "two"]);
+    let exec3 = h.attempts()[2].clone();
+    assert!(
+        !h.rt
+            .same_turn(exec2.attempt().as_str(), exec3.attempt().as_str())
+            .unwrap()
+    );
+    assert!(h.ends().is_empty());
+    h.node.finish(&exec3, build::done()).await.unwrap();
+    eventually_sync("follow-up turn ends", || h.ends().len() == 1).await;
+    assert_eq!(h.ends()[0].1, "end_turn");
 
-    // 2) Negative guard: Immediate cancel suppresses gateway retry cleanly.
+    // 2) AfterPrompt already requested before a pre-cancel `Retry::Later` failure retries with
+    //    zero backoff and carries AfterPrompt to the retry attempt without sleeping or skipping retry_at.
+    let h2 = hub();
+    h2.bind();
+    let exec2_a = h2.running("hello").await;
+    assert!(h2.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("first cancel sent", || h2.count("cancel") == 1).await;
+
+    h2.transient_failure(&exec2_a).await;
+    let exec2_b = h2.attempts()[1].clone();
+    assert!(
+        h2.rt
+            .same_turn(exec2_a.attempt().as_str(), exec2_b.attempt().as_str())
+            .unwrap()
+    );
+    assert!(h2.ends().is_empty());
+
+    eventually_sync(
+        "zero-backoff retry start_turn and AfterPrompt cancel sent",
+        || h2.count("start_turn") == 2 && h2.count("cancel") == 2,
+    )
+    .await;
+    let op2_b =
+        node_checks::latest_command_operation_id_by_method(&h2.store, "start_turn").unwrap();
+    assert_eq!(
+        h2.node.cancel_mode(&OperationId::try_from(op2_b).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+    h2.node.finish(&exec2_b, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h2.ends().len() == 1).await;
+    assert_eq!(h2.ends()[0].1, "cancelled");
+    assert_eq!(h2.attempts().len(), 2);
+
+    // 3) Negative guard: Immediate cancel suppresses gateway retry cleanly.
     let h_imm = hub();
     h_imm.bind();
     let exec_imm = h_imm.running("hello").await;
@@ -5421,6 +5479,40 @@ async fn gateway_retry_under_after_prompt_carries_after_prompt_to_retry_attempt(
     h_imm.node.finish(&exec_imm, c).await.unwrap();
     eventually_sync("immediate ends without retry", || h_imm.ends().len() == 1).await;
     assert_eq!(h_imm.attempts().len(), 1);
+}
+
+#[tokio::test]
+async fn immediate_stop_succeeds_after_refused_after_prompt_cancel() {
+    let h = hub();
+    h.bind();
+    let exec = h.running("one").await;
+    let start_op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    h.node
+        .refuse_next("cancel", Error::new(Code::Invalid, "not now"));
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("after_prompt cancel refused", || {
+        node_checks::command_count_cancel_rejected(&h.store).unwrap() == 1
+    })
+    .await;
+
+    assert!(h.rt.cancel(S).unwrap());
+    eventually_sync("immediate stop sent after refused after_prompt", || {
+        h.count("cancel") == 1
+    })
+    .await;
+    assert_eq!(h.commands("cancel"), 2);
+    assert_eq!(
+        h.node
+            .cancel_mode(&OperationId::try_from(start_op).unwrap()),
+        Some(CancelMode::Immediate)
+    );
+
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h.ends().len() == 1).await;
+    assert_eq!(h.ends()[0].1, "cancelled");
 }
 
 #[path = "node_runtime/restart_matrix.rs"]

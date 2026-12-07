@@ -289,14 +289,10 @@ impl NodeRuntime {
                 execution: &serde_json::to_value(&exec).map_err(conflict)?,
                 spec: &serde_json::to_value(&spec).map_err(conflict)?,
                 digest: &digest,
+                cancel_mode,
             },
             at,
         )?;
-        if let Some(mode) = cancel_mode
-            && !node_write::cancel_attempt_with_mode_in(tx, &attempt, 0, mode, at)?
-        {
-            return Err(conflict("fresh attempt cancel_mode CAS failed"));
-        }
         rt::insert_intent_in(
             tx,
             &key,
@@ -414,8 +410,14 @@ impl NodeRuntime {
         stop: bool,
         mode: CancelMode,
     ) -> Result<bool, StoreError> {
+        struct CancelOutcome {
+            active: bool,
+            counted: Option<CancelMode>,
+        }
+
         self.running()?;
-        let (r, counted) = self.write(|tx| {
+        let CancelOutcome { active, counted } = self.write(|tx| {
+            let now = self.clock.now();
             let row = match attempt {
                 Some(attempt) => self
                     .store
@@ -431,32 +433,38 @@ impl NodeRuntime {
             }) = row
             else {
                 if !stop {
-                    return Ok((false, None));
+                    return Ok(CancelOutcome {
+                        active: false,
+                        counted: None,
+                    });
                 }
-                return Ok((self.recover_in(tx, session, None)?.unwrap_or(false), None));
+                return Ok(CancelOutcome {
+                    active: self.recover_in(tx, session, None)?.unwrap_or(false),
+                    counted: None,
+                });
             };
             let effective = CancelMode::merge(existing, mode);
-            let changed = node_write::cancel_attempt_with_mode_in(
-                tx,
-                &attempt,
-                rev,
-                effective,
-                self.clock.now(),
-            )?;
+            let changed =
+                node_write::cancel_attempt_with_mode_in(tx, &attempt, rev, effective, now)?;
             let counted = (changed && existing != Some(effective)).then_some(effective);
             let start = self.store.read(|r| dispatch::start_state(r, &target))?;
             match start {
                 // Every send of it so far was refused before acceptance (or none was made):
                 // Immediate proves it never ran and settles it here; AfterPrompt keeps the
-                // start_turn queued so the prompt goes out before the cancel.
+                // start_turn queued so the prompt goes out before the cancel, expediting any
+                // waiting retry backoff to `now`.
                 Some((st, false)) if st == "pending" => {
                     if effective.is_immediate() {
-                        return Ok((
-                            self.cancel_unsent_in(tx, session, &attempt, &target)?,
+                        return Ok(CancelOutcome {
+                            active: self.cancel_unsent_in(tx, session, &attempt, &target)?,
                             counted,
-                        ));
+                        });
                     }
-                    return Ok((true, counted));
+                    dispatch::expedite_start_turn(tx, &target, now)?;
+                    return Ok(CancelOutcome {
+                        active: true,
+                        counted,
+                    });
                 }
                 // it may be on its way or at the Node: a cancel now could reach the Node first and
                 // be refused for a target it does not know yet. The cancel goes once the Node is
@@ -464,7 +472,10 @@ impl NodeRuntime {
                 // (send_one) unless an earlier send was uncertain; a refusal ends it anyway. Once it started on the Node (its stream
                 // said so), the Node holds it and the cancel goes now
                 Some((st, true)) if st == "pending" && state == "planned" => {
-                    return Ok((true, counted));
+                    return Ok(CancelOutcome {
+                        active: true,
+                        counted,
+                    });
                 }
                 _ => {}
             }
@@ -473,7 +484,7 @@ impl NodeRuntime {
                 && state == "unknown"
                 && let Some(r) = self.recover_in(tx, session, Some(&attempt))?
             {
-                return Ok((r, counted));
+                return Ok(CancelOutcome { active: r, counted });
             }
             // what nobody can tell is running is given up, once the Node proves it stopped
             let method = if state == "unknown" {
@@ -482,7 +493,10 @@ impl NodeRuntime {
                 "cancel"
             };
             self.stop_command_mode_in(tx, &attempt, &target, method, effective)?;
-            Ok((true, counted))
+            Ok(CancelOutcome {
+                active: true,
+                counted,
+            })
         })?;
         if let Some(mode) = counted {
             metrics::counter!(
@@ -491,23 +505,25 @@ impl NodeRuntime {
             )
             .increment(1);
         }
-        if r {
+        if active {
             self.wake_send.notify_one();
             // a turn settled here is told from the upkeep worker, never under the caller's lock
             self.wake_upkeep.notify_one();
         }
-        Ok(r)
+        Ok(active)
     }
 
-    /// Queues a stop of `attempt` (whose `start_turn` is `target`): one at a time; after one that
-    /// failed or was refused, a new one (a new intent of the user, never the old one sent again).
+    /// Queues a stop of `attempt` (whose `start_turn` is `target`): one at a time; at most one
+    /// `AfterPrompt` cancel per attempt; at most one `Immediate` cancel per attempt (upgrading once
+    /// after a settled `AfterPrompt` cancel, whether succeeded or failed/refused; preserving a
+    /// refused `Immediate` cancel).
     pub(super) fn stop_command_in(
         &self,
         tx: &mut W<'_>,
         attempt: &str,
         target: &str,
         method: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.stop_command_mode_in(tx, attempt, target, method, CancelMode::Immediate)
     }
 
@@ -519,7 +535,7 @@ impl NodeRuntime {
         target: &str,
         method: &str,
         mode: CancelMode,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.stop_command_as_in(
             tx,
             attempt,
@@ -540,42 +556,45 @@ impl NodeRuntime {
         method: &str,
         why: &str,
         mode: CancelMode,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let subject = idv(attempt.to_string())?;
-        let intent = if method == "abandon" {
+        let (intent, advance) = if method == "abandon" {
             let (n, live) = self
                 .store
                 .read(|r| dispatch::stop_commands(r, method, attempt))?;
             if live || n != 0 {
-                return Ok(());
+                return Ok(false);
             }
-            Intent::Abandon(subject)
+            (Intent::Abandon(subject), Advance::NewInput)
         } else {
             let summary = self
                 .store
                 .read(|r| dispatch::cancel_command_summary(r, attempt))?;
             if mode.is_after_prompt() && summary.total > 0 {
-                return Ok(());
+                return Ok(false);
             }
             if mode.is_immediate() && summary.immediate {
-                return Ok(());
+                return Ok(false);
             }
             let intent = Intent::Cancel(subject);
-            if mode.is_immediate()
-                && summary.total > 0
-                && !matches!(
-                    rt::intent_head_in(tx, &intent)?,
+            let advance = if mode.is_immediate() && summary.total > 0 {
+                match rt::intent_head_in(tx, &intent)? {
                     Some(rt::IntentHead {
                         state: rt::IntentState::Succeeded,
                         ..
-                    })
-                )
-            {
-                return Ok(());
-            }
-            intent
+                    }) => Advance::NewInput,
+                    Some(rt::IntentHead {
+                        state: rt::IntentState::Failed,
+                        ..
+                    }) => Advance::ExplicitRetry,
+                    _ => return Ok(false),
+                }
+            } else {
+                Advance::NewInput
+            };
+            (intent, advance)
         };
-        let key = next_revision(tx, intent, Advance::NewInput)?;
+        let key = next_revision(tx, intent, advance)?;
         let op = key.op().to_string();
         let target = idv(target.to_string())?;
         let (req, digest) = if method == "abandon" {
@@ -611,7 +630,7 @@ impl NodeRuntime {
             self.clock.now(),
         )?;
         self.wake_send.notify_one();
-        Ok(())
+        Ok(true)
     }
 
     /// [`Self::cancel`] of an attempt whose `start_turn` never left the Hub: the command is

@@ -927,6 +927,7 @@ mod tests {
                         execution: &json!("exec_1"),
                         spec: &json!({}),
                         digest: "d1",
+                        cancel_mode: None,
                     },
                     now,
                 )?;
