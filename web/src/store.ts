@@ -73,6 +73,7 @@ export type Item = {
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
+  isAnalysisReport: boolean
   analysisReport?: ItemAnalysisReport
   thread?: { follow: boolean; origin_msg: string } | null
 }
@@ -624,6 +625,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     dispatching: !!i.waits?.includes("dispatching"),
     waitingSubtasks: !!i.waits?.includes("workflow"),
     placement: i.placement,
+    isAnalysisReport: !!i.is_analysis_report,
     analysisReport: i.analysis_report,
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],
@@ -1925,7 +1927,7 @@ export const itemDisplayState = (item: Item) => itemState(item, itemRunning(item
 export const itemDisplayStatus = (item: Item): Item["st"] => itemDisplayStatusOf(itemDisplayState(item))
 /** Single source of truth excluding closed GitHub analysis reports from "done" work surfaces. */
 export const isClosedReportItem = (item: Item): boolean =>
-  isClosedAnalysisReport(itemDisplayState(item).kind, item.analysisReport)
+  isClosedAnalysisReport(itemDisplayState(item).kind, item.isAnalysisReport)
 
 /* ───────── relation graph model ───────── */
 export type GNode = { id: string; k: "item" | "sess" | "proj" | "missing"; title: string; st: string; n?: number; b?: string | null; project?: string | null; itemId?: string | null; group?: string; arch?: boolean; sourceAt?: number }

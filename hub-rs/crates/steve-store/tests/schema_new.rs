@@ -3006,7 +3006,7 @@ fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
 
     let n = store
         .write(|w| {
-            steve_store::thread::post_notice_with_code(
+            steve_store::thread::post_notice_with_causal_key(
                 w,
                 "default",
                 "system",
@@ -3015,6 +3015,11 @@ fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
                 Some("hub.notice.outbox_dead"),
                 Some(&serde_json::json!({ "group": "g1" })),
                 None,
+                Some(
+                    steve_store::notify::NoticeCause::OutboxDead { consumer_id: "g1" }
+                        .causal_key()
+                        .as_str(),
+                ),
                 true,
                 100,
             )

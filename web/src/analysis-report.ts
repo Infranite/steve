@@ -50,21 +50,23 @@ export function analysisReportShortKey(state: AnalysisPublishState): AnalysisRep
 }
 
 /**
- * Only show structured report publish status once the item lifecycle itself is completed (`done`).
- * Open / reopened items keep their live active lifecycle status so restarting a cycle stays honest.
+ * Only show structured report publish status once the item lifecycle itself is completed (`done`)
+ * and the Hub classifies the item as an analysis report. Open / reopened items keep their live
+ * active lifecycle status so restarting a cycle stays honest.
  */
 export function closedAnalysisReport<T extends Pick<ItemAnalysisReport, "kind" | "state">>(
   stateKind: StateKind,
+  isAnalysisReport: boolean,
   report?: T,
 ): T | undefined {
-  return stateKind === "done" ? report : undefined
+  return stateKind === "done" && isAnalysisReport ? report : undefined
 }
 
 export function isClosedAnalysisReport(
   stateKind: StateKind,
-  report?: Pick<ItemAnalysisReport, "kind" | "state">,
+  isAnalysisReport: boolean,
 ): boolean {
-  return closedAnalysisReport(stateKind, report) !== undefined
+  return stateKind === "done" && isAnalysisReport
 }
 
 /** Partition closed rows into real completed work vs structured GitHub analysis reports. */

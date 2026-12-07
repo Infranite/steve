@@ -1087,6 +1087,7 @@ try {
       plan_total: 0,
       detail_stamp: 0,
       has_branch: false,
+      is_analysis_report: true,
       analysis_report: { kind: "pr_review", state, ...extra },
     })
     const mkDone = (no, title, h, m) => ({

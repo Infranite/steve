@@ -148,6 +148,17 @@ impl From<InfraNoticeCloseReason> for GithubNoticeReason {
     }
 }
 
+impl From<InfraNoticeCloseReason> for steve_store::notify::NoticeCloseReason {
+    fn from(reason: InfraNoticeCloseReason) -> Self {
+        match reason {
+            InfraNoticeCloseReason::Recovered => Self::Recovered,
+            InfraNoticeCloseReason::Reset => Self::Reset,
+            InfraNoticeCloseReason::RepoDisabled => Self::RepoDisabled,
+            InfraNoticeCloseReason::RepoUnlinked => Self::RepoUnlinked,
+        }
+    }
+}
+
 /// Deferred typed notice metric entry recorded only after its store transaction commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoticeMetric {
@@ -233,7 +244,7 @@ pub fn close_repo_infra_streak_notices(
     now: i64,
 ) -> StoreResult<u64> {
     let causal_key = default_branch_infra_streak_causal_key(repo_id);
-    steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason.as_str(), now)
+    steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason.into(), now)
 }
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.

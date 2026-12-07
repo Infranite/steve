@@ -74,14 +74,15 @@ pub fn rotate_key(
     if registered_key(w, new, None)? {
         return Ok(false);
     }
-    Ok(w.exec(
+    let swapped = w.exec(
         Query::update()
             .table("nodes")
             .value("pubkey", new.to_vec())
             .value("fingerprint", fingerprint)
             .and_where(connectable(node))
             .and_where(Expr::col("pubkey").eq(old.to_vec())),
-    )? == 1)
+    )? == 1;
+    Ok(swapped)
 }
 
 /// How a link arrived, before any ordinary restart metadata is written.

@@ -81,15 +81,14 @@ pub fn task(svc: Arc<NodeService>, core: steve_core::Core, minutes: i64) -> stev
                             "name": name,
                             "minutes": away,
                         });
-                        if let Err(e) = steve_store::notify::notify_with_code(
+                        if let Err(e) = steve_store::notify::post_coded(
                             &store,
                             steve_store::WS,
                             "system",
-                            "info",
+                            steve_store::notify::NoticeClass::info(None),
                             &text,
                             "hub.node.handed_over",
                             &params,
-                            None,
                         ) {
                             tracing::error!("hand-over notice: {e}");
                         }

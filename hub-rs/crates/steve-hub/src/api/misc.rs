@@ -2607,7 +2607,12 @@ mod tests {
         };
 
         st.backend
-            .notices_post(steve_store::WS, "system", "info", "Notice", None, false)
+            .notices_post(
+                steve_store::WS,
+                "system",
+                steve_store::notify::NoticeClass::info(None),
+                "Notice",
+            )
             .unwrap();
 
         // Both members start with default awayH ("4") and independent initial notifySeen cursors.

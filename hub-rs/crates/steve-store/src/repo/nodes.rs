@@ -159,12 +159,25 @@ pub fn claim_pairing(
     Ok(Some(owner))
 }
 
+fn close_takeover_notice(tx: &mut W<'_>, node_id: &str, now: i64) -> Result<()> {
+    crate::notify::close_cause_in(
+        tx,
+        crate::WS,
+        crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
+        crate::notify::NoticeCloseReason::Recovered,
+        now,
+    )
+}
+
 /// `from` → `to` for the owner's Node (confirm: pending → active, pause, resume).
 pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &str) -> Result<bool> {
     let n = tx.conn.execute(
         "UPDATE nodes SET state=?4 WHERE node_id=?1 AND owner=?2 AND state=?3",
         params![node_id, owner, from, to],
     )?;
+    if n == 1 && from == "paused" && to == "active" {
+        close_takeover_notice(tx, node_id, crate::now())?;
+    }
     told(tx, node_id, n)
 }
 
@@ -176,6 +189,9 @@ pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bo
          WHERE node_id=?1 AND owner=?2 AND local=0 AND state!='revoked'",
         params![node_id, owner, now],
     )?;
+    if n == 1 {
+        close_takeover_notice(tx, node_id, now)?;
+    }
     told(tx, node_id, n)
 }
 
@@ -216,6 +232,9 @@ pub fn set_state_admin(
         params![node_id, from, to],
     )?;
     if n == 1 {
+        if from == "paused" && to == "active" {
+            close_takeover_notice(tx, node_id, crate::now())?;
+        }
         changed(tx, node_id)?;
         return Ok(AdminNodeMutation::Applied(row));
     }
@@ -245,6 +264,7 @@ pub fn revoke_admin(
         params![node_id, actor, now],
     )?;
     if n == 1 {
+        close_takeover_notice(tx, node_id, now)?;
         changed(tx, node_id)?;
         return Ok(AdminNodeMutation::Applied(row));
     }
