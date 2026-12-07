@@ -4717,6 +4717,8 @@ mod tests {
 
     #[tokio::test]
     async fn stage_supersedes_unfinished_staged_record_and_rejects_switching() {
+        // SAFETY: plain loopback fixture server; enabled before `stage()` checks `loopback_plaintext_allowed()`.
+        unsafe { std::env::set_var("STEVE_NODE_LOOPBACK_PLAINTEXT", "1") };
         let home = tempfile::tempdir().unwrap();
         let (id, _) = test_identity();
         let bytes = archive("1.2.19", &info("1.2.19"), None);

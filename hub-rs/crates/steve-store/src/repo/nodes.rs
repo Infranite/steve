@@ -1139,6 +1139,7 @@ pub fn session_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::SqliteFixtures;
     use crate::{NoPublisher, Store};
     use steve_types::devices::{
         NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep, NodeUpgradeTransferPath,
