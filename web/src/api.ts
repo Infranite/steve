@@ -1,6 +1,12 @@
 import type { MessageView } from "@/gen"
 import type {
   AdapterCapabilities,
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   BackgroundTaskCapability,
   Code,
   CreateNodePolicyRequest,
@@ -42,6 +48,12 @@ import type {
   UserTimezone,
 } from "./gen"
 export type {
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   CreateNodePolicyRequest,
   NodePolicyChange,
   NodePolicyKey,
@@ -155,28 +167,6 @@ export type RNodeRemovalRun = { operation_id: string; phase: string; error?: str
  * unpaired), its latest removal, and the command to run on its machine instead */
 export type RNodeRemoval = { reason: string; latest?: RNodeRemovalRun | null; command: string; grace_secs?: number }
 export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
-export type RAdminNodeAction = "pause" | "resume" | "revoke"
-export type RAdminNode = {
-  node_id: string
-  name: string
-  fingerprint: string
-  local: boolean
-  owner: string
-  owner_name: string | null
-  owner_role: string | null
-  is_mine: boolean
-  state: "pending" | "active" | "paused" | "revoked"
-  linked: boolean
-  node_version?: string | null
-  last_seen?: number | null
-  revoked_at?: number | null
-  revoked_by?: string | null
-  revoked_by_name?: string | null
-  max_sessions?: number
-  running?: number
-  waiting?: number
-  created: number
-}
 /** A Node's latest sample and day of vitals. Network rates are bytes per second. */
 export type RVitals = import("./gen/NodeVitalsDay").NodeVitalsDay
 export type RPairing = { code: string; expires: number; pin: string | null; hub_id: string }
@@ -591,8 +581,8 @@ export const api = {
   removeHarness: (id: string) => del<{ removed: boolean; restart: boolean }>("/system/harnesses/" + encodeURIComponent(id)), patchDevice: (id: string, p: { revision: number; name?: string; status?: string; max_sessions?: number }) => modReq<{ device: RDevice }>("PATCH", "/devices/" + encodeURIComponent(id), p, AbortSignal.timeout(30_000)),
   /** `off`: this Hub does not listen for remote Nodes (STEVE_NODE_LISTEN=0, or a read-only copy) */
   nodes: () => get<{ nodes: RNode[]; off?: boolean; hub_version?: string }>("/nodes"),
-  adminNodes: () => get<{ nodes: RAdminNode[]; off?: boolean; hub_version?: string }>("/admin/nodes"),
-  adminNodeAction: (id: string, action: RAdminNodeAction) =>
+  adminNodes: () => get<AdminNodesResponse>("/admin/nodes"),
+  adminNodeAction: (id: string, action: AdminNodeAction) =>
     post<{ ok: boolean }>(`/admin/nodes/${encodeURIComponent(id)}/${action}`, {}),
   nodeHarnesses: () => get<NodeHarnessesResponse>("/node-harnesses"),
   refreshNodeHarnesses: (id: string) => get<NodeHarnessRefreshResponse>(`/node-harnesses/${encodeURIComponent(id)}?fresh=1`),

@@ -2,6 +2,15 @@ use sea_query::{Expr, ExprTrait, Order, Query};
 
 use crate::{R, Read, Result, W};
 
+/// Workspace-scoped role granting workspace ownership (`workspace_members.role`).
+/// Distinct from [`crate::HUB_ADMIN_ROLE`] (`users.role`).
+pub const WORKSPACE_OWNER_ROLE: &str = "owner";
+
+/// Whether a workspace membership role (`workspace_members.role`) grants workspace ownership.
+pub fn is_workspace_owner_role(role: Option<&str>) -> bool {
+    role == Some(WORKSPACE_OWNER_ROLE)
+}
+
 pub struct Members<'a, C>(&'a mut C);
 
 impl R<'_> {
@@ -31,7 +40,7 @@ impl<C: Read> Members<'_, C> {
                 .column("user_id")
                 .from("workspace_members")
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("role").eq("owner"))
+                .and_where(Expr::col("role").eq(WORKSPACE_OWNER_ROLE))
                 .order_by("created", Order::Asc),
             |row| row.get(0),
         )
@@ -48,13 +57,18 @@ impl<C: Read> Members<'_, C> {
         )
     }
 
+    /// Whether `user` holds workspace-owner authority in `ws` (`workspace_members.role = 'owner'`).
+    pub fn is_owner(&mut self, ws: &str, user: &str) -> Result<bool> {
+        Ok(is_workspace_owner_role(self.role(ws, user)?.as_deref()))
+    }
+
     pub fn owner(&mut self, ws: &str) -> Result<Option<String>> {
         self.0.one(
             Query::select()
                 .column("user_id")
                 .from("workspace_members")
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("role").eq("owner"))
+                .and_where(Expr::col("role").eq(WORKSPACE_OWNER_ROLE))
                 .order_by("created", Order::Asc)
                 .limit(1),
             |row| row.get(0),
@@ -142,7 +156,7 @@ impl<C: Read> Workspaces<'_, C> {
     pub fn sole_instance_owner(&mut self, ws: &str) -> Result<bool> {
         use sea_query::{Func, JoinType};
         let owners = Expr::case(
-            Expr::col(("u", "role")).eq("owner"),
+            Expr::col(("u", "role")).eq(crate::HUB_ADMIN_ROLE),
             Expr::Constant(1_i64.into()),
         )
         .finally(Expr::Constant(0_i64.into()));

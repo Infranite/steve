@@ -63,8 +63,12 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
     })
 }
 
-/// Tells whoever shows `node_id` that it changed (G5: `{type:"node", id, user}`, to its owner), after
-/// the commit. Nothing for a Node that is not there.
+/// Tells whoever shows `node_id` that it changed (`DevicesEvent::Node { id, user }`), after the
+/// commit. Nothing for a Node that is not there.
+///
+/// Note: `DevicesEvent::Node` uses `Scope::Hub` broadcast (see `steve_types::DevicesEvent`), not
+/// per-owner targeted delivery, so both the Node's owner and other Hub admins watching the
+/// all-Nodes table receive live refreshes (with the UI's 10s poll as fallback).
 pub fn changed(tx: &mut W<'_>, node_id: &str) -> Result<()> {
     let owner: Option<String> = tx
         .conn
@@ -165,38 +169,57 @@ pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &st
 }
 
 /// Revoked for good, and the generation moves on so that no live link of it may act again.
+/// Built-in local Nodes (`local = 1`) cannot be revoked.
 pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bool> {
     let n = tx.conn.execute(
         "UPDATE nodes SET state='revoked', revoked_at=?3, revoked_by=?2, generation=generation+1
-         WHERE node_id=?1 AND owner=?2 AND state!='revoked'",
+         WHERE node_id=?1 AND owner=?2 AND local=0 AND state!='revoked'",
         params![node_id, owner, now],
     )?;
     told(tx, node_id, n)
 }
 
-/// Hub administrator pause/resume state change for any paired or local Node regardless of owner.
-/// Returns the prior [`NodeRow`] and emits `DevicesEvent::Node` to its owner on update.
+/// Typed outcome for Hub administrator lifecycle mutations (`set_state_admin` / `revoke_admin`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdminNodeMutation {
+    Applied(NodeRow),
+    NotFound,
+    LocalNotSupported,
+    AlreadyRevoked,
+    InvalidState { current: String },
+}
+
+/// Hub administrator pause/resume state change for any remote (`local = 0`) paired Node regardless
+/// of owner. Returns the prior [`NodeRow`] inside [`AdminNodeMutation::Applied`] and emits
+/// `DevicesEvent::Node` on update; refuses `local` (managed via `devices.status`), missing IDs, and
+/// invalid state transitions with distinct typed variants.
 pub fn set_state_admin(
     tx: &mut W<'_>,
     node_id: &str,
     from: &str,
     to: &str,
-) -> Result<Option<NodeRow>> {
+) -> Result<AdminNodeMutation> {
     let Some(row) = get_on(tx.conn, node_id)? else {
-        return Ok(None);
+        return Ok(AdminNodeMutation::NotFound);
     };
+    if row.local {
+        return Ok(AdminNodeMutation::LocalNotSupported);
+    }
+    if row.state == "revoked" {
+        return Ok(AdminNodeMutation::AlreadyRevoked);
+    }
     if row.state != from {
-        return Ok(None);
+        return Ok(AdminNodeMutation::InvalidState { current: row.state });
     }
     let n = tx.conn.execute(
-        "UPDATE nodes SET state=?3 WHERE node_id=?1 AND state=?2",
+        "UPDATE nodes SET state=?3 WHERE node_id=?1 AND local=0 AND state=?2",
         params![node_id, from, to],
     )?;
     if n == 1 {
         changed(tx, node_id)?;
-        return Ok(Some(row));
+        return Ok(AdminNodeMutation::Applied(row));
     }
-    Ok(None)
+    Ok(AdminNodeMutation::InvalidState { current: row.state })
 }
 
 /// Hub administrator revocation of any remote (`local = 0`) Node regardless of owner; keeps
@@ -206,12 +229,15 @@ pub fn revoke_admin(
     node_id: &str,
     actor: &str,
     now: i64,
-) -> Result<Option<NodeRow>> {
+) -> Result<AdminNodeMutation> {
     let Some(row) = get_on(tx.conn, node_id)? else {
-        return Ok(None);
+        return Ok(AdminNodeMutation::NotFound);
     };
-    if row.local || row.state == "revoked" {
-        return Ok(None);
+    if row.local {
+        return Ok(AdminNodeMutation::LocalNotSupported);
+    }
+    if row.state == "revoked" {
+        return Ok(AdminNodeMutation::AlreadyRevoked);
     }
     let n = tx.conn.execute(
         "UPDATE nodes SET state='revoked', revoked_at=?3, revoked_by=?2, generation=generation+1
@@ -220,9 +246,26 @@ pub fn revoke_admin(
     )?;
     if n == 1 {
         changed(tx, node_id)?;
-        return Ok(Some(row));
+        return Ok(AdminNodeMutation::Applied(row));
     }
-    Ok(None)
+    Ok(AdminNodeMutation::AlreadyRevoked)
+}
+
+/// True when the latest pause/resume audit event for `node_id` is `takeover_suspected`.
+pub fn latest_pause_is_takeover(r: &mut impl crate::Read, node_id: &str) -> Result<bool> {
+    let what: Option<String> = r
+        .connection()
+        .query_row(
+            "SELECT what FROM node_audit
+             WHERE node_id=?1
+               AND what IN ('takeover_suspected','pause','admin_pause','resume','admin_resume')
+             ORDER BY at DESC, rowid DESC
+             LIMIT 1",
+            [node_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(what.as_deref() == Some("takeover_suspected"))
 }
 
 pub fn rename(tx: &mut W<'_>, node_id: &str, owner: &str, name: &str) -> Result<bool> {

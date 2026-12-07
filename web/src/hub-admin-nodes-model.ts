@@ -1,6 +1,9 @@
+import type { AdminNodeAction } from "./gen/AdminNodeAction.ts"
+import type { AdminNodeLifecycle } from "./gen/AdminNodeLifecycle.ts"
+import type { AdminNodeOwnerKind } from "./gen/AdminNodeOwnerKind.ts"
+
 export type AdminNodeStatus = "online" | "offline" | "paused" | "pending" | "revoked"
-export type AdminNodeAction = "pause" | "resume" | "revoke"
-export type AdminNodeLifecycle = "pending" | "active" | "paused" | "revoked"
+export type { AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind }
 
 export function adminNodeStatus(node: { state: AdminNodeLifecycle; linked: boolean }): AdminNodeStatus {
   if (node.state === "revoked") return "revoked"
@@ -10,21 +13,21 @@ export function adminNodeStatus(node: { state: AdminNodeLifecycle; linked: boole
 }
 
 export function adminNodeActions(node: { local: boolean; state: AdminNodeLifecycle }): AdminNodeAction[] {
+  // Built-in local Node pause/resume uses devices.status on the Hub machine card, never admin nodes actions.
+  if (node.local) return []
   if (node.state === "revoked") return []
-  if (node.state === "pending") return node.local ? [] : ["revoke"]
-  if (node.state === "paused") return node.local ? ["resume"] : ["resume", "revoke"]
-  return node.local ? ["pause"] : ["pause", "revoke"]
+  if (node.state === "pending") return ["revoke"]
+  if (node.state === "paused") return ["resume", "revoke"]
+  return ["pause", "revoke"]
 }
 
 export function adminNodeOwnerLabel(
-  node: { local: boolean; owner: string; owner_name: string | null; is_mine: boolean },
+  node: { owner_kind: AdminNodeOwnerKind; owner_name: string | null },
   labels: { systemOwner: string; unnamed: string },
 ): string {
-  if (node.local && node.owner === "system") return labels.systemOwner
+  if (node.owner_kind === "hub") return labels.systemOwner
   const named = node.owner_name?.trim()
   if (named) return named
-  const raw = node.owner?.trim()
-  if (raw) return raw
   return labels.unnamed
 }
 

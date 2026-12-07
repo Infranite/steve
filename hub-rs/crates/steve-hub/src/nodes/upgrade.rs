@@ -1698,11 +1698,6 @@ fn err(status: u16, e: &str) -> Response {
     json_response(status, &json!({ "error": e }))
 }
 
-/// Upgrading Nodes is a Hub admin's.
-async fn is_hub_admin(svc: &NodeService, me: &str) -> bool {
-    crate::api::is_hub_admin_async(&svc.store, me).await
-}
-
 #[derive(serde::Deserialize, Default)]
 pub struct StartBody {
     #[serde(default)]
@@ -1727,7 +1722,7 @@ pub async fn start(
     .ok()
     .flatten()
     .is_some_and(|n| n.owner == me && !n.local && n.state == "active");
-    if !mine || !is_hub_admin(&svc, &caller.me).await {
+    if !mine || !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let force = body.map(|b| b.0.force).unwrap_or(false);
@@ -1744,7 +1739,7 @@ pub async fn switch_now(
     caller: Caller,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    if !is_hub_admin(&svc, &caller.me).await {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     if id == crate::wire::local_service::NODE_ID {
@@ -1797,7 +1792,7 @@ pub async fn put_default(
     caller: Caller,
     Json(b): Json<PolicyBody>,
 ) -> Response {
-    if !is_hub_admin(&svc, &caller.me).await {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let store = svc.store.clone();

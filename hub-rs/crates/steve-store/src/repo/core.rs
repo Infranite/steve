@@ -49,12 +49,6 @@ const NAME_OF: &str = "SELECT COALESCE(
     (SELECT NULLIF(name, '') FROM nodes WHERE node_id = ?1),
     (SELECT NULLIF(name, '') FROM workspaces WHERE id = ?1))";
 
-const USER_NAME_OF: &str = "SELECT COALESCE(
-    (SELECT NULLIF(name, '') FROM parties WHERE user_id = ?1 AND workspace_id = ?2 AND status = 'active' LIMIT 1),
-    (SELECT NULLIF(name, '') FROM users WHERE id = ?1))";
-
-const USER_DETAIL_KEYS: &[&str] = &["actor", "owner", "user"];
-
 /// A value of an entry's detail that may be the id of something: `prefix_` and a generated tail.
 fn id_like(v: &str) -> bool {
     v.split_once('_').is_some_and(|(kind, tail)| {
@@ -125,22 +119,6 @@ impl Store {
                         continue;
                     }
                     if let Some(name) = one(c, NAME_OF, [id, reader, ws], |r| r.get::<_, Option<String>>(0))?.flatten() {
-                        names.insert(id.to_string(), name);
-                    }
-                }
-                for (k, v) in told {
-                    if !USER_DETAIL_KEYS.contains(&k.as_str()) {
-                        continue;
-                    }
-                    let Some(id) = v.as_str() else {
-                        continue;
-                    };
-                    if id.is_empty() || names.contains_key(id) {
-                        continue;
-                    }
-                    if let Some(name) =
-                        one(c, USER_NAME_OF, [id, ws], |r| r.get::<_, Option<String>>(0))?.flatten()
-                    {
                         names.insert(id.to_string(), name);
                     }
                 }

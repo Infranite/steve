@@ -4,6 +4,11 @@ use steve_store::StoreError;
 use steve_store::nodes::*;
 use steve_store::testkit::SqliteFixtures;
 
+const U1: &str = "usr_0000000000000001";
+const U2: &str = "usr_0000000000000002";
+const U_ADMIN: &str = "usr_00000000000000a1";
+const U_MEMBER: &str = "usr_00000000000000b1";
+
 fn node<'a>(id: &'a str, key: &'a [u8; 32], fp: &'a str) -> NewNode<'a> {
     NewNode {
         node_id: id,
@@ -17,7 +22,7 @@ fn node<'a>(id: &'a str, key: &'a [u8; 32], fp: &'a str) -> NewNode<'a> {
 fn a_code_is_claimed_once_and_only_in_time() {
     let t = fresh();
     let s = &t.store;
-    s.write::<_, StoreError>(|tx| create_pairing(tx, "h1", "u1", 100, 200))
+    s.write::<_, StoreError>(|tx| create_pairing(tx, "h1", U1, 100, 200))
         .unwrap();
     let k = [7u8; 32];
     // expired
@@ -28,7 +33,7 @@ fn a_code_is_claimed_once_and_only_in_time() {
     let won = s
         .write::<_, StoreError>(|tx| claim_pairing(tx, "h1", &node("n1", &k, "f1"), 150))
         .unwrap();
-    assert_eq!(won.as_deref(), Some("u1"));
+    assert_eq!(won.as_deref(), Some(U1));
     let again = s
         .write::<_, StoreError>(|tx| claim_pairing(tx, "h1", &node("n2", &[8; 32], "f2"), 151))
         .unwrap();
@@ -40,7 +45,7 @@ fn a_code_is_claimed_once_and_only_in_time() {
     let n = s.read(|c| get(c, "n1")).unwrap().unwrap();
     assert_eq!(
         (n.state.as_str(), n.owner.as_str(), n.generation),
-        ("pending", "u1", 0)
+        ("pending", U1, 0)
     );
     assert_eq!(n.pubkey, k.to_vec());
 }
@@ -50,7 +55,7 @@ fn only_live_nodes_link_and_each_link_is_a_new_generation() {
     let t = fresh();
     let s = &t.store;
     s.write::<_, StoreError>(|tx| {
-        create_pairing(tx, "h1", "u1", 1, 1000)?;
+        create_pairing(tx, "h1", U1, 1, 1000)?;
         claim_pairing(tx, "h1", &node("n1", &[1; 32], "f1"), 2)?;
         Ok(())
     })
@@ -62,11 +67,11 @@ fn only_live_nodes_link_and_each_link_is_a_new_generation() {
     assert!(link(1).is_none(), "pending");
     // only the owner confirms
     assert!(
-        !s.write::<_, StoreError>(|tx| set_state(tx, "n1", "u2", "pending", "active"))
+        !s.write::<_, StoreError>(|tx| set_state(tx, "n1", U2, "pending", "active"))
             .unwrap()
     );
     assert!(
-        s.write::<_, StoreError>(|tx| set_state(tx, "n1", "u1", "pending", "active"))
+        s.write::<_, StoreError>(|tx| set_state(tx, "n1", U1, "pending", "active"))
             .unwrap()
     );
     let a = link(1).unwrap();
@@ -77,16 +82,16 @@ fn only_live_nodes_link_and_each_link_is_a_new_generation() {
     let b = link(2).unwrap();
     assert_eq!((b.generation, b.previous_incarnation), (2, Some(1)));
     assert!(
-        s.write::<_, StoreError>(|tx| set_state(tx, "n1", "u1", "active", "paused"))
+        s.write::<_, StoreError>(|tx| set_state(tx, "n1", U1, "active", "paused"))
             .unwrap()
     );
     assert!(link(2).unwrap().paused);
     assert!(
-        !s.write::<_, StoreError>(|tx| revoke(tx, "n1", "u2", 9))
+        !s.write::<_, StoreError>(|tx| revoke(tx, "n1", U2, 9))
             .unwrap()
     );
     assert!(
-        s.write::<_, StoreError>(|tx| revoke(tx, "n1", "u1", 9))
+        s.write::<_, StoreError>(|tx| revoke(tx, "n1", U1, 9))
             .unwrap()
     );
     assert_eq!(
@@ -96,8 +101,8 @@ fn only_live_nodes_link_and_each_link_is_a_new_generation() {
     );
     assert!(link(3).is_none(), "revoked");
     assert!(s.read(|r| list_live(r)).unwrap().is_empty());
-    assert_eq!(s.read(|c| list_for_owner(c, "u1")).unwrap().len(), 1);
-    s.write::<_, StoreError>(|tx| audit(tx, Some("n1"), Some("u1"), "revoke", None, 9))
+    assert_eq!(s.read(|c| list_for_owner(c, U1)).unwrap().len(), 1);
+    s.write::<_, StoreError>(|tx| audit(tx, Some("n1"), Some(U1), "revoke", None, 9))
         .unwrap();
 }
 
@@ -106,18 +111,18 @@ fn node_capacity_is_persistent_owner_configuration_not_registration_state() {
     let t = fresh();
     t.store
         .write::<_, StoreError>(|tx| {
-            create_pairing(tx, "capacity", "u1", 1, 1000)?;
+            create_pairing(tx, "capacity", U1, 1, 1000)?;
             claim_pairing(tx, "capacity", &node("n1", &[5; 32], "capacity-fp"), 2)?;
             assert_eq!(get(tx, "n1")?.unwrap().max_sessions, 32);
-            assert!(!set_max_sessions(tx, "n1", "u2", 64)?);
-            assert!(!set_max_sessions(tx, "n1", "u1", 0)?);
-            assert!(!set_max_sessions(tx, "n1", "u1", 257)?);
-            assert!(set_max_sessions(tx, "n1", "u1", 64)?);
+            assert!(!set_max_sessions(tx, "n1", U2, 64)?);
+            assert!(!set_max_sessions(tx, "n1", U1, 0)?);
+            assert!(!set_max_sessions(tx, "n1", U1, 257)?);
+            assert!(set_max_sessions(tx, "n1", U1, 64)?);
             assert_eq!(steve_store::runtime::session_limit(tx, "n1")?, 64);
-            assert!(set_state(tx, "n1", "u1", "pending", "active")?);
+            assert!(set_state(tx, "n1", U1, "pending", "active")?);
             assert_eq!(get(tx, "n1")?.unwrap().max_sessions, 64);
-            revoke(tx, "n1", "u1", 4)?;
-            assert!(!set_max_sessions(tx, "n1", "u1", 32)?);
+            revoke(tx, "n1", U1, 4)?;
+            assert!(!set_max_sessions(tx, "n1", U1, 32)?);
             Ok(())
         })
         .unwrap();
@@ -128,7 +133,7 @@ fn a_nodes_own_choice_of_owner_context_overrides_the_hub_default() {
     let t = fresh();
     t.store
         .write::<_, StoreError>(|tx| {
-            create_pairing(tx, "ctx", "u1", 1, 1000)?;
+            create_pairing(tx, "ctx", U1, 1, 1000)?;
             claim_pairing(tx, "ctx", &node("n1", &[6; 32], "ctx-fp"), 2)?;
             assert_eq!(get(tx, "n1")?.unwrap().owner_context, None);
             // nothing set anywhere: on, the harness's own behavior
@@ -137,23 +142,20 @@ fn a_nodes_own_choice_of_owner_context_overrides_the_hub_default() {
             assert!(owner_context(tx, "unknown")?);
             set_owner_context_default(tx, false, 3)?;
             assert!(!owner_context(tx, "n1")?, "the Hub turned it off");
-            assert!(
-                !set_owner_context(tx, "n1", "u2", Some(true))?,
-                "not theirs"
-            );
-            assert!(set_owner_context(tx, "n1", "u1", Some(true))?);
+            assert!(!set_owner_context(tx, "n1", U2, Some(true))?, "not theirs");
+            assert!(set_owner_context(tx, "n1", U1, Some(true))?);
             assert_eq!(get(tx, "n1")?.unwrap().owner_context, Some(true));
             assert!(owner_context(tx, "n1")?, "the Node's own choice wins");
             set_owner_context_default(tx, true, 4)?;
-            assert!(set_owner_context(tx, "n1", "u1", Some(false))?);
+            assert!(set_owner_context(tx, "n1", U1, Some(false))?);
             assert!(
                 !owner_context(tx, "n1")?,
                 "off on this Node though on by default"
             );
-            assert!(set_owner_context(tx, "n1", "u1", None)?);
+            assert!(set_owner_context(tx, "n1", U1, None)?);
             assert!(owner_context(tx, "n1")?, "back to the Hub's default");
-            revoke(tx, "n1", "u1", 4)?;
-            assert!(!set_owner_context(tx, "n1", "u1", Some(false))?);
+            revoke(tx, "n1", U1, 4)?;
+            assert!(!set_owner_context(tx, "n1", U1, Some(false))?);
             Ok(())
         })
         .unwrap();
@@ -214,19 +216,19 @@ fn multi_tag_node_matching_and_active_session_count() {
 }
 
 #[test]
-fn admin_node_operations_cover_all_owners_and_refuse_local_revoke() {
+fn admin_node_operations_cover_all_owners_and_refuse_local_mutations() {
     let t = fresh();
     let s = &t.store;
     let k1 = [1u8; 32];
     let k2 = [2u8; 32];
+    let k3 = [4u8; 32];
     let kl = [3u8; 32];
     s.write::<_, StoreError>(|tx| {
-        steve_store::UserRows(tx).insert("u_admin", "default", "u_admin", "Admin", "owner", 1)?;
-        steve_store::UserRows(tx)
-            .insert("u_member", "default", "u_member", "Member", "member", 2)?;
-        assert!(steve_store::UserRows(tx).is_hub_admin("u_admin")?);
-        assert!(!steve_store::UserRows(tx).is_hub_admin("u_member")?);
-        assert!(!steve_store::UserRows(tx).is_hub_admin("missing")?);
+        steve_store::UserRows(tx).insert(U_ADMIN, "default", U_ADMIN, "Admin", "owner", 1)?;
+        steve_store::UserRows(tx).insert(U_MEMBER, "default", U_MEMBER, "Member", "member", 2)?;
+        assert!(steve_store::UserRows(tx).is_hub_admin(U_ADMIN)?);
+        assert!(!steve_store::UserRows(tx).is_hub_admin(U_MEMBER)?);
+        assert!(!steve_store::UserRows(tx).is_hub_admin("usr_0000000000000099")?);
 
         steve_store::node_directory::register_local(
             tx,
@@ -236,18 +238,23 @@ fn admin_node_operations_cover_all_owners_and_refuse_local_revoke() {
                 pubkey: &kl,
                 fingerprint: "fpl",
             },
-            "system",
+            U_ADMIN,
             1,
         )?;
-        create_pairing_as(tx, "ha", "u_admin", 10, 200, true)?;
+        create_pairing_as(tx, "ha", U_ADMIN, 10, 200, true)?;
         assert_eq!(
             claim_pairing(tx, "ha", &node("n_admin", &k1, "fp1"), 11)?.as_deref(),
-            Some("u_admin")
+            Some(U_ADMIN)
         );
-        create_pairing_as(tx, "hm", "u_member", 12, 200, true)?;
+        create_pairing_as(tx, "hm", U_MEMBER, 12, 200, true)?;
         assert_eq!(
             claim_pairing(tx, "hm", &node("n_mem", &k2, "fp2"), 13)?.as_deref(),
-            Some("u_member")
+            Some(U_MEMBER)
+        );
+        create_pairing(tx, "hp", U_MEMBER, 14, 200)?;
+        assert_eq!(
+            claim_pairing(tx, "hp", &node("n_pending", &k3, "fp3"), 15)?.as_deref(),
+            Some(U_MEMBER)
         );
         Ok(())
     })
@@ -259,22 +266,84 @@ fn admin_node_operations_cover_all_owners_and_refuse_local_revoke() {
         .into_iter()
         .map(|n| n.node_id)
         .collect();
-    assert_eq!(listed, vec!["local", "n_admin", "n_mem"]);
+    assert_eq!(listed, vec!["local", "n_admin", "n_mem", "n_pending"]);
 
     s.write::<_, StoreError>(|tx| {
-        assert!(revoke_admin(tx, "local", "u_admin", 20)?.is_none());
-        let paused = set_state_admin(tx, "n_mem", "active", "paused")?.expect("pause member node");
-        assert_eq!(paused.owner, "u_member");
-        let resumed =
-            set_state_admin(tx, "n_mem", "paused", "active")?.expect("resume member node");
-        assert_eq!(resumed.owner, "u_member");
-        let revoked = revoke_admin(tx, "n_mem", "u_admin", 30)?.expect("revoke member node");
-        assert_eq!(revoked.owner, "u_member");
-        assert!(revoke_admin(tx, "n_mem", "u_admin", 31)?.is_none());
+        assert!(!revoke(tx, "local", U_ADMIN, 20)?);
+        assert_eq!(
+            set_state_admin(tx, "local", "active", "paused")?,
+            AdminNodeMutation::LocalNotSupported
+        );
+        assert_eq!(
+            revoke_admin(tx, "local", U_ADMIN, 20)?,
+            AdminNodeMutation::LocalNotSupported
+        );
+        assert_eq!(
+            set_state_admin(tx, "n_missing", "active", "paused")?,
+            AdminNodeMutation::NotFound
+        );
+        assert_eq!(
+            revoke_admin(tx, "n_missing", U_ADMIN, 20)?,
+            AdminNodeMutation::NotFound
+        );
+        assert_eq!(
+            set_state_admin(tx, "n_pending", "active", "paused")?,
+            AdminNodeMutation::InvalidState {
+                current: "pending".into()
+            }
+        );
+
+        let AdminNodeMutation::Applied(paused) = set_state_admin(tx, "n_mem", "active", "paused")?
+        else {
+            panic!("expected pause to apply");
+        };
+        assert_eq!(paused.owner, U_MEMBER);
+        let AdminNodeMutation::Applied(resumed) = set_state_admin(tx, "n_mem", "paused", "active")?
+        else {
+            panic!("expected resume to apply");
+        };
+        assert_eq!(resumed.owner, U_MEMBER);
+        let AdminNodeMutation::Applied(revoked) = revoke_admin(tx, "n_mem", U_ADMIN, 30)? else {
+            panic!("expected revoke to apply");
+        };
+        assert_eq!(revoked.owner, U_MEMBER);
+        assert_eq!(
+            revoke_admin(tx, "n_mem", U_ADMIN, 31)?,
+            AdminNodeMutation::AlreadyRevoked
+        );
         let row = get(tx, "n_mem")?.unwrap();
         assert_eq!(row.state, "revoked");
-        assert_eq!(row.owner, "u_member");
-        assert_eq!(row.revoked_by.as_deref(), Some("u_admin"));
+        assert_eq!(row.owner, U_MEMBER);
+        assert_eq!(row.revoked_by.as_deref(), Some(U_ADMIN));
+
+        // Latest pause reason distinguishes takeover_suspected from subsequent manual pause.
+        audit(
+            tx,
+            Some("n_admin"),
+            None,
+            "takeover_suspected",
+            Some("dup"),
+            40,
+        )?;
+        assert!(latest_pause_is_takeover(tx, "n_admin")?);
+        audit(
+            tx,
+            Some("n_admin"),
+            Some(U_ADMIN),
+            "admin_resume",
+            Some(U_ADMIN),
+            41,
+        )?;
+        assert!(!latest_pause_is_takeover(tx, "n_admin")?);
+        audit(
+            tx,
+            Some("n_admin"),
+            Some(U_ADMIN),
+            "admin_pause",
+            Some(U_ADMIN),
+            42,
+        )?;
+        assert!(!latest_pause_is_takeover(tx, "n_admin")?);
         Ok(())
     })
     .unwrap();

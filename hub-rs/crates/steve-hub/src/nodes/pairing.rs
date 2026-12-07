@@ -22,7 +22,11 @@ use steve_modules::Caller;
 use steve_node_api::{FileAccessReport, HostInfo, NodeId};
 use steve_node_wire::identity;
 use steve_store::StoreError;
-use steve_types::devices::{NodeLinkMode, NodeOffline, NodeOfflineReason};
+use steve_types::devices::{
+    AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
+    AdminNodesResponse, NodeLinkMode, NodeOffline, NodeOfflineReason, NodeProtocolOlder,
+    NodeReason,
+};
 
 use super::{NodeService, Peer, now};
 use crate::error::json_response;
@@ -679,89 +683,68 @@ pub async fn act(
                 svc.revoked(&id).await;
                 return json_response(200, &json!({ "ok": true }));
             }
-            let _g = svc.links.lock().await;
-            match action.as_str() {
-                "pause" | "resume" => {
-                    let paused = action == "pause";
-                    if let Some(c) = svc.registry.conn(&id) {
-                        c.notify("paused", json!({"paused": paused}));
-                    }
-                    if let Some(rt) = svc.fleet.runtime_for(&id) {
-                        rt.set_paused(paused);
-                    }
-                }
-                _ => {}
+            if matches!(action.as_str(), "pause" | "resume") {
+                sync_live_pause_state(&svc, &id).await;
             }
             json_response(200, &json!({ "ok": true }))
         }
     }
 }
 
-#[derive(serde::Serialize)]
-struct AdminNodeView {
-    node_id: String,
-    name: String,
-    fingerprint: String,
-    local: bool,
-    owner: String,
-    owner_name: Option<String>,
-    owner_role: Option<String>,
-    is_mine: bool,
-    state: String,
-    linked: bool,
-    node_version: Option<String>,
-    last_seen: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revoked_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revoked_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revoked_by_name: Option<String>,
-    max_sessions: i64,
-    running: i64,
-    waiting: i64,
-    created: i64,
+/// Synchronize the live registry link and runtime hold with the committed DB state under
+/// `svc.links`, preventing concurrent pause/resume requests from inverting runtime vs DB order.
+async fn sync_live_pause_state(svc: &NodeService, id: &str) {
+    let _g = svc.links.lock().await;
+    let (store, node_id) = (svc.store.clone(), id.to_string());
+    match tokio::task::spawn_blocking(move || store.read(|c| steve_store::nodes::get(c, &node_id)))
+        .await
+    {
+        Ok(Ok(Some(row))) if matches!(row.state.as_str(), "paused" | "active") => {
+            let paused = row.state == "paused";
+            if let Some(c) = svc.registry.conn(id) {
+                c.notify("paused", json!({ "paused": paused }));
+            }
+            if let Some(rt) = svc.fleet.runtime_for(id) {
+                rt.set_paused(paused);
+            }
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(node = %id, "reading committed node state for pause sync: {e}");
+        }
+        Err(e) => {
+            tracing::warn!(node = %id, "joining pause sync read task: {e}");
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-enum AdminNodeAction {
-    Pause,
-    Resume,
-    Revoke,
-}
-
-impl AdminNodeAction {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "pause" => Some(Self::Pause),
-            "resume" => Some(Self::Resume),
-            "revoke" => Some(Self::Revoke),
-            _ => None,
-        }
+fn is_version_behind(
+    node_version: Option<&str>,
+    hub_version: &str,
+    upgrade_only: bool,
+    protocol_older: Option<NodeProtocolOlder>,
+) -> bool {
+    if let (Some(nv), Ok(hv)) = (
+        node_version.and_then(|v| steve_node_api::upgrade_bridge::release_version(v).ok()),
+        steve_node_api::upgrade_bridge::release_version(hub_version),
+    ) {
+        return nv < hv;
     }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-            Self::Revoke => "revoke",
-        }
-    }
-
-    fn audit_action(self) -> &'static str {
-        match self {
-            Self::Pause => "node.pause",
-            Self::Resume => "node.resume",
-            Self::Revoke => "node.revoke",
-        }
-    }
+    upgrade_only && protocol_older == Some(NodeProtocolOlder::Node)
 }
 
 enum AdminNodeOutcome {
     Forbidden,
+    ActionNotFound,
     NotFound,
-    Conflict,
-    Applied,
+    LocalManagedSeparately,
+    AlreadyRevoked,
+    StateConflict,
+    Applied(AdminNodeAction),
+}
+
+fn contract_err(error: steve_types::Error) -> Response {
+    crate::error::ApiError::Contract(error).into_response()
 }
 
 fn resolve_display_name(
@@ -784,20 +767,20 @@ fn resolve_display_name(
     Ok(resolved)
 }
 
-fn resolve_user_role(
+fn resolve_is_hub_admin(
     c: &mut impl steve_store::Read,
-    cache: &mut std::collections::HashMap<String, Option<String>>,
+    cache: &mut std::collections::HashMap<String, bool>,
     user_id: &str,
-) -> steve_store::Result<Option<String>> {
+) -> steve_store::Result<bool> {
     if user_id.is_empty() || user_id == "system" {
-        return Ok(None);
+        return Ok(false);
     }
-    if let Some(cached) = cache.get(user_id) {
-        return Ok(cached.clone());
+    if let Some(&cached) = cache.get(user_id) {
+        return Ok(cached);
     }
-    let resolved = steve_store::UserRows(c).role(user_id)?;
-    cache.insert(user_id.to_string(), resolved.clone());
-    Ok(resolved)
+    let is_admin = steve_store::UserRows(c).is_hub_admin(user_id)?;
+    cache.insert(user_id.to_string(), is_admin);
+    Ok(is_admin)
 }
 
 pub async fn admin_list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Response {
@@ -806,22 +789,61 @@ pub async fn admin_list(State(svc): State<Arc<NodeService>>, caller: Caller) -> 
     let ws = caller.ws.clone();
     let rows = match blocking(move || {
         store.read(|c| {
-            if !crate::api::is_hub_admin_in_db(c, &me)? {
+            if !steve_store::UserRows(c).is_hub_admin(&me)? {
                 return Ok(None);
             }
+            let local_admits = steve_store::node_sessions::planning::local_admits_work(c)?;
             let rows = steve_store::nodes::list_all(c)?;
             let mut name_cache = std::collections::HashMap::<String, Option<String>>::new();
-            let mut role_cache = std::collections::HashMap::<String, Option<String>>::new();
+            let mut admin_cache = std::collections::HashMap::<String, bool>::new();
             let mut out = Vec::with_capacity(rows.len());
             for n in rows {
-                let owner_name = resolve_display_name(c, &ws, &mut name_cache, &n.owner)?;
-                let owner_role = resolve_user_role(c, &mut role_cache, &n.owner)?;
+                let state = if n.local {
+                    if local_admits {
+                        AdminNodeLifecycle::Active
+                    } else {
+                        AdminNodeLifecycle::Paused
+                    }
+                } else {
+                    AdminNodeLifecycle::parse(&n.state).ok_or_else(|| {
+                        StoreError::Conflict(format!("invalid node state in store: {}", n.state))
+                    })?
+                };
+                let pause_reason = if !n.local && state == AdminNodeLifecycle::Paused {
+                    let is_takeover = steve_store::nodes::latest_pause_is_takeover(c, &n.node_id)?;
+                    Some(if is_takeover {
+                        AdminNodePauseReason::TakeoverSuspected
+                    } else {
+                        AdminNodePauseReason::Manual
+                    })
+                } else {
+                    None
+                };
+                let is_system_owner = n.local || n.owner == "system";
+                let (owner_kind, owner_name, owner_is_hub_admin) = if is_system_owner {
+                    (AdminNodeOwnerKind::Hub, None, false)
+                } else {
+                    (
+                        AdminNodeOwnerKind::User,
+                        resolve_display_name(c, &ws, &mut name_cache, &n.owner)?,
+                        resolve_is_hub_admin(c, &mut admin_cache, &n.owner)?,
+                    )
+                };
                 let revoked_by_name = match n.revoked_by.as_deref() {
                     Some(by) => resolve_display_name(c, &ws, &mut name_cache, by)?,
                     None => None,
                 };
                 let room = steve_store::runtime::session_room(c, &n.node_id)?;
-                out.push((n, owner_name, owner_role, revoked_by_name, room));
+                out.push((
+                    n,
+                    state,
+                    pause_reason,
+                    owner_kind,
+                    owner_name,
+                    owner_is_hub_admin,
+                    revoked_by_name,
+                    room,
+                ));
             }
             Ok(Some(out))
         })
@@ -829,62 +851,118 @@ pub async fn admin_list(State(svc): State<Arc<NodeService>>, caller: Caller) -> 
     .await
     {
         Ok(Some(rows)) => rows,
-        Ok(None) => return err(403, &steve_i18n::t!("hub.nodes.admin_only")),
-        Err(r) => return *r,
+        Ok(None) => {
+            metrics::counter!(
+                "steve_hub_admin_node_list_total",
+                "outcome" => "forbidden"
+            )
+            .increment(1);
+            return contract_err(NodeReason::admin_only(steve_i18n::t!(
+                "hub.nodes.admin_only"
+            )));
+        }
+        Err(r) => {
+            metrics::counter!(
+                "steve_hub_admin_node_list_total",
+                "outcome" => "error"
+            )
+            .increment(1);
+            return *r;
+        }
     };
 
     let up = svc.upgrades.get().cloned();
     let current_hub_version = hub_version(up.as_deref());
     let local_node_version =
         crate::wire::local_service::running_version(&svc.fleet.data_dir().join("node"));
+    let now_ms = now();
     let items: Vec<AdminNodeView> = rows
         .into_iter()
-        .map(|(n, owner_name, owner_role, revoked_by_name, room)| {
-            let linked = svc.registry.current(&n.node_id).is_some();
-            let fingerprint = <[u8; 32]>::try_from(n.pubkey.as_slice())
-                .map(|k| identity::fingerprint(&k))
-                .unwrap_or_else(|_| n.fingerprint.clone());
-            let node_version = if n.local {
-                local_node_version
-                    .clone()
-                    .or_else(|| Some(current_hub_version.clone()))
-            } else {
-                up.as_ref()
-                    .and_then(|u| u.seen(&n.node_id))
-                    .and_then(|s| s.build)
-                    .map(|b| b.version)
-            };
-            AdminNodeView {
-                is_mine: !n.local && n.owner == caller.me,
-                node_id: n.node_id,
-                name: n.name,
-                fingerprint,
-                local: n.local,
-                owner: n.owner,
+        .map(
+            |(
+                n,
+                state,
+                pause_reason,
+                owner_kind,
                 owner_name,
-                owner_role,
-                state: n.state,
-                linked,
-                node_version,
-                last_seen: n.last_seen,
-                revoked_at: n.revoked_at,
-                revoked_by: n.revoked_by,
+                owner_is_hub_admin,
                 revoked_by_name,
-                max_sessions: room.max,
-                running: room.running,
-                waiting: room.waiting,
-                created: n.created,
-            }
-        })
+                room,
+            )| {
+                let linked = svc.registry.current(&n.node_id).is_some();
+                let failure = if linked {
+                    None
+                } else {
+                    svc.fleet.link_failure(&n.node_id)
+                };
+                let offline_view = (!linked)
+                    .then(|| offline(&n, failure.as_ref().map(|(_, why)| why.as_str()), now_ms));
+                let upgrade_only = svc
+                    .registry
+                    .conn(&n.node_id)
+                    .is_some_and(|c| !c.is_closed() && c.is_upgrade());
+                let protocol_older = upgrade_only
+                    .then(|| svc.fleet.protocol_older(&n.node_id))
+                    .flatten();
+                let node_version = if n.local {
+                    local_node_version
+                        .clone()
+                        .or_else(|| Some(current_hub_version.clone()))
+                } else {
+                    up.as_ref()
+                        .and_then(|u| u.seen(&n.node_id))
+                        .and_then(|s| s.build)
+                        .map(|b| b.version)
+                };
+                let version_behind = if n.local {
+                    false
+                } else {
+                    is_version_behind(
+                        node_version.as_deref(),
+                        &current_hub_version,
+                        upgrade_only,
+                        protocol_older,
+                    )
+                };
+                AdminNodeView {
+                    is_mine: !n.local && n.owner == caller.me,
+                    node_id: n.node_id,
+                    name: n.name,
+                    local: n.local,
+                    owner_kind,
+                    owner: n.owner,
+                    owner_name,
+                    owner_is_hub_admin,
+                    state,
+                    pause_reason,
+                    linked,
+                    offline: offline_view,
+                    node_version,
+                    version_behind,
+                    last_seen: n.last_seen,
+                    revoked_at: n.revoked_at,
+                    revoked_by: n.revoked_by,
+                    revoked_by_name,
+                    max_sessions: room.max,
+                    running: room.running,
+                    waiting: room.waiting,
+                    created: n.created,
+                }
+            },
+        )
         .collect();
 
-    json_response(
-        200,
-        &json!({
-            "nodes": items,
-            "hub_version": current_hub_version,
-        }),
+    metrics::counter!(
+        "steve_hub_admin_node_list_total",
+        "outcome" => "ok"
     )
+    .increment(1);
+    Json(AdminNodesResponse {
+        nodes: items,
+        off: None,
+        hub_version: Some(current_hub_version),
+    })
+    .into_response()
 }
 
 pub async fn admin_act(
@@ -893,22 +971,19 @@ pub async fn admin_act(
     Path((id, action)): Path<(String, String)>,
 ) -> Response {
     let parsed_action = AdminNodeAction::parse(&action);
-    let (store, me, ws, node) = (
-        svc.store.clone(),
-        caller.me.clone(),
-        caller.ws.clone(),
-        id.clone(),
-    );
+    let action_label = parsed_action.map_or("unknown", AdminNodeAction::as_str);
+    let (store, me, node) = (svc.store.clone(), caller.me.clone(), id.clone());
     let done = blocking(move || {
         store.write(|tx| {
-            if !crate::api::is_hub_admin_in_db(tx, &me)? {
+            use steve_store::nodes::AdminNodeMutation;
+            if !steve_store::UserRows(tx).is_hub_admin(&me)? {
                 return Ok(AdminNodeOutcome::Forbidden);
             }
             let Some(act) = parsed_action else {
-                return Ok(AdminNodeOutcome::NotFound);
+                return Ok(AdminNodeOutcome::ActionNotFound);
             };
             let ts = now();
-            let prev = match act {
+            let mutation = match act {
                 AdminNodeAction::Pause => {
                     steve_store::nodes::set_state_admin(tx, &node, "active", "paused")?
                 }
@@ -917,8 +992,16 @@ pub async fn admin_act(
                 }
                 AdminNodeAction::Revoke => steve_store::nodes::revoke_admin(tx, &node, &me, ts)?,
             };
-            let Some(prev) = prev else {
-                return Ok(AdminNodeOutcome::Conflict);
+            let prev = match mutation {
+                AdminNodeMutation::Applied(prev) => prev,
+                AdminNodeMutation::NotFound => return Ok(AdminNodeOutcome::NotFound),
+                AdminNodeMutation::LocalNotSupported => {
+                    return Ok(AdminNodeOutcome::LocalManagedSeparately);
+                }
+                AdminNodeMutation::AlreadyRevoked => return Ok(AdminNodeOutcome::AlreadyRevoked),
+                AdminNodeMutation::InvalidState { .. } => {
+                    return Ok(AdminNodeOutcome::StateConflict);
+                }
             };
             steve_store::nodes::audit(
                 tx,
@@ -928,13 +1011,10 @@ pub async fn admin_act(
                 Some(&prev.owner),
                 ts,
             )?;
-            let audit_ws = if ws.is_empty() {
-                steve_store::WS
-            } else {
-                ws.as_str()
-            };
+            // Admin Node actions are Hub-scoped events: write workspace audit under steve_store::WS
+            // so every Hub admin sees them regardless of which workspace the caller happened to view.
             tx.audit(
-                audit_ws,
+                steve_store::WS,
                 &me,
                 act.audit_action(),
                 &node,
@@ -947,40 +1027,88 @@ pub async fn admin_act(
                     "on_behalf_of_other": prev.owner != me,
                 }),
             )?;
-            Ok(AdminNodeOutcome::Applied)
+            Ok(AdminNodeOutcome::Applied(act))
         })
     })
     .await;
 
     match done {
-        Err(r) => *r,
+        Err(r) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "error"
+            )
+            .increment(1);
+            *r
+        }
         Ok(AdminNodeOutcome::Forbidden) => {
-            if let Some(act) = parsed_action {
-                metrics::counter!(
-                    "steve_hub_admin_node_actions_total",
-                    "action" => act.as_str(),
-                    "outcome" => "refused"
-                )
-                .increment(1);
-            }
-            err(403, &steve_i18n::t!("hub.nodes.admin_only"))
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "forbidden"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_only(steve_i18n::t!(
+                "hub.nodes.admin_only"
+            )))
         }
-        Ok(AdminNodeOutcome::NotFound) => err(404, "not found"),
-        Ok(AdminNodeOutcome::Conflict) => {
-            if let Some(act) = parsed_action {
-                metrics::counter!(
-                    "steve_hub_admin_node_actions_total",
-                    "action" => act.as_str(),
-                    "outcome" => "refused"
-                )
-                .increment(1);
-            }
-            err(409, "not possible")
+        Ok(AdminNodeOutcome::ActionNotFound) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => "unknown",
+                "outcome" => "not_found"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_action_not_found(steve_i18n::t!(
+                "hub.nodes.admin_action_not_found"
+            )))
         }
-        Ok(AdminNodeOutcome::Applied) => {
-            let Some(act) = parsed_action else {
-                return err(404, "not found");
-            };
+        Ok(AdminNodeOutcome::NotFound) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "not_found"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_node_not_found(steve_i18n::t!(
+                "hub.nodes.admin_node_not_found"
+            )))
+        }
+        Ok(AdminNodeOutcome::LocalManagedSeparately) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "conflict"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_local_managed_separately(steve_i18n::t!(
+                "hub.nodes.admin_local_managed_separately"
+            )))
+        }
+        Ok(AdminNodeOutcome::AlreadyRevoked) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "conflict"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_already_revoked(steve_i18n::t!(
+                "hub.nodes.admin_already_revoked"
+            )))
+        }
+        Ok(AdminNodeOutcome::StateConflict) => {
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => action_label,
+                "outcome" => "conflict"
+            )
+            .increment(1);
+            contract_err(NodeReason::admin_state_conflict(steve_i18n::t!(
+                "hub.nodes.admin_state_conflict"
+            )))
+        }
+        Ok(AdminNodeOutcome::Applied(act)) => {
             metrics::counter!(
                 "steve_hub_admin_node_actions_total",
                 "action" => act.as_str(),
@@ -992,14 +1120,7 @@ pub async fn admin_act(
                     svc.revoked(&id).await;
                 }
                 AdminNodeAction::Pause | AdminNodeAction::Resume => {
-                    let paused = matches!(act, AdminNodeAction::Pause);
-                    let _g = svc.links.lock().await;
-                    if let Some(c) = svc.registry.conn(&id) {
-                        c.notify("paused", json!({ "paused": paused }));
-                    }
-                    if let Some(rt) = svc.fleet.runtime_for(&id) {
-                        rt.set_paused(paused);
-                    }
+                    sync_live_pause_state(&svc, &id).await;
                 }
             }
             json_response(200, &json!({ "ok": true }))
@@ -1009,16 +1130,57 @@ pub async fn admin_act(
 
 pub async fn admin_off_list(axum::Extension(c): axum::Extension<crate::api::Ctx>) -> Response {
     if !crate::api::is_hub_admin(&c) {
-        return err(403, &steve_i18n::t!("hub.nodes.admin_only"));
+        metrics::counter!(
+            "steve_hub_admin_node_list_total",
+            "outcome" => "forbidden"
+        )
+        .increment(1);
+        return contract_err(NodeReason::admin_only(steve_i18n::t!(
+            "hub.nodes.admin_only"
+        )));
     }
-    json_response(200, &json!({ "nodes": [], "off": true }))
+    metrics::counter!(
+        "steve_hub_admin_node_list_total",
+        "outcome" => "off"
+    )
+    .increment(1);
+    Json(AdminNodesResponse {
+        nodes: Vec::new(),
+        off: Some(true),
+        hub_version: None,
+    })
+    .into_response()
 }
 
-pub async fn admin_off_act(axum::Extension(c): axum::Extension<crate::api::Ctx>) -> Response {
+pub async fn admin_off_act(
+    axum::Extension(c): axum::Extension<crate::api::Ctx>,
+    Path(rest): Path<String>,
+) -> Response {
+    let action_label = rest
+        .rsplit('/')
+        .next()
+        .and_then(AdminNodeAction::parse)
+        .map_or("unknown", AdminNodeAction::as_str);
     if !crate::api::is_hub_admin(&c) {
-        return err(403, &steve_i18n::t!("hub.nodes.admin_only"));
+        metrics::counter!(
+            "steve_hub_admin_node_actions_total",
+            "action" => action_label,
+            "outcome" => "forbidden"
+        )
+        .increment(1);
+        return contract_err(NodeReason::admin_only(steve_i18n::t!(
+            "hub.nodes.admin_only"
+        )));
     }
-    crate::error::ApiError::Json(409, steve_i18n::t!("hub.node.off")).into_response()
+    metrics::counter!(
+        "steve_hub_admin_node_actions_total",
+        "action" => action_label,
+        "outcome" => "conflict"
+    )
+    .increment(1);
+    contract_err(NodeReason::admin_nodes_off(steve_i18n::t!(
+        "hub.nodes.admin_nodes_off"
+    )))
 }
 
 #[cfg(test)]
@@ -1075,5 +1237,32 @@ mod tests {
         assert!(!l.take("fresh"));
         clock.advance(20);
         assert!(l.take("fresh"));
+    }
+
+    #[test]
+    fn version_behind_compares_semver_and_never_flags_newer_nodes() {
+        assert!(is_version_behind(Some("0.4.11"), "0.4.12", false, None));
+        assert!(is_version_behind(Some("0.9.9"), "0.10.0", false, None));
+        assert!(!is_version_behind(Some("0.4.12"), "0.4.12", false, None));
+        assert!(!is_version_behind(Some("0.4.13"), "0.4.12", false, None));
+        assert!(!is_version_behind(
+            Some("0.4.13"),
+            "0.4.12",
+            true,
+            Some(NodeProtocolOlder::Hub)
+        ));
+        assert!(is_version_behind(
+            None,
+            "0.4.12-dev",
+            true,
+            Some(NodeProtocolOlder::Node)
+        ));
+        assert!(!is_version_behind(
+            None,
+            "0.4.12-dev",
+            true,
+            Some(NodeProtocolOlder::Hub)
+        ));
+        assert!(!is_version_behind(None, "0.4.12", false, None));
     }
 }

@@ -300,7 +300,7 @@ fn workspace_access(ws: &str) -> (Expr, Expr) {
     };
     let owner = member()
         .and_where(Expr::col(("m", "user_id")).eq(Expr::col(("n", "owner"))))
-        .and_where(Expr::col(("m", "role")).eq("owner"))
+        .and_where(Expr::col(("m", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
         .take();
     let shared = member()
         .and_where(Expr::col(("m", "user_id")).ne(Expr::col(("n", "owner"))))

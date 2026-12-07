@@ -83,8 +83,9 @@ pub struct NodeService {
     pub fleet: Arc<NodeFleet>,
     pub limiter: pairing::Limiter,
     pub(crate) upgrade_limiter: upgrade::UpgradeHttpLimiter,
-    /// Taken while a link is checked against the store and installed, and while the owner's
-    /// revoke/pause/resume acts on the live link: one cannot slip between the other's steps.
+    /// Taken while a link is checked against the store and installed, and while either the owner's
+    /// or a Hub admin's revoke/pause/resume acts on the live link: one cannot slip between the
+    /// other's steps.
     pub(crate) links: tokio::sync::Mutex<()>,
     /// Vault uses' values for the commands given to each Node (set once at boot; without it a
     /// Node's `secret.take` is `unsupported`).

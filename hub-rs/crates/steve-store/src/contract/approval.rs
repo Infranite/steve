@@ -26,7 +26,7 @@ pub fn policy(r: &mut impl Read, ws: &str) -> Result<ApprovalPolicy> {
 }
 
 pub fn owner(r: &mut impl Read, ws: &str, actor: &str) -> Result<bool> {
-    Ok(Members::new(r).role(ws, actor)?.as_deref() == Some("owner"))
+    Members::new(r).is_owner(ws, actor)
 }
 
 /// Whether `actor` is both an instance owner (`users.role = 'owner'`) and an owner of workspace

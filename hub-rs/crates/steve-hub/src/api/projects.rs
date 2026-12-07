@@ -303,8 +303,7 @@ pub async fn patch_one(
         Patch::Value(Some(_)) => Some("update"),
     };
     if let Some(action) = release_action
-        && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
-            || c.user.get("role").and_then(Value::as_str) != Some("owner"))
+        && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(&c))
     {
         record_release_config_metric(action, "forbidden");
         return Err(ApiError::Json(
@@ -572,7 +571,7 @@ pub async fn list_nodes(
                     return Ok(None);
                 }
                 let bindings = steve_store::projects::bindings(r, &ws, &pid)?;
-                let editable = Members::new(r).role(&ws, &me)?.as_deref() == Some("owner");
+                let editable = Members::new(r).is_owner(&ws, &me)?;
                 Ok(Some((bindings, editable)))
             })
             .map_err(|e| {
@@ -667,7 +666,7 @@ async fn prune_nodes_inner(st: &AppState, c: Ctx, id: String) -> ApiResult {
     let project_id = id.clone();
     let removed = super::blocking(move || -> Result<Vec<String>, ApiError> {
         let out: Result<Vec<String>, BindingWriteError> = store.write(|tx| {
-            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );
@@ -757,7 +756,7 @@ async fn upsert_node_inner(
         (c.ws.clone(), c.me.clone(), id.clone(), node_id.clone());
     super::blocking(move || -> Result<(), ApiError> {
         let out: Result<(), BindingWriteError> = store_chk.read(|r| {
-            if Members::new(r).role(&ws_chk, &me_chk)?.as_deref() != Some("owner") {
+            if !Members::new(r).is_owner(&ws_chk, &me_chk)? {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );
@@ -862,7 +861,7 @@ async fn upsert_node_inner(
     let store = st.backend.0.clone();
     let binding = super::blocking(move || -> Result<_, ApiError> {
         let out: Result<_, BindingWriteError> = store.write(|tx| {
-            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );
@@ -946,7 +945,7 @@ async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -
     let project_id_for_log = id.clone();
     super::blocking(move || -> Result<(), ApiError> {
         let out: Result<(), BindingWriteError> = store.write(|tx| {
-            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );

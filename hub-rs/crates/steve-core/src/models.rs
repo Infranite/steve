@@ -466,7 +466,7 @@ pub fn is_workspace_owner(
     ws: &str,
     actor: &str,
 ) -> steve_store::Result<bool> {
-    Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
+    steve_store::Members::new(c).is_owner(ws, actor)
 }
 
 /// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in `schema`.

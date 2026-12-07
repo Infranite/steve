@@ -64,6 +64,17 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
+function makeDefaultAdminNodes(owner) {
+  return [
+    { node_id: "local", name: "办公室 Mac mini", local: true, owner_kind: "hub", owner: "usr_00000000000000a1", owner_name: null, owner_is_hub_admin: false, is_mine: false, state: "active", linked: true, node_version: "0.4.12", version_behind: false, last_seen: NOW, max_sessions: 4, running: 1, waiting: 0, created: 1 },
+    { node_id: "node_mbp", name: "林舟的 MacBook Pro", local: false, owner_kind: "user", owner: "usr_00000000000000a1", owner_name: "林舟", owner_is_hub_admin: true, is_mine: owner, state: "active", linked: true, node_version: "0.4.13", version_behind: false, last_seen: NOW - 30_000, max_sessions: 4, running: 0, waiting: 0, created: 2 },
+    { node_id: "node_takeover", name: "苏岩的台式机", local: false, owner_kind: "user", owner: "usr_00000000000000a2", owner_name: "苏岩", owner_is_hub_admin: true, is_mine: false, state: "paused", pause_reason: "takeover_suspected", linked: true, node_version: "0.4.12", version_behind: false, last_seen: NOW - 180_000, max_sessions: 4, running: 0, waiting: 0, created: 3 },
+    { node_id: "node_member", name: "王磊的 MacBook Pro", local: false, owner_kind: "user", owner: "usr_00000000000000b1", owner_name: "王磊", owner_is_hub_admin: false, is_mine: !owner, state: "active", linked: true, node_version: "0.4.11", version_behind: true, last_seen: NOW - 120_000, max_sessions: 2, running: 2, waiting: 0, created: 4 },
+    { node_id: "node_offline", name: "实习生工作站", local: false, owner_kind: "user", owner: "usr_00000000000000b2", owner_name: null, owner_is_hub_admin: false, is_mine: false, state: "active", linked: false, offline: { reason: "protocol_mismatch", since: NOW - 7_200_000, duration_ms: 7_200_000 }, node_version: "0.4.9", version_behind: true, last_seen: NOW - 7_200_000, max_sessions: 2, running: 0, waiting: 0, created: 5 },
+    { node_id: "node_revoked", name: "测试 Linux", local: false, owner_kind: "user", owner: "usr_00000000000000b1", owner_name: "王磊", owner_is_hub_admin: false, is_mine: !owner, state: "revoked", linked: false, offline: { reason: "revoked", since: NOW - 3_600_000, duration_ms: 3_600_000 }, node_version: "0.4.10", version_behind: true, last_seen: NOW - 86_400_000, revoked_at: NOW - 3_600_000, revoked_by: "usr_00000000000000a1", revoked_by_name: "林舟", max_sessions: 1, running: 0, waiting: 0, created: 6 },
+  ]
+}
+
 function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner" : "member", includePersonalConns = true, botPatches = [], settingsPatches = [], vaultInitCalls = [], vaultInitialized = true, adminState } = {}) {
   const isWsOwner = wsRole === "owner"
   const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
@@ -71,17 +82,13 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
   let statsTzExplicit = null
   let statsTzSource = "hub"
   const meUser = isWsOwner
-    ? { id: owner ? "usr_owner" : "usr_ws_owner", party_id: owner ? "p_owner" : "p_ws_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: owner ? "owner" : "member" }
-    : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: owner ? "owner" : "member" }
+    ? { id: owner ? "usr_00000000000000a1" : "usr_00000000000000a2", party_id: owner ? "p_owner" : "p_ws_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: owner ? "owner" : "member" }
+    : { id: "usr_00000000000000b1", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: owner ? "owner" : "member" }
   const state = adminState ?? {
     reads: 0,
     acts: [],
-    nodes: [
-      { node_id: "local", name: "办公室 Mac mini", fingerprint: "fp_local_0001", local: true, owner: "system", owner_name: null, owner_role: null, is_mine: false, state: "active", linked: true, node_version: "0.4.12", last_seen: NOW, max_sessions: 4, running: 1, waiting: 0, created: 1 },
-      { node_id: "node_mbp", name: "林舟的 MacBook Pro", fingerprint: "fp_mbp_0002", local: false, owner: "usr_owner", owner_name: "林舟", owner_role: "owner", is_mine: owner, state: "active", linked: true, node_version: "0.4.12", last_seen: NOW - 30_000, max_sessions: 4, running: 0, waiting: 0, created: 2 },
-      { node_id: "node_member", name: "王磊的 MacBook Pro", fingerprint: "fp_member_0003", local: false, owner: "usr_member", owner_name: "王磊", owner_role: "member", is_mine: !owner, state: "active", linked: true, node_version: "0.4.11", last_seen: NOW - 120_000, max_sessions: 2, running: 0, waiting: 0, created: 3 },
-      { node_id: "node_revoked", name: "测试 Linux", fingerprint: "fp_rev_0004", local: false, owner: "usr_member", owner_name: "王磊", owner_role: "member", is_mine: !owner, state: "revoked", linked: false, node_version: "0.4.10", last_seen: NOW - 86_400_000, revoked_at: NOW - 3_600_000, revoked_by: "usr_owner", revoked_by_name: "林舟", max_sessions: 1, running: 0, waiting: 0, created: 4 },
-    ],
+    failNextPause: false,
+    nodes: makeDefaultAdminNodes(owner),
   }
 
   let contact = {
@@ -411,13 +418,21 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
       const parts = p.split("/")
       const id = decodeURIComponent(parts[4] || "")
       const action = parts[5] || ""
-      if (!owner) return json({ error: "只有 Hub 管理员能查看和管理所有人的电脑" }, 403)
+      if (!owner) return json({ error: "仅 Hub 管理员可以管理全部 Node", code: "forbidden", reason: "node.admin_only" }, 403)
+      if (id === "local") return json({ error: "这台 Hub 自带的内置电脑请在原卡片里暂停、恢复或管理", code: "conflict", reason: "node.admin_local_managed_separately" }, 409)
+      if (state.failNextPause && action === "pause") {
+        state.failNextPause = false
+        return json({ error: "not possible", code: "conflict", reason: "node.admin_state_conflict" }, 409)
+      }
       state.acts.push({ id, action })
       state.nodes = state.nodes.map((n) => {
         if (n.node_id !== id) return n
-        if (action === "pause") return { ...n, state: "paused" }
-        if (action === "resume") return { ...n, state: "active" }
-        if (action === "revoke") return { ...n, state: "revoked", linked: false, revoked_at: NOW, revoked_by: meUser.id, revoked_by_name: meUser.name }
+        if (action === "pause") return { ...n, state: "paused", pause_reason: "manual" }
+        if (action === "resume") {
+          const { pause_reason: _drop, ...rest } = n
+          return { ...rest, state: "active" }
+        }
+        if (action === "revoke") return { ...n, state: "revoked", linked: false, offline: { reason: "revoked", since: NOW, duration_ms: 0 }, revoked_at: NOW, revoked_by: meUser.id, revoked_by_name: meUser.name }
         return n
       })
       return json({ ok: true })
@@ -590,12 +605,8 @@ async function openPage({ owner = true, updateOwner = owner, wsRole = owner ? "o
   const adminState = {
     reads: 0,
     acts: [],
-    nodes: [
-      { node_id: "local", name: "办公室 Mac mini", fingerprint: "fp_local_0001", local: true, owner: "system", owner_name: null, owner_role: null, is_mine: false, state: "active", linked: true, node_version: "0.4.12", last_seen: NOW, max_sessions: 4, running: 1, waiting: 0, created: 1 },
-      { node_id: "node_mbp", name: "林舟的 MacBook Pro", fingerprint: "fp_mbp_0002", local: false, owner: "usr_owner", owner_name: "林舟", owner_role: "owner", is_mine: owner, state: "active", linked: true, node_version: "0.4.12", last_seen: NOW - 30_000, max_sessions: 4, running: 0, waiting: 0, created: 2 },
-      { node_id: "node_member", name: "王磊的 MacBook Pro", fingerprint: "fp_member_0003", local: false, owner: "usr_member", owner_name: "王磊", owner_role: "member", is_mine: !owner, state: "active", linked: true, node_version: "0.4.11", last_seen: NOW - 120_000, max_sessions: 2, running: 0, waiting: 0, created: 3 },
-      { node_id: "node_revoked", name: "测试 Linux", fingerprint: "fp_rev_0004", local: false, owner: "usr_member", owner_name: "王磊", owner_role: "member", is_mine: !owner, state: "revoked", linked: false, node_version: "0.4.10", last_seen: NOW - 86_400_000, revoked_at: NOW - 3_600_000, revoked_by: "usr_owner", revoked_by_name: "林舟", max_sessions: 1, running: 0, waiting: 0, created: 4 },
-    ],
+    failNextPause: true,
+    nodes: makeDefaultAdminNodes(owner),
   }
   const vaultInitCalls = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
@@ -922,18 +933,52 @@ try {
       await page.locator('[data-settings-pane="devices"] [data-devices-hub]').waitFor()
       await page.locator("[data-hub-management]").waitFor()
       await page.locator("[data-hub-all-nodes-slot]").waitFor()
-      await page.locator("[data-admin-nodes-table]").waitFor()
+      await page.locator('[data-admin-nodes-table]').waitFor()
+      const localAdminRow = page.locator('[data-admin-node="local"]')
+      await localAdminRow.waitFor()
+      assert.match(await localAdminRow.innerText(), /这台 Hub/)
+      assert.equal(await localAdminRow.locator("[data-admin-node-pause]").count(), 0, "built-in Hub Node offers no admin pause")
+      assert.equal(await localAdminRow.locator("[data-admin-node-resume]").count(), 0, "built-in Hub Node offers no admin resume")
+      assert.equal(await localAdminRow.locator("[data-admin-node-revoke]").count(), 0, "built-in Hub Node cannot be revoked")
+      await localAdminRow.locator("[data-admin-node-manage-local]").waitFor()
+
+      const mbpRow = page.locator('[data-admin-node="node_mbp"]')
+      assert.equal(await mbpRow.locator("[data-admin-node-version-behind]").count(), 0, "newer node than Hub is never version_behind")
+
+      const takeoverRow = page.locator('[data-admin-node="node_takeover"]')
+      await takeoverRow.locator('[data-admin-node-pause-reason="takeover_suspected"]').waitFor()
+      await takeoverRow.locator('[data-admin-node-resume="node_takeover"]').click()
+      const takeoverDialog = page.locator("[data-admin-node-resume-dialog]")
+      await takeoverDialog.locator("[data-admin-node-takeover-warning]").waitFor()
+      assert.match(await takeoverDialog.locator("[data-admin-node-takeover-warning]").innerText(), /steve-node rotate/)
+      await page.keyboard.press("Escape")
+      await takeoverDialog.waitFor({ state: "detached" })
+
+      const offlineRow = page.locator('[data-admin-node="node_offline"]')
+      assert.match(await offlineRow.innerText(), /未命名成员/)
+      assert.equal((await offlineRow.innerText()).includes("usr_00000000000000b2"), false, "unnamed owner never exposes raw user ID")
+      assert.match(await offlineRow.locator('[data-admin-node-offline-reason="protocol_mismatch"]').innerText(), /协议/)
+
       const memberAdminRow = page.locator('[data-admin-node="node_member"]')
       await memberAdminRow.waitFor()
       assert.match(await memberAdminRow.innerText(), /王磊/)
-      assert.equal(await page.locator('[data-admin-node="local"] [data-admin-node-revoke="local"]').count(), 0, "built-in Hub Node cannot be revoked")
+      assert.match(await memberAdminRow.innerText(), /在线/)
+      assert.match(await memberAdminRow.locator("[data-admin-node-version-behind]").innerText(), /版本落后/)
       assert.equal(await page.locator('[data-admin-node="node_revoked"] button').count(), 0, "revoked node has no action buttons")
-      // Pause teammate's computer via explicit confirmation dialog naming owner + computer
+      // Pause teammate's computer via explicit confirmation dialog naming owner + computer + running count;
+      // first attempt returns 409 reason `node.admin_state_conflict` which must render localized i18n text.
       await memberAdminRow.locator('[data-admin-node-pause="node_member"]').click()
       const pauseDialog = page.locator("[data-admin-node-pause-dialog]")
       await pauseDialog.waitFor()
       assert.match(await pauseDialog.innerText(), /王磊/)
       assert.match(await pauseDialog.innerText(), /王磊的 MacBook Pro/)
+      assert.match(await pauseDialog.locator("[data-admin-node-pause-running]").innerText(), /2 个运行中的会话/)
+      await pauseDialog.locator("[data-admin-node-pause-confirm]").click()
+      const errLine = pauseDialog.locator("[data-admin-node-error]")
+      await errLine.waitFor()
+      const errText = await errLine.innerText()
+      assert.match(errText, /不允许这项操作/)
+      assert.equal(errText.includes("not possible"), false)
       await pauseDialog.locator("[data-admin-node-pause-confirm]").click()
       await pauseDialog.waitFor({ state: "detached" })
       assert.equal(await memberAdminRow.getAttribute("data-admin-node-state"), "paused")
@@ -949,7 +994,7 @@ try {
       assert.deepEqual(adminState.acts, [{ id: "node_member", action: "pause" }, { id: "node_member", action: "revoke" }])
       // Real-time `node` SSE event triggers admin table refetch
       const beforeReads = adminState.reads
-      emitSse({ type: "node", id: "node_member", user: "usr_member" })
+      emitSse({ type: "node", id: "node_member", user: "usr_00000000000000b1" })
       for (let i = 0; i < 40 && adminState.reads === beforeReads; i++) await page.waitForTimeout(50)
       assert.ok(adminState.reads > beforeReads, "SSE node event must refresh admin nodes table")
       assert.equal(await page.locator("[data-devices-tabs]").count(), 0, "no legacy tab bar / clients tab on Hub devices")

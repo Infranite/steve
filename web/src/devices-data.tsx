@@ -7,7 +7,7 @@
  * explicitly reprobed on a Node's page; vitals and health are read every minute (the Hub samples once a minute). */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { api, HubError, type RAdminNode, type RDevice, type RNodeHarnessReport, type RUpgradeDefault, type RVitals } from "@/api"
+import { api, HubError, type AdminNodeView, type RDevice, type RNodeHarnessReport, type RUpgradeDefault, type RVitals } from "@/api"
 import { access, type AccessView } from "@/api/access"
 import { systemApi } from "@/api/system"
 import { qc, scopeKey } from "@/data/sync"
@@ -21,7 +21,7 @@ let lastDevices: RDevice[] | null = null, lastAccess: AccessView | null = null
 let lastVitals: Record<string, RVitals> | null = null, lastDefaults: Defaults | null = null
 let lastHarnesses: Record<string, RNodeHarnessReport> | null = null
 let lastHealth: HubHealth | null = null
-let lastAdminNodes: { nodes: RAdminNode[]; off: boolean } | null = null
+let lastAdminNodes: { nodes: AdminNodeView[]; off: boolean } | null = null
 
 /** reads `load` now, again every `every` ms (10 s) while the page is visible, and at once when it becomes visible again */
 function usePoll<T>(load: () => Promise<T>, initial: T | null, keep: (v: T) => void, deps: unknown[] = [], every = EVERY) {
@@ -67,7 +67,7 @@ export type DevicesData = {
   health: HubHealth | null
   healthError: string
   /** All paired and local Nodes across members (Hub admin only); null for non-admins or before first read */
-  adminNodes: RAdminNode[] | null
+  adminNodes: AdminNodeView[] | null
   adminNodesOff: boolean
   adminNodesError: string
   reloadAdminNodes: () => void
@@ -146,7 +146,7 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     setHealthState({ value: v, error: "" })
   }, [])
   /* admin-only list of everyone's Nodes; polled only while HubAdminNodesSection is mounted */
-  const [adminState, setAdminState] = useState<{ value: RAdminNode[] | null; off: boolean; error: string }>(() => ({
+  const [adminState, setAdminState] = useState<{ value: AdminNodeView[] | null; off: boolean; error: string }>(() => ({
     value: st.owner ? lastAdminNodes?.nodes ?? null : null,
     off: st.owner ? !!lastAdminNodes?.off : false,
     error: "",

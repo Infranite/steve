@@ -697,8 +697,14 @@ export function currentWorkspaceRole(): string {
   return st.workspaces.find((w) => w.id === st.workspace?.id)?.role ?? st.me?.role ?? ""
 }
 
+export const WORKSPACE_OWNER_ROLE = "owner" as const
+
+export function isWorkspaceOwnerRole(role: string | null | undefined): boolean {
+  return role === WORKSPACE_OWNER_ROLE
+}
+
 export function isWorkspaceOwner(): boolean {
-  return st.workspaces.find((w) => w.id === st.workspace?.id)?.role === "owner"
+  return isWorkspaceOwnerRole(st.workspaces.find((w) => w.id === st.workspace?.id)?.role)
 }
 
 export const MAIN_BOT_MODEL_FIELDS = new Set(["harness", "model", "reasoning_effort", "fallback_surfaces"])

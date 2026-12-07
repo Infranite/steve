@@ -658,7 +658,7 @@ fn is_workspace_owner(
     ws: &str,
     me: &str,
 ) -> steve_store::Result<bool> {
-    Ok(Members::new(db).role(ws, me)?.as_deref() == Some("owner"))
+    Members::new(db).is_owner(ws, me)
 }
 
 fn timezone_owner_only_err() -> ApiError {

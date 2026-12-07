@@ -15,31 +15,31 @@ test("adminNodeStatus maps state + link flag consistently", () => {
   assert.equal(adminNodeStatus({ state: "active", linked: false }), "offline")
 })
 
-test("adminNodeActions forbids revoking local node and disables actions on revoked nodes", () => {
-  assert.deepEqual(adminNodeActions({ local: true, state: "active" }), ["pause"])
-  assert.deepEqual(adminNodeActions({ local: true, state: "paused" }), ["resume"])
+test("adminNodeActions disables actions on local and revoked nodes", () => {
+  assert.deepEqual(adminNodeActions({ local: true, state: "active" }), [])
+  assert.deepEqual(adminNodeActions({ local: true, state: "paused" }), [])
   assert.deepEqual(adminNodeActions({ local: false, state: "active" }), ["pause", "revoke"])
   assert.deepEqual(adminNodeActions({ local: false, state: "paused" }), ["resume", "revoke"])
   assert.deepEqual(adminNodeActions({ local: false, state: "pending" }), ["revoke"])
   assert.deepEqual(adminNodeActions({ local: false, state: "revoked" }), [])
 })
 
-test("adminNodeOwnerLabel formats system local owner, named member, and raw id", () => {
+test("adminNodeOwnerLabel formats hub owner, named member, and falls back to unnamed (never raw id)", () => {
   const labels = { systemOwner: "这台 Hub", unnamed: "未命名成员" }
   assert.equal(
-    adminNodeOwnerLabel({ local: true, owner: "system", owner_name: null, is_mine: false }, labels),
+    adminNodeOwnerLabel({ owner_kind: "hub", owner_name: null }, labels),
     "这台 Hub",
   )
   assert.equal(
-    adminNodeOwnerLabel({ local: false, owner: "usr_wang", owner_name: "王磊", is_mine: false }, labels),
+    adminNodeOwnerLabel({ owner_kind: "user", owner_name: "王磊" }, labels),
     "王磊",
   )
   assert.equal(
-    adminNodeOwnerLabel({ local: false, owner: "usr_raw", owner_name: null, is_mine: false }, labels),
-    "usr_raw",
+    adminNodeOwnerLabel({ owner_kind: "user", owner_name: null }, labels),
+    "未命名成员",
   )
   assert.equal(
-    adminNodeOwnerLabel({ local: false, owner: "", owner_name: null, is_mine: false }, labels),
+    adminNodeOwnerLabel({ owner_kind: "user", owner_name: "   " }, labels),
     "未命名成员",
   )
 })

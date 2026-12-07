@@ -239,16 +239,14 @@ impl Access<'_> {
         })
     }
 
-    /// The workspace owner who signed up first.
+    /// The earliest registered Hub administrator (`users.role = HUB_ADMIN_ROLE`), ordered by
+    /// `(created ASC, id ASC)` via [`crate::UserRows::first_owner`] — not a workspace owner, and
+    /// never for authorization decisions.
     pub fn owner(&self) -> Result<Option<User>> {
-        self.0.read_conn(|c| {
-            one(
-                c,
-                "SELECT * FROM users WHERE role = 'owner' ORDER BY created, rowid LIMIT 1",
-                [],
-                User::from_row,
-            )
-        })
+        let Some(id) = self.0.read(|r| crate::UserRows(r).first_owner())? else {
+            return Ok(None);
+        };
+        self.0.users().get(&id)
     }
 
     /// Signs a client in: `user` holds the live access token `token`. The new client and its secret

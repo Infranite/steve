@@ -28,18 +28,18 @@ impl<C: Read> UserRows<'_, C> {
             .flatten())
     }
 
-    /// The earliest registered Hub administrator, used strictly as a default initial owner ID
-    /// (for example when registering the local Node before an explicit actor exists) — never for
-    /// authorization decisions, which use [`Self::is_hub_admin`].
+    /// The earliest registered Hub administrator, ordered deterministically by `(created ASC, id ASC)`
+    /// across all databases, used strictly as a default initial owner ID (for example when
+    /// registering the local Node before an explicit actor exists) — never for authorization
+    /// decisions, which use [`Self::is_hub_admin`].
     pub fn first_owner(&mut self) -> Result<Option<String>> {
-        let order = self.0.db().dialect().insertion_order(None);
         self.0.one(
             Query::select()
                 .column("id")
                 .from("users")
                 .and_where(Expr::col("role").eq(HUB_ADMIN_ROLE))
                 .order_by("created", Order::Asc)
-                .order_by_expr(order, Order::Asc)
+                .order_by("id", Order::Asc)
                 .limit(1),
             |r| r.get(0),
         )

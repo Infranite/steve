@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { api, type RAdminNode, type RAdminNodeAction } from "@/api"
+import { api, type AdminNodeAction, type AdminNodeView } from "@/api"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -7,7 +7,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { agoText } from "@/device-model"
 import { useDevices } from "@/devices-data"
-import { Chip } from "@/devices-ui"
+import { Alert, Chip } from "@/devices-ui"
 import { adminNodeActions, adminNodeOwnerLabel, adminNodeStatus, sortAdminNodes, type AdminNodeStatus } from "@/hub-admin-nodes-model"
 import { useT } from "@/i18n"
 import { toast } from "@/store"
@@ -33,9 +33,17 @@ const TOAST_KEY = {
   pause: "manage:hubDevices.allNodesPausedToast",
   resume: "manage:hubDevices.allNodesResumedToast",
   revoke: "manage:hubDevices.allNodesRevokedToast",
-} as const satisfies Record<RAdminNodeAction, string>
+} as const satisfies Record<AdminNodeAction, string>
 
-type PendingAction = { node: RAdminNode; action: RAdminNodeAction }
+type PendingAction = { node: AdminNodeView; action: AdminNodeAction }
+
+function scrollToLocalMachine() {
+  const el = document.querySelector<HTMLElement>("[data-hub-machine]")
+  if (!el) return
+  el.scrollIntoView({ behavior: "smooth", block: "center" })
+  const target = el.querySelector<HTMLElement>("button, [href], input, [tabindex]")
+  target?.focus({ preventScroll: true })
+}
 
 export function HubAdminNodesSection() {
   const t = useT()
@@ -52,7 +60,7 @@ export function HubAdminNodesSection() {
   }
   const sorted = adminNodes ? sortAdminNodes(adminNodes) : []
 
-  const openConfirm = (node: RAdminNode, action: RAdminNodeAction) => {
+  const openConfirm = (node: AdminNodeView, action: AdminNodeAction) => {
     setSubmitError("")
     setPending({ node, action })
   }
@@ -79,9 +87,23 @@ export function HubAdminNodesSection() {
     }
   }
 
-  const renderOwnerMeta = (n: RAdminNode) => {
+  const offlineReasonLabel = (n: AdminNodeView) => {
+    const code = !n.linked ? n.offline?.reason : undefined
+    if (!code) return null
+    return t(`devices:offlineReason.${code}`, { defaultValue: t("devices:offlineReason.unreachable") })
+  }
+
+  const lastSeenLabel = (n: AdminNodeView) => (
+    n.linked
+      ? t("manage:hubDevices.allNodesStatusOnline")
+      : n.last_seen != null
+        ? agoText(n.last_seen)
+        : t("manage:hubDevices.allNodesNeverSeen")
+  )
+
+  const renderOwnerMeta = (n: AdminNodeView) => {
     const ownerLabel = adminNodeOwnerLabel(n, ownerLabels)
-    const showAdminTag = !n.local && n.owner_role === "owner" && !n.is_mine
+    const showAdminTag = !n.local && n.owner_is_hub_admin && !n.is_mine
     return (
       <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
         <span className="text-foreground [overflow-wrap:anywhere]">{ownerLabel}</span>
@@ -91,7 +113,55 @@ export function HubAdminNodesSection() {
     )
   }
 
-  const renderButtons = (n: RAdminNode, justifyEnd: boolean) => {
+  const renderVersionMeta = (n: AdminNodeView) => (
+    <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+      <span className="type-code text-muted-foreground">{n.node_version || t("manage:hubDevices.allNodesVersionUnknown")}</span>
+      {n.version_behind && (
+        <span data-admin-node-version-behind>
+          <Chip tone="warning">{t("manage:hubDevices.allNodesVersionBehind")}</Chip>
+        </span>
+      )}
+    </span>
+  )
+
+  const renderStatusMeta = (n: AdminNodeView, status: AdminNodeStatus) => {
+    const takeover = n.state === "paused" && n.pause_reason === "takeover_suspected"
+    const offlineWhy = offlineReasonLabel(n)
+    return (
+      <div className="flex min-w-0 flex-col items-start gap-1">
+        <Badge tone={STATUS_TONE[status]} size="sm" dot>
+          {t(STATUS_KEY[status])}
+        </Badge>
+        {takeover && (
+          <span className="type-footnote text-destructive [overflow-wrap:anywhere]" data-admin-node-pause-reason="takeover_suspected">
+            {t("manage:hubDevices.allNodesPauseTakeoverBadge")}
+          </span>
+        )}
+        {!takeover && offlineWhy && (
+          <span className="type-footnote text-muted-foreground [overflow-wrap:anywhere]" data-admin-node-offline-reason={n.offline?.reason}>
+            {offlineWhy}
+          </span>
+        )}
+      </div>
+    )
+  }
+
+  const renderButtons = (n: AdminNodeView, justifyEnd: boolean) => {
+    if (n.local) {
+      return (
+        <div className={justifyEnd ? "flex flex-wrap items-center justify-end gap-1.5" : "flex flex-wrap items-center gap-1.5"}>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={scrollToLocalMachine}
+            data-admin-node-manage-local
+          >
+            {t("manage:hubDevices.allNodesActionManageLocal")}
+          </Button>
+        </div>
+      )
+    }
     const actions = adminNodeActions(n)
     if (actions.length === 0) {
       return justifyEnd ? <span className="type-footnote text-muted-foreground">—</span> : null
@@ -156,19 +226,16 @@ export function HubAdminNodesSection() {
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="px-4">{t("manage:hubDevices.allNodesColComputer")}</TableHead>
-                  <TableHead className="px-3">{t("manage:hubDevices.allNodesColOwner")}</TableHead>
-                  <TableHead className="px-3">{t("manage:hubDevices.allNodesColStatus")}</TableHead>
-                  <TableHead className="px-3">{t("manage:hubDevices.allNodesColVersion")}</TableHead>
-                  <TableHead className="px-3">{t("manage:hubDevices.allNodesColLastSeen")}</TableHead>
-                  <TableHead className="px-4 text-right">{t("manage:hubDevices.allNodesColActions")}</TableHead>
+                  <TableHead className="px-3 whitespace-nowrap">{t("manage:hubDevices.allNodesColOwner")}</TableHead>
+                  <TableHead className="px-3 whitespace-nowrap">{t("manage:hubDevices.allNodesColStatus")}</TableHead>
+                  <TableHead className="px-3 whitespace-nowrap">{t("manage:hubDevices.allNodesColVersion")}</TableHead>
+                  <TableHead className="px-3 whitespace-nowrap">{t("manage:hubDevices.allNodesColLastSeen")}</TableHead>
+                  <TableHead className="px-4 text-right whitespace-nowrap">{t("manage:hubDevices.allNodesColActions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {sorted.map((n) => {
                   const status = adminNodeStatus(n)
-                  const lastSeenText = n.last_seen != null
-                    ? agoText(n.last_seen)
-                    : t("manage:hubDevices.allNodesNeverSeen")
                   return (
                     <TableRow key={n.node_id} data-admin-node={n.node_id} data-admin-node-state={n.state}>
                       <TableCell className="px-4 py-2.5 whitespace-normal">
@@ -184,19 +251,17 @@ export function HubAdminNodesSection() {
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="px-3 py-2.5 whitespace-normal">
+                      <TableCell className="min-w-[7rem] px-3 py-2.5 whitespace-normal">
                         {renderOwnerMeta(n)}
                       </TableCell>
-                      <TableCell className="px-3 py-2.5">
-                        <Badge tone={STATUS_TONE[status]} size="sm" dot>
-                          {t(STATUS_KEY[status])}
-                        </Badge>
+                      <TableCell className="px-3 py-2.5 whitespace-normal">
+                        {renderStatusMeta(n, status)}
                       </TableCell>
-                      <TableCell className="px-3 py-2.5 type-code text-muted-foreground">
-                        {n.node_version || t("manage:hubDevices.allNodesVersionUnknown")}
+                      <TableCell className="px-3 py-2.5 whitespace-normal">
+                        {renderVersionMeta(n)}
                       </TableCell>
                       <TableCell className="px-3 py-2.5 type-footnote text-muted-foreground">
-                        {lastSeenText}
+                        {lastSeenLabel(n)}
                       </TableCell>
                       <TableCell className="px-4 py-2.5 text-right">
                         {renderButtons(n, true)}
@@ -212,36 +277,46 @@ export function HubAdminNodesSection() {
         <div className="flex min-w-0 flex-col gap-2 md:hidden">
           {sorted.map((n) => {
             const status = adminNodeStatus(n)
-            const lastSeenText = n.last_seen != null
-              ? agoText(n.last_seen)
-              : t("manage:hubDevices.allNodesNeverSeen")
+            const takeover = n.state === "paused" && n.pause_reason === "takeover_suspected"
+            const offlineWhy = offlineReasonLabel(n)
             return (
               <Panel
                 key={n.node_id}
-                className="flex min-w-0 flex-col gap-2 px-4 py-3"
                 data-admin-node-mobile={n.node_id}
                 data-admin-node-state={n.state}
               >
-                <div className="flex min-w-0 items-start justify-between gap-2">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-foreground [overflow-wrap:anywhere]">
-                    <span>{n.name}</span>
-                    {n.local && <Chip tone="neutral">{t("manage:hubDevices.allNodesLocalTag")}</Chip>}
+                <div className="flex min-w-0 flex-col gap-2 px-4 py-3">
+                  <div className="flex min-w-0 items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-foreground [overflow-wrap:anywhere]">
+                      <span>{n.name}</span>
+                      {n.local && <Chip tone="neutral">{t("manage:hubDevices.allNodesLocalTag")}</Chip>}
+                    </div>
+                    <Badge tone={STATUS_TONE[status]} size="sm" dot className="shrink-0">
+                      {t(STATUS_KEY[status])}
+                    </Badge>
                   </div>
-                  <Badge tone={STATUS_TONE[status]} size="sm" dot className="shrink-0">
-                    {t(STATUS_KEY[status])}
-                  </Badge>
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 type-footnote text-muted-foreground">
-                  {renderOwnerMeta(n)}
-                  <span className="type-code">{n.node_version || t("manage:hubDevices.allNodesVersionUnknown")}</span>
-                  <span>{lastSeenText}</span>
-                </div>
-                {n.state === "revoked" && n.revoked_by_name && (
-                  <div className="type-footnote text-muted-foreground">
-                    {t("manage:hubDevices.allNodesRevokedBy", { actor: n.revoked_by_name })}
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 type-footnote text-muted-foreground">
+                    {renderOwnerMeta(n)}
+                    {renderVersionMeta(n)}
+                    <span>{lastSeenLabel(n)}</span>
                   </div>
-                )}
-                {renderButtons(n, false)}
+                  {takeover && (
+                    <div className="type-footnote text-destructive [overflow-wrap:anywhere]" data-admin-node-pause-reason="takeover_suspected">
+                      {t("manage:hubDevices.allNodesPauseTakeoverBadge")}
+                    </div>
+                  )}
+                  {!takeover && offlineWhy && (
+                    <div className="type-footnote text-muted-foreground [overflow-wrap:anywhere]" data-admin-node-offline-reason={n.offline?.reason}>
+                      {offlineWhy}
+                    </div>
+                  )}
+                  {n.state === "revoked" && n.revoked_by_name && (
+                    <div className="type-footnote text-muted-foreground">
+                      {t("manage:hubDevices.allNodesRevokedBy", { actor: n.revoked_by_name })}
+                    </div>
+                  )}
+                  {renderButtons(n, false)}
+                </div>
               </Panel>
             )
           })}
@@ -285,6 +360,8 @@ function AdminNodeConfirmDialog({
   const t = useT()
   const { node, action } = pending
   const isSelf = node.is_mine
+  const showRunningNote = action === "pause" && node.running > 0
+  const showTakeoverWarning = action === "resume" && node.pause_reason === "takeover_suspected"
 
   const title = action === "pause"
     ? t("manage:hubDevices.allNodesPauseTitle")
@@ -329,8 +406,21 @@ function AdminNodeConfirmDialog({
           <dt className="text-muted-foreground">{t("manage:hubDevices.allNodesColComputer")}</dt>
           <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">{node.name}</dd>
         </dl>
+        {showRunningNote && (
+          <Alert tone="warn" data-admin-node-pause-running>
+            {t("manage:hubDevices.allNodesPauseRunningNote", { n: node.running })}
+          </Alert>
+        )}
+        {showTakeoverWarning && (
+          <Alert tone="bad" data-admin-node-takeover-warning>
+            <span className="flex flex-col gap-1">
+              <strong className="font-medium">{t("manage:hubDevices.allNodesResumeTakeoverTitle")}</strong>
+              <span>{t("manage:hubDevices.allNodesResumeTakeoverBody")}</span>
+            </span>
+          </Alert>
+        )}
         {error && (
-          <p className="type-footnote text-destructive [overflow-wrap:anywhere]">{error}</p>
+          <p className="type-footnote text-destructive [overflow-wrap:anywhere]" data-admin-node-error>{error}</p>
         )}
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={busy}>

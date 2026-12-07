@@ -130,7 +130,9 @@ pub use contract::{
     ContactMerge, ContactMerges, DirectoryConnection, MergeProposals, NewMergeProposal,
 };
 pub use contract::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
-pub use contract::{HUB_ADMIN_ROLE, is_hub_admin_role};
+pub use contract::{
+    HUB_ADMIN_ROLE, WORKSPACE_OWNER_ROLE, is_hub_admin_role, is_workspace_owner_role,
+};
 pub use contract::{MembershipRow, SyncedTeam, TeamDetails, TeamRef, Teams};
 pub use contract::{Steward, StewardKey, Stewards};
 pub use contract::{
