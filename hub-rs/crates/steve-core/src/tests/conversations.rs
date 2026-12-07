@@ -187,7 +187,8 @@ async fn main_channel_turns_report_outcomes_without_using_the_hosts_voice() {
         .message_add_in(WS, crate::thread::MAIN, "me", "你好", None, &json!({}))
         .unwrap();
     for meta in [
-        json!({}),
+        json!({"onboard": true}),
+        json!({"notice": {"kind": "system", "level": "info", "ref": "ntc_test"}}),
         json!({"origin": ordinary}),
         json!({"origin": "missing"}),
     ] {

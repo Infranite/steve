@@ -1031,13 +1031,14 @@ fn messages() {
     let ids: Vec<String> = (0..3)
         .map(|n| {
             std::thread::sleep(std::time::Duration::from_millis(2));
+            let steve_meta = json!({"origin": "msg_origin"});
             s.messages()
                 .add(
                     WS,
                     if n == 1 { "steve" } else { "me" },
                     &format!("m{n}"),
                     None,
-                    &Value::Null,
+                    if n == 1 { &steve_meta } else { &Value::Null },
                     "steve",
                 )
                 .unwrap()

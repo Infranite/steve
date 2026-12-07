@@ -210,6 +210,10 @@ pub enum StoreError {
     /// storage contract: the same write fails again.
     #[error("{0}")]
     Rejected(String),
+    /// A Steve-authored message in the main conversation (`space = 'steve'`) without an item
+    /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
+    #[error("Steve message in main thread without item_id requires a non-empty metadata object")]
+    UntypedSteveMessage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
