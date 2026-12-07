@@ -6,7 +6,7 @@
  *   dialog / alertdialog / sheet / dropdown / listbox / inline danger confirmation is open.
  * - SettingsFrame renders the centered 720px / 880px column with consistent title, subtitle, optional
  *   workspace-scope hint, optional top-right toolbar, and mobile `< 设置` breadcrumb. */
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react"
 import {
   ActivityIcon,
   BellIcon,
@@ -37,6 +37,7 @@ import {
 } from "lucide-react"
 import { cn } from "cn"
 import { useT } from "@/i18n"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { st, useShellSelector } from "@/store"
 import { isEditableKeyboardTarget, keyboardTargetElement } from "@/lib/keyboard"
 import { getSheet, go, textOf, useScrollMore } from "@/ui"
@@ -206,10 +207,15 @@ const SCOPE_ICON: Record<ScopeKind, LucideIcon> = {
   owner: ShieldCheckIcon,
 }
 
-export function ScopeHint({ kind, children, className }: { kind: ScopeKind; children: ReactNode; className?: string }) {
+export function ScopeHint({
+  kind,
+  children,
+  className,
+  ...rest
+}: { kind: ScopeKind; children: ReactNode; className?: string } & Omit<ComponentPropsWithoutRef<"span">, "children">) {
   const Icon = SCOPE_ICON[kind]
   return (
-    <span className={cn("inline-flex items-center gap-1 type-footnote text-tertiary", className)} data-scope-hint={kind}>
+    <span className={cn("inline-flex items-center gap-1 type-footnote text-tertiary", className)} data-scope-hint={kind} {...rest}>
       <Icon className="size-3 shrink-0" strokeWidth={1.6} aria-hidden />
       <span>{children}</span>
     </span>
@@ -333,8 +339,9 @@ export function SettingsSidebar({ activeCat }: { activeCat: SettingsCatId | null
                 <InfoIcon className="size-4! text-muted-foreground transition-colors" strokeWidth={1.75} />
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
                   <span className="truncate">{settingsCategoryCopy(t, "about").label}</span>
-                  {/* A3 scopes the About dot strictly to update.owner; preserve existing condition in A2. */}
-                  {update && <span className="size-1.5 shrink-0 rounded-full bg-attention" data-settings-update-dot />}
+                  {shouldShowUpdateIndicator(update) && (
+                    <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-label={t("core:sidebar.updateDotAria")} data-settings-update-dot />
+                  )}
                 </span>
               </SidebarMenuButton>
             </SidebarMenuItem>
