@@ -764,10 +764,7 @@ pub fn drop_draft(m: &Modules, caller: &Caller, id: &str) -> ApiResult<Value> {
         }
         let is_drafter =
             !UNATTRIBUTED_CREATORS.contains(&cs.created_by.as_str()) && cs.created_by == caller.me;
-        let is_ws_owner = steve_store::Members::new(tx)
-            .role(&caller.ws, &caller.me)?
-            .as_deref()
-            == Some("owner");
+        let is_ws_owner = steve_store::Members::new(tx).is_owner(&caller.ws, &caller.me)?;
         if !is_drafter && !is_ws_owner {
             metrics::counter!(
                 "steve_security_refusals_total",

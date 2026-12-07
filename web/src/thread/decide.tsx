@@ -24,7 +24,7 @@ import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
 import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
-import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, optionLabel, decideCards, GITHUB_CI_RERUN, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
+import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, isWorkspaceOwnerRole, optionLabel, decideCards, GITHUB_CI_RERUN, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
 import { permissionCommand, Pill } from "@/ui"
 import { AlarmClockIcon, BanIcon, BellOffIcon, EllipsisIcon, SendIcon } from "lucide-react"
@@ -335,7 +335,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     ]
     if (w.prompt?.code === "bot_notice_proposal") {
       const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
-      const canChangeBotNotices = wsRole === undefined || wsRole === "owner"
+      const canChangeBotNotices = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
       if (canChangeBotNotices && w.options.includes("set_record")) {
         rows.push(opt("set_record", tr("views:decision.botNoticeSetRecord"), { "data-propose-set-record": "" }))
       }

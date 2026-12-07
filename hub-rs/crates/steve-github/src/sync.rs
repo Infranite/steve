@@ -99,6 +99,8 @@ pub(crate) struct Effects {
     /// What people with a say in the repository wrote on a PR linked to an item, for that item
     /// (2026-11-09: a linked PR's comments and reviews reach its item).
     pub(crate) supplements: Vec<crate::after::PrSupplement>,
+    /// Automatic infrastructure CI workflow reruns on the owner's own pull requests.
+    pub(crate) auto_reruns: Vec<crate::after::AutoRerun>,
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
@@ -108,6 +110,8 @@ pub(crate) struct Effects {
     pub(crate) triage_metrics: Vec<(&'static str, &'static str, &'static str)>,
     /// PR owner CI-failure chat notice outcomes recorded after commit.
     pub(crate) notice_metrics: Vec<&'static str>,
+    /// Automatic owner-PR CI rerun reservation outcomes recorded after commit.
+    pub(crate) auto_rerun_metrics: Vec<crate::ci_triage::AutoRerunOutcome>,
     /// Typed GitHub thread-notice lifecycle metrics recorded after commit.
     pub(crate) github_notice_metrics: Vec<crate::ci_triage::NoticeMetric>,
 }
@@ -632,7 +636,15 @@ impl GitHub {
         let now = self.now();
         let flow = self.flow();
         let mut retries = 0usize;
-        let (out, staged, check_metrics, triage_metrics, notice_metrics, github_notice_metrics) = loop {
+        let (
+            out,
+            staged,
+            check_metrics,
+            triage_metrics,
+            notice_metrics,
+            auto_rerun_metrics,
+            github_notice_metrics,
+        ) = loop {
             let res = self.store().write(|tx| {
                 // Re-read under the writer lock: a settings change while fetching must win.
                 let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
@@ -641,6 +653,7 @@ impl GitHub {
                     return Ok((
                         Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
                         None,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -657,6 +670,7 @@ impl GitHub {
                     return Ok((
                         Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
                         staged,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -681,6 +695,7 @@ impl GitHub {
                     fx.check_metrics,
                     fx.triage_metrics,
                     fx.notice_metrics,
+                    fx.auto_rerun_metrics,
                     fx.github_notice_metrics,
                 ))
             });
@@ -721,6 +736,9 @@ impl GitHub {
         }
         for outcome in notice_metrics {
             record_ci_owner_notice(outcome);
+        }
+        for outcome in auto_rerun_metrics {
+            outcome.record_metric();
         }
         for metric in github_notice_metrics {
             metric.record();
@@ -2139,7 +2157,12 @@ impl GitHub {
                 .collect()
         });
         let is_open = row.state == "open";
-        if assignees_opt.is_some() || !is_open {
+        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
+            (Some(p), Some(t)) => t >= p.updated,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if assignees_opt.is_some() || (!is_open && is_fresh_pr_view) {
             let mut repos = steve_store::github::Repositories::new(tx);
             if let Some(mut st) = repos.poll_state(&repo.id)? {
                 let mut dirty = false;
@@ -2148,16 +2171,14 @@ impl GitHub {
                         &mut st, &row.id, is_open, assignees,
                     );
                 }
+                if !is_open && is_fresh_pr_view {
+                    dirty |= crate::ci_triage::clear_pr_auto_rerun_state(&mut st, &row.id);
+                }
                 if dirty {
                     repos.set_poll_state(&repo.id, &st)?;
                 }
             }
         }
-        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
-            (Some(p), Some(t)) => t >= p.updated,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
         if !is_open && is_fresh_pr_view {
             crate::ci_triage::expire_stale_ci_decisions(
                 tx,
@@ -2618,16 +2639,19 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiCardInvalidation, CiFailureOwner,
-            GithubNoticeCode, InfraNoticeCloseReason, NoticeMetric, SignalCheckOutcome,
-            build_ci_failure_prompt, cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure,
+            AutoRerunOutcome, CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiCardInvalidation,
+            CiFailureOwner, GithubNoticeCode, InfraNoticeCloseReason, NoticeMetric,
+            OWNER_PR_AUTO_RERUN_BUDGET, OwnedPrCiAction, OwnedPrCiFacts, SignalCheckOutcome,
+            WriteCapability, build_ci_failure_prompt, cached_default_branch_head,
+            ci_failure_external_id_for_branch, ci_failure_external_id_for_pr, classify_ci_failure,
             classify_owned_pr_ci_notice_suppression, close_repo_infra_streak_notices,
-            default_branch_infra_streak_causal_key, effective_required_checks,
-            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
-            expire_stale_ci_decisions, filter_gate_checks, has_emitted_ci_failure,
-            is_sha_superseded, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
-            record_default_branch_infra_streak, record_emitted_ci_failure, resolve_pr_owner,
+            decide_owned_pr_ci_action, default_branch_infra_streak_causal_key,
+            effective_required_checks, evaluate_checks_for_signal,
+            evaluate_checks_for_signal_with_context, expire_stale_ci_decisions, filter_gate_checks,
+            has_emitted_ci_failure, is_auto_rerun_eligible_failure, is_sha_superseded,
+            max_prior_run_reruns, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            owner_pr_auto_reruns_used, record_default_branch_infra_streak,
+            record_emitted_ci_failure, reserve_owner_pr_auto_rerun, resolve_pr_owner,
             store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
@@ -2895,30 +2919,123 @@ impl GitHub {
                         CiFailureOwner::External {
                             owner: owner_name,
                             notify_owner,
+                            opened_by_workspace_user,
                         } => {
                             // Rule ④: PR already has an owner / external lane -> never open a new item.
                             ev.record_only = true;
-                            if wants_rerun && notify_owner {
-                                open_or_merge_ci_rerun_decision(
+                            let prior_reruns = max_prior_run_reruns(
+                                &classification.rerun_run_ids,
+                                &fetched.live_runs,
+                                &fetched.webhook_run_attempts,
+                            );
+                            let local_used = owner_pr_auto_reruns_used(&poll_state, &pr.id, sha);
+                            let effective_used = local_used.max(prior_reruns);
+                            let write_capability =
+                                match steve_modules::accounts::connections::may_write_in(
                                     tx,
-                                    repo,
-                                    &prompt,
-                                    &ev.payload,
-                                    &fail_key,
-                                )?;
-                            } else if notify_owner {
-                                let decision =
-                                    classify_owned_pr_ci_notice_suppression(&poll_state, &pr);
-                                fx.notice_metrics.push(decision.metric_label());
-                                tracing::debug!(
-                                    repo = %repo.full_name,
-                                    pr = pr.number,
-                                    sha,
-                                    owner = %owner_name,
-                                    checks = %names.join(", "),
-                                    reason = decision.metric_label(),
-                                    "github PR owner CI notice suppressed"
-                                );
+                                    &repo.workspace_id,
+                                    &repo.connection_id,
+                                    Some(crate::adapters::WRITE_CAP),
+                                )
+                                .map_err(ApplyTxError::Api)?
+                                {
+                                    Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Never(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Disabled,
+                                    Ok(())
+                                    | Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Later(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Available,
+                                };
+                            let facts = OwnedPrCiFacts {
+                                opened_by_workspace_user,
+                                notify_owner,
+                                category: classification.category,
+                                infra_reasons: &classification.infra_reasons,
+                                wants_rerun,
+                                write_capability,
+                                effective_reruns_used: effective_used,
+                            };
+                            match decide_owned_pr_ci_action(&facts) {
+                                OwnedPrCiAction::AutoRerun => {
+                                    let decision_payload = ev.payload.clone();
+                                    let budget_used = reserve_owner_pr_auto_rerun(
+                                        &mut poll_state,
+                                        &pr.id,
+                                        sha,
+                                        effective_used,
+                                        &external_id,
+                                        now,
+                                    );
+                                    poll_state_dirty = true;
+                                    if let Some(obj) = ev.payload.as_object_mut() {
+                                        obj.insert(
+                                            "auto_rerun".into(),
+                                            json!({
+                                                "budget_used": budget_used,
+                                                "budget_limit": OWNER_PR_AUTO_RERUN_BUDGET,
+                                            }),
+                                        );
+                                    }
+                                    fx.auto_reruns.push(crate::after::AutoRerun {
+                                        external_id: external_id.clone(),
+                                        repo_id: repo.id.clone(),
+                                        repo_full_name: repo.full_name.clone(),
+                                        pr_id: pr.id.clone(),
+                                        pr_number: pr.number,
+                                        pr_url: pr.url.clone(),
+                                        head_sha: sha.to_owned(),
+                                        run_ids: classification.rerun_run_ids.clone(),
+                                        budget_used,
+                                        budget_limit: OWNER_PR_AUTO_RERUN_BUDGET,
+                                        prompt: prompt.clone(),
+                                        decision_payload,
+                                        fail_key: fail_key.clone(),
+                                    });
+                                }
+                                OwnedPrCiAction::AskOwnerRerun => {
+                                    if opened_by_workspace_user
+                                        && wants_rerun
+                                        && is_auto_rerun_eligible_failure(
+                                            classification.category,
+                                            &classification.infra_reasons,
+                                        )
+                                        && write_capability == WriteCapability::Available
+                                        && effective_used >= OWNER_PR_AUTO_RERUN_BUDGET
+                                    {
+                                        fx.auto_rerun_metrics
+                                            .push(AutoRerunOutcome::BudgetExhausted);
+                                    }
+                                    open_or_merge_ci_rerun_decision(
+                                        tx,
+                                        repo,
+                                        &prompt,
+                                        &ev.payload,
+                                        &fail_key,
+                                    )?;
+                                }
+                                OwnedPrCiAction::SuppressNotice => {
+                                    if notify_owner {
+                                        let decision = classify_owned_pr_ci_notice_suppression(
+                                            &poll_state,
+                                            &pr,
+                                        );
+                                        fx.notice_metrics.push(decision.metric_label());
+                                        tracing::debug!(
+                                            repo = %repo.full_name,
+                                            pr = pr.number,
+                                            sha,
+                                            owner = %owner_name,
+                                            checks = %names.join(", "),
+                                            reason = decision.metric_label(),
+                                            "github PR owner CI notice suppressed"
+                                        );
+                                    }
+                                }
                             }
                         }
                         CiFailureOwner::None => {

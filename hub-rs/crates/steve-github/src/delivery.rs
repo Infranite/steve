@@ -34,12 +34,7 @@ pub(crate) async fn declare(
         return Err(ApiError::invalid("pulls").into());
     }
     let (scope, sources) = gh.store().read(|r| {
-        if UserRows(r)
-            .role(&who.me)
-            .map_err(ApiError::from)?
-            .as_deref()
-            != Some("owner")
-        {
+        if !UserRows(r).is_hub_admin(&who.me).map_err(ApiError::from)? {
             return Err(ApiError::forbidden("only the owner can declare item delivery").into());
         }
         if steve_store::item_repo::item_brief(r, &who.ws, &item)
@@ -81,12 +76,7 @@ pub(crate) async fn declare(
         refs: &refs,
     };
     gh.store().write(|w| {
-        if UserRows(w)
-            .role(&who.me)
-            .map_err(ApiError::from)?
-            .as_deref()
-            != Some("owner")
-        {
+        if !UserRows(w).is_hub_admin(&who.me).map_err(ApiError::from)? {
             return Err(ApiError::forbidden("only the owner can declare item delivery").into());
         }
         for (repo, pr) in &sources {

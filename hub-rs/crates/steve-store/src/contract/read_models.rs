@@ -240,7 +240,7 @@ impl<C: Read> TimezoneSettings<'_, C> {
                         Expr::col(("u", "id")).equals(("wm", "user_id")),
                     )
                     .and_where(Expr::col(("wm", "workspace_id")).eq(ws))
-                    .and_where(Expr::col(("wm", "role")).eq("owner"))
+                    .and_where(Expr::col(("wm", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
                     .order_by(("wm", "created"), Order::Asc)
                     .limit(1),
                 |r| r.get::<Option<String>>(0),

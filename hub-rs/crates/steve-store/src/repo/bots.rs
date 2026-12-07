@@ -552,9 +552,9 @@ fn seed(c: &rusqlite::Connection, id: &str, main: bool, b: &NewBot, ws: &str) ->
     )?;
     // who edits it (migration 050): its workspace's owner; the main bot's is the instance admin
     c.run(
-        "UPDATE bots SET owner = (SELECT m.user_id FROM workspace_members m WHERE m.workspace_id = bots.workspace_id AND m.role = 'owner' ORDER BY m.created LIMIT 1)
-          WHERE id = ? AND main = 0 AND owner IS NULL",
-        [id],
+        "UPDATE bots SET owner = (SELECT m.user_id FROM workspace_members m WHERE m.workspace_id = bots.workspace_id AND m.role = ?1 ORDER BY m.created LIMIT 1)
+          WHERE id = ?2 AND main = 0 AND owner IS NULL",
+        params![crate::WORKSPACE_OWNER_ROLE, id],
     )?;
     Ok(())
 }

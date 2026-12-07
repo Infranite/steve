@@ -2664,16 +2664,6 @@ fn err(status: u16, e: &str) -> Response {
     json_response(status, &json!({ "error": e }))
 }
 
-/// Upgrading Nodes is the instance owner's.
-fn instance_owner(svc: &NodeService, me: &str) -> bool {
-    svc.store
-        .access()
-        .owner()
-        .ok()
-        .flatten()
-        .is_some_and(|u| u.id == me)
-}
-
 #[derive(serde::Deserialize, Default)]
 pub struct StartBody {
     #[serde(default)]
@@ -2698,7 +2688,7 @@ pub async fn start(
     .ok()
     .flatten()
     .is_some_and(|n| n.owner == me && !n.local && n.state == "active");
-    if !mine || !instance_owner(&svc, &caller.me) {
+    if !mine || !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let force = body.map(|b| b.0.force).unwrap_or(false);
@@ -2719,7 +2709,7 @@ pub async fn switch_now(
     caller: Caller,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     if id == crate::wire::local_service::NODE_ID {
@@ -2737,15 +2727,15 @@ pub async fn switch_now(
     }
 }
 
-/// `POST /api/nodes/{id}/upgrade/cancel`: cancels an active pre-switch upgrade on `id` (the
-/// instance owner only), marking it `abandoned`, terminating active transfer streams, and
-/// telling the Node to abandon its staged release while retaining any `.partial` download.
+/// `POST /api/nodes/{id}/upgrade/cancel`: cancels an active pre-switch upgrade on `id` (Hub admin
+/// only), marking it `abandoned`, terminating active transfer streams, and telling the Node to
+/// abandon its staged release while retaining any `.partial` download.
 pub async fn cancel(
     State(svc): State<Arc<NodeService>>,
     caller: Caller,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         metrics::counter!(
             "steve_hub_node_upgrade_cancel_total",
             "outcome" => "forbidden",
@@ -2822,14 +2812,14 @@ pub struct RateLimitBody {
 }
 
 /// `PUT /api/nodes/{id}/upgrade/rate-limit` `{bytes_per_sec: u64 | null}`: sets or clears a
-/// Node's Hub-enforced upgrade download bandwidth cap (instance owner only).
+/// Node's Hub-enforced upgrade download bandwidth cap (Hub admin only).
 pub async fn put_rate_limit(
     State(svc): State<Arc<NodeService>>,
     caller: Caller,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<RateLimitBody>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     if body.bytes_per_sec.is_some_and(|bps| {
@@ -2912,7 +2902,7 @@ pub async fn put_default(
     caller: Caller,
     Json(b): Json<PolicyBody>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let store = svc.store.clone();

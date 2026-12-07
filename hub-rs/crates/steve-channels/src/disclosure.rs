@@ -1350,7 +1350,8 @@ pub fn evaluate_space_audience(
         if expected_people == 1
             && recorded_people == 1
             && people.iter().all(|member| {
-                member.user.as_deref() == Some(owner) && member.role.as_deref() == Some("owner")
+                member.user.as_deref() == Some(owner)
+                    && steve_store::is_workspace_owner_role(member.role.as_deref())
             })
         {
             a.scopes.push("private".into());

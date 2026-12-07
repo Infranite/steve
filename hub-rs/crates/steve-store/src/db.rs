@@ -1145,10 +1145,10 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT wm.user_id, s.workspace_id, s.key, s.value, s.updated, wm.created
              FROM workspace_members wm
              JOIN settings s ON s.workspace_id = wm.workspace_id
-             WHERE wm.role = 'owner'
+             WHERE wm.role = ?1
                AND s.key IN ('tz', 'stats.tz')",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1197,14 +1197,14 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT w.id, (
                  SELECT wm.user_id
                  FROM workspace_members wm
-                 WHERE wm.workspace_id = w.id AND wm.role = 'owner'
+                 WHERE wm.workspace_id = w.id AND wm.role = ?1
                  ORDER BY wm.created ASC
                  LIMIT 1
              )
              FROM workspaces w
              ORDER BY w.id ASC",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         for row in rows {

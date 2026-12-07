@@ -1,6 +1,12 @@
 import type { MessageView } from "@/gen"
 import type {
   AdapterCapabilities,
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   BackgroundTaskCapability,
   Code,
   CreateNodePolicyRequest,
@@ -42,6 +48,12 @@ import type {
   UserTimezone,
 } from "./gen"
 export type {
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   CreateNodePolicyRequest,
   NodePolicyChange,
   NodePolicyKey,
@@ -576,6 +588,9 @@ export const api = {
   removeHarness: (id: string) => del<{ removed: boolean; restart: boolean }>("/system/harnesses/" + encodeURIComponent(id)), patchDevice: (id: string, p: { revision: number; name?: string; status?: string; max_sessions?: number }) => modReq<{ device: RDevice }>("PATCH", "/devices/" + encodeURIComponent(id), p, AbortSignal.timeout(30_000)),
   /** `off`: this Hub does not listen for remote Nodes (STEVE_NODE_LISTEN=0, or a read-only copy) */
   nodes: () => get<{ nodes: RNode[]; off?: boolean; hub_version?: string }>("/nodes"),
+  adminNodes: () => get<AdminNodesResponse>("/admin/nodes"),
+  adminNodeAction: (id: string, action: AdminNodeAction) =>
+    post<{ ok: boolean }>(`/admin/nodes/${encodeURIComponent(id)}/${action}`, {}),
   nodeHarnesses: () => get<NodeHarnessesResponse>("/node-harnesses"),
   refreshNodeHarnesses: (id: string) => get<NodeHarnessRefreshResponse>(`/node-harnesses/${encodeURIComponent(id)}?fresh=1`),
   installNodeHarness: (node: string, harness: string) =>

@@ -91,10 +91,14 @@ async fn caller(mut req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    req.extensions_mut().insert(steve_modules::Caller {
-        ws: "default".into(),
-        me,
-    });
+    let ws = req
+        .headers()
+        .get("x-test-ws")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("default")
+        .to_string();
+    req.extensions_mut()
+        .insert(steve_modules::Caller { ws, me });
     next.run(req).await
 }
 
