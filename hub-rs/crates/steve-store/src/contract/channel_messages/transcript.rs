@@ -13,7 +13,7 @@ pub fn bot_notice_samples(
     limit: u64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
     let proposed = Query::select()
-        .expr(Expr::val(1i64))
+        .expr(Expr::cust("1"))
         .from_as("ext_events", "e")
         .join_as(
             JoinType::LeftJoin,

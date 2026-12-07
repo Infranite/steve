@@ -81,7 +81,7 @@ const REVEALS: [(&str, &str); 5] = [
 ];
 
 /// How the prompt explains the rule JSON, so the model can write a whole new list.
-const RULES_FORMAT: &str = "JSON 列表，整体替换。每条 {\"when\":{\"kind\":\"mention_or_dm|mention|dm|reply_to_me|keyword|intent|member|external|hours|all|other_group\", 参数: keyword 的 words、intent 的 text、member 的 parties/teams（名字）、hours 的 outside/start/end/days},\"act\":\"reply|draft|record|create_item|handoff\", create_item 可带 \"mode\":\"start|propose\"}；按顺序第一条命中的生效";
+const RULES_FORMAT: &str = "JSON 列表，整体替换。每条 {\"when\":{\"kind\":\"mention_or_dm|mention|dm|reply_to_me|keyword|intent|member|external|hours|all|other_group\", 参数: keyword 的 words、intent 的 text、member 的 parties/teams（名字）、hours 的 outside/start/end/days},\"act\":\"reply|draft|record|create_item|handoff\"}；按顺序第一条命中的生效";
 
 /// Registers the three targets and their operations.
 pub fn register(r: &mut Registry, clock: Arc<dyn Clock>) {

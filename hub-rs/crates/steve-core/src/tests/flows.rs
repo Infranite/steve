@@ -3860,13 +3860,14 @@ fn item_intake_gate_enforces_record_direct_fold_rate_limit_and_capability_option
         panic!("expected ItemProposal");
     };
     assert_eq!(inner.total_count, 2);
+    assert_eq!(inner.title, "Title: second alert");
     assert!(
         inner.extra_options.is_empty(),
         "removed capability must be pruned on fold"
     );
 
     // 5. Approving "create" materializes item (`inferred` + `proposal_id`), attaches merged links,
-    //    marks proposal Created, and starts session.
+    //    matches the folded title/goal shown on the card, marks proposal Created, and starts session.
     let res_dec = k.core.resolve(&dec_1, "create", "", "me").unwrap();
     let created_id = res_dec.result["item_id"]
         .as_str()
@@ -3881,6 +3882,13 @@ fn item_intake_gate_enforces_record_direct_fold_rate_limit_and_capability_option
         .unwrap();
     assert_eq!(prop_row.status, ProposalStatus::Created);
     assert_eq!(prop_row.item_id.as_deref(), Some(created_id.as_str()));
+    assert_eq!(prop_row.candidate.title, inner.title);
+    assert_eq!(prop_row.candidate.goal, "Goal: second alert");
+    assert_eq!(created_item.title, inner.title);
+    assert_eq!(
+        k.db().goals(&created_id).unwrap()[0].text,
+        "Goal: second alert"
+    );
     assert_eq!(created_item.origin, "inferred");
     assert_eq!(
         created_item.proposal_id.as_deref(),
@@ -4317,4 +4325,77 @@ fn item_origin_store_guard_rejects_unapproved_or_reused_inferred_items() {
         err_reused.is_err(),
         "already-created proposal_id must not materialize a second inferred item"
     );
+}
+
+#[test]
+fn item_proposal_rate_limit_counts_by_scope_key_across_distinct_fold_keys() {
+    use steve_modules::item_sources::SourceIntakeState;
+    use steve_types::{IntakeOutcome, ItemIntakePath, SourceRef};
+
+    let k = Kit::new();
+    attach_fake_intake(&k, SourceIntakeState::Propose, Vec::new());
+
+    let space_src = SourceRef::ChannelSpace {
+        connection_id: "con_1".into(),
+        adapter: "slack_bot".into(),
+        space_id: "sp_flood".into(),
+        thread_id: None,
+        sender_id: Some("bot_alert".into()),
+    };
+
+    for i in 0..steve_types::ITEM_PROPOSAL_MAX_PER_SOURCE_PER_HOUR {
+        let mut c = intake_candidate(
+            space_src.clone(),
+            ItemIntakePath::BotNotice,
+            &format!("alert kind {i}"),
+            vec![],
+        );
+        c.space_id = Some("sp_flood".into());
+        c.fold_key_override = Some(format!("bot_notice:sp_flood:kind_{i}"));
+        let outcome = k.core.submit_item_candidate(c).unwrap();
+        assert!(
+            matches!(outcome, IntakeOutcome::Proposed { .. }),
+            "candidate #{i} should propose within hourly scope_key budget, got {outcome:?}"
+        );
+    }
+
+    // 6th candidate in the same space with another distinct kind.key must be rate-limited.
+    let mut sixth = intake_candidate(space_src, ItemIntakePath::BotNotice, "alert kind 6", vec![]);
+    sixth.space_id = Some("sp_flood".into());
+    sixth.fold_key_override = Some("bot_notice:sp_flood:kind_5".into());
+    assert_eq!(
+        k.core.submit_item_candidate(sixth).unwrap(),
+        IntakeOutcome::RateLimited
+    );
+
+    let notices = k
+        .db()
+        .store()
+        .read(|r| steve_store::thread::list_notices(r, WS, 50))
+        .unwrap();
+    let rl_notices: Vec<_> = notices
+        .iter()
+        .filter(|n| n.code.as_deref() == Some("hub.notice.item_intake_rate_limited"))
+        .collect();
+    assert_eq!(rl_notices.len(), 1);
+
+    // A separate space (different scope_key) keeps its own independent budget.
+    let mut other_space = intake_candidate(
+        SourceRef::ChannelSpace {
+            connection_id: "con_1".into(),
+            adapter: "slack_bot".into(),
+            space_id: "sp_quiet_other".into(),
+            thread_id: None,
+            sender_id: Some("bot_alert".into()),
+        },
+        ItemIntakePath::BotNotice,
+        "other space alert",
+        vec![],
+    );
+    other_space.space_id = Some("sp_quiet_other".into());
+    other_space.fold_key_override = Some("bot_notice:sp_quiet_other:kind_0".into());
+    assert!(matches!(
+        k.core.submit_item_candidate(other_space).unwrap(),
+        IntakeOutcome::Proposed { .. }
+    ));
 }

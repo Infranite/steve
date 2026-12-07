@@ -271,10 +271,10 @@ pub fn find_latest_settled_by_fold_key(
     )
 }
 
-pub fn count_recent_by_fold_key(
+pub fn count_recent_by_scope_key(
     r: &mut impl Read,
     ws: &str,
-    fold_key: &str,
+    scope_key: &str,
     since_at: i64,
 ) -> Result<u64> {
     let count: i64 = r
@@ -283,7 +283,7 @@ pub fn count_recent_by_fold_key(
                 .expr(Func::count(Expr::col("id")))
                 .from("item_proposals")
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("fold_key").eq(fold_key))
+                .and_where(Expr::col("scope_key").eq(scope_key))
                 .and_where(Expr::col("first_at").gte(since_at)),
             |row| row.get(0),
         )?
@@ -390,4 +390,130 @@ pub fn supersede_open_by_scope(
         mark_status(w, ws, &row.id, ProposalStatus::Superseded)?;
     }
     Ok(superseded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoPublisher, Store, WS};
+
+    fn test_candidate() -> StoredProposalCandidate {
+        StoredProposalCandidate {
+            title: "t".into(),
+            goal: "g".into(),
+            bot_id: None,
+            project_id: None,
+            explicit_no_project: false,
+            node: None,
+            node_tags: Vec::new(),
+            placement_reason: None,
+            placement_why: None,
+            accept_auto: false,
+            requester: None,
+            deps: Vec::new(),
+            opening: None,
+            files: Vec::new(),
+            chat_origin: None,
+            kind: None,
+            tags: Vec::new(),
+            source: ("消息".into(), steve_types::ItemSourceKind::Chan),
+            title_fallback: false,
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn count_recent_by_scope_key_counts_distinct_fold_keys_within_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let cand = test_candidate();
+        let src = SourceRef::ChannelSpace {
+            connection_id: "con_1".into(),
+            adapter: "feishu".into(),
+            space_id: "sp_1".into(),
+            thread_id: None,
+            sender_id: None,
+        };
+        let other_src = SourceRef::ChannelSpace {
+            connection_id: "con_1".into(),
+            adapter: "feishu".into(),
+            space_id: "sp_other".into(),
+            thread_id: None,
+            sender_id: None,
+        };
+
+        store
+            .write(|w| {
+                crate::Workspaces(w).insert("other_ws", "Other", 1)?;
+                for i in 0..3 {
+                    insert(
+                        w,
+                        &NewItemProposal {
+                            id: &format!("prp_recent_{i}"),
+                            workspace_id: WS,
+                            fold_key: &format!("bot_notice:sp_1:kind_{i}"),
+                            scope_key: "space:sp_1",
+                            source_ref: &src,
+                            path: ItemIntakePath::BotNotice,
+                            decision_id: &format!("dec_recent_{i}"),
+                            candidate: &cand,
+                            at: 1_000 + i,
+                        },
+                    )?;
+                }
+                // Outside [900..] window -> excluded.
+                insert(
+                    w,
+                    &NewItemProposal {
+                        id: "prp_old",
+                        workspace_id: WS,
+                        fold_key: "bot_notice:sp_1:kind_old",
+                        scope_key: "space:sp_1",
+                        source_ref: &src,
+                        path: ItemIntakePath::BotNotice,
+                        decision_id: "dec_old",
+                        candidate: &cand,
+                        at: 500,
+                    },
+                )?;
+                // Different scope_key -> excluded.
+                insert(
+                    w,
+                    &NewItemProposal {
+                        id: "prp_other_scope",
+                        workspace_id: WS,
+                        fold_key: "bot_notice:sp_other:kind_0",
+                        scope_key: "space:sp_other",
+                        source_ref: &other_src,
+                        path: ItemIntakePath::BotNotice,
+                        decision_id: "dec_other_scope",
+                        candidate: &cand,
+                        at: 1_010,
+                    },
+                )?;
+                // Different workspace -> excluded.
+                insert(
+                    w,
+                    &NewItemProposal {
+                        id: "prp_other_ws",
+                        workspace_id: "other_ws",
+                        fold_key: "bot_notice:sp_1:kind_ws",
+                        scope_key: "space:sp_1",
+                        source_ref: &src,
+                        path: ItemIntakePath::BotNotice,
+                        decision_id: "dec_other_ws",
+                        candidate: &cand,
+                        at: 1_020,
+                    },
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        let count = store
+            .read(|r| count_recent_by_scope_key(r, WS, "space:sp_1", 900))
+            .unwrap();
+        assert_eq!(count, 3);
+    }
 }

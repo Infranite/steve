@@ -211,7 +211,7 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
-    /// Default folding/rate-limit bucket key for candidates sharing this source reference.
+    /// Default folding bucket key for candidates sharing this source reference.
     pub fn fold_key(&self) -> String {
         match self {
             Self::ChannelSpace {
@@ -227,16 +227,28 @@ impl SourceRef {
                 None => format!("chan:{space_id}"),
             },
             Self::MailFolder {
+                connection_id,
                 folder_ext_id,
+                thread_id,
                 sender_addr,
                 ..
-            } => match sender_addr
+            } => match thread_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(addr) => format!("mail:{}", addr.to_ascii_lowercase()),
-                None => format!("mail:folder:{folder_ext_id}"),
+                Some(thread) => format!("mail_thread:{connection_id}:{thread}"),
+                None => match sender_addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(addr) => format!(
+                        "mail:{connection_id}:{folder_ext_id}:{}",
+                        addr.to_ascii_lowercase()
+                    ),
+                    None => format!("mail:{connection_id}:{folder_ext_id}"),
+                },
             },
             Self::GithubRepo {
                 repo_id,
@@ -555,5 +567,84 @@ impl ItemProposalPrompt {
             ));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceRef;
+
+    #[test]
+    fn mail_folder_fold_key_prefers_thread_then_scoped_sender_then_folder() {
+        let with_thread_a = SourceRef::MailFolder {
+            connection_id: "con_1".into(),
+            adapter: "gmail".into(),
+            folder_ext_id: "INBOX".into(),
+            thread_id: Some(" thr_123 ".into()),
+            sender_addr: Some("Alice@Example.COM".into()),
+        };
+        assert_eq!(with_thread_a.fold_key(), "mail_thread:con_1:thr_123");
+
+        let with_thread_other_sender = SourceRef::MailFolder {
+            connection_id: "con_1".into(),
+            adapter: "gmail".into(),
+            folder_ext_id: "INBOX".into(),
+            thread_id: Some("thr_123".into()),
+            sender_addr: Some("bob@example.com".into()),
+        };
+        assert_eq!(
+            with_thread_a.fold_key(),
+            with_thread_other_sender.fold_key()
+        );
+
+        let with_thread_other_conn = SourceRef::MailFolder {
+            connection_id: "con_2".into(),
+            adapter: "gmail".into(),
+            folder_ext_id: "INBOX".into(),
+            thread_id: Some("thr_123".into()),
+            sender_addr: Some("alice@example.com".into()),
+        };
+        assert_eq!(
+            with_thread_other_conn.fold_key(),
+            "mail_thread:con_2:thr_123"
+        );
+        assert_ne!(with_thread_a.fold_key(), with_thread_other_conn.fold_key());
+
+        let blank_thread_with_sender = SourceRef::MailFolder {
+            connection_id: "con_1".into(),
+            adapter: "imap".into(),
+            folder_ext_id: "INBOX".into(),
+            thread_id: Some("   ".into()),
+            sender_addr: Some(" Alice@Example.COM ".into()),
+        };
+        assert_eq!(
+            blank_thread_with_sender.fold_key(),
+            "mail:con_1:INBOX:alice@example.com"
+        );
+
+        let no_thread_other_folder = SourceRef::MailFolder {
+            connection_id: "con_1".into(),
+            adapter: "imap".into(),
+            folder_ext_id: "Alerts".into(),
+            thread_id: None,
+            sender_addr: Some("alice@example.com".into()),
+        };
+        assert_eq!(
+            no_thread_other_folder.fold_key(),
+            "mail:con_1:Alerts:alice@example.com"
+        );
+        assert_ne!(
+            blank_thread_with_sender.fold_key(),
+            no_thread_other_folder.fold_key()
+        );
+
+        let no_sender = SourceRef::MailFolder {
+            connection_id: "con_1".into(),
+            adapter: "imap".into(),
+            folder_ext_id: "INBOX".into(),
+            thread_id: None,
+            sender_addr: Some("  ".into()),
+        };
+        assert_eq!(no_sender.fold_key(), "mail:con_1:INBOX");
     }
 }

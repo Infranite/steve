@@ -508,6 +508,14 @@ impl<'a> Tx<'a> {
                             merge_links(&mut open_row.candidate.links, candidate.links.clone());
                             if ci_identity.is_some() {
                                 open_row.candidate.goal = candidate.goal.clone();
+                            } else {
+                                if !candidate.title.is_empty() {
+                                    open_row.candidate.title = candidate.title.clone();
+                                    open_row.candidate.title_fallback = candidate.title_fallback;
+                                }
+                                if !candidate.goal.is_empty() {
+                                    open_row.candidate.goal = candidate.goal.clone();
+                                }
                             }
                             item_proposal_repo::fold_update(
                                 w,
@@ -568,8 +576,9 @@ impl<'a> Tx<'a> {
 
                     let rate_since =
                         now.saturating_sub(steve_types::ITEM_PROPOSAL_RATE_WINDOW_MS);
-                    let recent_count =
-                        item_proposal_repo::count_recent_by_fold_key(w, &ws, &fold_key, rate_since)?;
+                    let recent_count = item_proposal_repo::count_recent_by_scope_key(
+                        w, &ws, &scope_key, rate_since,
+                    )?;
                     if recent_count >= steve_types::ITEM_PROPOSAL_MAX_PER_SOURCE_PER_HOUR as u64 {
                         let bucket = now.div_euclid(steve_types::ITEM_PROPOSAL_RATE_WINDOW_MS);
                         let causal_key = format!("item_intake_rate_limit:{scope_key}:{bucket}");
