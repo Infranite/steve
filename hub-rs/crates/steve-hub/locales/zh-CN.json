@@ -322,6 +322,8 @@
   "hub.notice.not_released": "批准了发布，但没有发布：%{reason}",
   "hub.notice.not_released_then": "批准了发布，但没有发布：%{reason}；%{then}",
   "hub.notice.outbox_dead": "后台投递 %{consumer}（%{topic}）有事件一直没能送达，Steve 已停止自动重试（%{why}）。原因排除后，到“设置 · 数据 · 后台投递”重新投递。",
+  "hub.notice.trigger_guard_probe": "%{sender} 在「%{space}」尝试获取 Steve 的信息，已婉拒：%{excerpt}（%{why}）",
+  "hub.notice.trigger_guard_unsure": "%{sender} 在「%{space}」的请求拿不准能不能回答，等你处理：%{excerpt}（%{why}）",
   "hub.notice.trigger_unsendable": "你的%{provider}账号（%{account}）现在发不出消息：%{error}。触发词的回复和失败说明只记在 Steve 里这个聊天的对话中，不会发回聊天。到“接入”里给这个账号打开发送后恢复。",
   "hub.onboard.owner_only": "仅实例管理员可以开始或跳过初次见面",
   "hub.onboard.welcome": "你好，我是 Steve。第一次见面，先互相认识一下：怎么称呼你？平时主要做什么，打算用我来做哪些事？\n\n聊的过程中，我会先征得你的同意再做三件事：从这台机器上已有的记录里了解你并写进你的资料；按这里可用的模型调好各用途的默认模型；按你做的事建几个合适的 Bot。每一件你都可以拒绝，也可以随时说“跳过”。",

@@ -6,9 +6,9 @@ import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/affect/switch-clean"
 import { Select } from "@/components/affect/select-clean"
 import { TimePicker } from "@/components/affect/time-picker-clean"
-import { BellRingIcon } from "lucide-react"
+import { BellRingIcon, MessagesSquareIcon } from "lucide-react"
 import { TimezoneFollowInline } from "@/timezone"
-import { Loading, Notice, Panel, Row, Section, Tile } from "@/ui"
+import { Chevron, Loading, Notice, Panel, Row, Section, Tile, go } from "@/ui"
 import { nativeBridge } from "@/hub"
 import { isMacNativeApp } from "@/native-shell"
 import { ScopeHint } from "@/settings-shell"
@@ -50,8 +50,17 @@ export function NotificationSettingsPane({ workspace }: { workspace: string }) {
         {targets.loading ? <p role="status">{t("manage:notify.routesLoading")}</p> : targets.error ? failed(targets.error, () => void targets.reload(), t("manage:notify.routesFailed")) : null}
       </div>
     </Section>
-    {isMacNativeApp(nativeBridge()) && (
-      <Panel data-mac-notify-note>
+    <Panel data-notify-links>
+      <Row
+        icon={<Tile I={MessagesSquareIcon} />}
+        title={t("manage:notify.pullQuietTitle")}
+        sub={t("manage:notify.pullQuietSub")}
+        onClick={() => go("#/settings/myconn")}
+        data-notify-pull-quiet-link
+      >
+        <Chevron />
+      </Row>
+      {isMacNativeApp(nativeBridge()) && (
         <Row
           icon={<Tile I={BellRingIcon} />}
           title={t("manage:notify.macRemindersTitle")}
@@ -61,9 +70,10 @@ export function NotificationSettingsPane({ workspace }: { workspace: string }) {
               <ScopeHint kind="device">{t("manage:notify.macRemindersScope")}</ScopeHint>
             </span>
           }
+          data-mac-notify-note
         />
-      </Panel>
-    )}
+      )}
+    </Panel>
     <a href="#/feed?kind=completion" className="text-sm steve-link" data-notification-feed>{t("manage:notify.feedLink")}</a>
   </div>
 }

@@ -1272,15 +1272,14 @@ impl GitHub {
                 "decision_id": d.id,
                 "runs": done_list,
             });
-            steve_store::notify::notify_in_with_code(
+            steve_store::notify::post_coded_in(
                 tx,
                 &ws,
                 "system",
-                "success",
+                steve_store::notify::NoticeClass::success(d.item_id.as_deref()),
                 &msg,
                 crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
                 &notice_params,
-                d.item_id.as_deref(),
             )
             .map_err(ApiError::from)?;
             Ok::<_, ApiError>(())

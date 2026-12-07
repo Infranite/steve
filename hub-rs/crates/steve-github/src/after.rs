@@ -180,15 +180,14 @@ impl GitHub {
                     "external_id": external_id,
                     "reason": reason,
                 });
-                steve_store::notify::notify_in_with_code(
+                steve_store::notify::post_coded_in(
                     tx,
                     &ws2,
                     "system",
-                    "warn",
+                    steve_store::notify::NoticeClass::warn(Some(&item)),
                     &note,
                     crate::ci_triage::PR_COMMENT_NOT_DELIVERED_NOTICE_CODE,
                     &params,
-                    Some(&item),
                 )?;
             }
             steve_store::base::links::Links(tx).add(

@@ -478,26 +478,65 @@ fn dispatch_delivery_and_notice_contracts() {
         .unwrap();
     assert!(matches!(dc2, DeliveryRefClaim::Blocked(_)));
 
-    // Notices: later release supersedes open release failure; close_notice marks host line closed.
-    let n1 = s
-        .write(|w| thread::post_notice(w, WS, "release", "fail", "fail 1", Some("ST-1"), true, 10))
+    // Notices: later release supersedes open release failure; closing an item-less failure marks its host line closed.
+    let n1_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::item_fail("ST-1"),
+                "fail 1",
+            )
+        })
         .unwrap();
-    let _n2 = s
-        .write(|w| thread::post_notice(w, WS, "release", "success", "ok", Some("ST-1"), false, 20))
+    let _n2_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::success(Some("ST-1")),
+                "ok",
+            )
+        })
         .unwrap();
     let list = s.read(|r| thread::list_notices(r, WS, 10)).unwrap();
     assert_eq!(list.len(), 2);
     assert!(
         list.iter()
-            .find(|n| n.id == n1.id)
+            .find(|n| n.id == n1_id)
             .unwrap()
             .closed_at
             .is_some()
     );
+
+    let cause = notify::NoticeCause::UnlinkedRelease { version: "0.0.1" };
+    let n3_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::itemless_fail(cause),
+                "fail unlinked",
+            )
+        })
+        .unwrap();
+    s.write(|w| notify::close_cause_in(w, WS, cause, notify::NoticeCloseReason::Recovered, 30))
+        .unwrap();
+    let n3 = s
+        .read(|r| thread::list_notices(r, WS, 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == n3_id)
+        .unwrap();
+    assert!(n3.closed_at.is_some());
+    assert_eq!(n3.closed_by.as_deref(), Some("recovered"));
     // Host line view reflects closed=true via thread_notices.
-    let host_mid = n1.host_message_id.unwrap();
+    let host_mid = n3.host_message_id.unwrap();
     let view = s
-        .read(|r| r.message_views().of(WS, &[host_mid.clone()]))
+        .read(|r| r.message_views().of(WS, std::slice::from_ref(&host_mid)))
         .unwrap();
     let meta: serde_json::Value = serde_json::to_value(&view[0].meta).unwrap();
     assert_eq!(meta["notice"]["closed"], json!(true));

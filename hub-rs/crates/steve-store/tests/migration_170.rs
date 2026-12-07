@@ -29,7 +29,7 @@ fn migration_170_drops_lang_and_home_settings_and_preserves_other_settings_and_c
                ('default','archDays','\"30\"',3),
                ('other','lang','\"简体中文\"',4),
                ('other','home','\"待处理\"',5),
-               ('other','quiet','\"关闭\"',6),
+               ('other','quiet','\"22:00 – 09:00\"',6),
                ('*','node.hub_id','\"hub_keep_me\"',7);",
         )
         .unwrap();
@@ -55,7 +55,7 @@ fn migration_170_drops_lang_and_home_settings_and_preserves_other_settings_and_c
     let other_all = store.settings().all("other").unwrap();
     assert!(!other_all.contains_key("lang"));
     assert!(!other_all.contains_key("home"));
-    assert_eq!(other_all.get("quiet"), Some(&json!("关闭")));
+    assert_eq!(other_all.get("quiet"), Some(&json!("22:00 – 09:00")));
 
     store
         .fixture_write(|c| {

@@ -164,5 +164,28 @@ try {
     assert.deepEqual(errors, [])
     await page.close()
   }
+
+  /* Workspace owner who is NOT Hub admin: configure primary model button is visible but disabled with Hub-admin reason. */
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, colorScheme: 'light', reducedMotion: 'reduce' })
+    const errors = []; page.on('pageerror', (e) => errors.push(e.message))
+    await page.route('**/*', async (route) => {
+      const u = new URL(route.request().url()); if (u.origin !== base) return route.abort(); if (!u.pathname.startsWith('/api/')) return route.continue()
+      if (u.pathname === '/api/settings/models') return route.fulfill({ status: 200, json: view() })
+      if (u.pathname === '/api/system/models') return route.fulfill({ status: 200, json: catalog(u.searchParams.get('harness')) })
+      if (u.pathname === '/api/runtimes') return route.fulfill({ status: 200, json: state('owner', false).runtimes })
+      if (u.pathname === '/api/shell') return route.fulfill({ status: 200, json: state('owner', false) })
+      return route.fulfill({ status: 404, json: {} })
+    })
+    await page.goto(base + '/test/fixtures/models-settings.html')
+    const cfgBtn = page.locator('[data-steve-model-control="settings"]')
+    await cfgBtn.waitFor()
+    assert.equal(await cfgBtn.count(), 1)
+    assert.equal(await cfgBtn.isDisabled(), true)
+    assert.match((await cfgBtn.getAttribute('title')) ?? '', /Hub 管理员/)
+    assert.match(await page.locator('[data-models-default] [data-scope-hint="hub"]').innerText(), /所有工作空间共用 · 只有 Hub 管理员能改/)
+    assert.deepEqual(errors, [])
+    await page.close()
+  }
   console.log('PASS: default + exceptions, folded followers, side panel with fallbacks under 高级选项, save/inherit/revert, 运行记录 apart from config, 1280/390 × light/dark + non-ws-owner read-only')
 } finally { await browser.close() }

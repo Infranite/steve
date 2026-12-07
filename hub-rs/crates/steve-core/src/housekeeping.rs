@@ -95,15 +95,14 @@ impl Core {
                     "days": days.to_string(),
                     "ids": head,
                 });
-                steve_store::notify::notify_with_code(
+                steve_store::notify::post_coded(
                     t.db().store(),
                     &ws,
                     "archive",
-                    "info",
+                    steve_store::notify::NoticeClass::info(one),
                     &text,
                     code,
                     &params,
-                    one,
                 )?;
             }
             if keep_sessions_ms(&t.db().setting(&ws, "keepSess", "永久")?).is_none() {

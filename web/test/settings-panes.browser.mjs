@@ -96,13 +96,15 @@ try {
     await page.close()
   }
 
-  /* 数据保留 · 危险操作 for non-owner member: read-only owner-only note, no clear action button */
+  /* 数据保留 · 危险操作 for non-owner member: disabled clear button + owner-only ScopeHint reason */
   {
     const { page, calls } = await open("retention", { width: 1440, role: "member" })
     const note = page.locator('[data-danger="clear-mem"] [data-clear-mem-owner-only]')
     await note.waitFor()
-    assert.match(await note.innerText(), /只有工作空间所有者可以清除/)
-    assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').count(), 0)
+    assert.match(await note.innerText(), /只有工作空间主人能清除/)
+    const btn = page.locator('[data-danger="clear-mem"] [data-danger-open-btn]')
+    assert.equal(await btn.count(), 1)
+    assert.equal(await btn.isDisabled(), true)
     assert.equal(calls.filter((c) => c.method === "DELETE").length, 0)
     await page.close()
   }
@@ -159,6 +161,7 @@ try {
     const { page } = await open("items", { width: 1440, role: "member", owner: "1" })
     assert.equal(await page.locator('[data-select="handoff"]').count(), 0, "legacy handoff threshold select is removed")
     assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true, "instance admin who is workspace member cannot change noExecutor")
+    assert.match(await page.locator('[data-no-executor-owner-only]').innerText(), /只有工作空间主人能改/)
     assert.equal(await page.locator('[data-select="deps-after"]').isDisabled(), false, "non-owner member can still edit non-owner setting depsAfter")
     const text = await page.locator('[data-settings-pane="items"]').innerText()
     assert.ok(!text.includes("交接阈值"), "no legacy 交接阈值 row in settings")

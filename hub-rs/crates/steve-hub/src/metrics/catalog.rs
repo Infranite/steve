@@ -781,6 +781,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Feishu inbound events handled. Labels: kind.",
     ),
+    MetricSpec::counter(
+        "steve_feishu_quiet_setting_invalid_total",
+        Count,
+        "Unrecognized workspace quiet-hours setting values that fell back to the default window.",
+    ),
     MetricSpec::histogram(
         "steve_feishu_send_duration_seconds",
         Seconds,
@@ -990,6 +995,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_upgrade_http_phase_check_errors_total",
         Count,
         "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_rate_limited_total",
+        Count,
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_http_requests_total",
@@ -2046,6 +2056,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_live_hydrations_total",
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_notices_total",
+        Count,
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered).",
     ),
     MetricSpec::counter(
         "steve_thread_persisted_steps_total",

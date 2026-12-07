@@ -17,6 +17,7 @@ import * as itemState from "../src/item-state.ts"
 import * as analysisReport from "../src/analysis-report.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsAccess from "../src/settings-access.ts"
 import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
@@ -110,6 +111,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
   const env = {
     require: (id) => {
       if (id === "@/thread/chat-progress") return chatProgress
+      if (id === "@/settings-access") return settingsAccess
       if (id === "@/channels/live-state" || id === "./channels/live-state") return channelLive
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
@@ -1076,6 +1078,16 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
   assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
   assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
   assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+  assert.equal("WORKSPACE_OWNER_SETTINGS" in s, false, "removed WORKSPACE_OWNER_SETTINGS alias stays absent")
+  for (const spec of Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA).flat()) {
+    assert.equal(
+      s.touchesWorkspaceOwnerSetting({ [spec.key]: spec.def }),
+      spec.editor === "workspace_owner",
+      `touchesWorkspaceOwnerSetting(${spec.key}) matches schema editor`,
+    )
+  }
+  assert.equal(s.touchesWorkspaceOwnerSetting({ unknownKey: "x" }), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
 
   for (const creator of ["", "  ", "me", "steve", "Steve"]) {
     assert.equal(
@@ -1084,4 +1096,39 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
       `creator ${JSON.stringify(creator)} must stay locked`,
     )
   }
+})
+
+test("isClosedReportItem reads Hub is_analysis_report flag without client-side derivation", async () => {
+  const h = harness()
+  const s = h.store
+  const finished = { kind: "closed", outcome: "finished", by: "owner" }
+  const sampleReport = { kind: "pr_review", state: "available" }
+  h.snapshot.item = [
+    { id: "ST-ORD", state: finished, cycle: 1, revision: 1, delivery: [], title: "PR 评审会议纪要" },
+    { id: "ST-RPT-VALID", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+    { id: "ST-RPT-CORRUPT", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true },
+    { id: "ST-STRAY-META", state: finished, cycle: 1, revision: 1, delivery: [], analysis_report: sampleReport },
+    { id: "ST-REOPENED", state: { kind: "active" }, cycle: 2, revision: 2, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+    { id: "ST-FAILED", state: { kind: "closed", outcome: "failed", by: "agent" }, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+  ]
+  s.start()
+  await flush()
+
+  assert.equal(s.getItem("ST-ORD").isAnalysisReport, false)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-ORD")), false)
+
+  assert.equal(s.getItem("ST-RPT-VALID").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-VALID")), true)
+
+  assert.equal(s.getItem("ST-RPT-CORRUPT").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-CORRUPT")), true)
+
+  assert.equal(s.getItem("ST-STRAY-META").isAnalysisReport, false)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-STRAY-META")), false)
+
+  assert.equal(s.getItem("ST-REOPENED").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-REOPENED")), false)
+
+  assert.equal(s.getItem("ST-FAILED").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-FAILED")), false)
 })
