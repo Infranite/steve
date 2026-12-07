@@ -843,6 +843,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing).",
     ),
     MetricSpec::counter(
+        "steve_github_ci_auto_rerun_state_parse_errors_total",
+        Count,
+        "Decode failures encountered when reading persisted owner_pr_auto_reruns JSON state from gh_repos.poll_state.",
+    ),
+    MetricSpec::counter(
+        "steve_github_ci_auto_rerun_total",
+        Count,
+        "Automatic infrastructure CI re-run outcomes on workspace-user pull requests. Terminal outcomes (done, reconciled, partial, failed, skipped_stale) increment once when claimed; unknown increments per transient attempt (including give-up); budget_exhausted increments when triage opens a manual card past budget.",
+    ),
+    MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",

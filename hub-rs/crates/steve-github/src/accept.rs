@@ -1069,6 +1069,115 @@ impl DecisionHandler for CiRerunDecisions {
     }
 }
 
+pub(crate) enum RerunExecOutcome {
+    Done {
+        done: Vec<i64>,
+        reconciled: bool,
+        partial_error: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+    Unknown {
+        error: String,
+    },
+}
+
+/// Shared execution loop for `POST /repos/{owner}/{repo}/actions/runs/{run}/rerun-failed-jobs`:
+/// reconciles previously queued runs when `reconcile` is true, records partial progress after each
+/// workflow run, and surfaces transient/network failures separately from permanent refusals.
+pub(crate) async fn execute_rerun_failed_jobs(
+    conn: &crate::api::GhConn,
+    repo_full_name: &str,
+    run_ids: &[i64],
+    reconcile: bool,
+    completed: &mut std::collections::BTreeSet<i64>,
+    mut on_sending: impl FnMut(),
+    mut on_progress: impl FnMut(&[i64]),
+) -> RerunExecOutcome {
+    let mut reconciled_any = false;
+    let mut first_error: Option<String> = None;
+    for &run in run_ids {
+        if completed.contains(&run) {
+            continue;
+        }
+        if reconcile {
+            let status_path = format!("/repos/{repo_full_name}/actions/runs/{run}");
+            match conn.get(&status_path).await {
+                Ok(run_body) => {
+                    if matches!(
+                        run_body["status"].as_str(),
+                        Some("queued" | "in_progress" | "requested" | "waiting" | "pending")
+                    ) {
+                        completed.insert(run);
+                        reconciled_any = true;
+                        let done_list: Vec<i64> = completed.iter().copied().collect();
+                        on_progress(&done_list);
+                        continue;
+                    }
+                }
+                Err(
+                    err @ (GhError::Network
+                    | GhError::Decode
+                    | GhError::Unreachable
+                    | GhError::RateLimited { .. }),
+                ) => {
+                    return RerunExecOutcome::Unknown {
+                        error: err.to_string(),
+                    };
+                }
+                Err(GhError::Status { status, .. }) if status >= 500 => {
+                    return RerunExecOutcome::Unknown {
+                        error: format!("GitHub 返回 {status}"),
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+        on_sending();
+        let path = format!("/repos/{repo_full_name}/actions/runs/{run}/rerun-failed-jobs");
+        match conn.post(&path, &json!({})).await {
+            Ok(_) => {
+                completed.insert(run);
+                let done_list: Vec<i64> = completed.iter().copied().collect();
+                on_progress(&done_list);
+            }
+            Err(
+                err @ (GhError::Network
+                | GhError::Decode
+                | GhError::Unreachable
+                | GhError::RateLimited { .. }),
+            ) => {
+                return RerunExecOutcome::Unknown {
+                    error: err.to_string(),
+                };
+            }
+            Err(GhError::Status { status, .. }) if status >= 500 => {
+                return RerunExecOutcome::Unknown {
+                    error: format!("GitHub 返回 {status}"),
+                };
+            }
+            Err(err) => {
+                tracing::warn!(repo = %repo_full_name, run, error = %err, "github ci rerun failed");
+                first_error.get_or_insert_with(|| {
+                    steve_i18n::t!("github.panel.rerun_failed", error = err)
+                });
+            }
+        }
+    }
+    if completed.is_empty() {
+        return RerunExecOutcome::Failed {
+            error: first_error.unwrap_or_else(|| steve_i18n::t!("github.ci.rerun_no_runs")),
+        };
+    }
+    let done: Vec<i64> = completed.iter().copied().collect();
+    RerunExecOutcome::Done {
+        done,
+        reconciled: reconciled_any,
+        partial_error: first_error,
+    }
+}
+
 impl GitHub {
     /// Executes an approved `gh_ci_rerun` decision by calling GitHub's `rerun-failed-jobs`
     /// endpoint for every recorded failing Actions workflow run. Persists completed `run_id`s
@@ -1109,93 +1218,38 @@ impl GitHub {
             .as_array()
             .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default();
-        let mut reconciled_any = false;
-        let mut first_error: Option<String> = None;
-        for &run in &run_ids {
-            if completed.contains(&run) {
-                continue;
+        let (done_list, reconciled_any) = match execute_rerun_failed_jobs(
+            &conn,
+            &repo.full_name,
+            &run_ids,
+            reconcile,
+            &mut completed,
+            || {
+                let _ = self.effect_sending(&d.id);
+            },
+            |done_list| {
+                let _ = self.effect_intent(&d.id, &json!({"tried": true, "rerun_done": done_list}));
+            },
+        )
+        .await
+        {
+            RerunExecOutcome::Done {
+                done, reconciled, ..
+            } => (done, reconciled),
+            RerunExecOutcome::Failed { error } => {
+                metrics::counter!("steve_github_ci_rerun_total", "outcome" => "failed")
+                    .increment(1);
+                return Ran::Failed(error);
             }
-            if reconcile {
-                let status_path = format!("/repos/{}/actions/runs/{run}", repo.full_name);
-                match conn.get(&status_path).await {
-                    Ok(run_body) => {
-                        if matches!(
-                            run_body["status"].as_str(),
-                            Some("queued" | "in_progress" | "requested" | "waiting" | "pending")
-                        ) {
-                            completed.insert(run);
-                            reconciled_any = true;
-                            let done_list: Vec<i64> = completed.iter().copied().collect();
-                            let _ = self.effect_intent(
-                                &d.id,
-                                &json!({"tried": true, "rerun_done": done_list}),
-                            );
-                            continue;
-                        }
-                    }
-                    Err(
-                        err @ (GhError::Network
-                        | GhError::Decode
-                        | GhError::Unreachable
-                        | GhError::RateLimited { .. }),
-                    ) => {
-                        metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
-                            .increment(1);
-                        return Ran::Unknown(err.to_string());
-                    }
-                    Err(GhError::Status { status, .. }) if status >= 500 => {
-                        metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
-                            .increment(1);
-                        return Ran::Unknown(format!("GitHub 返回 {status}"));
-                    }
-                    Err(_) => {}
-                }
+            RerunExecOutcome::Unknown { error } => {
+                metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
+                    .increment(1);
+                return Ran::Unknown(error);
             }
-            let _ = self.effect_sending(&d.id);
-            let path = format!(
-                "/repos/{}/actions/runs/{run}/rerun-failed-jobs",
-                repo.full_name
-            );
-            match conn.post(&path, &json!({})).await {
-                Ok(_) => {
-                    completed.insert(run);
-                    let done_list: Vec<i64> = completed.iter().copied().collect();
-                    let _ =
-                        self.effect_intent(&d.id, &json!({"tried": true, "rerun_done": done_list}));
-                }
-                Err(
-                    err @ (GhError::Network
-                    | GhError::Decode
-                    | GhError::Unreachable
-                    | GhError::RateLimited { .. }),
-                ) => {
-                    metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
-                        .increment(1);
-                    return Ran::Unknown(err.to_string());
-                }
-                Err(GhError::Status { status, .. }) if status >= 500 => {
-                    metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
-                        .increment(1);
-                    return Ran::Unknown(format!("GitHub 返回 {status}"));
-                }
-                Err(err) => {
-                    tracing::warn!(repo = %repo.full_name, run, error = %err, "github ci rerun failed");
-                    first_error.get_or_insert_with(|| {
-                        steve_i18n::t!("github.panel.rerun_failed", error = err)
-                    });
-                }
-            }
-        }
-        let done = completed.len();
-        if done == 0 {
-            metrics::counter!("steve_github_ci_rerun_total", "outcome" => "failed").increment(1);
-            return Ran::Failed(
-                first_error.unwrap_or_else(|| steve_i18n::t!("github.ci.rerun_no_runs")),
-            );
-        }
+        };
+        let done = done_list.len();
         let outcome = if reconciled_any { "reconciled" } else { "done" };
         metrics::counter!("steve_github_ci_rerun_total", "outcome" => outcome).increment(1);
-        let done_list: Vec<i64> = completed.into_iter().collect();
         let actor = d
             .resolved_by
             .as_deref()
