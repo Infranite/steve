@@ -363,7 +363,8 @@ export default {
     summaryWorkPaused: "已暂停接收 · 上限 {{max}}",
     actionPending: "这台 Node 正在等待确认指纹，确认后才会开始接活。",
     actionOffline: "{{status}} · {{why}}。恢复在线前，派给它的会话会排队等待。",
-    actionUnconfined: "系统沙箱隔离未启用或不可用（{{reason}}），此 Node 上的任务当前没有 OS 沙箱隔离。",
+    actionUnconfined:
+      "这台电脑未隔离（{{reason}}）：此 Node 上的任务和本地宿主机 Git 操作当前照常运行，但没有 OS 沙箱隔离。",
     actionFileAccess: "缺少 macOS 受保护目录访问权限（{{locations}}），请在那台 Mac 授权后重新检查。",
     actionFileAccessPlain: "缺少 macOS 文件访问权限，请在那台 Mac 授权后重新检查。",
     actionHarnessAuth: "{{names}} 需要登录或配置凭据，完成配置后重新探测即可恢复。",
@@ -431,8 +432,10 @@ export default {
       unconfined: "未启用隔离",
       unknown: "尚未上报",
     },
-    confinementConfinedDesc: "受支持的命令与作业运行在 {{backend}} 系统沙箱中。",
-    confinementUnconfinedDesc: "当前未启用 OS 沙箱隔离：{{reason}}。",
+    confinementConfinedDesc:
+      "受支持的命令、作业与本地宿主机 Git 操作（检查、工作树、变基与清理）运行在 {{backend}} 系统沙箱中；fetch、ls-remote 与克隆等远端操作在沙箱外使用宿主机 Git 凭据执行。",
+    confinementUnconfinedDesc:
+      "这台电脑未隔离（{{reason}}）：任务与本地宿主机 Git 操作照常运行，但没有 OS 沙箱隔离；Linux 建议安装 bubblewrap 以启用隔离。",
     confinementUnknownDesc: "Node 上报宿主机状态后将显示系统沙箱隔离情况。",
     execPolicyTitle: "执行策略（policy.json）",
     execPolicyState: {

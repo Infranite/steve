@@ -699,7 +699,8 @@ export default {
     setupSaving: "Registering the project…",
     setupInterrupted: "The final result was not received. Setup may still be running on the Hub. Check the project list and destination before retrying.",
     cloneRemote: "Git repository URL",
-    cloneHint: "Use HTTPS or SSH without passwords or tokens in the URL. The Hub Node uses its existing Git credentials to clone once, without automatic pulls or pushes.",
+    cloneHint:
+      "Supports HTTPS, HTTP, SSH, file://, and absolute local paths (ext:: is blocked). Avoid placing passwords or tokens in the URL; the Hub Node uses its existing Git credentials to clone once, without automatic pulls or pushes.",
     cloneBranch: "Branch (optional)",
     cloneDefault: "Leave blank for the remote default",
     cloneCreate: "Clone and add",
