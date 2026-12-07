@@ -2,7 +2,7 @@
 //!
 //! Never mutates `gh_repos` or `parties` on read paths; when an unbound matching repository is
 //! discovered from a project's Git `origin` remote, surfaces [`UnlinkedReason::RepoSuggested`] so
-//! the owner can confirm binding explicitly in `#/github/{repo_id}`.
+//! the owner can confirm binding explicitly in `#/settings/connections/github/{repo_id}`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -151,12 +151,14 @@ impl UnlinkedReason {
         match self {
             Self::RepoDisabled { repo_id, .. }
             | Self::RepoSuggested { repo_id, .. }
-            | Self::RepoBoundElsewhere { repo_id, .. } => Some(format!("#/github/{repo_id}")),
+            | Self::RepoBoundElsewhere { repo_id, .. } => {
+                Some(format!("#/settings/connections/github/{repo_id}"))
+            }
             Self::RepoConnectionRevoked { .. }
             | Self::NoGitHubConnection { .. }
             | Self::OriginUnavailable { .. }
             | Self::RepoNotLinkedVisible { .. }
-            | Self::RepoNotAccessible { .. } => Some("#/github".to_string()),
+            | Self::RepoNotAccessible { .. } => Some("#/settings/connections/github".to_string()),
             Self::NoItemContext
             | Self::ItemNotFound
             | Self::NoProject
@@ -203,7 +205,7 @@ impl UnlinkedReason {
                 repo_id,
                 full_name,
             } => format!(
-                "GitHub repository {full_name} for project '{project_name}' ({project_id}) is disabled (reason: repo_disabled). Re-enable it in #/github/{repo_id}."
+                "GitHub repository {full_name} for project '{project_name}' ({project_id}) is disabled (reason: repo_disabled). Re-enable it in #/settings/connections/github/{repo_id}."
             ),
             Self::RepoConnectionRevoked {
                 project_id,
@@ -211,7 +213,7 @@ impl UnlinkedReason {
                 repo_id,
                 full_name,
             } => format!(
-                "GitHub repository {full_name} for project '{project_name}' ({project_id}) belongs to a revoked GitHub connection (reason: repo_connection_revoked). Reconnect GitHub in #/github and update or re-bind the repository in #/github/{repo_id}."
+                "GitHub repository {full_name} for project '{project_name}' ({project_id}) belongs to a revoked GitHub connection (reason: repo_connection_revoked). Reconnect GitHub in #/settings/connections/github and update or re-bind the repository in #/settings/connections/github/{repo_id}."
             ),
             Self::RepoSuggested {
                 project_id,
@@ -219,7 +221,7 @@ impl UnlinkedReason {
                 repo_id,
                 full_name,
             } => format!(
-                "Suggested repository binding: project '{project_name}' ({project_id}) has origin {full_name}, which matches unbound workspace repository {full_name} ({repo_id}), but Steve never binds repositories automatically on read-only paths. Confirm the binding in #/github/{repo_id} or via an explicit repository bind operation (reason: repo_suggested)."
+                "Suggested repository binding: project '{project_name}' ({project_id}) has origin {full_name}, which matches unbound workspace repository {full_name} ({repo_id}), but Steve never binds repositories automatically on read-only paths. Confirm the binding in #/settings/connections/github/{repo_id} or via an explicit repository bind operation (reason: repo_suggested)."
             ),
             Self::RepoBoundElsewhere {
                 project_id,
@@ -229,41 +231,41 @@ impl UnlinkedReason {
                 other_project_id,
                 other_project_name,
             } => format!(
-                "GitHub repository {full_name} matching project '{project_name}' ({project_id}) is already bound to active project '{other_project_name}' ({other_project_id}) (reason: repo_bound_elsewhere). Adjust its project binding in #/github/{repo_id}."
+                "GitHub repository {full_name} matching project '{project_name}' ({project_id}) is already bound to active project '{other_project_name}' ({other_project_id}) (reason: repo_bound_elsewhere). Adjust its project binding in #/settings/connections/github/{repo_id}."
             ),
             Self::NoGitHubConnection {
                 project_id,
                 project_name,
                 detected_origin: Some(origin),
             } => format!(
-                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}, origin {origin}) has no active GitHub App or PAT connection in this workspace (reason: no_github_connection). Connect GitHub and link {origin} in #/github."
+                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}, origin {origin}) has no active GitHub App or PAT connection in this workspace (reason: no_github_connection). Connect GitHub and link {origin} in #/settings/connections/github."
             ),
             Self::NoGitHubConnection {
                 project_id,
                 project_name,
                 detected_origin: None,
             } => format!(
-                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) has no active GitHub App or PAT connection in this workspace (reason: no_github_connection). Connect GitHub in #/github."
+                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) has no active GitHub App or PAT connection in this workspace (reason: no_github_connection). Connect GitHub in #/settings/connections/github."
             ),
             Self::OriginUnavailable {
                 project_id,
                 project_name,
             } => format!(
-                "This item is not linked to a GitHub repository: no linked GitHub repository was found for project '{project_name}' ({project_id}), and no GitHub 'origin' remote could be read from the project Node (reason: origin_unavailable). Ensure the project's Node is online with a GitHub origin remote or link it manually in #/github."
+                "This item is not linked to a GitHub repository: no linked GitHub repository was found for project '{project_name}' ({project_id}), and no GitHub 'origin' remote could be read from the project Node (reason: origin_unavailable). Ensure the project's Node is online with a GitHub origin remote or link it manually in #/settings/connections/github."
             ),
             Self::RepoNotLinkedVisible {
                 project_id,
                 project_name,
                 full_name,
             } => format!(
-                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) points to {full_name}, which is not linked in this workspace yet (reason: repo_not_linked_visible). Open #/github to add/link {full_name} (if it is in a GitHub organization, re-check the organization access or PAT scopes)."
+                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) points to {full_name}, which is not linked in this workspace yet (reason: repo_not_linked_visible). Open #/settings/connections/github to add/link {full_name} (if it is in a GitHub organization, re-check the organization access or PAT scopes)."
             ),
             Self::RepoNotAccessible {
                 project_id,
                 project_name,
                 full_name,
             } => format!(
-                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) points to {full_name}, and no active GitHub connection is accessible to this caller (reason: repo_not_accessible). Link {full_name} or grant connection access in #/github."
+                "This item is not linked to a GitHub repository: project '{project_name}' ({project_id}) points to {full_name}, and no active GitHub connection is accessible to this caller (reason: repo_not_accessible). Link {full_name} or grant connection access in #/settings/connections/github."
             ),
         }
     }

@@ -1,4 +1,4 @@
-/* Devices · Hub (#/devices/hub, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
+/* Devices · Hub (#/settings/devices, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
  * and ID, the alias this client shows it by; the computer it runs on and its own Node; how remote Nodes reach it; and
  * how clients sign in. The shared name is written with its revision: a conflict, a failed or timed-out save is read
  * back and compared, never taken for success, and a draft is kept until it is saved or discarded. */

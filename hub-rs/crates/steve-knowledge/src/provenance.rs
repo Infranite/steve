@@ -62,7 +62,7 @@ fn origin_href(m: &Mem, cand: Option<&(String, String, String)>) -> String {
     match m.source_type.as_str() {
         "item" => format!("#/items/{id}"),
         "steve" | "message" if id.starts_with("ses_") => format!("#/sessions/{id}"),
-        "event" => format!("#/signals?e={id}"),
+        "event" => format!("#/auto/signals?e={id}"),
         _ => String::new(),
     }
 }

@@ -276,14 +276,14 @@ impl GitHub {
                 },
             )) => {
                 return Err(Fail::definite(format!(
-                    "项目关联的仓库 {full_name} 已停用，请在 #/github/{repo_id} 重新启用"
+                    "项目关联的仓库 {full_name} 已停用，请在 #/settings/connections/github/{repo_id} 重新启用"
                 )));
             }
             Ok(crate::resolve::ProjectRepoResolution::Unlinked(
                 crate::resolve::UnlinkedReason::RepoConnectionRevoked { full_name, .. },
             )) => {
                 return Err(Fail::definite(format!(
-                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/github 重新连接"
+                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/settings/connections/github 重新连接"
                 )));
             }
             Ok(crate::resolve::ProjectRepoResolution::Unlinked(
@@ -292,7 +292,7 @@ impl GitHub {
                 },
             )) => {
                 return Err(Fail::definite(format!(
-                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/github/{repo_id} 确认绑定后再试"
+                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/settings/connections/github/{repo_id} 确认绑定后再试"
                 )));
             }
             Ok(crate::resolve::ProjectRepoResolution::Unlinked(reason)) => {
@@ -498,7 +498,7 @@ impl GitHub {
                 },
             )) => {
                 return Err(format!(
-                    "项目关联的仓库 {full_name} 已停用，请在 #/github/{repo_id} 重新启用"
+                    "项目关联的仓库 {full_name} 已停用，请在 #/settings/connections/github/{repo_id} 重新启用"
                 )
                 .into());
             }
@@ -506,7 +506,7 @@ impl GitHub {
                 crate::resolve::UnlinkedReason::RepoConnectionRevoked { full_name, .. },
             )) => {
                 return Err(format!(
-                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/github 重新连接"
+                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/settings/connections/github 重新连接"
                 )
                 .into());
             }
@@ -516,7 +516,7 @@ impl GitHub {
                 },
             )) => {
                 return Err(format!(
-                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/github/{repo_id} 确认绑定后再试"
+                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/settings/connections/github/{repo_id} 确认绑定后再试"
                 )
                 .into());
             }

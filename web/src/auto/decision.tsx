@@ -45,7 +45,7 @@ export function FlowDecisionBody({ w, act, busy, head, foot }: {
     {head(w.q)}
     <CardContent className="flex flex-col gap-2 pb-4" data-flow-card={w.subject}>
       {((c.summary && c.summary !== w.q) || c.flow) && <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 type-footnote text-muted-foreground">
-        {c.summary && c.summary !== w.q && (c.event ? <a href={"#/signals?e=" + encodeURIComponent(c.event)} className="min-w-0 truncate hover:text-foreground hover:underline">{t("auto:quoted", { text: c.summary })}</a> : <span>{t("auto:quoted", { text: c.summary })}</span>)}
+        {c.summary && c.summary !== w.q && (c.event ? <a href={"#/auto/signals?e=" + encodeURIComponent(c.event)} className="min-w-0 truncate hover:text-foreground hover:underline">{t("auto:quoted", { text: c.summary })}</a> : <span>{t("auto:quoted", { text: c.summary })}</span>)}
         {c.flow && <a href={"#/auto/rule/" + c.flow.id} className="inline-flex items-center gap-1 hover:text-foreground"><WorkflowIcon className="size-3.5" aria-hidden />{t("auto:flowRef", { name: c.flow.name })}</a>}
       </div>}
       {w.draft && <div className="max-h-72 overflow-auto break-words type-body text-muted-foreground"><Markdown text={w.draft} /></div>}

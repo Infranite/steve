@@ -811,7 +811,7 @@ export function SourcesRail({
         ) : (
           <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />
         )}
-        <a href={`#/integrations/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
+        <a href={`#/settings/connections/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
         {toggle && onColor && !readOnly && (
           <CalendarColorPicker
             id={c.id}

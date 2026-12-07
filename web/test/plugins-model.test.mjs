@@ -308,19 +308,19 @@ test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, 
 test("pluginDestination routes strictly by platform-agnostic kind", () => {
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "any-platform" })), {
     kind: "integrations",
-    href: "#/integrations/any-platform",
+    href: "#/settings/connections/any-platform",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "acme/chat 1" })), {
     kind: "integrations",
-    href: "#/integrations/acme%2Fchat%201",
+    href: "#/settings/connections/acme%2Fchat%201",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: null })), {
     kind: "integrations",
-    href: "#/integrations",
+    href: "#/settings/connections",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "   " })), {
     kind: "integrations",
-    href: "#/integrations",
+    href: "#/settings/connections",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "theme" })), {
     kind: "appearance",
@@ -328,7 +328,7 @@ test("pluginDestination routes strictly by platform-agnostic kind", () => {
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "driver" })), {
     kind: "data",
-    href: "#/settings/data",
+    href: "#/settings/retention",
   })
   assert.equal(m.pluginDestination(makePlugin({ kind: "unknown" })), null)
 })
@@ -340,10 +340,10 @@ test("isHttpUrl and connectionDetailHref validate URLs and build connection deta
   assert.equal(m.isHttpUrl("/relative/path"), false)
   assert.equal(m.isHttpUrl(null), false)
 
-  assert.equal(m.connectionDetailHref("con_abc123"), "#/integrations/connections/con_abc123")
-  assert.equal(m.connectionDetailHref("con/with space"), "#/integrations/connections/con%2Fwith%20space")
-  assert.equal(m.connectionDetailHref(null), "#/integrations")
-  assert.equal(m.connectionDetailHref(""), "#/integrations")
+  assert.equal(m.connectionDetailHref("con_abc123"), "#/settings/connections/connections/con_abc123")
+  assert.equal(m.connectionDetailHref("con/with space"), "#/settings/connections/connections/con%2Fwith%20space")
+  assert.equal(m.connectionDetailHref(null), "#/settings/connections")
+  assert.equal(m.connectionDetailHref(""), "#/settings/connections")
 })
 
 test("provider plugin discovery, shared companion gating, and optional blank config serialization", () => {

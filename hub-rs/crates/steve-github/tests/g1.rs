@@ -89,7 +89,7 @@ async fn nav(r: &Router, who: Option<&Caller>, uri: &str) -> (u16, String) {
     (res.status().as_u16(), loc)
 }
 
-/// The `error` of a `/#/github?error=…` location.
+/// The `error` of a `/#/settings/connections/github?error=…` location.
 fn decode(loc: &str) -> String {
     let q = loc.split_once('?').map(|x| x.1).unwrap_or_default();
     url::form_urlencoded::parse(q.as_bytes())
@@ -128,7 +128,10 @@ async fn create_and_install(h: &H) -> String {
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         Some(&me),
@@ -138,7 +141,7 @@ async fn create_and_install(h: &H) -> String {
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     scalar(h, Inspect::ConnectionsId, "github_app")
         .as_str()
         .expect("connection")
@@ -220,7 +223,10 @@ async fn manifest_install_and_connection_on_the_fake() {
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     assert_eq!(
         h.fake.calls_to("POST", "/app-manifests/")[0].authorization,
         None,
@@ -302,7 +308,7 @@ async fn manifest_install_and_connection_on_the_fake() {
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     let con = scalar(&h, Inspect::ConnectionsId, "github_app");
     let con = con.as_str().expect("connection").to_string();
     let cfg: Value = serde_json::from_str(
@@ -347,7 +353,7 @@ async fn manifest_install_and_connection_on_the_fake() {
         ),
     )
     .await;
-    assert_eq!(loc, "/#/github");
+    assert_eq!(loc, "/#/settings/connections/github");
     assert_eq!(
         scalar(&h, Inspect::ConnectionsCount, "github_app"),
         json!(1)
@@ -764,14 +770,17 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/manifest/callback?code={code1}&state={state1}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         Some(&me),
         &format!("/github/app/installed?installation_id={PERSONAL_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     // 2. Create and install the organization App
     let v2 = start(&h, &me, json!({"owner": "acme-org"})).await;
@@ -790,7 +799,10 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/manifest/callback?code={code2}&state={state2}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
 
     // Simulate the first App failing its probe while searching for the org installation.
     h.fake.fail_next_on(
@@ -803,7 +815,7 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/installed?installation_id={ORG_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(2));
     assert_eq!(
@@ -991,7 +1003,7 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
     .await;
     assert_eq!(s, 302);
     assert!(
-        loc.starts_with("/#/github?error="),
+        loc.starts_with("/#/settings/connections/github?error="),
         "mismatched personal owner should redirect with error: {loc}"
     );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
@@ -1008,7 +1020,7 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
     .await;
     assert_eq!(s, 302);
     assert!(
-        loc.starts_with("/#/github?error="),
+        loc.starts_with("/#/settings/connections/github?error="),
         "mismatched org owner should redirect with error: {loc}"
     );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
@@ -1023,7 +1035,10 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
         &format!("/github/app/manifest/callback?code={code_org_ok}&state={state3}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(1));
 }
 
@@ -1041,7 +1056,10 @@ async fn disconnected_github_app_reconnects_to_bot_party_and_rejects_self_org_re
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         Some(&me),
@@ -1051,7 +1069,7 @@ async fn disconnected_github_app_reconnects_to_bot_party_and_rejects_self_org_re
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     let con1 = scalar(&h, Inspect::ConnectionsId, "github_app")
         .as_str()
@@ -1086,7 +1104,7 @@ async fn disconnected_github_app_reconnects_to_bot_party_and_rejects_self_org_re
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     let con2 = scalar(&h, Inspect::ConnectionsId, "github_app")
         .as_str()
         .expect("con2")

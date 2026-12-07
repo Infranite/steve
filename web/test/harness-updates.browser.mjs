@@ -199,7 +199,7 @@ await page.route("**/*", async (route) => {
 
 const panel = () => page.locator("[data-harness-updates]")
 const open = async (id, tab = "harness") => {
-  const hash = tab === "overview" ? `#/devices/nodes/${id}` : `#/devices/nodes/${id}/${tab}`
+  const hash = tab === "overview" ? `#/settings/mydevices/nodes/${id}` : `#/settings/mydevices/nodes/${id}/${tab}`
   await page.goto(base + "/test/fixtures/devices.html?strict" + hash)
   if (tab === "harness") {
     await panel().locator("[data-harness-update=fixture]").waitFor()

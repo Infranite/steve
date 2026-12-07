@@ -372,6 +372,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/178.sql"),
     // 179: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
     include_str!("../migrations/179.sql"),
+    // 180: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+    include_str!("../migrations/180.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

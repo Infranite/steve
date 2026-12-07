@@ -188,7 +188,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   }
   const lastPausedSync = lastSyncedAtOf(pausedSources)
   const pausedHref = pausedSources.length === 1
-    ? `#/integrations/connections/${encodeURIComponent(pausedSources[0].connection_id)}?focus=calendar`
+    ? `#/settings/connections/connections/${encodeURIComponent(pausedSources[0].connection_id)}?focus=calendar`
     : "#/settings/connections"
   const pausedBanner = connected && pausedSources.length > 0 && (
     <Notice

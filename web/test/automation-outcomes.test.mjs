@@ -101,14 +101,14 @@ test("repairHrefFor and repairActionKey route each repair target cleanly", () =>
   const genericConnBlocker = { kind: "connection_unavailable", code: "missing_auth", repair: "connections" }
   const modelBlocker = { kind: "environment", code: "model_unconfigured", repair: "models" }
 
-  assert.equal(repairHrefFor(nodeBlocker, "#/devices/nodes/local/harness"), "#/devices/nodes/local/harness")
+  assert.equal(repairHrefFor(nodeBlocker, "#/settings/mydevices/nodes/local/harness"), "#/settings/mydevices/nodes/local/harness")
   assert.equal(repairActionKey(nodeBlocker), "devices")
-  assert.equal(repairHrefFor(connBlocker, "#/devices"), "#/auto/source/github_app")
+  assert.equal(repairHrefFor(connBlocker, "#/settings/mydevices"), "#/auto/source/github_app")
   assert.equal(repairActionKey(connBlocker), "connections")
-  assert.equal(repairHrefFor(genericConnBlocker, "#/devices"), "#/accounts")
-  assert.equal(repairHrefFor(modelBlocker, "#/devices"), "#/settings/models")
+  assert.equal(repairHrefFor(genericConnBlocker, "#/settings/mydevices"), "#/settings/connections/accounts")
+  assert.equal(repairHrefFor(modelBlocker, "#/settings/mydevices"), "#/settings/models")
   assert.equal(repairActionKey(modelBlocker), "models")
-  assert.equal(repairHrefFor(null, "#/devices"), "#/devices")
+  assert.equal(repairHrefFor(null, "#/settings/mydevices"), "#/settings/mydevices")
 })
 
 test("signalGroupOf splits failed, blocked, and structured skip_reason groups cleanly", () => {
