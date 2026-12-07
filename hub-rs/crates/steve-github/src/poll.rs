@@ -229,7 +229,6 @@ impl GitHub {
                     if !st.is_object() {
                         st = json!({});
                     }
-                    let _ = crate::ci_triage::prune_closed_pr_ci_notices(w, &r.id, &mut st)?;
                     st["last_poll"] = json!(now);
                     st["last_attempt"] = json!(now);
                     if let Some(obj) = st.as_object_mut() {

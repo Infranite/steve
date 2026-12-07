@@ -34,6 +34,7 @@ ALL_GATE_JOBS = (
     "browser-extended",
     "rust-plan",
     "rust-build-linux",
+    "rust-lint",
     "rust-build-macos",
     "rust-test-linux",
     "rust-test-macos",
@@ -194,6 +195,11 @@ class CiWorkflowTests(unittest.TestCase):
                 "needs.changes.outputs.skip != 'true'",
                 "(github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false')",
             ),
+            "rust-lint": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false')",
+            ),
             "postgres-contract": (
                 "needs: changes",
                 "needs.changes.outputs.skip != 'true'",
@@ -232,6 +238,7 @@ class CiWorkflowTests(unittest.TestCase):
                 {
                     **PR_SKIPPED_MACOS_RUST,
                     "rust-build-linux": "skipped",
+                    "rust-lint": "skipped",
                     "rust-test-linux": "skipped",
                     "rust-linux": "skipped",
                     "postgres-contract": "skipped",
@@ -259,6 +266,7 @@ class CiWorkflowTests(unittest.TestCase):
                     "web": "skipped",
                     "browser-extended": "skipped",
                     "rust-build-linux": "skipped",
+                    "rust-lint": "skipped",
                     "rust-test-linux": "skipped",
                     "rust-linux": "skipped",
                     "postgres-contract": "skipped",
@@ -328,6 +336,7 @@ class CiWorkflowTests(unittest.TestCase):
                     "web": "skipped",
                     "browser-extended": "skipped",
                     "rust-build-linux": "skipped",
+                    "rust-lint": "skipped",
                     "rust-test-linux": "skipped",
                     "rust-linux": "skipped",
                     "postgres-contract": "skipped",
@@ -353,6 +362,7 @@ class CiWorkflowTests(unittest.TestCase):
                     "web": "skipped",
                     "browser-extended": "skipped",
                     "rust-build-linux": "skipped",
+                    "rust-lint": "skipped",
                     "rust-test-linux": "skipped",
                     "rust-linux": "skipped",
                     "postgres-contract": "skipped",
@@ -379,6 +389,7 @@ class CiWorkflowTests(unittest.TestCase):
                         "web": "skipped",
                         "browser-extended": "skipped",
                         "rust-build-linux": "skipped",
+                        "rust-lint": "skipped",
                         "rust-build-macos": "skipped",
                         "rust-test-linux": "skipped",
                         "rust-test-macos": "skipped",
@@ -432,7 +443,23 @@ class CiWorkflowTests(unittest.TestCase):
                 "rust_pr_skipped_rust_when_rust_true",
                 "pull_request",
                 make_results(
-                    {**PR_SKIPPED_MACOS_RUST, "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "apple": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "rust-build-linux": "skipped", "rust-lint": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "rust_pr_skipped_rust_lint_when_rust_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "rust-lint": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "rust_pr_lint_failed",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "rust-lint": "failure", "apple": "skipped"},
                     changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
                 ),
             ),
@@ -464,7 +491,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "web_pr_skipped_web_when_web_true",
                 "pull_request",
                 make_results(
-                    {**PR_SKIPPED_MACOS_RUST, "web": "skipped", "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "web": "skipped", "rust-build-linux": "skipped", "rust-lint": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
                     changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
@@ -472,7 +499,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "web_pr_skipped_browser_extended_when_web_true",
                 "pull_request",
                 make_results(
-                    {**PR_SKIPPED_MACOS_RUST, "browser-extended": "skipped", "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "browser-extended": "skipped", "rust-build-linux": "skipped", "rust-lint": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
                     changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
@@ -504,7 +531,15 @@ class CiWorkflowTests(unittest.TestCase):
                 "main_push_cannot_skip_rust_when_skip_false",
                 "push",
                 make_results(
-                    {"rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped"},
+                    {"rust-build-linux": "skipped", "rust-lint": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "false", "web_dist": "false", "postgres": "false", "release_check": "false", "apple": "false"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_rust_lint_when_skip_false",
+                "push",
+                make_results(
+                    {"rust-lint": "skipped"},
                     changes_outputs={"skip": "false", "rust": "false", "web": "false", "web_dist": "false", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
@@ -570,6 +605,11 @@ class CiWorkflowTests(unittest.TestCase):
                 "merge_group_web_skipped",
                 "merge_group",
                 make_results({"web": "skipped"}, changes_result="skipped"),
+            ),
+            (
+                "merge_group_rust_lint_skipped",
+                "merge_group",
+                make_results({"rust-lint": "skipped"}, changes_result="skipped"),
             ),
             (
                 "changes_failed",
@@ -812,6 +852,11 @@ class CiWorkflowTests(unittest.TestCase):
             "${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}"
         )
         linux_restore = "restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-"
+        clippy_key = (
+            "key: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-"
+            "${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}"
+        )
+        clippy_restore = "restore-keys: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-"
         macos_key = (
             "key: rust-deps-${{ env.RUST_CACHE_VERSION }}-macos-15-${{ runner.arch }}-1.99.1-"
             "${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}"
@@ -822,9 +867,10 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("'.github/workflows/ci.yml'", self.text)
         self.assertNotIn("rust-release-check-", self.text)
 
-        # Single writers on main: rust-build-linux and rust-build-macos, both with unconditional restore-keys.
+        # Single writers on main: rust-build-linux, rust-lint, and rust-build-macos, all with unconditional restore-keys.
         for job_name, expected_key, expected_restore in (
             ("rust-build-linux", linux_key, linux_restore),
+            ("rust-lint", clippy_key, clippy_restore),
             ("rust-build-macos", macos_key, macos_restore),
         ):
             body = extract_job_block(self.text, job_name)
@@ -911,7 +957,7 @@ class CiWorkflowTests(unittest.TestCase):
                 r"        run: python3 scripts/free-hosted-macos-disk\.py$",
                 f"{mac_job} must reclaim hosted macOS disk space and skip on self-hosted runners",
             )
-        for non_cleanup_job in ("apple", "rust-build-linux", "rust-test-linux"):
+        for non_cleanup_job in ("apple", "rust-build-linux", "rust-lint", "rust-test-linux"):
             self.assertNotIn(
                 "scripts/free-hosted-macos-disk.py",
                 extract_job_block(self.text, non_cleanup_job),
@@ -1010,7 +1056,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn('prune-self-hosted-cache.py --remove-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', prune_step)
         self.assertIn('prune-self-hosted-cache.py --keep-local-archive "run-${RUN_ID}-${RUN_ATTEMPT}.tar.zst"', prune_step)
 
-        for linux_job in ("rust-build-linux", "rust-test-linux"):
+        for linux_job in ("rust-build-linux", "rust-lint", "rust-test-linux"):
             linux_body = extract_job_block(self.text, linux_job)
             self.assertNotIn("self-hosted-local-archive.py", linux_body)
             self.assertNotIn("--keep-local-archive", linux_body)
@@ -1049,6 +1095,7 @@ class CiWorkflowTests(unittest.TestCase):
 
         for job_name in (
             "rust-build-linux",
+            "rust-lint",
             "rust-build-macos",
             "rust-test-linux",
             "rust-test-macos",
@@ -1060,6 +1107,14 @@ class CiWorkflowTests(unittest.TestCase):
 
         build_linux = extract_job_block(self.text, "rust-build-linux")
         self.assertIn("components: rustfmt", build_linux)
+        rust_lint = extract_job_block(self.text, "rust-lint")
+        self.assertIn("needs: changes", rust_lint)
+        self.assertIn("components: clippy", rust_lint)
+        self.assertIn(
+            "cargo clippy --locked --manifest-path hub-rs/Cargo.toml --workspace --all-targets --no-deps",
+            rust_lint,
+        )
+        self.assertNotIn("-D warnings", rust_lint)
         for mac_job in ("rust-build-macos", "rust-test-macos"):
             mac_body = extract_job_block(self.text, mac_job)
             self.assertIn("self-hosted: ${{ needs.rust-plan.outputs.macos_self_hosted }}", mac_body)

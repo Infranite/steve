@@ -508,7 +508,7 @@ impl MessageEvidence<'_, crate::W<'_>> {
             item_id,
             meta,
             space,
-        );
+        )?;
         self.0.exec(&statement)?;
         self.0.emit(steve_types::DomainEvent::from(
             steve_types::WorkEvent::Message {

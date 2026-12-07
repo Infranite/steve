@@ -65,7 +65,10 @@ async fn a_revoke_between_the_handshake_and_the_install_keeps_the_link_out() {
         .await;
     assert_eq!(s, 200);
     let (conn, _end) = hub_end(generation);
-    assert_eq!(install_link(&h.svc, &node, conn.clone(), false).await, None);
+    assert_eq!(
+        install_link(&h.svc, &node, conn.clone(), false, steve_node_api::PROTOCOL).await,
+        None
+    );
     let (code, _) = tokio::time::timeout(Duration::from_secs(2), conn.closed())
         .await
         .unwrap();
@@ -85,7 +88,7 @@ async fn a_pause_between_the_handshake_and_the_install_is_what_counts() {
     assert_eq!(s, 200);
     let (conn, _end) = hub_end(generation);
     assert_eq!(
-        install_link(&h.svc, &node, conn.clone(), false).await,
+        install_link(&h.svc, &node, conn.clone(), false, steve_node_api::PROTOCOL).await,
         Some(true),
         "paused, as the store says, not as the welcome said"
     );
@@ -227,10 +230,13 @@ async fn an_older_link_installed_last_is_fenced_and_the_newer_stays() {
     let (b, _eb) = hub_end(newer);
     let (a, _ea) = hub_end(older);
     assert_eq!(
-        install_link(&h.svc, &node, b.clone(), false).await,
+        install_link(&h.svc, &node, b.clone(), false, steve_node_api::PROTOCOL).await,
         Some(false)
     );
-    assert_eq!(install_link(&h.svc, &node, a.clone(), false).await, None);
+    assert_eq!(
+        install_link(&h.svc, &node, a.clone(), false, steve_node_api::PROTOCOL).await,
+        None
+    );
     let (code, _) = tokio::time::timeout(Duration::from_secs(2), a.closed())
         .await
         .unwrap();
