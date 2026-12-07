@@ -184,17 +184,17 @@ export function answersOf<M extends AnswerTurnLike>(
   return out
 }
 
-/** a channel conversation laid out as the chat itself (#706): a day's divider, a run of messages whose text is gone
- *  (folded into one line), a centered system notice line, or a message on its side, heading a run of the same sender's or not */
 /** Who authored an IM timeline row, matching Hub `conversations.rs` (`LastAuthor`):
  *  outbound non-proxy replies (including live turns and `per_*` persona drafts) are Steve. */
 export type ImAuthor = "me" | "steve" | "other"
 
+/** a channel conversation laid out as the chat itself (#706): a day's divider, a run of messages whose text is gone
+ *  (folded into one line), a centered system notice line, or a message on its side, heading a run of the same sender's or not */
 export type ImItem =
   | { k: "day"; at: number }
   | { k: "purged"; count: number; first: number; last: number }
   | { k: "system"; r: ConvRecord }
-  | { k: "msg"; r: ConvRecord; author: ImAuthor; mine: boolean; head: boolean; asYou: boolean }
+  | { k: "msg"; r: ConvRecord; author: ImAuthor; head: boolean; asYou: boolean }
 
 /** messages of one sender this close together read as one run under one name */
 export const IM_RUN_GAP_MS = 5 * 60_000
@@ -206,11 +206,6 @@ export function imAuthor(
 ): ImAuthor {
   if (r.direction === "out") return r.on_behalf === "proxy" ? "me" : "steve"
   return !!me && r.sender.party_id === me ? "me" : "other"
-}
-
-/** whose a message is: yours (you wrote it, or Steve sent it as you) or someone's in the chat, a bot included */
-export function imMine(r: Pick<ConvRecord, "direction" | "on_behalf" | "sender">, me: string | null | undefined): boolean {
-  return imAuthor(r, me) === "me"
 }
 
 const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length && !r.content_v2?.blocks?.length)
@@ -242,11 +237,10 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
       continue
     }
     const author = imAuthor(r, me)
-    const mine = author === "me"
     const key = senderKey(r, author)
     const head = !prev || prev.key !== key || r.created - prev.at > IM_RUN_GAP_MS
     const sent = (r.out?.status ?? r.status) === "sent"
-    out.push({ k: "msg", r, author, mine, head, asYou: r.direction === "out" && r.on_behalf === "proxy" && sent })
+    out.push({ k: "msg", r, author, head, asYou: r.direction === "out" && r.on_behalf === "proxy" && sent })
     prev = { key, at: r.created }
   }
   return out

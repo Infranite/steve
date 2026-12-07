@@ -608,9 +608,9 @@ export const ChatView = memo(function ChatView() {
     // A scroll begun in the bounded process must never change the outer conversation's follow mode.
     const inProcess = (e: Event) => (e.target as HTMLElement)?.closest?.("[data-chat-process-scroll]")
     // Handles every upward-scroll input (wheel, keyboard PageUp/ArrowUp/Home, touch swipe, scrollbar drag).
-    // Also leave follow mode when content overflows even if `scrollTop` is already clamped to 0 (e.g. a passive
-    // compositor wheel or Home key jumping straight to the top before this handler runs); short non-scrollable
-    // chats stay pinned because `gap()` is <= 0.
+    // Also leaves follow mode when content overflows even if `scrollTop` is 0 at handler entry (e.g. a passive
+    // compositor wheel clamping `scrollTop` to 0 beforehand, or an upward key/wheel input while already at 0);
+    // short non-scrollable chats stay pinned because `gap()` is <= 0.
     const upward = () => {
       cancelRestore()
       if (el.scrollTop > 0 || gap() >= SCROLLABLE_OVERFLOW_MIN_PX) {

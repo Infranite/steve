@@ -415,19 +415,35 @@ try {
       assert.equal(await page.locator("[data-record-older]").count(), 0)
       assert.ok(recordQueries.some((q) => q.includes("before_id=cm_lunch") && !q.includes("include_remote")), `expected local before page query: ${JSON.stringify(recordQueries)}`)
       assert.ok(recordQueries.some((q) => q.includes("include_remote=true") && q.includes(`remote_before=${page0[0].created}`)), `expected remote cursor query: ${JSON.stringify(recordQueries)}`)
-      // Hovering cm_out1 reveals [data-im-hover-meta] below the row without narrowing prose or overlapping cm_out_persona
+      // Mid-run cm_out1 stays tightly grouped with cm_out_persona (<= 8px) and reveals inline [data-im-hover-meta] without narrowing prose or overlapping cm_out_persona
       await page.locator('[data-msg="cm_out1"]').hover()
       await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-msg="cm_out1"] [data-im-hover-meta]')).opacity === "1")
       const imHoverGeo = await page.evaluate(() => {
         const tl = document.querySelector("[data-im-timeline]")
         const tlRight = tl.getBoundingClientRect().right - parseFloat(getComputedStyle(tl).paddingRight)
+        const rRect = document.querySelector('[data-msg="cm_out1"]').getBoundingClientRect()
         const bRect = document.querySelector('[data-msg="cm_out1"] [data-im-bubble]').getBoundingClientRect()
         const hRect = document.querySelector('[data-msg="cm_out1"] [data-im-hover-meta]').getBoundingClientRect()
         const nextRect = document.querySelector('[data-msg="cm_out_persona"]').getBoundingClientRect()
-        return { bubbleRight: bRect.right, tlRight, hoverBottom: hRect.bottom, nextTop: nextRect.top }
+        return { bubbleRight: bRect.right, tlRight, runGap: nextRect.top - rRect.bottom, hoverBottom: hRect.bottom, nextTop: nextRect.top }
       })
       assert.ok(Math.abs(imHoverGeo.bubbleRight - imHoverGeo.tlRight) <= 2, `IM hover reveal must not narrow body text: ${JSON.stringify(imHoverGeo)}`)
+      assert.ok(imHoverGeo.runGap >= 0 && imHoverGeo.runGap <= 8, `Consecutive Steve rows must keep tight intra-run spacing: ${JSON.stringify(imHoverGeo)}`)
       assert.ok(imHoverGeo.hoverBottom <= imHoverGeo.nextTop + 1, `IM hover strip must clear next row: ${JSON.stringify(imHoverGeo)}`)
+      // Run-end cm_out_persona reveals [data-im-hover-meta] cleanly below its bubble and clears cm_q1
+      await page.locator('[data-msg="cm_out_persona"]').hover()
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-msg="cm_out_persona"] [data-im-hover-meta]')).opacity === "1")
+      const runEndGeo = await page.evaluate(() => {
+        const tl = document.querySelector("[data-im-timeline]")
+        const tlRight = tl.getBoundingClientRect().right - parseFloat(getComputedStyle(tl).paddingRight)
+        const bRect = document.querySelector('[data-msg="cm_out_persona"] [data-im-bubble]').getBoundingClientRect()
+        const hRect = document.querySelector('[data-msg="cm_out_persona"] [data-im-hover-meta]').getBoundingClientRect()
+        const nextRect = document.querySelector('[data-msg="cm_q1"]').getBoundingClientRect()
+        return { bubbleRight: bRect.right, tlRight, hoverTop: hRect.top, bubbleBottom: bRect.bottom, hoverBottom: hRect.bottom, nextTop: nextRect.top }
+      })
+      assert.ok(Math.abs(runEndGeo.bubbleRight - runEndGeo.tlRight) <= 2, `Run-end IM hover reveal must not narrow body text: ${JSON.stringify(runEndGeo)}`)
+      assert.ok(runEndGeo.hoverTop >= runEndGeo.bubbleBottom - 1, `Run-end hover strip belongs below bubble: ${JSON.stringify(runEndGeo)}`)
+      assert.ok(runEndGeo.hoverBottom <= runEndGeo.nextTop + 1, `Run-end hover strip must clear next speaker row: ${JSON.stringify(runEndGeo)}`)
       await page.mouse.move(0, 0)
       await page.locator('[data-msg="cm_item"] [data-handling-item="ST-12"]').click()
       await page.waitForFunction(() => location.hash === "#/items/ST-12")

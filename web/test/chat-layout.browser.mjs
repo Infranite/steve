@@ -136,7 +136,25 @@ try {
     await page.waitForTimeout(200)
     assert.ok(await atBottom())
     assert.equal(await newMsg.count(), 0)
-    // Pressing Home on a scrollable conversation scrolls to 0 and leaves follow mode.
+    // Pressing Home when already clamped to scrollTop=0 while content overflows still leaves follow mode.
+    assert.ok(await atBottom())
+    const atTopOverflow = await scroller.evaluate(el => {
+      el.scrollTop = 0
+      return { scrollTop: el.scrollTop, overflows: el.scrollHeight > el.clientHeight }
+    })
+    assert.equal(atTopOverflow.scrollTop, 0)
+    assert.equal(atTopOverflow.overflows, true)
+    await scroller.focus()
+    await page.keyboard.press("Home")
+    await page.evaluate(() => window.dispatchEvent(new Event("fixture-reply")))
+    await newMsg.waitFor()
+    await page.waitForTimeout(200)
+    assert.equal(await scroller.evaluate(el => el.scrollTop), 0)
+    await newMsg.click()
+    await page.waitForTimeout(200)
+    assert.ok(await atBottom())
+    assert.equal(await newMsg.count(), 0)
+    // Pressing Home from bottom on a scrollable conversation also scrolls to 0 and leaves follow mode.
     await scroller.focus()
     await page.keyboard.press("Home")
     await page.waitForFunction(() => document.querySelector("[data-chat-scroll]")?.scrollTop === 0)

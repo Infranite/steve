@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imAuthor, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imAuthor, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -31,14 +31,6 @@ const ME = "ct_me"
 const DAY = Date.UTC(2026, 10, 20, 2)
 const im = (id, created, sender, extra = {}) => ({ id, created, direction: "in", on_behalf: "none", persona_id: null, text: "hi", attachments: [], purged: null, sender: { name: sender, party_id: sender === "me" ? ME : "ct_" + sender }, ...extra })
 
-test("yours on the right: what you wrote and what Steve sent as you; a bot's message is someone else's", () => {
-  assert.equal(imMine(im("a", DAY, "me"), ME), true)
-  assert.equal(imMine(im("b", DAY, "ann"), ME), false)
-  assert.equal(imMine({ direction: "out", on_behalf: "proxy", sender: { name: "李", party_id: null } }, ME), true)
-  assert.equal(imMine({ direction: "out", on_behalf: "persona", sender: { name: "值班助手", party_id: null } }, ME), false)
-  assert.equal(imMine(im("c", DAY, "me"), null), false, "without knowing who you are nothing is yours")
-})
-
 test("imAuthor and imTimeline classify live, persona, proxy, and incoming records per Hub semantics", () => {
   const live = { id: "r_live", created: DAY, direction: "out", on_behalf: "none", persona_id: null, text: "live", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
   const persona = { id: "r_persona", created: DAY + 60_000, direction: "out", on_behalf: "persona", persona_id: "per_0123456789abcdef", text: "drafted", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
@@ -51,16 +43,17 @@ test("imAuthor and imTimeline classify live, persona, proxy, and incoming record
   assert.equal(imAuthor(proxy, ME), "me")
   assert.equal(imAuthor(incomingOther, ME), "other")
   assert.equal(imAuthor(incomingMe, ME), "me")
+  assert.equal(imAuthor(im("r_unknown_me", DAY + 300_000, "me"), null), "other", "without knowing who you are nothing is yours")
 
   const items = imTimeline([live, persona, proxy, incomingOther, incomingMe], ME).filter((x) => x.k === "msg")
   assert.deepEqual(
-    items.map((x) => ({ id: x.r.id, author: x.author, mine: x.mine, head: x.head, asYou: x.asYou })),
+    items.map((x) => ({ id: x.r.id, author: x.author, head: x.head, asYou: x.asYou })),
     [
-      { id: "r_live", author: "steve", mine: false, head: true, asYou: false },
-      { id: "r_persona", author: "steve", mine: false, head: false, asYou: false },
-      { id: "r_proxy", author: "me", mine: true, head: true, asYou: true },
-      { id: "r_in_other", author: "other", mine: false, head: true, asYou: false },
-      { id: "r_in_me", author: "me", mine: true, head: true, asYou: false },
+      { id: "r_live", author: "steve", head: true, asYou: false },
+      { id: "r_persona", author: "steve", head: false, asYou: false },
+      { id: "r_proxy", author: "me", head: true, asYou: true },
+      { id: "r_in_other", author: "other", head: true, asYou: false },
+      { id: "r_in_me", author: "me", head: true, asYou: false },
     ],
   )
 })
@@ -70,7 +63,7 @@ test("a run of one sender has one head; a new sender, a pause or a new day start
     im("1", DAY, "ann"), im("2", DAY + 60_000, "ann"), im("3", DAY + 120_000, "me"),
     im("4", DAY + 120_000 + IM_RUN_GAP_MS + 1, "me"), im("5", DAY + 86_400_000, "me"),
   ], ME)
-  assert.deepEqual(items.map((x) => x.k === "msg" ? `${x.r.id}:${x.mine ? "me" : "them"}:${x.head ? "head" : "-"}` : x.k),
+  assert.deepEqual(items.map((x) => x.k === "msg" ? `${x.r.id}:${x.author === "me" ? "me" : "them"}:${x.head ? "head" : "-"}` : x.k),
     ["day", "1:them:head", "2:them:-", "3:me:head", "4:me:head", "day", "5:me:head"])
 })
 

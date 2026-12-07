@@ -56,8 +56,8 @@ const rememberIdentity = (provider: string, connection: string) => {
 }
 
 const CHANNEL_SCROLL_FADE_PX = 24
-/** Bottom clearance for hover-revealed time/action metadata (`icon-xs` 24px + `pt-0.5` 2px + 2px breathing room) so it never overlaps the following row. */
-const IM_HOVER_META_CLEARANCE_CLS = "mb-7"
+/** Bottom clearance for run-end hover-revealed time/action metadata (`mb-4` 16px + >=12px sibling top margin = >=28px >= 26px bar height). */
+const IM_HOVER_META_CLEARANCE_CLS = "mb-4"
 const ACTIVE_CHANNEL_PILL_CLS =
   "bg-[var(--raised)] text-foreground shadow-xs ring-1 ring-inset ring-border/75 dark:ring-border/90"
 
@@ -800,10 +800,12 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
               (h.state === "drafted" && ((!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id)))) ||
               ((h.state === "failed" || h.state === "blocked" || h.state === "unknown") && ((!!h.decision && shownOut.decisions.has(h.decision)) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id))))
             )
+            const next = items[n + 1]
+            const runEnd = x.k === "msg" && !(next?.k === "msg" && !next.head)
             const stoppable = x.k === "msg" && canStopHandling(h)
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
             const focused = x.k === "msg" && !!focus && x.r.id === focus
-            return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
+            return <ImRow key={x.k === "msg" || x.k === "system" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} runEnd={runEnd} focused={focused} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
           {data && <NewerRecords more={!!data.newer} loading={loadingNewer} onMore={loadNewer} onJumpLatest={() => {
             prependAnchor.current = null
@@ -825,8 +827,8 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
   )
 }
 
-const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answer, memory, last, focused = false, hideHandling, onExpand, onReload, onStop, stopping }: {
-  item: ImItem; provider?: string | null; spaceId?: string; connectionId?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; focused?: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void; onStop?: (r: ConvRecord) => void; stopping?: boolean
+const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answer, memory, last, runEnd = true, focused = false, hideHandling, onExpand, onReload, onStop, stopping }: {
+  item: ImItem; provider?: string | null; spaceId?: string; connectionId?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; runEnd?: boolean; focused?: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void; onStop?: (r: ConvRecord) => void; stopping?: boolean
 }) {
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
@@ -842,7 +844,8 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       </div>
     )
   }
-  const { r, author, mine, head, asYou } = item
+  const { r, author, head, asYou } = item
+  const mine = author === "me"
   const isSteve = author === "steve"
   const name = r.sender.name || t("thread:who.someone")
   const authorLabel = mine ? t("thread:who.me") : isSteve ? (st.bots.steve?.n ?? "Steve") : name
@@ -855,6 +858,41 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       {clock(r.created)}
     </time>
   )
+  const hoverMetaContent = hasHoverBar && (
+    <>
+      {!showMeta && <span className="type-footnote">{timeEl}</span>}
+      {href && (
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          title={openInSourceAppLabel(r.open_provider ?? provider, href)}
+          aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
+          className="text-tertiary"
+          onClick={() => openInApp(href)}
+          data-open-in-app
+        >
+          <ExternalLinkIcon />
+        </Button>
+      )}
+    </>
+  )
+  const hoverRevealCls =
+    "pointer-events-none flex items-center gap-1 opacity-0 transition-opacity [&_button]:pointer-events-auto focus-within:opacity-100 group-hover/im:opacity-100 group-focus-within/im:opacity-100"
+  const bubbleEl = (
+    <div className={cn(
+      "min-w-0 max-w-full",
+      cardFrame
+        ? "w-full max-w-[520px]"
+        : isSteve
+          ? "w-full type-chat text-foreground"
+          : mine
+            ? "rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 type-chat text-foreground"
+            : cn("rounded-2xl rounded-tl-md bg-card px-3.5 py-2 shadow-[var(--lift)]", !head && "rounded-tl-2xl"),
+    )}
+      title={showMeta ? undefined : clock(r.created)} data-im-bubble data-im-card-frame={cardFrame ? "" : undefined}>
+      <LongFold onExpand={onExpand}><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
+    </div>
+  )
   return (
     <div
       tabIndex={-1}
@@ -862,8 +900,8 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       aria-label={t("pages:chat.msgBy", { author: authorLabel })}
       className={cn(
         "group/im relative flex min-w-0 flex-col gap-1 outline-none",
-        head ? "mt-4" : isSteve ? "mt-2" : "mt-1",
-        hasHoverBar && IM_HOVER_META_CLEARANCE_CLS,
+        head ? "mt-4" : "mt-1",
+        hasHoverBar && runEnd && IM_HOVER_META_CLEARANCE_CLS,
         focused && "-mx-2.5 rounded-2xl bg-blue/[0.06] px-2.5 py-2 ring-1 ring-blue/35 transition-colors dark:bg-blue/[0.12] dark:ring-blue/45",
       )}
       data-msg={r.id} data-record={r.direction} data-im-side={mine ? "me" : "them"} data-im-steve={isSteve ? "" : undefined} data-im-focused={focused ? "true" : undefined}>
@@ -885,19 +923,17 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
               {focused && <span className="inline-flex items-center rounded-full bg-blue/15 px-1.5 py-0.5 text-[11px] font-medium text-blue" data-im-focus-badge>{t("thread:record.locatedMessage")}</span>}
             </div>
           )}
-          <div className={cn(
-            "min-w-0 max-w-full",
-            cardFrame
-              ? "w-full max-w-[520px]"
-              : isSteve
-                ? "w-full type-chat text-foreground"
-                : mine
-                  ? "rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 type-chat text-foreground"
-                  : cn("rounded-2xl rounded-tl-md bg-card px-3.5 py-2 shadow-[var(--lift)]", !head && "rounded-tl-2xl"),
-          )}
-            title={showMeta ? undefined : clock(r.created)} data-im-bubble data-im-card-frame={cardFrame ? "" : undefined}>
-            <LongFold onExpand={onExpand}><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
-          </div>
+          {hasHoverBar && !runEnd && mine ? (
+            <div className="relative max-w-full min-w-0">
+              <div
+                className={cn(hoverRevealCls, "absolute right-full top-1/2 mr-1.5 -translate-y-1/2 whitespace-nowrap")}
+                data-im-hover-meta
+              >
+                {hoverMetaContent}
+              </div>
+              {bubbleEl}
+            </div>
+          ) : bubbleEl}
         </div>
         {!isSteve && !mine && href && (
           <div className={cn(
@@ -919,23 +955,18 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
           {answer && <div className={cn("w-full min-w-0 pt-0.5", !isSteve && "max-w-[640px]")} data-im-process><StepsBlock m={answer} memory={memory} /></div>}
         </div>
       )}
-      {hasHoverBar && (
+      {hasHoverBar && (runEnd || isSteve) && (
         <div
           className={cn(
-            "pointer-events-none absolute top-full right-0 flex items-center gap-1 pt-0.5 opacity-0 transition-opacity [&_button]:pointer-events-auto focus-within:opacity-100 group-hover/im:opacity-100 group-focus-within/im:opacity-100",
-            focused && "right-2.5",
-            last && "[@media(hover:none)]:opacity-100",
+            hoverRevealCls,
+            "absolute right-0",
+            runEnd
+              ? cn("top-full pt-0.5", focused && "right-2.5", last && "[@media(hover:none)]:opacity-100")
+              : cn("top-0 z-10 rounded-md bg-background/90 px-1.5 backdrop-blur-xs", focused && "top-2 right-2.5"),
           )}
           data-im-hover-meta
         >
-          {!showMeta && (
-            <span className="type-footnote">{timeEl}</span>
-          )}
-          {href && (
-            <Button variant="ghost" size="icon-xs" title={openInSourceAppLabel(r.open_provider ?? provider, href)} aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
-              className="text-tertiary"
-              onClick={() => openInApp(href)} data-open-in-app><ExternalLinkIcon /></Button>
-          )}
+          {hoverMetaContent}
         </div>
       )}
     </div>
