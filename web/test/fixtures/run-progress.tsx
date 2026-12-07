@@ -49,7 +49,7 @@ api.shell = async () => structuredClone(state)
 api.item = async () => structuredClone(detail)
 api.transcript = async () => ({ events, next: null })
 seedSessions(Object.fromEntries(sessions.map((s) => [s.id, { item: s.item_id ?? null, b: s.bot_id, n: s.no, harness: s.harness, m: s.model, title: s.title, cwd: s.cwd, st: s.status === "running" ? "run" : s.status === "ended" ? "ended" : "idle", since: s.created, at: s.updated, busy: s.busy, ctxUsed: s.used ?? undefined, ctxSize: s.size ?? undefined }])))
-seedItems([{ id: "ST-7", t: "推送分支并发布", st: done ? "wait" : "run", b: "dev", src: ["对话", "thread"], plan: [["推送", 0]], created: m(0), updated: m(20) }])
+seedItems([{ id: "ST-7", t: "推送分支并发布", st: done ? "wait" : "run", b: "dev", src: ["对话", "chat"], plan: [["推送", 0]], created: m(0), updated: m(20) }])
 void refresh()
 function Fixture() { useStore(); return <TooltipProvider><SidebarProvider><main className="w-full"><ItemView id="ST-7" /></main><Toaster /></SidebarProvider></TooltipProvider> }
 void mountFixture(<Fixture />)

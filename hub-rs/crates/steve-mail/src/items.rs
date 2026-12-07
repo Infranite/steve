@@ -36,8 +36,8 @@ pub struct ItemRequest {
     pub bot: Option<String>,
     /// `mode: "propose"`: start with a 方案 decision instead of a session.
     pub propose: bool,
-    /// `["邮件", "mail"]`.
-    pub source: (String, String),
+    /// `["邮件", ItemSourceKind::Mail]`.
+    pub source: (String, steve_types::ItemSourceKind),
 }
 
 /// steve-core as `to-item` needs it (the integrator implements it, e.g. over steve-flow's `Core`).
@@ -214,7 +214,7 @@ impl Mail {
                     goal,
                     bot,
                     propose: false,
-                    source: ("邮件".into(), "mail".into()),
+                    source: ("邮件".into(), steve_types::ItemSourceKind::Mail),
                 },
                 orig,
             )))

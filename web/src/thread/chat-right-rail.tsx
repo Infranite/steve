@@ -22,12 +22,12 @@ import {
 } from "react"
 import { cn } from "cn"
 import {
-  closedAnalysisReport,
+  closedAnalysisReportDisplay,
 } from "@/analysis-report"
 import { calendarApi } from "@/api/calendar"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
-import { AnalysisReportActions, AnalysisReportBadge } from "@/github/analysis-report-actions"
+import { AnalysisReportActions, AnalysisReportBadge, AnalysisReportUnreadableBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -665,7 +665,8 @@ function ItemOverviewView({
   const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
   const itemStateKind = itemDisplayState(item).kind
-  const closedReport = closedAnalysisReport(itemStateKind, item.isAnalysisReport, item.analysisReport)
+  const reportDisplay = closedAnalysisReportDisplay(itemStateKind, item.isAnalysisReport, item.analysisReport)
+  const closedReport = reportDisplay?.kind === "report" ? reportDisplay.report : undefined
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
       <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">
@@ -678,11 +679,16 @@ function ItemOverviewView({
                 {item.t}
               </h2>
             </div>
-            {!closedReport && <Status s={itemDisplayStatus(item)} />}
+            {!reportDisplay && <Status s={itemDisplayStatus(item)} />}
           </div>
           {closedReport && (
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
               <AnalysisReportBadge report={closedReport} pill />
+            </div>
+          )}
+          {reportDisplay?.kind === "unreadable" && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <AnalysisReportUnreadableBadge pill />
             </div>
           )}
           {metaParts.length > 0 && (

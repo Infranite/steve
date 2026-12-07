@@ -1022,11 +1022,16 @@ fn opens_prod_copy_unchanged_and_reads_everything() {
     assert_eq!(wss.len(), n("SELECT count(*) FROM workspaces"));
 
     // Items: decode every task row through both the legacy Items repo (`Item::from_row`) and the
-    // typed read views (`ItemViews::hot` + paginated `ItemViews::archived`).
+    // typed read views (`ItemViews::hot_isolated` + paginated `ItemViews::archived`).
     let mut items = 0;
-    let mut item_view_ids: HashSet<String> = s
-        .read(|r| r.item_views().hot())
-        .unwrap()
+    let hot_items = s.read(|r| r.item_views().hot_isolated()).unwrap();
+    assert!(
+        hot_items.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_items.skipped
+    );
+    let mut item_view_ids: HashSet<String> = hot_items
+        .views
         .into_iter()
         .map(|v| v.id.to_string())
         .collect();

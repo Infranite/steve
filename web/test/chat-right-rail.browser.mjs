@@ -40,7 +40,7 @@ const baseDecisions = [
 ]
 
 const baseItems = [
-  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["decision"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-205", ws: "ws_c2", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 25 * 60_000, updated: NOW - 2 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
   { id: "ST-207", ws: "ws_c2", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "steve", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 1, plan_total: 2, detail_stamp: 0, has_branch: false },
   { id: "ST-190", ws: "ws_c2", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: at(0, 8, 20), updated: at(0, 10, 45), goals: 1, tags: [], plan_done: 2, plan_total: 2, detail_stamp: 0, has_branch: false },
@@ -772,7 +772,11 @@ try {
     const mountReg = async (page) => {
       const calls = []
       const regItems = [
-        ...baseItems,
+        ...baseItems.map((it) =>
+          it.id === "ST-205"
+            ? { ...it, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" } }
+            : it,
+        ),
         { id: "ST-MULTI", ws: "ws_c2", no: 208, title: "多 PR 与无起因事项", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
         { id: "ST-8F", ws: "ws_c2", no: 209, title: "8 文件懒加载测试", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 8 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: true },
       ]
@@ -818,7 +822,7 @@ try {
             goalsList: [{ version: 1, text: "修复对账任务凌晨超时", created: NOW - 25 * 60_000 }],
             planRounds: [], timeline: [],
             artifacts: [{ id: "art_pr_218", kind: "pr", title: "PR #218 · 并发拉取对账流水", location: "https://github.com/acme/billing-api/pull/218", created: NOW - 4 * 60_000, delivery_id: null }],
-            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
+            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
             dependents: [], annotations: [], thread: { follow: true, origin_msg: "m_origin_205" },
           })
         }
@@ -1088,7 +1092,7 @@ try {
       design_gate: false,
       project_id: "proj_ba",
       bot_id: "steve",
-      source: "GitHub",
+      source: "sig",
       created: at(0, h, m) - 60_000,
       updated: at(0, h, m),
       goals: 1,

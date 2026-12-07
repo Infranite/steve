@@ -557,6 +557,8 @@ export default {
       doc: "Note",
       session: "Session",
       personal: "Todo",
+      signal: "Signal",
+      integration: "Integration",
     },
   },
   outputs: {

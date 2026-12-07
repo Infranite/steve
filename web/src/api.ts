@@ -16,6 +16,7 @@ import type {
   InstallNodeHarnessResponse,
   ItemGitFileDiffResponse,
   ItemGitResponse,
+  ItemReleaseStatus,
   ItemWorkflowResponse,
   LocalNodeUpdating,
   MissingCommandDiagnostic,
@@ -360,6 +361,7 @@ export type DecisionAnswer = {
   status: string
   kind: string
   subject_type: string
+  release_status?: ItemReleaseStatus
   result?: any
   undo?: { operation: string } | null
 }
