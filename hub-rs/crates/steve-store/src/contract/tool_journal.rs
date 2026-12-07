@@ -10,7 +10,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use steve_node_api::{ApiResult, Code, Digest, Error, NodeId, OperationId, Revision, ToolResult};
 
-const INDIRECT_TOOL_NAME: &str = "steve_tool_call";
+/// Indirect capability dispatcher name; must match `steve_modules::caps::tools::CALL`.
+pub const INDIRECT_TOOL_NAME: &str = "steve_tool_call";
 
 pub struct Journal {
     db: Mutex<Connection>,

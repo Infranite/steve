@@ -3361,4 +3361,12 @@ pub(crate) mod tests {
 
         w.domain.shutdown().await;
     }
+
+    #[test]
+    fn indirect_tool_journal_name_matches_caps_call() {
+        assert_eq!(
+            steve_store::tool_journal::INDIRECT_TOOL_NAME,
+            steve_modules::caps::tools::CALL,
+        );
+    }
 }
