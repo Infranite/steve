@@ -1286,7 +1286,7 @@ try {
         const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
         if (p === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
         if (p === "/api/stream") return
-        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotificationsOverride ?? denseNotifications, notifySeen: denseNow - 30 * 60_000 })
+        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, me: { user_id: "u1", name: "Alex Lin", login: "alex", email: "alex@example.test", role: "owner" }, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotificationsOverride ?? denseNotifications, notifySeen: denseNow - 30 * 60_000 })
         if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: denseMessagesOverride ?? denseMessages, next: null, rev: 1 } } })
         if (p === "/api/views") return json({ rev: 1, views: [], missing: [] })
         if (p === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
@@ -1571,7 +1571,8 @@ try {
         assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0)
         await pNotices.locator('[data-chat-todo-row="item:ST-419"][data-selected="true"]').waitFor()
 
-        // Go-item button also opens ST-419 in right rail cleanly after closing rail
+        // Go-item button also opens ST-419 in right rail cleanly after clearing selection and closing rail
+        await pNotices.locator('[data-chat-right-clear]').click()
         await pNotices.locator('[data-rail-close]').click()
         await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-item="ST-419"]').click()
         await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
