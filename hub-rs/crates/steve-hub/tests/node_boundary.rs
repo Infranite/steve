@@ -304,6 +304,7 @@ const RATIONALE: &[Entry] = &[
     e(Fs, "steve-hub/src/nodes/install.rs", Hub, "the install's own SSH key (removed on cancellation too), a local release directory, the bounded cache of checked installer archives under <home>/tailcat/installs/cache, and its tests' fixtures"),
     e(Dir, "steve-hub/src/nodes/install.rs", Hub, "the installer archive cache, to keep only the most recently used"),
     e(Fs, "steve-hub/src/nodes/upgrade.rs", Hub, "content-addressed Node upgrade archives and atomic temp files under <data>/node-upgrades (built once from the Hub's release, reused when intact, streamed over HTTP or chunked v1 fetch, and pruned when unreferenced)"),
+    e(Dir, "steve-hub/src/nodes/upgrade.rs", Hub, "content-addressed archive directory under <data>/node-upgrades, to prune unreferenced old bundles"),
     e(Spawn, "steve-hub/src/upgrades/runner.rs", Hub, "the upgrader (launchctl); published bundles prepare and deploy in native Rust"),
     e(Spawn, "steve-hub/src/upgrades/cli.rs", Hub, "OS-owner upgrade CLI queries the signed Hub's service and code identity, never a task harness"),
     e(Dir, "steve-hub/src/upgrades/cli.rs", Hub, "OS-owner upgrade CLI lists this installation's operation journals only"),
