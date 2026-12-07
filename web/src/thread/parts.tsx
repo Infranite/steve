@@ -20,7 +20,7 @@ import { newClientId } from "@/composer-draft"
 import { chatBusy, refresh } from "@/store"
 import { Markdown } from "@/components/markdown"
 import { Textarea } from "@/components/ui/textarea"
-import { clip as clipPlain } from "@/thread/topics"
+import { clip as clipPlain, resolveQuote } from "@/thread/topics"
 import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
 import { Badge } from "@/components/affect/badge-clean"
@@ -891,14 +891,15 @@ export function QueuedNote({ m }: { m: Msg }) {
 export function jumpTo(id: string) { jumpToMsg(id, threadMsg(id)?.created) }
 /* a quoted message in one line, its Markdown marks dropped */
 const clip = (t: string, n = 24) => clipPlain(t, n)
-/** "↳ 你 18:09 说的「…」": the message this one answers or quotes */
-export function QuoteHead({ id, className }: { id?: string; className?: string }) {
+/** "↳ 你 18:09 说的「…」" / "↳ Steve 18:09 推荐的「…」": the message this one answers or quotes */
+export function QuoteHead({ id, itemId, className }: { id?: string; itemId?: string; className?: string }) {
   const t = useT()
   const q = useThreadMessage(id)
   if (!q) return null
+  const { key, text } = resolveQuote(q, itemId)
   return (
     <button type="button" onClick={() => jumpTo(q.id!)} className={cn("flex max-w-full items-center gap-1 self-start truncate type-footnote text-muted-foreground hover:text-foreground", className)} data-quote={id}>
-      <CornerDownRightIcon className="size-3.5 shrink-0" /><span className="truncate">{t(q.k === "me" ? "thread:quote.me" : "thread:quote.steve", { time: tm(q.created), text: clip(q.t ?? "") })}</span>
+      <CornerDownRightIcon className="size-3.5 shrink-0" /><span className="truncate">{t(key, { time: tm(q.created), text })}</span>
     </button>
   )
 }
