@@ -3720,29 +3720,63 @@ pub async fn check_remote_git_access(
     remote_url: &str,
     branch: Option<&str>,
 ) -> CheckRepoAccessResponse {
+    let started = std::time::Instant::now();
+    let (outcome, resp) = check_remote_git_access_inner(node_home, remote_url, branch).await;
+    record_host_git_metrics(
+        "repo_access_remote_check",
+        outcome,
+        HostGitConfine::None,
+        started,
+    );
+    resp
+}
+
+async fn check_remote_git_access_inner(
+    node_home: &Path,
+    remote_url: &str,
+    branch: Option<&str>,
+) -> (HostGitOutcome, CheckRepoAccessResponse) {
     let forbid_real_hosts = std::env::var("STEVE_FORBID_REAL_HOSTS").as_deref() == Ok("1");
     let url = match steve_node_api::validate_git_remote(remote_url) {
         Ok(u) => u,
         Err(_) => {
-            return CheckRepoAccessResponse::denied(
-                RepoAccessFailureCode::InvalidTarget,
-                "invalid git remote url",
+            return (
+                HostGitOutcome::Rejected,
+                CheckRepoAccessResponse::denied(
+                    RepoAccessFailureCode::InvalidTarget,
+                    "invalid git remote url",
+                ),
             );
         }
     };
+    if steve_node_api::is_relative_local_git_remote(&url) {
+        return (
+            HostGitOutcome::Rejected,
+            CheckRepoAccessResponse::denied(
+                RepoAccessFailureCode::InvalidTarget,
+                "local git remote path must be absolute",
+            ),
+        );
+    }
     if forbid_real_hosts && !is_local_or_loopback_git_url(&url) {
-        return CheckRepoAccessResponse::error(
-            RepoAccessFailureCode::NetworkError,
-            "remote git host is blocked when real hosts are forbidden",
+        return (
+            HostGitOutcome::Rejected,
+            CheckRepoAccessResponse::error(
+                RepoAccessFailureCode::NetworkError,
+                "remote git host is blocked when real hosts are forbidden",
+            ),
         );
     }
     let branch = match branch.filter(|b| !b.trim().is_empty()) {
         Some(raw) => match steve_node_api::validate_git_branch(raw) {
             Ok(b) => Some(b),
             Err(_) => {
-                return CheckRepoAccessResponse::denied(
-                    RepoAccessFailureCode::InvalidTarget,
-                    "invalid git branch name",
+                return (
+                    HostGitOutcome::Rejected,
+                    CheckRepoAccessResponse::denied(
+                        RepoAccessFailureCode::InvalidTarget,
+                        "invalid git branch name",
+                    ),
                 );
             }
         },
@@ -3752,15 +3786,21 @@ pub async fn check_remote_git_access(
     let staging_dir = match ensure_protected_node_subdir(node_home, NODE_STAGING_DIR) {
         Ok(d) => d,
         Err(e) if e.code == Code::Forbidden => {
-            return CheckRepoAccessResponse::error(
-                RepoAccessFailureCode::OutsideRoots,
-                "protected node staging directory is invalid",
+            return (
+                HostGitOutcome::from_api_error(&e),
+                CheckRepoAccessResponse::error(
+                    RepoAccessFailureCode::OutsideRoots,
+                    "protected node staging directory is invalid",
+                ),
             );
         }
-        Err(_) => {
-            return CheckRepoAccessResponse::error(
-                RepoAccessFailureCode::Unknown,
-                "cannot prepare temporary check directory",
+        Err(e) => {
+            return (
+                HostGitOutcome::from_api_error(&e),
+                CheckRepoAccessResponse::error(
+                    RepoAccessFailureCode::Unknown,
+                    "cannot prepare temporary check directory",
+                ),
             );
         }
     };
@@ -3770,9 +3810,12 @@ pub async fn check_remote_git_access(
     {
         Ok(t) => t,
         Err(_) => {
-            return CheckRepoAccessResponse::error(
-                RepoAccessFailureCode::Unknown,
-                "cannot prepare temporary check directory",
+            return (
+                HostGitOutcome::Error,
+                CheckRepoAccessResponse::error(
+                    RepoAccessFailureCode::Unknown,
+                    "cannot prepare temporary check directory",
+                ),
             );
         }
     };
@@ -3819,15 +3862,21 @@ pub async fn check_remote_git_access(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return CheckRepoAccessResponse::error(
-                RepoAccessFailureCode::GitUnavailable,
-                "git executable not available on node",
+            return (
+                HostGitOutcome::Error,
+                CheckRepoAccessResponse::error(
+                    RepoAccessFailureCode::GitUnavailable,
+                    "git executable not available on node",
+                ),
             );
         }
         Err(_) => {
-            return CheckRepoAccessResponse::error(
-                RepoAccessFailureCode::GitUnavailable,
-                "failed to launch git for remote check",
+            return (
+                HostGitOutcome::Error,
+                CheckRepoAccessResponse::error(
+                    RepoAccessFailureCode::GitUnavailable,
+                    "failed to launch git for remote check",
+                ),
             );
         }
     };
@@ -3859,34 +3908,47 @@ pub async fn check_remote_git_access(
                 if let Some(p) = pid.filter(|p| *p > 1) {
                     unsafe { libc::kill(-(p as libc::pid_t), libc::SIGKILL) };
                 }
-                return CheckRepoAccessResponse::error(
-                    RepoAccessFailureCode::Timeout,
-                    "remote git access check timed out",
+                return (
+                    HostGitOutcome::Error,
+                    CheckRepoAccessResponse::error(
+                        RepoAccessFailureCode::Timeout,
+                        "remote git access check timed out",
+                    ),
                 );
             }
         };
 
     let Ok(status) = status else {
-        return CheckRepoAccessResponse::error(
-            RepoAccessFailureCode::Unknown,
-            "failed waiting for remote git check",
+        return (
+            HostGitOutcome::Error,
+            CheckRepoAccessResponse::error(
+                RepoAccessFailureCode::Unknown,
+                "failed waiting for remote git check",
+            ),
         );
     };
+    let outcome = HostGitOutcome::from_exit_status(status);
     if status.success() {
         let default_branch = branch.or_else(|| parse_ls_remote_head_branch(&out_bytes));
-        return CheckRepoAccessResponse::verified_remote(default_branch);
+        return (
+            outcome,
+            CheckRepoAccessResponse::verified_remote(default_branch),
+        );
     }
     let stderr_text = String::from_utf8_lossy(&err_bytes);
     if branch.is_some()
         && status.code() == Some(GIT_LS_REMOTE_EXIT_NO_MATCH)
         && stderr_text.trim().is_empty()
     {
-        return CheckRepoAccessResponse::denied(
-            RepoAccessFailureCode::RepoNotFound,
-            "requested branch not found on remote repository",
+        return (
+            outcome,
+            CheckRepoAccessResponse::denied(
+                RepoAccessFailureCode::RepoNotFound,
+                "requested branch not found on remote repository",
+            ),
         );
     }
-    classify_remote_git_stderr(&stderr_text)
+    (outcome, classify_remote_git_stderr(&stderr_text))
 }
 
 async fn read_capped_async<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
@@ -4902,73 +4964,72 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CounterMap(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>);
+
+    struct Inc(
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+        String,
+    );
+
+    impl metrics::CounterFn for Inc {
+        fn increment(&self, value: u64) {
+            *self.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
+        }
+        fn absolute(&self, value: u64) {
+            self.0.lock().unwrap().insert(self.1.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for CounterMap {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let mut labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            labels.sort();
+            let id = format!("{}[{}]", key.name(), labels.join(","));
+            metrics::Counter::from_arc(std::sync::Arc::new(Inc(self.0.clone(), id)))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
     #[test]
     fn host_git_metrics_classify_remote_ops_nonzero_exits_and_pre_spawn_errors() {
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct CounterMap(Arc<Mutex<HashMap<String, u64>>>);
-        struct Inc(Arc<Mutex<HashMap<String, u64>>>, String);
-        impl metrics::CounterFn for Inc {
-            fn increment(&self, value: u64) {
-                *self.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
-            }
-            fn absolute(&self, value: u64) {
-                self.0.lock().unwrap().insert(self.1.clone(), value);
-            }
-        }
-        impl metrics::Recorder for CounterMap {
-            fn describe_counter(
-                &self,
-                _: metrics::KeyName,
-                _: Option<metrics::Unit>,
-                _: metrics::SharedString,
-            ) {
-            }
-            fn describe_gauge(
-                &self,
-                _: metrics::KeyName,
-                _: Option<metrics::Unit>,
-                _: metrics::SharedString,
-            ) {
-            }
-            fn describe_histogram(
-                &self,
-                _: metrics::KeyName,
-                _: Option<metrics::Unit>,
-                _: metrics::SharedString,
-            ) {
-            }
-            fn register_counter(
-                &self,
-                key: &metrics::Key,
-                _: &metrics::Metadata<'_>,
-            ) -> metrics::Counter {
-                let mut labels: Vec<String> = key
-                    .labels()
-                    .map(|l| format!("{}={}", l.key(), l.value()))
-                    .collect();
-                labels.sort();
-                let id = format!("{}[{}]", key.name(), labels.join(","));
-                metrics::Counter::from_arc(Arc::new(Inc(self.0.clone(), id)))
-            }
-            fn register_gauge(
-                &self,
-                _: &metrics::Key,
-                _: &metrics::Metadata<'_>,
-            ) -> metrics::Gauge {
-                metrics::Gauge::noop()
-            }
-            fn register_histogram(
-                &self,
-                _: &metrics::Key,
-                _: &metrics::Metadata<'_>,
-            ) -> metrics::Histogram {
-                metrics::Histogram::noop()
-            }
-        }
-
         // Pure helper unit assertions.
         assert_eq!(
             HostGitOutcome::from_api_error(&Error::new(Code::Invalid, "bad")),
@@ -5215,5 +5276,115 @@ mod tests {
             1,
             "workspace_read pre-spawn error count: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn check_remote_git_access_records_typed_host_git_metrics_and_rejects_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let node_home = root.join("node-home");
+        std::fs::create_dir_all(&node_home).unwrap();
+        let src = root.join("src");
+        init_repo(&src);
+        let bare = root.join("bare.git");
+        git_ok(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let bare_str = bare.to_string_lossy().into_owned();
+
+        let recorder = CounterMap::default();
+        let counts = recorder.0.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let ok_resp = check_remote_git_access(&node_home, &bare_str, Some("main")).await;
+                assert_eq!(ok_resp.outcome, RepoAccessOutcome::Verified, "{ok_resp:?}");
+
+                let missing_branch =
+                    check_remote_git_access(&node_home, &bare_str, Some("no-such-branch")).await;
+                assert_eq!(missing_branch.outcome, RepoAccessOutcome::Denied);
+                assert_eq!(
+                    missing_branch.reason,
+                    Some(RepoAccessFailureCode::RepoNotFound)
+                );
+
+                for bad_remote in ["ext::sh -c id", "./relative.git"] {
+                    let rejected =
+                        check_remote_git_access(&node_home, bad_remote, Some("main")).await;
+                    assert_eq!(
+                        rejected.outcome,
+                        RepoAccessOutcome::Denied,
+                        "bad_remote={bad_remote}: {rejected:?}"
+                    );
+                    assert_eq!(
+                        rejected.reason,
+                        Some(RepoAccessFailureCode::InvalidTarget),
+                        "bad_remote={bad_remote}: {rejected:?}"
+                    );
+                }
+            });
+        });
+
+        let recorded = counts.lock().unwrap();
+        assert_eq!(
+            recorded
+                .get(
+                    "steve_node_host_git_total[confine=none,op=repo_access_remote_check,outcome=ok]"
+                )
+                .copied()
+                .unwrap_or(0),
+            1,
+            "repo_access_remote_check ok count: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .get(
+                    "steve_node_host_git_total[confine=none,op=repo_access_remote_check,outcome=nonzero]"
+                )
+                .copied()
+                .unwrap_or(0),
+            1,
+            "repo_access_remote_check nonzero count: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .get(
+                    "steve_node_host_git_total[confine=none,op=repo_access_remote_check,outcome=rejected]"
+                )
+                .copied()
+                .unwrap_or(0),
+            2,
+            "repo_access_remote_check rejected count: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .get(
+                    "steve_node_host_git_total[confine=none,op=repo_access_remote_check,outcome=error]"
+                )
+                .copied()
+                .unwrap_or(0),
+            0,
+            "repo_access_remote_check error count: {recorded:?}"
+        );
+        let total: u64 = recorded
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("steve_node_host_git_total[")
+                    && k.contains("op=repo_access_remote_check,")
+            })
+            .map(|(_, v)| *v)
+            .sum();
+        assert_eq!(total, 4, "repo_access_remote_check total: {recorded:?}");
     }
 }

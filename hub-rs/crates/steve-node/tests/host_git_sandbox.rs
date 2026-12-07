@@ -2923,13 +2923,16 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
         Some(RepoAccessFailureCode::NodeExecDisabled)
     );
 
-    // 6) Enabling exec validates URL (blocking only ext::/ext://) and branch before spawning git,
-    //    and allows file:// and local repository paths.
+    // 6) Enabling exec validates URL (blocking ext::/ext:// and relative local paths) and branch
+    //    before spawning git, and allows file:// and absolute local repository paths.
     node.set_ceiling(PolicyCeiling::unlimited());
     for (url, branch) in [
         ("ext::sh -c id", None),
         ("  EXT::sh -c id  ", None),
         ("ext://helper", None),
+        ("./relative.git", None),
+        ("../relative.git", None),
+        ("relative/repo.git", None),
         ("https://github.com/org/repo.git", Some("-bad-branch")),
     ] {
         let bad = node
