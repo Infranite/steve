@@ -118,6 +118,15 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             clean_opt(configured_goal);
         }
         DecisionPrompt::MergePullRequest { repo, .. } => clean(repo),
+        DecisionPrompt::InstallPlugin {
+            store,
+            plugin,
+            version,
+        } => {
+            clean(store);
+            clean(plugin);
+            clean_opt(version);
+        }
         DecisionPrompt::NoExecutor { items, .. } => {
             for item in items {
                 clean(&mut item.title);

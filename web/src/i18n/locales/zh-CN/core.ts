@@ -281,6 +281,27 @@ export default {
       "rejected": "拒绝",
       "unknown": "未知"
     },
+    "preauthorized": {
+      "title": "常规操作预授权",
+      "subtitle": "以下常规 Bot 操作按操作类型确定性判定，默认允许直接执行并在事项时间线上直接留痕，无需逐次弹卡审批。",
+      "statusCount": "{{enabled}}/{{total}} 已开启",
+      "classes": {
+        "public_repo_push": {
+          "name": "推公开仓分支",
+          "desc": "向已关联公开仓库推送非默认分支并开 PR；私有仓库和默认分支仍需主人批准。"
+        },
+        "plugin_repo_merge": {
+          "name": "合并插件仓 PR",
+          "desc": "在已配置为插件库的仓库中合并满足就绪条件的 PR；其他仓库仍需主人批准。"
+        },
+        "plugin_install": {
+          "name": "从已配置商店装插件",
+          "desc": "从已配置的插件库安装或升级插件；添加新插件库仍需主人批准。"
+        }
+      },
+      "guardrailTitle": "始终需要主人批准",
+      "guardrailSummary": "涉及凭据、沙箱边界或权限变更的操作永远不走预授权，照旧出决定卡；关闭任意开关后，对应操作会立即恢复逐次弹卡审批。"
+    },
     "delegated": {
       "title": "替我审批",
       "subtitle": "在 harness 原生权限之后担任第 2 层评审：仅对到达「待我决定」且不在硬红线内的打开卡片做单次低成本评审。",

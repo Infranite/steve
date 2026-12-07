@@ -171,3 +171,30 @@ test("handoff default audit actions render localized titles in zh-CN and en", as
     }
   }
 })
+
+test("permission policy and pre-authorized audit actions render localized titles in zh-CN and en", async () => {
+  const i18n = await import("../src/i18n/index.ts")
+  const w = { names: {}, purposes: {}, workspaceId: "default" }
+  const cases = [
+    ["permission_policy.set", null, "修改工作空间审批策略", "Workspace approval policy changed"],
+    ["preauthorized.public_repo_push", null, "预授权：推公开仓分支并开 PR", "Pre-authorized: pushed branch to public repo and opened PR"],
+    [
+      "preauthorized.public_repo_push",
+      { action: "push_branch_pr_open_failed" },
+      "预授权：推公开仓分支（开 PR 失败）",
+      "Pre-authorized: pushed branch to public repo (opening PR failed)",
+    ],
+    ["preauthorized.plugin_repo_merge", null, "预授权：合并插件仓 PR", "Pre-authorized: merged plugin repo PR"],
+    ["preauthorized.plugin_install", null, "预授权：从已配置商店装插件", "Pre-authorized: installed plugin from configured store"],
+  ]
+  for (const [action, detail, zhTitle, enTitle] of cases) {
+    const e = { id: 3, ts: 0, actor: "steve:preauthorized", action, target: "default", detail }
+    assert.equal(m.auditTitle(e, w), zhTitle)
+    await i18n.default.changeLanguage("en")
+    try {
+      assert.equal(m.auditTitle(e, w), enTitle)
+    } finally {
+      await i18n.default.changeLanguage("zh-CN")
+    }
+  }
+})

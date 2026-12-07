@@ -824,6 +824,7 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "nodes.harness_auto_upgrade",
         "nodes.vitals",
         "outbox.dispatch",
+        "plugins.decisions",
         "plugins.supervise",
         "prices.sync",
         "stats.refresh",

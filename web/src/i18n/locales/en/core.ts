@@ -276,6 +276,27 @@ export default {
       "rejected": "Rejected",
       "unknown": "Unknown"
     },
+    "preauthorized": {
+      "title": "Pre-authorized routine actions",
+      "subtitle": "These routine Bot actions are decided deterministically by action type. Enabled by default, they run without a per-action approval card and leave a visible trace on the item.",
+      "statusCount": "{{enabled}}/{{total}} enabled",
+      "classes": {
+        "public_repo_push": {
+          "name": "Push branch to public repository",
+          "desc": "Push a non-default branch and open a PR on a linked public repository; private repositories and default branches still ask the owner."
+        },
+        "plugin_repo_merge": {
+          "name": "Merge plugin repository PR",
+          "desc": "Merge a ready PR in a repository configured as a plugin library store; other repositories still ask the owner."
+        },
+        "plugin_install": {
+          "name": "Install plugin from configured store",
+          "desc": "Install or upgrade a plugin from an already-configured plugin store; adding new stores still asks the owner."
+        }
+      },
+      "guardrailTitle": "Always asks the owner",
+      "guardrailSummary": "Actions touching credentials, sandbox boundaries, or permissions are never pre-authorized and always open an approval card. Turning any switch off restores the per-action approval card."
+    },
     "delegated": {
       "title": "Delegated approval",
       "subtitle": "Layer 2 reviewer behind native harness permissions: evaluates open owner decision cards once unless blocked by hard red lines.",

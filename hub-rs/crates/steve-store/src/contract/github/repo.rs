@@ -612,6 +612,25 @@ pub fn set_last_delivery(c: &mut W<'_>, id: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Refreshes a linked repository's live visibility and default branch from GitHub.
+pub fn update_repo_metadata(
+    c: &mut W<'_>,
+    id: &str,
+    private: bool,
+    default_branch: &str,
+    now: i64,
+) -> Result<()> {
+    c.exec(
+        Query::update()
+            .table("gh_repos")
+            .value("private", i64::from(private))
+            .value("default_branch", default_branch)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
 /// Deletes the repo with its PRs, checks and issues (links and artifacts on items stay).
 pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
     let ws = repo_get(c, id)?.map(|r| r.workspace_id);

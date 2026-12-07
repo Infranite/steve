@@ -1805,6 +1805,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Upstream requests reported by a plugin via metrics.report. Labels: plugin.",
     ),
+    MetricSpec::counter(
+        "steve_preauthorized_actions_total",
+        Count,
+        "Routine Bot actions evaluated against workspace pre-authorizations. Labels: class (public_repo_push, plugin_repo_merge, plugin_install), outcome (executed, failed, approval_card).",
+    ),
+    MetricSpec::counter(
+        "steve_preauthorized_policy_updates_total",
+        Count,
+        "Owner updates to workspace routine Bot pre-authorization switches.",
+    ),
     MetricSpec::gauge(
         "steve_process_cpu_seconds",
         Seconds,

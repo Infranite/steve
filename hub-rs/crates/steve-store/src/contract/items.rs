@@ -126,9 +126,88 @@ pub fn add_timeline(c: &mut W<'_>, item: &str, text: &str, now: i64) -> Result<(
     store_timeline(c, item, "steve", "sys", text, None, None, now)
 }
 
+/// A coded system timeline line (`steve sys`) that emits `WorkEvent::Item` and renders through
+/// Hub i18n in the viewer's language.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sys_timeline_coded(
+    w: &mut W<'_>,
+    ws: &str,
+    item: &str,
+    session: Option<&str>,
+    code: &str,
+    params: &serde_json::Value,
+    fallback: &str,
+    now: i64,
+) -> Result<()> {
+    let params_str = serde_json::to_string(params)?;
+    store_timeline_coded(
+        w,
+        item,
+        "steve",
+        "sys",
+        fallback,
+        session,
+        None,
+        Some(code),
+        Some(&params_str),
+        now,
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: steve_types::ItemId::from(item.to_owned()),
+        },
+    ));
+    Ok(())
+}
+
 /// A progress report supplied by the item executor.
 pub fn add_progress(w: &mut W<'_>, item: &str, actor: &str, text: &str, at: i64) -> Result<()> {
     store_timeline(w, item, actor, "progress", text, None, None, at)
+}
+
+/// Records a visible, non-folded pre-authorized action trace on an item's timeline, emits
+/// `WorkEvent::Item`, and writes an audit record so nothing executed under pre-authorization is
+/// ever invisible.
+#[allow(clippy::too_many_arguments)]
+pub fn add_preauthorized_trace(
+    w: &mut W<'_>,
+    ws: &str,
+    item: &str,
+    session: Option<&str>,
+    class: steve_types::PreauthorizedActionClass,
+    summary: &str,
+    params: &serde_json::Value,
+    at: i64,
+) -> Result<()> {
+    let code = class.trace_code();
+    let params_str = serde_json::to_string(params)?;
+    store_timeline_coded(
+        w,
+        item,
+        steve_types::PREAUTHORIZED_APPROVAL_ACTOR,
+        steve_types::PREAUTHORIZED_TIMELINE_KIND,
+        summary,
+        session,
+        None,
+        Some(code),
+        Some(&params_str),
+        at,
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: steve_types::ItemId::from(item.to_owned()),
+        },
+    ));
+    w.audit(
+        ws,
+        steve_types::PREAUTHORIZED_APPROVAL_ACTOR,
+        code,
+        item,
+        params,
+    )?;
+    Ok(())
 }
 
 pub(crate) fn store_timeline_coded(

@@ -1,9 +1,9 @@
 import {
   ActivityIcon, ArchiveIcon, BotIcon, BrainIcon, BugIcon, CalendarClockIcon, CalendarDaysIcon,
   CalendarSearchIcon, CircleCheckIcon, ClipboardListIcon, ContactRoundIcon, CpuIcon, DownloadIcon,
-  FileCheckIcon, GitBranchIcon, GitForkIcon, GitPullRequestIcon, HistoryIcon, KeyRoundIcon, LibraryIcon,
+  FileCheckIcon, GitBranchIcon, GitForkIcon, GitMergeIcon, GitPullRequestIcon, HistoryIcon, KeyRoundIcon, LibraryIcon,
   LightbulbIcon, ListChecksIcon, ListPlusIcon, ListTodoIcon, MailIcon, MessageCircleQuestionIcon,
-  MessagesSquareIcon, MonitorIcon, NotebookPenIcon, PackageCheckIcon, PenLineIcon,
+  MessagesSquareIcon, MonitorIcon, NotebookPenIcon, PackageCheckIcon, PackagePlusIcon, PenLineIcon,
   RocketIcon, SearchIcon, SendIcon, ShieldCheckIcon, UserRoundIcon, WorkflowIcon, WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
@@ -49,7 +49,9 @@ const ICONS: Record<string, LucideIcon> = {
   steve_github_read: GitBranchIcon,
   steve_github_comment: MessagesSquareIcon,
   steve_github_open_pr: GitPullRequestIcon,
+  steve_github_merge_pr: GitMergeIcon,
   steve_github_open_issue: BugIcon,
+  steve_plugin_install: PackagePlusIcon,
   steve_mail_read: MailIcon,
   steve_mail_draft: PenLineIcon,
   steve_mail_send: SendIcon,

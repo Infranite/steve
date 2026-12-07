@@ -860,6 +860,7 @@ fn session_github_tools(
     Ok(&[
         "steve_github_read",
         steve_github::mcp::OPEN_PR,
+        steve_github::mcp::MERGE_PR,
         steve_github::mcp::OPEN_ISSUE,
     ])
 }
