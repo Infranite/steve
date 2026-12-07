@@ -544,9 +544,9 @@ pub fn binding_by_decision(
 }
 
 /// Update deterministic access verification facts on an existing binding and emit
-/// `ConfigEvent::Project`. Keeps legacy `projects.device_id` / `projects.path` synchronized inside
-/// the same transaction whenever binding `status` or `path` changes. Returns `None` if the
-/// binding row was removed concurrently.
+/// `ConfigEvent::Project`. Keeps `projects.device_id` / `projects.path` synchronized via
+/// `sync_project_checkout_columns_tx` inside the same transaction whenever binding `status` or
+/// `path` changes. Returns `None` if the binding row was removed concurrently.
 pub fn update_binding_access(
     w: &mut W<'_>,
     input: &UpdateProjectNodeBindingAccess<'_>,
