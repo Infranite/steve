@@ -166,7 +166,8 @@ fn close_takeover_notice(tx: &mut W<'_>, node_id: &str, now: i64) -> Result<()> 
         crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
         crate::notify::NoticeCloseReason::Recovered,
         now,
-    )
+    )?;
+    Ok(())
 }
 
 /// `from` → `to` for the owner's Node (confirm: pending → active, pause, resume).

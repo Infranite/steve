@@ -263,6 +263,14 @@ async fn admin_can_list_pause_resume_revoke_member_node_with_audit_and_owner_eve
     // replay) and rejects admin pause/resume/revoke and owner revoke with 409.
     h.store
         .devices()
+        .upsert(&steve_store::DeviceInfo {
+            id: "hub".into(),
+            name: "Hub Host Mini".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    h.store
+        .devices()
         .patch(
             "hub",
             &steve_store::DevicePatch {
@@ -511,8 +519,13 @@ async fn admin_can_list_pause_resume_revoke_member_node_with_audit_and_owner_eve
     // Verify audit trail records actor, owner, node_name, admin_action, and NAME_OF resolves usr_<16 hex> IDs.
     for action in ["node.pause", "node.resume", "node.revoke"] {
         let page = audit_entries(&h.store, ADMIN1, action);
-        assert_eq!(page.entries.len(), 1, "missing audit row for {action}");
-        let entry = &page.entries[0];
+        let entries: Vec<_> = page
+            .entries
+            .iter()
+            .filter(|e| e.target == member_node.as_str())
+            .collect();
+        assert_eq!(entries.len(), 1, "missing audit row for {action}");
+        let entry = entries[0];
         assert_eq!(entry.actor, ADMIN1);
         assert_eq!(entry.target, member_node.as_str());
         assert_eq!(entry.detail["actor"], ADMIN1);

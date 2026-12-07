@@ -363,6 +363,8 @@ fn takeover_notice_closes_on_resume_or_revoke_not_rotate() {
         ("n1", [1u8; 32], "fp1"),
         ("n2", [2u8; 32], "fp2"),
         ("n3", [3u8; 32], "fp3"),
+        ("n4", [4u8; 32], "fp4"),
+        ("n5", [5u8; 32], "fp5"),
     ];
     s.write::<_, StoreError>(|tx| {
         for (id, pk, fp) in keys {
@@ -402,9 +404,9 @@ fn takeover_notice_closes_on_resume_or_revoke_not_rotate() {
             .unwrap();
         (row.closed_at.is_some(), row.closed_by)
     };
-    assert_eq!(closed_by_for("n1"), (false, None));
-    assert_eq!(closed_by_for("n2"), (false, None));
-    assert_eq!(closed_by_for("n3"), (false, None));
+    for id in ["n1", "n2", "n3", "n4", "n5"] {
+        assert_eq!(closed_by_for(id), (false, None));
+    }
 
     // 1. Key rotation leaves n1 paused, so its takeover notice must stay open until resumed.
     s.write::<_, StoreError>(|tx| {
@@ -418,40 +420,62 @@ fn takeover_notice_closes_on_resume_or_revoke_not_rotate() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(closed_by_for("n1"), (false, None));
-    assert_eq!(closed_by_for("n2"), (false, None));
-    assert_eq!(closed_by_for("n3"), (false, None));
+    for id in ["n1", "n2", "n3", "n4", "n5"] {
+        assert_eq!(closed_by_for(id), (false, None));
+    }
 
-    // 1b. Resuming n1 after key rotation closes n1's notice (while n2 and n3 remain open).
+    // 1b. Owner resume closes n1's notice (while n2..n5 remain open).
     s.write::<_, StoreError>(|tx| {
         assert!(set_state(tx, "n1", U1, "paused", "active")?);
         Ok(())
     })
     .unwrap();
     assert_eq!(closed_by_for("n1"), (true, Some("recovered".into())));
-    assert_eq!(closed_by_for("n2"), (false, None));
-    assert_eq!(closed_by_for("n3"), (false, None));
+    for id in ["n2", "n3", "n4", "n5"] {
+        assert_eq!(closed_by_for(id), (false, None));
+    }
 
-    // 2. Admin resume closes n2's notice as well.
+    // 2. Owner resume closes n2's notice as well.
     s.write::<_, StoreError>(|tx| {
-        assert!(matches!(
-            set_state_admin(tx, "n2", "paused", "active")?,
-            AdminNodeMutation::Applied(_)
-        ));
+        assert!(set_state(tx, "n2", U1, "paused", "active")?);
         Ok(())
     })
     .unwrap();
     assert_eq!(closed_by_for("n2"), (true, Some("recovered".into())));
-    assert_eq!(closed_by_for("n3"), (false, None));
+    for id in ["n3", "n4", "n5"] {
+        assert_eq!(closed_by_for(id), (false, None));
+    }
 
-    // 3. Admin/owner revoke closes n3's notice.
+    // 3. Owner revoke closes n3's notice.
+    s.write::<_, StoreError>(|tx| {
+        assert!(revoke(tx, "n3", U1, 20)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n3"), (true, Some("recovered".into())));
+    assert_eq!(closed_by_for("n4"), (false, None));
+    assert_eq!(closed_by_for("n5"), (false, None));
+
+    // 4. Hub admin resume closes n4's notice.
     s.write::<_, StoreError>(|tx| {
         assert!(matches!(
-            revoke_admin(tx, "n3", U_ADMIN, 20)?,
+            set_state_admin(tx, "n4", "paused", "active")?,
             AdminNodeMutation::Applied(_)
         ));
         Ok(())
     })
     .unwrap();
-    assert_eq!(closed_by_for("n3"), (true, Some("recovered".into())));
+    assert_eq!(closed_by_for("n4"), (true, Some("recovered".into())));
+    assert_eq!(closed_by_for("n5"), (false, None));
+
+    // 5. Hub admin revoke closes n5's notice.
+    s.write::<_, StoreError>(|tx| {
+        assert!(matches!(
+            revoke_admin(tx, "n5", U_ADMIN, 20)?,
+            AdminNodeMutation::Applied(_)
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(closed_by_for("n5"), (true, Some("recovered".into())));
 }
