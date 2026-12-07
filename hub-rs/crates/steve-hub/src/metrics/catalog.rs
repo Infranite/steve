@@ -823,11 +823,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Gateway calls that timed out. Labels: phase (queue, first_byte, execution, unknown).",
     ),
     MetricSpec::counter(
-        "steve_github_analysis_blocked_total",
-        Count,
-        "GitHub PR review / issue triage analyses blocked by an unavailable or outdated harness. Labels: reason (cli_too_old, component_too_old, auth_required, adapter_missing, not_installed, installing, initialize_failed, session_probe_failed, setup_unavailable).",
-    ),
-    MetricSpec::counter(
         "steve_github_app_manifest_total",
         Count,
         "GitHub App manifest flow transitions. Labels: stage (start, callback, installed), outcome (ok, error).",

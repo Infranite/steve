@@ -2148,7 +2148,7 @@ async fn multiple_apps_list_repos_suggest_links_and_isolate_webhooks() {
     let rows = h
         .env
         .store()
-        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20))
         .expect("deliveries");
     let row = rows
         .iter()
@@ -2204,7 +2204,7 @@ async fn webhook_for_unbound_repository_is_ignored_without_side_effects() {
     let rows = h
         .env
         .store()
-        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20))
         .expect("deliveries");
     for id in [&d_pr.id, &d_issue.id] {
         let row = rows
