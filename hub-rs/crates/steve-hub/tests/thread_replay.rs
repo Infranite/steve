@@ -1256,8 +1256,17 @@ async fn w34_thread_replay_hub_proj_06_flowback_card_move_zero_projection_diff()
                 title: "回流测试".into(),
                 goal: "回流".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![e.store.tags().kinds(WS).unwrap().remove(0).id],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

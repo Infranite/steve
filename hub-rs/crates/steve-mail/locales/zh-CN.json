@@ -32,6 +32,7 @@
   "mail.draft.no_recipients": "还没有收件人",
   "mail.draft.not_waiting": "这封邮件没有在等待发出",
   "mail.draft.outlook_limit": "Outlook 账号一次最多发 3 MB 附件",
+  "mail.intake.option.thread_mute": "此邮件往来静音",
   "mail.item.create_failed": "建事项失败：%{error}",
   "mail.item.no_main_bot": "没有主 Bot",
   "mail.list_sep": "、",

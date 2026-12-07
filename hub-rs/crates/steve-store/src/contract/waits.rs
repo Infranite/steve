@@ -143,14 +143,7 @@ pub fn default_decision_contract(
         ("chan_message", "approve") => limit_ms(r, &d.workspace_id, WaitKind::ChannelDraft)?,
         ("mail_draft", _) => limit_ms(r, &d.workspace_id, WaitKind::MailDraft)?,
         ("flow_step", _) => limit_ms(r, &d.workspace_id, WaitKind::FlowWait)?,
-        ("item", "propose")
-            if matches!(
-                d.question_template,
-                Some(steve_types::DecisionPrompt::BotNoticeProposal(_))
-            ) =>
-        {
-            steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS
-        }
+        (steve_types::ITEM_PROPOSAL_SUBJECT_TYPE, "propose") => steve_types::ITEM_PROPOSAL_WAIT_MS,
         _ => limit_ms(r, &d.workspace_id, WaitKind::Decision)?,
     };
     WaitContract::bounded(WaitOwner::Owner, created, limit, WaitTimeoutAction::Close)
@@ -673,9 +666,6 @@ pub fn expire_gh_effects(w: &mut W<'_>, now: i64, limit: u64) -> Result<usize> {
             .parse::<WaitTimeoutAction>()
             .unwrap_or(WaitTimeoutAction::EscalateToOwner);
         let decision = super::decisions::get(w, &decision_id)?;
-        if let Some(ref d) = decision {
-            super::github::emit_analysis_item_if_comment_decision(w, d);
-        }
         let item_id = decision.and_then(|d| d.item_id);
         if action == WaitTimeoutAction::EscalateToOwner {
             DecisionRows(w).open(&NewDecision {

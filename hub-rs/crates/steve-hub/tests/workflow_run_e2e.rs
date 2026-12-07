@@ -709,9 +709,16 @@ impl Env {
                     goal: "Complete workflow".into(),
                     bot_id: "steve".into(),
                     project_id,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
                     requested_by: Some("owner".into()),
-                    ..Default::default()
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "owner".into() },
+                    },
                 },
             )
             .unwrap()
@@ -4712,9 +4719,17 @@ async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_
                 title: "Parent on coder".into(),
                 goal: "Ensure parent bot is excluded from review".into(),
                 bot_id: "coder".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![tag],
                 requested_by: Some("owner".into()),
-                ..Default::default()
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "owner".into() },
+                },
             },
         )
         .unwrap()
@@ -4808,13 +4823,33 @@ async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
         .core
         .create_item(steve_core::CreateItem {
             ws: WS.into(),
-            title: "Multi-part feature with protocol example".into(),
             goal: "Implement Part A and Part B then verify with independent review".into(),
+            title: "Multi-part feature with protocol example".into(),
             bot: Some("steve".into()),
+            team: None,
+            node: None,
+            node_tags: vec![],
+            required_specialties: vec![],
+            excluded_bots: vec![],
             project: Some(None),
+            source: None,
+            parent: None,
             tag_ids: vec![tag],
+            deps: vec![],
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: vec![],
             actor: Some("owner".into()),
-            ..Default::default()
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: "owner".into(),
+            }),
         })
         .unwrap();
     let parent_sess = env.store.sessions().of_item(&parent.id).unwrap().remove(0);

@@ -39,7 +39,18 @@ fn seed_item(store: &steve_store::Store, title: &str) -> String {
                 title: title.into(),
                 goal: "goal".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()

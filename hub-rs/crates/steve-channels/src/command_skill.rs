@@ -153,11 +153,9 @@ impl Channels {
                             sender_name: m.sender_name.clone(),
                             act: crate::rules::Act::Reply,
                             rule: None,
-                            muted: set.muted,
+                            participation_mode: set.participation_mode,
                             trigger: Some(command.instruction),
                             burst_message_ids: Vec::new(),
-                            proposal_prompt: None,
-                            proposal_draft: None,
                         }),
                         from_self: command.from_self,
                     }))
@@ -522,11 +520,9 @@ mod tests {
             sender_name: "李雷".into(),
             act: crate::rules::Act::Reply,
             rule: None,
-            muted: false,
+            participation_mode: steve_types::ParticipationMode::Active,
             trigger: Some("看下告警".into()),
             burst_message_ids: Vec::new(),
-            proposal_prompt: None,
-            proposal_draft: None,
         }
     }
 

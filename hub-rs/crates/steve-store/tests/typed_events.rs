@@ -105,7 +105,18 @@ fn real_work_producers_keep_scope_through_mutation_and_deletion() {
                     title: "Work".into(),
                     goal: "Result".into(),
                     bot_id: bot.id.clone(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()
@@ -261,7 +272,18 @@ fn annotations_tags_and_rollback_preserve_the_changed_rows_workspace() {
                     title: "Notes".into(),
                     goal: "Review".into(),
                     bot_id: bot.id,
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()

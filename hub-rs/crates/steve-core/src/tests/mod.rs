@@ -118,17 +118,24 @@ impl Kit {
             .item_create(
                 WS,
                 &NewItem {
-                    tags: self.task_tags(WS),
                     title: "t".into(),
                     goal: "g".into(),
                     bot_id: "dev".into(),
                     project_id: project.map(String::from),
+                    kind: None,
                     phase: Some(match status {
                         "pause" => steve_types::ItemPhase::Paused,
                         "prop" | "propose" => steve_types::ItemPhase::Ready,
                         _ => steve_types::ItemPhase::Active,
                     }),
-                    ..Default::default()
+                    source: None,
+                    parent: None,
+                    tags: self.task_tags(WS),
+                    requested_by: Some("me".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()

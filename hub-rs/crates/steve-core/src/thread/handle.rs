@@ -1474,7 +1474,7 @@ impl Core {
         let ws = &task.workspace_id;
         let mid = &task.origin_message_id;
         let _one = lock(&self.0.thread.acting);
-        match self.thread_item_once(ThreadItem {
+        match self.thread_item_intake(ThreadItem {
             ws,
             origin: mid,
             dispatch_slot: "",
@@ -1495,7 +1495,11 @@ impl Core {
             start: conv.start,
             by: task.user_id.clone(),
         }) {
-            Ok((item, already, disp_id)) => {
+            Ok(super::offer::ThreadItemOutcome::Item {
+                item,
+                already,
+                dispatch_ref_id: disp_id,
+            }) => {
                 if already {
                     self.commit_simple(
                         task,
@@ -1539,6 +1543,40 @@ impl Core {
                     Some(handoff::NEEDS_TOOLS_OUTCOME),
                     Some(&item.id),
                     ReceiptDispatch::Dispatched(&disp_id),
+                    None,
+                    None,
+                )?;
+                Ok(())
+            }
+            Ok(super::offer::ThreadItemOutcome::Deferred(outcome)) => {
+                let (route_outcome, reply_text, decision_id) = match outcome {
+                    steve_types::IntakeOutcome::Proposed { decision_id }
+                    | steve_types::IntakeOutcome::Folded { decision_id } => (
+                        "proposed",
+                        Some("这件事我先记下，待主人确认后再建事项。"),
+                        Some(decision_id),
+                    ),
+                    steve_types::IntakeOutcome::Muted
+                    | steve_types::IntakeOutcome::RateLimited
+                    | steve_types::IntakeOutcome::Created { .. } => ("recorded", None, None),
+                };
+                let meta = json!({
+                    "origin": mid,
+                    "decision_id": decision_id,
+                    "steps": lock(steps).json(now() - t0),
+                });
+                self.commit_simple(
+                    task,
+                    lease,
+                    false,
+                    "answered",
+                    reply_text,
+                    None,
+                    meta,
+                    info,
+                    Some(route_outcome),
+                    None,
+                    ReceiptDispatch::NoDispatch,
                     None,
                     None,
                 )?;
@@ -1913,39 +1951,79 @@ impl Core {
             json!({"title": r.title, "bot": bot, "project": r.project, "tags": tag_ids, "files": files.len()}),
         );
         let initial_deps = merge_blocking_deps(ws, db, &[], extra_relations);
-        let (item, already, disp_id) = {
-            let _one = lock(&self.0.thread.acting);
-            let res = self.thread_item_once(ThreadItem {
-                ws,
-                origin: mid,
-                dispatch_slot: "",
-                title: r.title.clone(),
-                title_fallback: r.title_fallback,
-                goal,
-                bot,
-                node: None,
-                node_tags: Vec::new(),
-                placement_reason: None,
-                placement_why: None,
-                project: if r.explicit_no_project {
-                    Some(None)
-                } else {
-                    r.project.clone().map(Some)
-                },
-                tags: tag_ids.clone(),
-                deps: initial_deps,
-                files: files.to_vec(),
-                from_question: r.signals.iter().any(|s| s == "question"),
-                answer: None,
-                start,
-                by: user.map(String::from),
-            });
-            Steps::end(
-                steps,
-                i,
-                res,
-                |(i, _, _)| json!({"item": i.id, "bot": i.bot_id, "project": i.project_id}),
-            )?
+        let _one = lock(&self.0.thread.acting);
+        let res = self.thread_item_intake(ThreadItem {
+            ws,
+            origin: mid,
+            dispatch_slot: "",
+            title: r.title.clone(),
+            title_fallback: r.title_fallback,
+            goal,
+            bot,
+            node: None,
+            node_tags: Vec::new(),
+            placement_reason: None,
+            placement_why: None,
+            project: if r.explicit_no_project {
+                Some(None)
+            } else {
+                r.project.clone().map(Some)
+            },
+            tags: tag_ids.clone(),
+            deps: initial_deps,
+            files: files.to_vec(),
+            from_question: r.signals.iter().any(|s| s == "question"),
+            answer: None,
+            start,
+            by: user.map(String::from),
+        });
+        let (item, already, disp_id) = match Steps::end(steps, i, res, |out| match out {
+            super::offer::ThreadItemOutcome::Item { item, .. } => {
+                json!({"item": item.id, "bot": item.bot_id, "project": item.project_id})
+            }
+            super::offer::ThreadItemOutcome::Deferred(o) => {
+                json!({"outcome": o.as_str()})
+            }
+        })? {
+            super::offer::ThreadItemOutcome::Item {
+                item,
+                already,
+                dispatch_ref_id,
+            } => (item, already, dispatch_ref_id),
+            super::offer::ThreadItemOutcome::Deferred(outcome) => {
+                let (route_outcome, reply_text, decision_id) = match outcome {
+                    steve_types::IntakeOutcome::Proposed { decision_id }
+                    | steve_types::IntakeOutcome::Folded { decision_id } => (
+                        "proposed",
+                        Some("这件事我先记下，待主人确认后再建事项。"),
+                        Some(decision_id),
+                    ),
+                    steve_types::IntakeOutcome::Muted
+                    | steve_types::IntakeOutcome::RateLimited
+                    | steve_types::IntakeOutcome::Created { .. } => ("recorded", None, None),
+                };
+                let meta = json!({
+                    "origin": mid,
+                    "decision_id": decision_id,
+                    "steps": lock(steps).json(now() - t0),
+                });
+                self.commit_simple(
+                    task,
+                    lease,
+                    false,
+                    "answered",
+                    reply_text,
+                    None,
+                    meta,
+                    info,
+                    Some(route_outcome),
+                    None,
+                    ReceiptDispatch::NoDispatch,
+                    None,
+                    None,
+                )?;
+                return Ok(());
+            }
         };
         if already {
             self.commit_simple(

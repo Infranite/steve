@@ -24,12 +24,11 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemAnalysisReport, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
 import { itemDisplayStatusOf, itemState } from "./item-state"
-import { isClosedAnalysisReport } from "./analysis-report"
 
 /* ───────── view types (from the prototype) ───────── */
 export type Sess = { id: string; n: number; item: string | null; b: string | null; h?: string; harness?: string; nativeId?: string | null; cwd?: string; m?: string; reasoningEffort?: ReasoningEffort | null; effortMapping?: EffortMapping | null; contextKnown?: boolean; /** the context in tokens, as the harness reported it: used and the window's size */ ctxUsed?: number; ctxSize?: number; st: "run" | "wait" | "idle" | "ended"; title: string; dur: string; ctx: number; src: string; up: string; /** status updated (ms), not execution activity */ at?: number; from?: string | null; fork?: { s: string; at: number }; queue: RQueued[]; ro?: boolean; device: string; node?: string; queued: number; busy: boolean; /** its next turn waits for room on its device */ room?: SessionWaiting | null
@@ -75,8 +74,6 @@ export type Item = {
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
-  isAnalysisReport: boolean
-  analysisReport?: ItemAnalysisReport
   thread?: { follow: boolean; origin_msg: string } | null
 }
 export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
@@ -400,7 +397,7 @@ function orphanOf(d: DecisionView): Orphan {
   const cached = orphansByView.get(d)
   if (cached) return cached
   const s = d.session_id ? sessionView(d.session_id) : undefined, w = waitOf(d)
-  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", awaitingDecision: true, hasQueued: false, waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", source: "chat" as ItemSourceKind, src: [t("core:orphan.source"), "chat"] as [string, ItemSourceKind], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, projNext: false, detail: false, isAnalysisReport: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
+  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", awaitingDecision: true, hasQueued: false, waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", source: "chat" as ItemSourceKind, src: [t("core:orphan.source"), "chat"] as [string, ItemSourceKind], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
   const card = { i, w }; orphansByView.set(d, card); return card
 }
 /* what was chosen on a module card (signals, flows, vault, connections); a flow_step choice is its own label */
@@ -486,7 +483,7 @@ function choiceLabel(d: DecisionView) {
     return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
   }
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
-  if (d.subject_type === "space") return (r.choice ?? r.answer) === "mute" ? t("core:choice.mute") : t("core:choice.setup")
+  if (d.subject_type === "space") return (r.choice ?? r.answer) === "record_only" ? t("channels:ruleSuggestion.recordOnly") : t("channels:ruleSuggestion.keep")
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
@@ -497,8 +494,15 @@ function choiceLabel(d: DecisionView) {
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.kind === "confirm") return r.choice === "yes" ? t("core:choice.confirmYes") : t("core:choice.confirmNo")
   if (d.kind === "propose") {
-    if (r.choice === "set_record") return t("core:choice.botNoticeSetRecord")
-    if (r.choice === "set_item") return t("core:choice.botNoticeSetItem")
+    if (d.subject_type === "item_proposal") {
+      if (r.choice === "create") return t("core:choice.itemProposalCreate")
+      if (r.choice === "dismiss") return t("core:choice.proposeNo")
+      const extras = d.question.kind === "key" && d.question.template.code === "item_proposal"
+        ? d.question.template.extra_options
+        : undefined
+      const matched = extras?.find((o) => o.id === r.choice)
+      return matched ? matched.label : String(r.choice ?? t("core:choice.handled"))
+    }
     return r.choice === "yes" ? t("core:choice.proposeYes") : t("core:choice.proposeNo")
   }
   if (MODULE_CHOICE_SUBJECTS.has(d.subject_type)) return MODULE_CHOICE[r.choice] ?? String(r.choice ?? t("core:choice.handled"))
@@ -628,8 +632,6 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     hasQueued: !!i.waits?.includes("queued"),
     waitingSubtasks: !!i.waits?.includes("workflow"),
     placement: i.placement,
-    isAnalysisReport: !!i.is_analysis_report,
-    analysisReport: i.analysis_report,
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],
     get queued() { return itemWork(i.id).queued }, get q() { const a = act(); return a ? sessOf(a).queue : emptyQueue }, get qs() { return act()?.id ?? null },
@@ -1544,7 +1546,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   flow_run: ["retry", "drop", "continue_once", "stop"],
   secret_use: ["once", "grant_1h", "grant_8h", "grant_24h", "deny"],
   connection: ["pause"],
-  space: ["open", "mute"],
+  space: ["record_only", "keep"],
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
@@ -1557,6 +1559,13 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {
+  if (w.subject === "item_proposal") {
+    if (c === "create") return t("core:decided.itemProposalCreate")
+    if (c === "dismiss") return t("core:decided.any.no")
+    const extras = w.prompt?.code === "item_proposal" ? w.prompt.extra_options : undefined
+    const matched = extras?.find((o) => o.id === c)
+    return matched ? matched.label : t("core:decided.handled")
+  }
   const m = DECIDED_BY_SUBJECT[w.subject]
   if (typeof m === "function") return m(c)
   if (m?.includes(c)) return t(`core:decided.${w.subject}.${c}` as "core:decided.signal.done")
@@ -1951,9 +1960,6 @@ export function setSetting(p: Record<string, string>, msg = t("common:state.save
 
 export const itemDisplayState = (item: Item) => itemState(item, itemRunning(item.id))
 export const itemDisplayStatus = (item: Item): Item["st"] => itemDisplayStatusOf(itemDisplayState(item))
-/** Single source of truth excluding closed GitHub analysis reports from "done" work surfaces. */
-export const isClosedReportItem = (item: Item): boolean =>
-  isClosedAnalysisReport(itemDisplayState(item).kind, item.isAnalysisReport)
 
 /* ───────── relation graph model ───────── */
 export type GNode = { id: string; k: "item" | "sess" | "proj" | "missing"; title: string; st: string; n?: number; b?: string | null; project?: string | null; itemId?: string | null; group?: string; arch?: boolean; sourceAt?: number }

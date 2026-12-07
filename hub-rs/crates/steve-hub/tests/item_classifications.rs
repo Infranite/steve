@@ -31,6 +31,27 @@ use steve_types::{
 
 const SSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+fn req_item(title: impl Into<String>, tags: Vec<String>) -> NewItem {
+    NewItem {
+        title: title.into(),
+        goal: "g".into(),
+        bot_id: "steve".into(),
+        project_id: None,
+        kind: None,
+        phase: None,
+        source: None,
+        parent: None,
+        tags,
+        requested_by: Some("usr_dev".into()),
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Requested {
+            by: steve_types::RequestedBy::Member {
+                id: "usr_dev".into(),
+            },
+        },
+    }
+}
+
 struct Env {
     _home: tempfile::TempDir,
     base: String,
@@ -270,16 +291,7 @@ async fn item_wait_decision_matches_open_decisions_and_updates_live() {
     let item = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "decision wait item".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("decision wait item", vec![tag]))
         .unwrap()
         .unwrap();
 
@@ -427,12 +439,8 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
         .create(
             WS,
             &NewItem {
-                title: "project switch item".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
                 project_id: Some(p1.id.clone()),
-                tags: vec![tag.clone()],
-                ..Default::default()
+                ..req_item("project switch item", vec![tag.clone()])
             },
         )
         .unwrap()
@@ -540,16 +548,7 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
     let closed_item = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "closed cwd-null item".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("closed cwd-null item", vec![tag]))
         .unwrap()
         .unwrap();
     e.store
@@ -616,16 +615,7 @@ async fn item_release_status_matches_marks_and_notice_dismissal() {
     let item = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "release item".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag.clone()],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("release item", vec![tag.clone()]))
         .unwrap()
         .unwrap();
 
@@ -882,16 +872,7 @@ async fn item_release_status_matches_marks_and_notice_dismissal() {
     let closed_released = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "closed released".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag.clone()],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("closed released", vec![tag.clone()]))
         .unwrap()
         .unwrap();
     let d_rel = e
@@ -922,16 +903,7 @@ async fn item_release_status_matches_marks_and_notice_dismissal() {
     let closed_failed = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "closed failed".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("closed failed", vec![tag]))
         .unwrap()
         .unwrap();
     let d_fail = e
@@ -994,16 +966,7 @@ async fn item_wait_queued_matches_all_non_ended_sessions_and_updates_live() {
     let item = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "queued wait item".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("queued wait item", vec![tag]))
         .unwrap()
         .unwrap();
 
@@ -1143,12 +1106,8 @@ async fn item_source_kind_parity_and_strict_rejection() {
     let retired = e.store.items().create(
         WS,
         &NewItem {
-            title: "retired workflow".into(),
-            goal: "g".into(),
-            bot_id: "steve".into(),
             source: Some(("Workflow".into(), ItemSourceKind::Workflow)),
-            tags: vec![tag.clone()],
-            ..Default::default()
+            ..req_item("retired workflow", vec![tag.clone()])
         },
     );
     assert!(
@@ -1175,12 +1134,8 @@ async fn item_source_kind_parity_and_strict_rejection() {
             .create(
                 WS,
                 &NewItem {
-                    title: format!("src-{}", kind.as_str()),
-                    goal: "g".into(),
-                    bot_id: "steve".into(),
                     source: Some((format!("label-{}", kind.as_str()), kind)),
-                    tags: vec![tag.clone()],
-                    ..Default::default()
+                    ..req_item(format!("src-{}", kind.as_str()), vec![tag.clone()])
                 },
             )
             .unwrap()
@@ -1191,16 +1146,7 @@ async fn item_source_kind_parity_and_strict_rejection() {
     let wf_item = e
         .store
         .items()
-        .create(
-            WS,
-            &NewItem {
-                title: "historical workflow".into(),
-                goal: "g".into(),
-                bot_id: "steve".into(),
-                tags: vec![tag],
-                ..Default::default()
-            },
-        )
+        .create(WS, &req_item("historical workflow", vec![tag]))
         .unwrap()
         .unwrap();
     e.store
@@ -1425,16 +1371,7 @@ async fn decision_release_status_parity_across_views_and_settle() {
         let item = e
             .store
             .items()
-            .create(
-                WS,
-                &NewItem {
-                    title: format!("rel-{name}"),
-                    goal: "g".into(),
-                    bot_id: "steve".into(),
-                    tags: vec![tag.clone()],
-                    ..Default::default()
-                },
-            )
+            .create(WS, &req_item(format!("rel-{name}"), vec![tag.clone()]))
             .unwrap()
             .unwrap();
         let dec = e
@@ -1613,11 +1550,8 @@ async fn projection_isolates_corrupt_item_source_rows_without_stalling() {
             .create(
                 WS,
                 &NewItem {
-                    title: title.into(),
                     goal: title.into(),
-                    bot_id: "steve".into(),
-                    tags: vec![tag.clone()],
-                    ..Default::default()
+                    ..req_item(title, vec![tag.clone()])
                 },
             )
             .unwrap()

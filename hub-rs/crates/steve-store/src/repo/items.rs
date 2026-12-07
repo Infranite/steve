@@ -7,10 +7,10 @@ use super::Cached;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use super::{Sets, all, file_refs, next_counter, one, revision, to_json};
+use super::{Sets, all, file_refs, must, next_counter, one, revision, to_json};
 use crate::types::{double, json_or};
 use crate::{
-    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store,
+    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store, StoreError,
     TimelineEntry, Workspace, now, uid,
 };
 
@@ -33,7 +33,8 @@ impl Store {
 }
 
 /// Fields supplied when creating an item.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Intentionally omits [`Default`] so every caller must supply an explicit [`steve_types::ItemOrigin`].
+#[derive(Debug, Clone, Deserialize)]
 pub struct NewItem {
     pub title: String,
     pub goal: String,
@@ -55,6 +56,8 @@ pub struct NewItem {
     /// True when `title` is a deterministic fallback and should be highlighted for renaming (#671).
     #[serde(default)]
     pub title_fallback: bool,
+    /// Required typed origin (`requested`, approved `inferred`, or `derived`).
+    pub origin: steve_types::ItemOrigin,
 }
 
 /// Editable item metadata. Cycle changes use the lifecycle repository.
@@ -183,76 +186,192 @@ impl Items<'_> {
     /// Goal version 1 is written with it.
     pub fn create(&self, ws: &str, p: &NewItem) -> Result<Option<Item>> {
         self.0.write_conn(|w| {
-            let kind = p.kind.as_deref().unwrap_or("task");
-            let prefix = one(w.c, "SELECT * FROM workspaces WHERE id = ?", [ws], Workspace::from_row)?
-                .map(|w| w.item_prefix)
-                .unwrap_or_else(|| "ST".into());
-            let task = kind == "task";
-            /* checked before anything is written: a refused set leaves no item behind */
-            let tags = if task {
-                super::kinds::ensure(w, ws)?;
-                super::kinds::checked(w.c, ws, &p.tags)?
-            } else {
-                p.tags.clone()
-            };
             let transaction = w.tx()?;
-            let tx = transaction.connection();
-            let no = if task { next_counter(tx, &format!("item:{prefix}"))? } else { 0 };
-            let id = if task { format!("{prefix}-{no}") } else { uid("chat") };
-            let t = now();
-            let source = match &p.source {
-                Some((label, kind)) => {
-                    if !kind.is_creatable() {
-                        return Err(crate::ItemSourceError::RetiredKind {
-                            code: kind.as_str().to_owned(),
-                        }
-                        .into());
-                    }
-                    to_json(&(label, kind))?
-                }
-                None => to_json(&("对话", steve_types::ItemSourceKind::Chat))?,
-            };
-            let parent = p.parent.as_ref().map(to_json).transpose()?;
-            tx.run(
-                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by, title_fallback) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?, ?)",
-                params![
-                    id,
-                    ws,
-                    no,
-                    kind,
-                    p.title,
-                    p.phase.unwrap_or_default().as_str(),
-                    p.bot_id,
-                    p.project_id,
-                    source,
-                    parent,
-                    t,
-                    t,
-                    p.requested_by,
-                    p.title_fallback
-                ],
+            let mut emitted = Vec::new();
+            let item = create_on(
+                self.0,
+                transaction.connection(),
+                &mut |e| emitted.push(e),
+                ws,
+                p,
             )?;
-            super::put_item_tags(tx, &id, &tags)?;
-            tx.run("INSERT INTO item_goals (item_id, version, text, created) VALUES (?, 1, ?, ?)", params![id, p.goal, t])?;
-            if task {
-                // stats: the item's first status
-                mark_phase_change(tx, ws, &id, t, None, p.phase.unwrap_or_default().as_str())?;
-            }
-            let until = crate::diagnostics::capture_created(tx, ws, &id, t);
             transaction.commit()?;
-            if let Some(until) = until {
-                self.0.stage_diagnostic_until(until);
+            for event in emitted {
+                w.publish(event);
             }
-            w.publish(steve_types::DomainEvent::from(
-                steve_types::WorkEvent::Item {
-                    ws: ws.into(),
-                    id: id.clone().into(),
-                },
-            ));
-            one(w.c, ITEM, [&id], Item::from_row)
+            Ok(Some(item))
         })
     }
 
+    /// Creates an item inside an existing storage-contract transaction [`crate::W`].
+    pub fn create_in(w: &mut crate::W<'_>, ws: &str, p: &NewItem) -> Result<Item> {
+        w.scope(|w| {
+            let mut emitted = Vec::new();
+            let item = create_on(w.store, w.conn, &mut |e| emitted.push(e), ws, p)?;
+            for event in emitted {
+                w.emit(event);
+            }
+            Ok(item)
+        })
+    }
+}
+
+fn validate_origin(
+    conn: &rusqlite::Connection,
+    ws: &str,
+    origin: &steve_types::ItemOrigin,
+) -> Result<(&'static str, Option<String>, Option<String>)> {
+    use steve_types::{InferredApproval, ItemOrigin, RequestedBy};
+    match origin {
+        ItemOrigin::Requested { by } => {
+            let valid = match by {
+                RequestedBy::Member { id } => !id.trim().is_empty(),
+                RequestedBy::Schedule { flow_id } => !flow_id.trim().is_empty(),
+                RequestedBy::Automation { source } => !source.trim().is_empty(),
+            };
+            if !valid {
+                return Err(StoreError::Rejected(
+                    "requested item origin requires a non-empty actor".into(),
+                ));
+            }
+            Ok((origin.code(), None, None))
+        }
+        ItemOrigin::Derived { parent } => {
+            if parent.trim().is_empty() {
+                return Err(StoreError::Rejected(
+                    "derived item origin requires a non-empty parent".into(),
+                ));
+            }
+            Ok((origin.code(), None, None))
+        }
+        ItemOrigin::Inferred { approval } => match approval {
+            InferredApproval::Proposal { proposal_id } => {
+                if proposal_id.trim().is_empty() {
+                    return Err(StoreError::Rejected(
+                        "inferred proposal item requires non-empty proposal_id".into(),
+                    ));
+                }
+                let exists = super::exists(
+                    conn,
+                    "SELECT 1 FROM item_proposals WHERE id = ? AND workspace_id = ? AND status = 'open'",
+                    [proposal_id.as_str(), ws],
+                )?;
+                if !exists {
+                    return Err(StoreError::Rejected(format!(
+                        "inferred item proposal {proposal_id} does not exist in workspace {ws}"
+                    )));
+                }
+                Ok((origin.code(), Some(proposal_id.clone()), None))
+            }
+            InferredApproval::SourceDirect {
+                source_ref,
+                authorized_by,
+            } => {
+                if authorized_by.trim().is_empty() {
+                    return Err(StoreError::Rejected(
+                        "source-direct inferred item requires non-empty authorized_by".into(),
+                    ));
+                }
+                Ok((origin.code(), None, Some(to_json(source_ref)?)))
+            }
+        },
+    }
+}
+
+fn create_on(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    emit: &mut impl FnMut(steve_types::BusEvent),
+    ws: &str,
+    p: &NewItem,
+) -> Result<Item> {
+    let (origin_code, proposal_id, origin_source_ref) = validate_origin(conn, ws, &p.origin)?;
+    let kind = p.kind.as_deref().unwrap_or("task");
+    let prefix = one(
+        conn,
+        "SELECT * FROM workspaces WHERE id = ?",
+        [ws],
+        Workspace::from_row,
+    )?
+    .map(|w| w.item_prefix)
+    .unwrap_or_else(|| "ST".into());
+    let task = kind == "task";
+    /* checked before anything is written: a refused set leaves no item behind */
+    let tags = if task {
+        super::kinds::ensure_on(conn, emit, ws)?;
+        super::kinds::checked(conn, ws, &p.tags)?
+    } else {
+        p.tags.clone()
+    };
+    let no = if task {
+        next_counter(conn, &format!("item:{prefix}"))?
+    } else {
+        0
+    };
+    let id = if task {
+        format!("{prefix}-{no}")
+    } else {
+        uid("chat")
+    };
+    let t = now();
+    let source = match &p.source {
+        Some((label, kind)) => {
+            if !kind.is_creatable() {
+                return Err(crate::ItemSourceError::RetiredKind {
+                    code: kind.as_str().to_owned(),
+                }
+                .into());
+            }
+            to_json(&(label, kind))?
+        }
+        None => to_json(&("对话", steve_types::ItemSourceKind::Chat))?,
+    };
+    let parent = p.parent.as_ref().map(to_json).transpose()?;
+    conn.run(
+        "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by, title_fallback, origin, proposal_id, origin_source_ref) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            id,
+            ws,
+            no,
+            kind,
+            p.title,
+            p.phase.unwrap_or_default().as_str(),
+            p.bot_id,
+            p.project_id,
+            source,
+            parent,
+            t,
+            t,
+            p.requested_by,
+            p.title_fallback,
+            origin_code,
+            proposal_id,
+            origin_source_ref
+        ],
+    )?;
+    super::put_item_tags(conn, &id, &tags)?;
+    conn.run(
+        "INSERT INTO item_goals (item_id, version, text, created) VALUES (?, 1, ?, ?)",
+        params![id, p.goal, t],
+    )?;
+    if task {
+        // stats: the item's first status
+        mark_phase_change(conn, ws, &id, t, None, p.phase.unwrap_or_default().as_str())?;
+    }
+    if let Some(until) = crate::diagnostics::capture_created(conn, ws, &id, t) {
+        store.stage_diagnostic_until(until);
+    }
+    emit(
+        steve_types::DomainEvent::from(steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: id.clone().into(),
+        })
+        .into(),
+    );
+    must(one(conn, ITEM, [&id], Item::from_row)?)
+}
+
+impl Items<'_> {
     /// Sets the given fields and `updated`; an empty patch changes nothing and publishes nothing.
     pub fn patch(&self, id: &str, p: &ItemPatch) -> Result<Option<Item>> {
         self.0.write_conn(|w| {

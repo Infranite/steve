@@ -42,6 +42,7 @@ pub mod gateway;
 pub mod health_watch;
 pub mod id;
 pub mod integrations;
+pub mod item_intake;
 pub mod item_workbench;
 pub mod knowledge;
 pub mod orchestration;
@@ -74,6 +75,14 @@ pub use health_watch::{
     HealthSeverity, HealthWatchSnapshot, HealthWatchThresholds,
 };
 pub use id::*;
+pub use item_intake::{
+    BotNotices, ITEM_PROPOSAL_CHOICE_CREATE, ITEM_PROPOSAL_CHOICE_DISMISS,
+    ITEM_PROPOSAL_FOLD_WINDOW_MS, ITEM_PROPOSAL_MAX_PER_SOURCE_PER_HOUR,
+    ITEM_PROPOSAL_RATE_WINDOW_MS, ITEM_PROPOSAL_RECENT_MAX, ITEM_PROPOSAL_SUBJECT_TYPE,
+    ITEM_PROPOSAL_WAIT_MS, InferredApproval, IntakeOutcome, ItemIntakeMode, ItemIntakePath,
+    ItemOrigin, ItemProposalPrompt, ItemProposalSample, ItemProposalSettledChoice,
+    ParticipationMode, RequestedBy, SourceDecisionOption, SourceRef,
+};
 pub use orchestration::{
     STOP_REASON_STALL_NO_PROGRESS, STOP_REASON_STALL_REPEATED_FAILURE, StallBlocker,
     StallBlockerKind, StallEvidence, StallReason, TURN_STALL,
@@ -90,11 +99,9 @@ pub use projects::{
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
-    AnalysisPublishState, AnalysisReportKind, BOT_NOTICE_FOLD_WINDOW_MS,
-    BOT_NOTICE_PROPOSAL_WAIT_MS, BOT_NOTICE_RECENT_MAX, BotNoticeProposalPrompt, BotNoticeSample,
-    BotNotices, ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget,
-    CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier,
-    DecisionView, FoldReason, GH_CI_RERUN, ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase,
+    ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
+    CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
+    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
     ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
     OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome,
     ReleaseTargetKind, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot,

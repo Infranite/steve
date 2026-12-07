@@ -9,6 +9,7 @@ use crate::gateway::{
     MAX_NODE_TAGS_PER_ITEM, MAX_OFFER_GROUP_CHARS, MAX_OFFER_KEY_CHARS, MAX_OFFER_RATIONALE_CHARS,
     MAX_OFFERS_PER_REPLY, Offer,
 };
+use crate::intake::{CoreItemOrigin, ItemCandidate};
 use crate::orchestrator::{CreateItem, normalize_node_tags};
 use crate::repo::{BotExt, FileRef, Item, Message};
 use crate::util::{js_head, js_len, now};
@@ -17,10 +18,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::LazyLock;
-use steve_store::{DispatchClaim, ReceiptDispatch, thread};
+use steve_store::{DispatchClaim, PendingChatOrigin, ReceiptDispatch, thread};
 use steve_types::{
-    OfferState, OfferWarning, PlacementBlocked, PlacementBlocker, PlacementReason,
-    PlacementRejection, ThreadOffer,
+    IntakeOutcome, ItemIntakePath, ItemProposalSample, OfferState, OfferWarning, PlacementBlocked,
+    PlacementBlocker, PlacementReason, PlacementRejection, RequestedBy, SourceRef, ThreadOffer,
 };
 
 fn record_dispatch_invalid_choice(source: &'static str, reason: PlacementRejection) {
@@ -294,6 +295,15 @@ fn hm(t: i64, zone: steve_runtime::tz::Zone) -> String {
     zone.local(t)
         .map(|d| d.format("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+pub(crate) enum ThreadItemOutcome {
+    Item {
+        item: Item,
+        already: bool,
+        dispatch_ref_id: String,
+    },
+    Deferred(IntakeOutcome),
 }
 
 impl Core {
@@ -990,13 +1000,164 @@ impl Core {
         Ok(Some((opening, files)))
     }
 
-    /// Claim an origin-and-slot-scoped `create_item` dispatch slot and create (or return existing)
-    /// item. Returns `(item, already_existed, dispatch_ref_id)`.
+    /// Outcome of admitting a conversation item candidate (`Item` if created immediately, or
+    /// `Deferred` if routed through the inferred proposal/record gate).
     pub(crate) fn thread_item_once(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
         self.thread_item_once_slot(n)
     }
 
+    pub(crate) fn thread_item_intake(&self, n: ThreadItem<'_>) -> Result<ThreadItemOutcome> {
+        if n.start {
+            let (item, already, dispatch_ref_id) = self.thread_item_once_slot(n)?;
+            return Ok(ThreadItemOutcome::Item {
+                item,
+                already,
+                dispatch_ref_id,
+            });
+        }
+
+        let conv_space = self.conv_of(n.origin);
+        let raw_space_id = conv_space
+            .strip_prefix("chan:")
+            .unwrap_or(&conv_space)
+            .to_owned();
+        let space_row = if raw_space_id.is_empty() {
+            None
+        } else {
+            self.store().store().read(|r| {
+                steve_store::channel_spaces::rows::get_in_workspace(r, n.ws, &raw_space_id)
+            })?
+        };
+        let msg_row = self.store().message(n.origin)?;
+        let sender_id = msg_row
+            .as_ref()
+            .and_then(|m| {
+                m.meta["chan"]["party"]
+                    .as_str()
+                    .or_else(|| m.meta["chan"]["sender"].as_str())
+                    .or((!m.author.is_empty()).then_some(m.author.as_str()))
+            })
+            .map(str::to_owned);
+        let sender_name = msg_row
+            .as_ref()
+            .and_then(|m| {
+                m.meta["chan"]["sender_name"]
+                    .as_str()
+                    .or((!m.author.is_empty()).then_some(m.author.as_str()))
+            })
+            .map(str::to_owned);
+
+        let connection_id = space_row
+            .as_ref()
+            .map(|s| s.connection_id.clone())
+            .unwrap_or_default();
+        let adapter = space_row
+            .as_ref()
+            .map(|s| s.system_id.clone())
+            .unwrap_or_else(|| "channel".into());
+        let source_label = space_row
+            .as_ref()
+            .filter(|s| !s.name.trim().is_empty())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "对话里的提议".into());
+
+        let opening = Some(self.opening_for(n.ws, n.origin, &n.goal, n.answer)?);
+        let clean_summary = {
+            let stripped = steve_modules::outbound::strip_untrusted_fences(&n.goal);
+            if stripped.trim().is_empty() {
+                steve_modules::outbound::strip_untrusted_fences(&n.title)
+            } else {
+                stripped
+            }
+        };
+        let clean_sample_summary = steve_modules::outbound::strip_untrusted_fences(&n.title);
+        let at = msg_row.as_ref().map_or_else(now, |m| m.created);
+        let announce_space = if conv_space.is_empty() {
+            super::MAIN.to_owned()
+        } else {
+            conv_space
+        };
+        let candidate = ItemCandidate {
+            ws: n.ws.into(),
+            title: n.title.clone(),
+            goal: n.goal,
+            bot: n.bot,
+            node: n.node,
+            node_tags: n.node_tags,
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: n.project,
+            tag_ids: n.tags,
+            deps: n.deps,
+            source: (
+                "对话里别人的提议".into(),
+                steve_types::ItemSourceKind::ChatProposal,
+            ),
+            accept_auto: false,
+            opening,
+            files: n.files,
+            requester: n.by,
+            placement_reason: n.placement_reason,
+            placement_why: n.placement_why,
+            title_fallback: n.title_fallback,
+            path: ItemIntakePath::ChatProposal,
+            source_ref: SourceRef::ChannelSpace {
+                connection_id,
+                adapter,
+                space_id: raw_space_id.clone(),
+                thread_id: None,
+                sender_id,
+            },
+            source_label,
+            sender_name: sender_name.clone(),
+            space_id: (!raw_space_id.is_empty()).then_some(raw_space_id),
+            summary: clean_summary,
+            link_host: None,
+            sample: Some(ItemProposalSample {
+                id: n.origin.to_owned(),
+                summary: clean_sample_summary,
+                sender_name,
+                url: None,
+                at,
+            }),
+            fold_key_override: None,
+            ci_failure: None,
+            links: Vec::new(),
+            tier_decide: Some(true),
+            chat_origin: Some(PendingChatOrigin {
+                origin_message_id: n.origin.to_owned(),
+                space: announce_space,
+                dispatch_slot: n.dispatch_slot.to_owned(),
+                from_question: n.from_question,
+                announce_text: "好，已按你的确认开始做。".into(),
+            }),
+        };
+
+        let outcome = self.submit_item_candidate(candidate)?;
+        if let IntakeOutcome::Created { ref item_id } = outcome
+            && let Some(item) = self.store().item(item_id)?
+        {
+            let disp = self.store().store().read(|r| {
+                thread::dispatch_by_origin_slot(r, n.ws, n.origin, "create_item", n.dispatch_slot)
+            })?;
+            return Ok(ThreadItemOutcome::Item {
+                item,
+                already: false,
+                dispatch_ref_id: disp.map(|d| d.id).unwrap_or_default(),
+            });
+        }
+        Ok(ThreadItemOutcome::Deferred(outcome))
+    }
+
+    /// Claim an origin-and-slot-scoped `create_item` dispatch slot and create (or return existing)
+    /// item. Returns `(item, already_existed, dispatch_ref_id)`.
     pub(crate) fn thread_item_once_slot(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
+        if !n.start {
+            return Err(CoreError::Status(
+                400,
+                "non-owner chat proposals must pass through thread_item_intake".into(),
+            ));
+        }
         let claim = self.store().store().write(|w| {
             thread::claim_dispatch_slot(
                 w,
@@ -1044,14 +1205,18 @@ impl Core {
             }
             DispatchClaim::Claimed(disp) => {
                 let opening = Some(self.opening_for(n.ws, n.origin, &n.goal, n.answer)?);
+                let actor_id = n.by.clone().unwrap_or_else(|| "owner".into());
                 match self.tx().create_chat_item(CreateItem {
                     ws: n.ws.into(),
                     goal: n.goal,
                     title: n.title,
                     title_fallback: n.title_fallback,
                     bot: n.bot,
+                    team: None,
                     node: n.node,
                     node_tags: n.node_tags,
+                    required_specialties: Vec::new(),
+                    excluded_bots: Vec::new(),
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
                     project: n.project,
@@ -1063,13 +1228,18 @@ impl Core {
                             steve_types::ItemSourceKind::ChatProposal,
                         )
                     }),
+                    parent: None,
                     tag_ids: n.tags,
                     deps: n.deps,
                     opening,
                     files: n.files,
-                    propose: !n.start,
+                    propose: false,
+                    proposal_prompt: None,
+                    proposal_draft: None,
+                    accept_auto: false,
+                    actor: n.by.clone(),
                     requester: n.by,
-                    ..Default::default()
+                    origin: CoreItemOrigin::Requested(RequestedBy::Member { id: actor_id }),
                 }) {
                     Ok(item) => {
                         self.store().store().write(|w| {
@@ -1857,7 +2027,7 @@ impl Core {
             let title = offers[plan.offer_idx].title.clone();
             let title_fallback = offers[plan.offer_idx].title_fallback;
             let goal = offers[plan.offer_idx].goal.clone();
-            let created = match self.thread_item_once_slot(ThreadItem {
+            let created = match self.thread_item_intake(ThreadItem {
                 ws,
                 origin: &origin,
                 title,
@@ -1878,7 +2048,23 @@ impl Core {
                 by: by.map(String::from),
                 dispatch_slot: &slot,
             }) {
-                Ok(res) => res,
+                Ok(ThreadItemOutcome::Item {
+                    item,
+                    already,
+                    dispatch_ref_id,
+                }) => (item, already, dispatch_ref_id),
+                Ok(ThreadItemOutcome::Deferred(_)) => {
+                    if newly_created_items.is_empty() {
+                        return Ok(Handled {
+                            message_id: msg_id.into(),
+                            item: None,
+                            items: vec![],
+                            already: false,
+                            dispatch_ref_id: None,
+                        });
+                    }
+                    continue;
+                }
                 Err(err) => {
                     if !newly_created_items.is_empty() {
                         if !is_flowback_host && let Some((item0, disp0)) = &first_new_disp {

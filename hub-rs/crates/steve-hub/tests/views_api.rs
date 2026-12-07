@@ -413,8 +413,17 @@ async fn item_and_session_patches_preserve_recorded_identity_and_join_history() 
                 title: "Review".into(),
                 goal: "Review the design".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![category, source.clone()],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -592,7 +601,17 @@ async fn session_events_and_decisions_preserve_urls_tokens_and_headers_verbatim(
                 title: "Verify verbatim session steps and approval cards".into(),
                 goal: "Ensure URLs, ids, tokens, and headers are never auto-masked".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

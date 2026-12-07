@@ -116,10 +116,18 @@ pub fn is_kind(name: &str) -> bool {
 /// any seeding; an operator must explicitly rename that tag first. Delivery tags are seeded
 /// only when the workspace is created, never by this recurring category check.
 pub(crate) fn ensure(w: &W, ws: &str) -> Result<Vec<Tag>> {
+    ensure_on(w.c, &mut |e| w.publish(e), ws)
+}
+
+pub(crate) fn ensure_on(
+    c: &Connection,
+    emit: &mut impl FnMut(steve_types::BusEvent),
+    ws: &str,
+) -> Result<Vec<Tag>> {
     let mut pending = Vec::with_capacity(KINDS.len());
     for (name, desc) in KINDS {
         let existing = one(
-            w.c,
+            c,
             "SELECT * FROM tags WHERE workspace_id = ? AND name = ?",
             [ws, name],
             Tag::from_row,
@@ -139,18 +147,19 @@ pub(crate) fn ensure(w: &W, ws: &str) -> Result<Vec<Tag>> {
             Some(tag) => out.push(tag),
             None => {
                 let id = uid("tag");
-                w.c.run(
+                c.run(
                     "INSERT INTO tags (id, workspace_id, name, cat, description, created_by, created) VALUES (?, ?, ?, ?, ?, 'Steve', ?)",
                     params![id, ws, name, KIND_CAT, desc, now()],
                 )?;
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::ConfigEvent::Tag {
+                emit(
+                    steve_types::DomainEvent::from(steve_types::ConfigEvent::Tag {
                         ws: ws.into(),
                         id: id.clone().into(),
-                    },
-                ));
+                    })
+                    .into(),
+                );
                 out.push(must(one(
-                    w.c,
+                    c,
                     "SELECT * FROM tags WHERE id = ?",
                     [&id],
                     Tag::from_row,

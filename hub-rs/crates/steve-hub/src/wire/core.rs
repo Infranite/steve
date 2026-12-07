@@ -1529,12 +1529,16 @@ impl CoreDomain {
             propose: p.mode == "propose",
             proposal_prompt: None,
             proposal_draft: None,
+            accept_auto: false,
             opening: p.opening,
             files: vec![],
-            actor: Some(p.actor),
+            actor: Some(p.actor.clone()),
             requester: None,
             placement_reason: None,
             placement_why: None,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: p.actor,
+            }),
         };
         let rt = self.routed.clone();
         let result =

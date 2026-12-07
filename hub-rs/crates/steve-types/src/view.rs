@@ -125,16 +125,6 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub title_fallback: bool,
-    /// True when this item carries a structured GitHub analysis report link (same predicate as
-    /// statistics exclusion), independent of lifecycle state and whether `analysis_report`
-    /// metadata could be decoded.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-    pub is_analysis_report: bool,
-    /// Structured metadata when this item carries an internal GitHub analysis report.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub analysis_report: Option<ItemAnalysisReport>,
     /// True when the item's working directory was cleared (for example after changing project)
     /// while at least one non-ended session still runs in the previous directory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -283,43 +273,6 @@ pub struct ItemReleaseStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub hub_only: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub enum AnalysisReportKind {
-    PrReview,
-    IssueTriage,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub enum AnalysisPublishState {
-    Available,
-    Approval,
-    Pending,
-    Running,
-    Done,
-    Failed,
-    Unknown,
-    Declined,
-    Closed,
-    Stale,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct ItemAnalysisReport {
-    pub kind: AnalysisReportKind,
-    pub state: AnalysisPublishState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -680,6 +633,30 @@ pub enum CiSuggestedAction {
     Investigate,
 }
 
+/// Structured CI failure details shared by [`DecisionPrompt::CiFailureProposal`] and
+/// CI-backed [`ItemProposalPrompt`] cards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CiFailureProposalData {
+    pub repo: String,
+    pub target: CiFailureTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub failed: Vec<CiFailedCheck>,
+    #[serde(default)]
+    pub category: CiFailureCategory,
+    #[serde(default)]
+    pub suggested_action: CiSuggestedAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub configured_goal: Option<String>,
+}
+
 /// Warning from the outbound disclosure check attached to an external write approval card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -808,196 +785,16 @@ pub enum DecisionPrompt {
     /// Deterministic Hub health watch alert (`subject_type = "health_alert"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     HealthAlert(Box<crate::health_watch::HealthAlertPrompt>),
-    /// Bot DM notice proposal (single or folded structural repeat).
+    /// Inferred item approval proposal (`subject_type = "item_proposal"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
-    BotNoticeProposal(Box<BotNoticeProposalPrompt>),
+    ItemProposal(Box<crate::ItemProposalPrompt>),
     /// Contact merge proposal prompt carrying its structured reason and distinguishing party cards
     /// instead of stuffing JSON in `draft`. Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     PartyMerge(Box<crate::people::PartyMergePrompt>),
 }
 
-/// Rolling folding window (24 hours) for repeated structural bot DM notice proposals.
-pub const BOT_NOTICE_FOLD_WINDOW_MS: i64 = 24 * 3_600_000;
-
-/// Wait timeout before an unanswered `BotNoticeProposal` decision expires automatically.
-/// Matches the 24-hour folding window so stale bot-notice prompts do not linger indefinitely in
-/// "待我决定" once their folding window elapses.
-pub const BOT_NOTICE_PROPOSAL_WAIT_MS: i64 = BOT_NOTICE_FOLD_WINDOW_MS;
-
 /// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).
 pub const GH_CI_RERUN: &str = "gh_ci_rerun";
-
-/// Maximum number of recent bot notice samples retained directly on a folded proposal card.
-pub const BOT_NOTICE_RECENT_MAX: usize = 5;
-
-/// What a bot's message in a space becomes on your own account (`space_prefs.bot_notices`).
-/// A bot is never answered there (`collab` aside); this only says whether its notice reaches you
-/// as a proposed item. Decided by the message's structure and this setting, never by its words.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "lowercase")]
-pub enum BotNotices {
-    /// In a private chat with the bot, a notice that carries an action link (a card button or a
-    /// clickable block that opens a page) becomes a proposed item; anything else is recorded.
-    #[default]
-    Auto,
-    /// Every message the bot sends here becomes a proposed item (your allowlist of bots whose
-    /// notices are work).
-    Item,
-    /// Recorded only.
-    Record,
-}
-
-impl BotNotices {
-    pub const ALL: [BotNotices; 3] = [Self::Auto, Self::Item, Self::Record];
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Item => "item",
-            Self::Record => "record",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.code() == s)
-    }
-}
-
-/// One recent structural bot DM notice folded into a [`BotNoticeProposalPrompt`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct BotNoticeSample {
-    pub message_id: String,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub url: Option<String>,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub at: i64,
-}
-
-/// Structured machine-authored payload for `DecisionPrompt::BotNoticeProposal`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct BotNoticeProposalPrompt {
-    pub space_id: String,
-    pub space_name: String,
-    pub sender_id: String,
-    pub sender_name: String,
-    pub kind_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub link_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub template: Option<String>,
-    pub bot_notices: BotNotices,
-    pub total_count: u32,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub first_at: i64,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub last_at: i64,
-    #[serde(default)]
-    pub recent: Vec<BotNoticeSample>,
-}
-
-impl BotNoticeProposalPrompt {
-    /// Decision options rendered on this bot DM proposal card.
-    pub fn decision_options(&self) -> Vec<String> {
-        if self.bot_notices == BotNotices::Auto {
-            vec![
-                "yes".into(),
-                "no".into(),
-                "set_record".into(),
-                "set_item".into(),
-            ]
-        } else {
-            vec!["yes".into(), "no".into(), "set_record".into()]
-        }
-    }
-
-    /// Merges an incoming same-kind bot DM notice into `self`, keeping `recent` newest-first up to
-    /// `max_recent` and remaining idempotent if every incoming sample `message_id` is already
-    /// present in `self.recent`.
-    pub fn merge_incoming(&self, incoming: &Self, max_recent: usize) -> Self {
-        let mut out = self.clone();
-        out.space_name = incoming.space_name.clone();
-        if !incoming.sender_name.is_empty() {
-            out.sender_name = incoming.sender_name.clone();
-        }
-        out.bot_notices = incoming.bot_notices;
-        if out.link_host.is_none() {
-            out.link_host = incoming.link_host.clone();
-        }
-        if out.template.is_none() {
-            out.template = incoming.template.clone();
-        }
-        if !incoming.recent.is_empty() {
-            let new_samples: Vec<BotNoticeSample> = incoming
-                .recent
-                .iter()
-                .filter(|s| !self.recent.iter().any(|e| e.message_id == s.message_id))
-                .cloned()
-                .collect();
-            if new_samples.is_empty() {
-                return out;
-            }
-            let delta = if new_samples.len() == incoming.recent.len() {
-                incoming.total_count.max(new_samples.len() as u32)
-            } else {
-                new_samples.len() as u32
-            };
-            out.total_count = self.total_count.saturating_add(delta);
-            let mut combined = new_samples;
-            combined.extend(self.recent.iter().cloned());
-            combined.sort_by_key(|a| std::cmp::Reverse(a.at));
-            combined.truncate(max_recent.max(1));
-            out.recent = combined;
-        } else {
-            out.total_count = self.total_count.saturating_add(incoming.total_count.max(1));
-        }
-        out.first_at = self.first_at.min(incoming.first_at);
-        out.last_at = self.last_at.max(incoming.last_at);
-        out
-    }
-
-    /// Deterministic human- and agent-readable summary derived strictly from structured fields.
-    pub fn render_draft(&self) -> String {
-        let who = if !self.space_name.is_empty() {
-            self.space_name.as_str()
-        } else if !self.sender_name.is_empty() {
-            self.sender_name.as_str()
-        } else {
-            self.space_id.as_str()
-        };
-        let mut out = if self.total_count <= 1 {
-            format!("来自 {who} 的机器人通知")
-        } else {
-            format!("来自 {who} 的同类机器人通知（共 {} 条）", self.total_count)
-        };
-        if let Some(ref host) = self.link_host {
-            out.push_str(&format!("\n链接域名：{host}"));
-        }
-        for sample in &self.recent {
-            let line = sample.summary.trim();
-            match (&sample.url, line.is_empty()) {
-                (Some(url), false) => out.push_str(&format!("\n- {line} ({url})")),
-                (Some(url), true) => out.push_str(&format!("\n- {url}")),
-                (None, false) => out.push_str(&format!("\n- {line}")),
-                (None, true) => {}
-            }
-        }
-        if (self.total_count as usize) > self.recent.len() {
-            out.push_str(&format!(
-                "\n\n仅展示最近 {} 条，共 {} 条。",
-                self.recent.len(),
-                self.total_count
-            ));
-        }
-        out
-    }
-}
 
 /// Structured deduplication identity for a CI failure proposal:
 /// `(repo, head_sha, sorted normalized failed job names)`.
@@ -1018,38 +815,18 @@ impl CiFailureIdentity {
     }
 }
 
-impl DecisionPrompt {
-    /// Returns the inner payload when this prompt is a [`DecisionPrompt::BotNoticeProposal`].
-    pub fn bot_notice_proposal(&self) -> Option<&BotNoticeProposalPrompt> {
-        match self {
-            Self::BotNoticeProposal(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
-    /// for a [`DecisionPrompt::CiFailureProposal`].
-    ///
-    /// Returns `None` when `repo` or the normalized failed job list is empty so proposals without
-    /// concrete failed jobs never collide under an empty identity.
-    pub fn ci_failure_identity(&self) -> Option<CiFailureIdentity> {
-        let Self::CiFailureProposal {
-            repo,
-            head_sha,
-            failed,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let repo_norm = repo.trim().to_ascii_lowercase();
-        let sha_norm = head_sha
+impl CiFailureProposalData {
+    pub fn identity(&self) -> Option<CiFailureIdentity> {
+        let repo_norm = self.repo.trim().to_ascii_lowercase();
+        let sha_norm = self
+            .head_sha
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "no_sha".to_owned());
-        let failed_jobs: Vec<String> = failed
+        let failed_jobs: Vec<String> = self
+            .failed
             .iter()
             .map(|c| c.name.trim().to_ascii_lowercase())
             .filter(|name| !name.is_empty())
@@ -1066,44 +843,12 @@ impl DecisionPrompt {
         })
     }
 
-    /// Canonical serialized deduplication key for a CI failure proposal:
-    /// `(repo, head_sha, sorted failed job names)`.
-    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
-        self.ci_failure_identity().map(|id| id.to_key())
-    }
-
-    /// Deterministically merges a later CI failure update with the same [`CiFailureIdentity`]
-    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or identities differ.
-    pub fn merge_ci_failure(&self, incoming: &Self) -> Option<Self> {
-        let identity = self.ci_failure_identity()?;
-        if incoming.ci_failure_identity().as_ref() != Some(&identity) {
+    pub fn merge_with(&self, incoming: &Self) -> Option<Self> {
+        let id = self.identity()?;
+        if incoming.identity().as_ref() != Some(&id) {
             return None;
         }
-        let (
-            Self::CiFailureProposal {
-                repo,
-                target,
-                head_sha,
-                url,
-                failed,
-                category,
-                suggested_action,
-                configured_goal,
-            },
-            Self::CiFailureProposal {
-                target: inc_target,
-                url: inc_url,
-                failed: inc_failed,
-                category: inc_category,
-                suggested_action: inc_action,
-                configured_goal: inc_configured_goal,
-                ..
-            },
-        ) = (self, incoming)
-        else {
-            return None;
-        };
-        let merged_target = match (target, inc_target) {
+        let merged_target = match (&self.target, &incoming.target) {
             (
                 CiFailureTarget::PullRequest {
                     number,
@@ -1121,10 +866,10 @@ impl DecisionPrompt {
                 branch: inc_branch.clone().or_else(|| branch.clone()),
             },
             (CiFailureTarget::Branch { name }, _) => CiFailureTarget::Branch { name: name.clone() },
-            _ => target.clone(),
+            _ => self.target.clone(),
         };
-        let mut merged_failed = failed.clone();
-        for check in inc_failed {
+        let mut merged_failed = self.failed.clone();
+        for check in &incoming.failed {
             let trimmed = check.name.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1153,28 +898,109 @@ impl DecisionPrompt {
             CiSuggestedAction::Investigate => 1,
             CiSuggestedAction::FixCode => 2,
         };
-        let merged_category = if cat_rank(*inc_category) >= cat_rank(*category) {
-            *inc_category
+        let merged_category = if cat_rank(incoming.category) >= cat_rank(self.category) {
+            incoming.category
         } else {
-            *category
+            self.category
         };
-        let merged_action = if act_rank(*inc_action) >= act_rank(*suggested_action) {
-            *inc_action
-        } else {
-            *suggested_action
-        };
-        Some(Self::CiFailureProposal {
-            repo: repo.clone(),
+        let merged_action =
+            if act_rank(incoming.suggested_action) >= act_rank(self.suggested_action) {
+                incoming.suggested_action
+            } else {
+                self.suggested_action
+            };
+        Some(Self {
+            repo: self.repo.clone(),
             target: merged_target,
-            head_sha: head_sha.clone(),
-            url: inc_url.clone().or_else(|| url.clone()),
+            head_sha: self.head_sha.clone(),
+            url: incoming.url.clone().or_else(|| self.url.clone()),
             failed: merged_failed,
             category: merged_category,
             suggested_action: merged_action,
-            configured_goal: inc_configured_goal
+            configured_goal: incoming
+                .configured_goal
                 .clone()
-                .or_else(|| configured_goal.clone()),
+                .or_else(|| self.configured_goal.clone()),
         })
+    }
+}
+
+impl DecisionPrompt {
+    /// Returns the inner payload when this prompt is a [`DecisionPrompt::ItemProposal`].
+    pub fn item_proposal(&self) -> Option<&crate::ItemProposalPrompt> {
+        match self {
+            Self::ItemProposal(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Extracts CI failure data from either [`DecisionPrompt::CiFailureProposal`] or a CI-backed
+    /// [`DecisionPrompt::ItemProposal`].
+    pub fn ci_failure_data(&self) -> Option<CiFailureProposalData> {
+        match self {
+            Self::CiFailureProposal {
+                repo,
+                target,
+                head_sha,
+                url,
+                failed,
+                category,
+                suggested_action,
+                configured_goal,
+            } => Some(CiFailureProposalData {
+                repo: repo.clone(),
+                target: target.clone(),
+                head_sha: head_sha.clone(),
+                url: url.clone(),
+                failed: failed.clone(),
+                category: *category,
+                suggested_action: *suggested_action,
+                configured_goal: configured_goal.clone(),
+            }),
+            Self::ItemProposal(p) => p.ci_failure.clone(),
+            _ => None,
+        }
+    }
+
+    /// Canonical structured deduplication identity `(repo, head_sha, sorted failed job names)`
+    /// for a [`DecisionPrompt::CiFailureProposal`] or CI-backed [`DecisionPrompt::ItemProposal`].
+    pub fn ci_failure_identity(&self) -> Option<CiFailureIdentity> {
+        self.ci_failure_data().and_then(|d| d.identity())
+    }
+
+    /// Canonical serialized deduplication key for a CI failure proposal:
+    /// `(repo, head_sha, sorted failed job names)`.
+    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+        self.ci_failure_identity().map(|id| id.to_key())
+    }
+
+    /// Deterministically merges a later CI failure update with the same [`CiFailureIdentity`]
+    /// into `self`, returning `None` if either prompt lacks CI failure details or identities differ.
+    pub fn merge_ci_failure(&self, incoming: &Self) -> Option<Self> {
+        let prev = self.ci_failure_data()?;
+        let inc = incoming.ci_failure_data()?;
+        let merged = prev.merge_with(&inc)?;
+        match self {
+            Self::CiFailureProposal { .. } => Some(Self::CiFailureProposal {
+                repo: merged.repo,
+                target: merged.target,
+                head_sha: merged.head_sha,
+                url: merged.url,
+                failed: merged.failed,
+                category: merged.category,
+                suggested_action: merged.suggested_action,
+                configured_goal: merged.configured_goal,
+            }),
+            Self::ItemProposal(p) => {
+                let mut next = p.as_ref().clone();
+                if let Some(inc_p) = incoming.item_proposal() {
+                    next = next.merge_incoming(inc_p, crate::ITEM_PROPOSAL_RECENT_MAX);
+                }
+                next.ci_failure = Some(merged);
+                Some(Self::ItemProposal(Box::new(next)))
+            }
+            _ => None,
+        }
     }
 }
 
