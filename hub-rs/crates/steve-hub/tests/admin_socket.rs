@@ -430,9 +430,25 @@ fn a_connected_but_failed_request_never_falls_back_and_preserves_error_newlines(
     let path = access::admin_socket_path(&cfg.home).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
     let worker = std::thread::spawn(move || {
+        const REQUEST_HEADER_CHUNK_BYTES: usize = 256;
+        const MAX_REQUEST_HEADER_BYTES: usize = 8 * 1024;
         let (mut connection, _) = listener.accept().unwrap();
-        let mut input = [0; 1024];
-        connection.read(&mut input).unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; REQUEST_HEADER_CHUNK_BYTES];
+        // The client keeps the Unix socket open until it receives a response, so
+        // stop as soon as the HTTP header terminator arrives rather than waiting for EOF.
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = connection.read(&mut chunk).unwrap();
+            assert!(
+                n > 0,
+                "client closed admin socket before end of request headers"
+            );
+            request.extend_from_slice(&chunk[..n]);
+            assert!(
+                request.len() <= MAX_REQUEST_HEADER_BYTES,
+                "request headers exceeded {MAX_REQUEST_HEADER_BYTES} bytes"
+            );
+        }
         let output = serde_json::to_vec(&access::CliOutput {
             stdout: "".into(),
             stderr: "exact error\n\n".into(),
