@@ -163,7 +163,7 @@ pub fn item_manager(c: &mut impl Read, ws: &str, item: Option<&str>, user: &str)
     {
         return Ok(true);
     }
-    Ok(Members::new(c).role(ws, user)?.as_deref() == Some("owner"))
+    Members::new(c).is_owner(ws, user)
 }
 
 pub fn session_in_scope(c: &mut impl Read, session: &Session) -> Result<bool> {

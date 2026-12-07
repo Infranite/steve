@@ -52,8 +52,10 @@ fn code_body(code: &str, extra: &[(&str, serde_json::Value)]) -> String {
 }
 
 fn require_workspace_owner(v: &Vault, who: &Caller) -> VaultResult<()> {
-    let role = v.store().read(|r| Members::new(r).role(&who.ws, &who.me))?;
-    if role.as_deref() != Some("owner") {
+    if !v
+        .store()
+        .read(|r| Members::new(r).is_owner(&who.ws, &who.me))?
+    {
         metrics::counter!(
             "steve_security_refusals_total",
             "boundary" => "vault_master_key",

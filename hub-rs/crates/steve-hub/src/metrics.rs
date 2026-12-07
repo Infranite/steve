@@ -1241,7 +1241,7 @@ async fn scrape(State(st): State<Endpoint>, headers: HeaderMap) -> Response {
     })
     .await;
     match user {
-        Ok(Some((user, _))) if user.role == "owner" => {}
+        Ok(Some((user, _))) if crate::api::is_hub_admin_role(Some(user.role.as_str())) => {}
         Ok(Some(_)) => return StatusCode::FORBIDDEN.into_response(),
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

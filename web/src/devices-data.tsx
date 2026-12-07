@@ -7,7 +7,7 @@
  * explicitly reprobed on a Node's page; vitals and health are read every minute (the Hub samples once a minute). */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { api, HubError, type RDevice, type RNodeHarnessReport, type RUpgradeDefault, type RVitals } from "@/api"
+import { api, HubError, type AdminNodeView, type RDevice, type RNodeHarnessReport, type RUpgradeDefault, type RVitals } from "@/api"
 import { access, type AccessView } from "@/api/access"
 import { systemApi } from "@/api/system"
 import { qc, scopeKey } from "@/data/sync"
@@ -21,6 +21,7 @@ let lastDevices: RDevice[] | null = null, lastAccess: AccessView | null = null
 let lastVitals: Record<string, RVitals> | null = null, lastDefaults: Defaults | null = null
 let lastHarnesses: Record<string, RNodeHarnessReport> | null = null
 let lastHealth: HubHealth | null = null
+let lastAdminNodes: { nodes: AdminNodeView[]; off: boolean } | null = null
 
 /** reads `load` now, again every `every` ms (10 s) while the page is visible, and at once when it becomes visible again */
 function usePoll<T>(load: () => Promise<T>, initial: T | null, keep: (v: T) => void, deps: unknown[] = [], every = EVERY) {
@@ -65,6 +66,13 @@ export type DevicesData = {
   /** Hub system health (15m summary for owner only); null for non-owners or before first read */
   health: HubHealth | null
   healthError: string
+  /** All paired and local Nodes across members (Hub admin only); null for non-admins or before first read */
+  adminNodes: AdminNodeView[] | null
+  adminNodesOff: boolean
+  adminNodesError: string
+  reloadAdminNodes: () => void
+  refreshAdminNodes: () => Promise<void>
+  acquireAdminNodes: () => () => void
   /** the Hub's upgrade policy for Nodes and how long an upgrade waits; null when it could not be read */
   upgradeDefault: RUpgradeDefault | null
   /** the Hub's default for loading a Node owner's personal agent config; null when it could not be read */
@@ -137,12 +145,82 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     lastHealth = v
     setHealthState({ value: v, error: "" })
   }, [])
+  /* admin-only list of everyone's Nodes; polled only while HubAdminNodesSection is mounted */
+  const [adminState, setAdminState] = useState<{ value: AdminNodeView[] | null; off: boolean; error: string }>(() => ({
+    value: st.owner ? lastAdminNodes?.nodes ?? null : null,
+    off: st.owner ? !!lastAdminNodes?.off : false,
+    error: "",
+  }))
+  const [adminRev, setAdminRev] = useState(0)
+  const [adminConsumers, setAdminConsumers] = useState(0)
+  const acquireAdminNodes = useCallback(() => {
+    setAdminConsumers((c) => c + 1)
+    return () => setAdminConsumers((c) => Math.max(0, c - 1))
+  }, [])
+  useEffect(() => {
+    if (!st.owner) {
+      lastAdminNodes = null
+      setAdminState({ value: null, off: false, error: "" })
+      return
+    }
+    if (adminConsumers === 0) return
+    let live = true, busy = false, timer: ReturnType<typeof setTimeout> | undefined
+    const read = async () => {
+      if (!live || busy) return
+      if (document.hidden) { timer = setTimeout(() => void read(), EVERY); return }
+      busy = true
+      try {
+        const r = await api.adminNodes()
+        if (live) {
+          const off = !!r.off
+          lastAdminNodes = { nodes: r.nodes, off }
+          setAdminState({ value: r.nodes, off, error: "" })
+        }
+      } catch (e) {
+        if (!live) return
+        if (e instanceof HubError && e.status === 403) {
+          lastAdminNodes = null
+          setAdminState({ value: null, off: false, error: "" })
+        } else {
+          setAdminState((prev) => ({ ...prev, error: (e as Error).message }))
+        }
+      } finally {
+        if (live) { busy = false; timer = setTimeout(() => void read(), EVERY) }
+      }
+    }
+    const visible = () => { if (!document.hidden && !busy) { clearTimeout(timer); void read() } }
+    void read()
+    document.addEventListener("visibilitychange", visible)
+    return () => { live = false; clearTimeout(timer); document.removeEventListener("visibilitychange", visible) }
+  }, [st.owner, adminConsumers, adminRev])
+  const reloadAdminNodes = useCallback(() => setAdminRev((x) => x + 1), [])
+  const refreshAdminNodes = useCallback(async () => {
+    if (!st.owner) return
+    try {
+      const r = await api.adminNodes()
+      const off = !!r.off
+      lastAdminNodes = { nodes: r.nodes, off }
+      setAdminState({ value: r.nodes, off, error: "" })
+    } catch (e) {
+      if (e instanceof HubError && e.status === 403) {
+        lastAdminNodes = null
+        setAdminState({ value: null, off: false, error: "" })
+      } else {
+        setAdminState((prev) => ({ ...prev, error: (e as Error).message }))
+      }
+    }
+  }, [st.owner])
   /* the defaults change only when someone sets them: read once, again after a change; each may be refused on its own */
   const defs = usePoll<Defaults>(async () => {
     const [upgrade, context] = await Promise.all([api.nodeUpgradeDefault().catch(() => null), api.nodeContextDefault().then((r) => r.owner_context, () => null)])
     return { upgrade, context }
   }, lastDefaults, (v) => { lastDefaults = v }, [], 10 * 60_000)
-  useHubEvents(["node", "device", "local_node.updating"], () => { void readNodes(); devices.reload(); harnesses.reload() })
+  useHubEvents(["node", "device", "local_node.updating"], () => {
+    void readNodes()
+    devices.reload()
+    harnesses.reload()
+    if (st.owner && adminConsumers > 0) reloadAdminNodes()
+  })
   useHubEvents(["client"], () => acc.reload())
   const hubVersion = nodes?.hub_version || st.version || ""
   const ds = devices.value ?? []
@@ -161,6 +239,8 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     refreshHarnesses,
     access: acc.value, accessError: acc.error, hubVersion, vitals: vit.value, vitalsError: vit.error,
     health: healthState.value, healthError: healthState.error,
+    adminNodes: adminState.value, adminNodesOff: adminState.off, adminNodesError: adminState.error,
+    reloadAdminNodes, refreshAdminNodes, acquireAdminNodes,
     upgradeDefault: defs.value?.upgrade ?? null, contextDefault: defs.value?.context ?? null,
     reloadNodes, reloadAccess: acc.reload, reloadDefaults: defs.reload, reloadHealth, replaceHealth,
   }

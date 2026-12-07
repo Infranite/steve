@@ -110,7 +110,10 @@ impl Store {
             let mut names = BTreeMap::new();
             for e in &entries {
                 let told = e.detail.as_object().into_iter().flatten();
-                let ids = told.filter_map(|(_, v)| v.as_str()).filter(|v| id_like(v));
+                let ids = told
+                    .clone()
+                    .filter_map(|(_, v)| v.as_str())
+                    .filter(|v| id_like(v));
                 for id in [e.actor.as_str(), e.target.as_str()].into_iter().chain(ids) {
                     if id.is_empty() || names.contains_key(id) {
                         continue;
@@ -439,7 +442,7 @@ impl Users<'_> {
             )?;
             ensure_member_party(w.c, WS, &id, Some(name), t)?;
             init_member_notice_cursor(w.c, WS, &id, t)?;
-            if role == "owner" {
+            if crate::is_hub_admin_role(Some(role)) {
                 w.publish(steve_types::DomainEvent::from(steve_types::ConfigEvent::Workspace {
                     id: WS.into(),
                     ws: WS.into(),

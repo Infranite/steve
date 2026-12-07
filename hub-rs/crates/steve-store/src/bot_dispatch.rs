@@ -157,8 +157,8 @@ pub(crate) fn teams_on(c: &Connection, ws: &str) -> Result<Vec<Team>> {
 }
 
 pub fn owner(c: &Connection, ws: &str, user: &str) -> Result<bool> {
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=? AND role='owner')",
-        params![ws, user], |r| r.get(0))?)
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=?1 AND user_id=?2 AND role=?3)",
+        params![ws, user, crate::WORKSPACE_OWNER_ROLE], |r| r.get(0))?)
 }
 
 /// The Bot's execution Nodes in this workspace, in priority order ([`DEFAULT_NODES`] until

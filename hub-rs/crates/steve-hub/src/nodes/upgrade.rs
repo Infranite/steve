@@ -1797,16 +1797,6 @@ fn err(status: u16, e: &str) -> Response {
     json_response(status, &json!({ "error": e }))
 }
 
-/// Upgrading Nodes is the instance owner's.
-fn instance_owner(svc: &NodeService, me: &str) -> bool {
-    svc.store
-        .access()
-        .owner()
-        .ok()
-        .flatten()
-        .is_some_and(|u| u.id == me)
-}
-
 #[derive(serde::Deserialize, Default)]
 pub struct StartBody {
     #[serde(default)]
@@ -1831,7 +1821,7 @@ pub async fn start(
     .ok()
     .flatten()
     .is_some_and(|n| n.owner == me && !n.local && n.state == "active");
-    if !mine || !instance_owner(&svc, &caller.me) {
+    if !mine || !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let force = body.map(|b| b.0.force).unwrap_or(false);
@@ -1852,7 +1842,7 @@ pub async fn switch_now(
     caller: Caller,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     if id == crate::wire::local_service::NODE_ID {
@@ -1905,7 +1895,7 @@ pub async fn put_default(
     caller: Caller,
     Json(b): Json<PolicyBody>,
 ) -> Response {
-    if !instance_owner(&svc, &caller.me) {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, "denied");
     }
     let store = svc.store.clone();

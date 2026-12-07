@@ -843,7 +843,7 @@ pub async fn design_gate(
     Path(id): Path<String>,
     b: Bytes,
 ) -> ApiResult {
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.item.design_gate_owner_only"),
@@ -1139,7 +1139,7 @@ pub async fn lifecycle(
         goal,
         result,
     } = req;
-    if command == "finish" && c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if command == "finish" && !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.item.finish_owner_only"),

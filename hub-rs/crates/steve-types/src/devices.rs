@@ -15,6 +15,13 @@ reasons! {
         UpgradeRequired = upgrade_required [Conflict] (),
         LocalNodeUpdating = local_node_updating [Unavailable] (),
         DirectoryMissing = directory_missing [NotFound] (),
+        AdminOnly = admin_only [Forbidden] (),
+        AdminNodeNotFound = admin_node_not_found [NotFound] (),
+        AdminActionNotFound = admin_action_not_found [NotFound] (),
+        AdminLocalManagedSeparately = admin_local_managed_separately [Conflict] (),
+        AdminAlreadyRevoked = admin_already_revoked [Conflict] (),
+        AdminStateConflict = admin_state_conflict [Conflict] (),
+        AdminNodesOff = admin_nodes_off [Conflict] (),
     }
     retired { }
 }
@@ -70,7 +77,7 @@ pub enum NodeProtocolOlder {
     Hub,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum NodeOfflineReason {
@@ -82,7 +89,7 @@ pub enum NodeOfflineReason {
     Unreachable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct NodeOffline {
     pub reason: NodeOfflineReason,
@@ -1818,6 +1825,135 @@ impl NodeUpgradeFailure {
             detail: None,
         }
     }
+}
+
+/// Lifecycle action accepted by `POST /api/admin/nodes/{id}/{action}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeAction {
+    Pause,
+    Resume,
+    Revoke,
+}
+
+impl AdminNodeAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    pub const fn audit_action(self) -> &'static str {
+        match self {
+            Self::Pause => "node.pause",
+            Self::Resume => "node.resume",
+            Self::Revoke => "node.revoke",
+        }
+    }
+}
+
+/// Lifecycle state reported on [`AdminNodeView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeLifecycle {
+    Pending,
+    Active,
+    Paused,
+    Revoked,
+}
+
+impl AdminNodeLifecycle {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "revoked" => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// Ownership classification displayed in the Hub admin Nodes table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeOwnerKind {
+    Hub,
+    User,
+}
+
+/// Why a Node listed in [`AdminNodeView`] is currently paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodePauseReason {
+    Manual,
+    TakeoverSuspected,
+}
+
+/// Read-only HTTP view of one Node in the Hub admin inventory (`GET /api/admin/nodes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodeView {
+    pub node_id: String,
+    pub name: String,
+    pub local: bool,
+    pub owner_kind: AdminNodeOwnerKind,
+    pub owner: String,
+    pub owner_name: Option<String>,
+    pub owner_is_hub_admin: bool,
+    pub is_mine: bool,
+    pub state: AdminNodeLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pause_reason: Option<AdminNodePauseReason>,
+    pub linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offline: Option<NodeOffline>,
+    pub node_version: Option<String>,
+    pub version_behind: bool,
+    pub last_seen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by_name: Option<String>,
+    pub max_sessions: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub created: i64,
+}
+
+/// Response body of `GET /api/admin/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodesResponse {
+    pub nodes: Vec<AdminNodeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub off: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_version: Option<String>,
 }
 
 #[cfg(test)]
