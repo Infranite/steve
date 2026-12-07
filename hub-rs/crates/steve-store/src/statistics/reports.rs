@@ -224,7 +224,7 @@ impl<C: Read> DecisionReads<'_, C> {
             .all(&q, |r| Ok((decision_row(r)?, r.get(6)?, r.get(7)?)))
     }
 
-    pub fn reworks(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+    fn reworks_query(&mut self, scope: ReportScope<'_>) -> SelectStatement {
         let choice = self
             .0
             .db()
@@ -238,6 +238,18 @@ impl<C: Read> DecisionReads<'_, C> {
             .and_where(range(Expr::col(("d", "resolved")), scope))
             .and_where(choice.eq("rework"));
         join_items(&mut q, "d", scope);
+        q
+    }
+
+    pub fn reworks(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+        let q = self.reworks_query(scope);
+        Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
+    }
+
+    /// Like [`Self::reworks`], excluding items carrying a structured `github_analysis` link.
+    pub fn work_reworks(&mut self, scope: ReportScope<'_>) -> Result<i64> {
+        let mut q = self.reworks_query(scope);
+        exclude_analysis_reports(&mut q, "i");
         Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
     }
 }
