@@ -121,7 +121,7 @@ fn apply_operations(v: &mut ItemView, revision: i64, ops: Vec<Operation>) {
     }
 }
 
-fn row(r: &Row<'_>) -> Result<(ItemView, bool)> {
+fn row(r: &Row<'_>) -> Result<ItemView> {
     let phase: ItemPhase = r
         .get::<String>(6)?
         .parse::<ItemPhase>()
@@ -244,31 +244,26 @@ fn row(r: &Row<'_>) -> Result<(ItemView, bool)> {
         detail_stamp: stamp.finish() & ((1 << 53) - 1),
         has_branch: r.get(22)?,
         title_fallback: r.get(38)?,
+        is_analysis_report: r.get(39)?,
         analysis_report: None,
     };
-    let has_analysis: bool = r.get(39)?;
     apply_operations(&mut v, delivery_revision, r.get::<Json<Vec<_>>>(29)?.0);
-    Ok((v, has_analysis))
+    Ok(v)
 }
 
-fn hydrate_analysis_reports(
-    c: &mut impl Read,
-    rows: Vec<(ItemView, bool)>,
-) -> Result<Vec<ItemView>> {
+fn hydrate_analysis_reports(c: &mut impl Read, mut rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
     let targets: Vec<(&str, &str)> = rows
         .iter()
-        .filter(|(_, has_analysis)| *has_analysis)
-        .map(|(v, _)| (v.ws.as_str(), v.id.as_str()))
+        .filter(|v| v.is_analysis_report)
+        .map(|v| (v.ws.as_str(), v.id.as_str()))
         .collect();
     let mut reports = crate::github::analysis_report_views_batch(c, &targets)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (mut v, has_analysis) in rows {
-        if has_analysis {
+    for v in &mut rows {
+        if v.is_analysis_report {
             v.analysis_report = reports.remove(&(v.ws.to_string(), v.id.to_string()));
         }
-        out.push(v);
     }
-    Ok(out)
+    Ok(rows)
 }
 
 /// Full text read only when opening an item's detail.
@@ -340,7 +335,7 @@ impl<C: Read> ItemViews<'_, C> {
             options,
             "updated",
             row,
-            |v| (v.0.updated.0, v.0.id.as_str()),
+            |v| (v.updated.0, v.id.as_str()),
         )?;
         let views = hydrate_analysis_reports(self.0, rows)?;
         Ok((views, next))

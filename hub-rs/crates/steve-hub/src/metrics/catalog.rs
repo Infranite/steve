@@ -658,10 +658,20 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Repeated permission requests suppressed by their existing attempt and request identity.",
     ),
+    MetricSpec::counter(
+        "steve_decision_fact_expired_total",
+        Count,
+        "Decisions expired or scheduled for immediate expiry because their underlying domain fact became false. Labels: subject_type, reason.",
+    ),
     MetricSpec::gauge(
         "steve_decision_open",
         Count,
         "Open decisions in the Hub projection. Label: tier (decide, draft, or folded).",
+    ),
+    MetricSpec::counter(
+        "steve_decision_propose_settled_total",
+        Count,
+        "Propose item decisions settled by dismissal or expiry. Labels: change (dismiss, expire), outcome (cancelled, card_only).",
     ),
     MetricSpec::histogram(
         "steve_decision_transition_seconds",
@@ -2056,6 +2066,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_live_hydrations_total",
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_notices_total",
+        Count,
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered).",
     ),
     MetricSpec::counter(
         "steve_thread_persisted_steps_total",

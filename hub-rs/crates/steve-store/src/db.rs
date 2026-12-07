@@ -366,8 +366,12 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/175.sql"),
     // 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
     include_str!("../migrations/176.sql"),
-    // 177: record whether a pending attempt cancellation waits until session/prompt is written.
+    // 177: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
     include_str!("../migrations/177.sql"),
+    // 178: close open unkeyed item-less failure notices (#1125).
+    include_str!("../migrations/178.sql"),
+    // 179: record whether a pending attempt cancellation waits until session/prompt is written.
+    include_str!("../migrations/179.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

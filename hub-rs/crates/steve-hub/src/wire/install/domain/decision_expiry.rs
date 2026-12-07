@@ -96,7 +96,7 @@ impl DueSource for Source {
                 ];
                 let channels =
                     scan_channels.then(|| tools.outbox.expire_stale(&tools.channels, now));
-                results.push(sweep_due_waits(&modules, now));
+                results.push(sweep_due_waits(&modules, &tools.core, now));
                 (results.into_iter().find_map(Result::err), channels)
             }
         })
@@ -126,7 +126,11 @@ fn decision_wait_kind_label(subject_type: &str, kind: &str) -> &'static str {
 }
 
 /// Unified bounded sweep of all durable waits governed by [`steve_types::WaitContract`].
-pub(crate) fn sweep_due_waits(modules: &Modules, now: i64) -> Result<(), DueError> {
+pub(crate) fn sweep_due_waits(
+    modules: &Modules,
+    core: &steve_core::Core,
+    now: i64,
+) -> Result<(), DueError> {
     let started = Instant::now();
     let mut first_error: Option<DueError> = None;
 
@@ -139,9 +143,7 @@ pub(crate) fn sweep_due_waits(modules: &Modules, now: i64) -> Result<(), DueErro
         let outcome = if steve_modules::decisions::has_handler(modules, &due.subject_type) {
             steve_modules::decisions::expire(modules, &due.id).map_err(|e| DueError(e.to_string()))
         } else {
-            modules
-                .store
-                .write(|w| wait_repo::expire_core_decision(w, &due.id, now))
+            core.expire_decision(&due.id, now)
                 .map_err(|e| DueError(e.to_string()))
         };
         match outcome {
@@ -219,12 +221,34 @@ mod tests {
     use steve_store::{DecisionRows, NewDecision, mail};
     use steve_types::{DecisionStatus, Millis, WaitContract, WaitOwner, WaitTimeoutAction};
 
+    fn test_core(env: &TestEnv) -> Arc<crate::wire::core::CoreDomain> {
+        let home = env.dir.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(
+            crate::config::Config::from_vars(|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VERSION" => Some("0.24.2".into()),
+                "STEVE_WEB_DIR" => Some(env.dir.path().join("web").to_string_lossy().into_owned()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_FORBID_REAL_HOSTS" => Some("1".into()),
+                "STEVE_NO_RESUME" => Some("1".into()),
+                "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        crate::wire::core::CoreDomain::for_test(&cfg, env.store().clone(), &bus, None)
+    }
+
     #[test]
     fn sweep_due_waits_routes_module_decisions_through_handlers_and_closes_core_decisions() {
         let link = steve_mail::DraftLink::new();
         let env = TestEnv::new(|r| {
             r.decision(steve_mail::drafts::SUBJECT_TYPE, link.handler());
         });
+        let domain = test_core(&env);
         let base = 1_796_000_000_000_i64;
         let deadline = base + 60_000;
         env.clock.set(base);
@@ -315,7 +339,7 @@ mod tests {
             .unwrap();
 
         // Sweep before deadline changes nothing.
-        sweep_due_waits(&env.modules, deadline - 1).unwrap();
+        sweep_due_waits(&env.modules, &domain.core, deadline - 1).unwrap();
         assert_eq!(
             env.store()
                 .read(|r| mail::draft(r, "md_due_1"))
@@ -328,7 +352,7 @@ mod tests {
 
         // Sweep at deadline expires the mail approval via MailDraftHandler (discarding draft)
         // AND closes the core decision.
-        sweep_due_waits(&env.modules, deadline).unwrap();
+        sweep_due_waits(&env.modules, &domain.core, deadline).unwrap();
         let draft = env
             .store()
             .read(|r| mail::draft(r, "md_due_1"))
@@ -343,5 +367,78 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(dec.status, DecisionStatus::Expired);
+    }
+
+    #[test]
+    fn sweep_due_waits_cancels_proposed_item_when_core_is_present() {
+        let env = TestEnv::new(|_| {});
+        let base = 1_796_000_000_000_i64;
+        let deadline = base + 60_000;
+        env.clock.set(base);
+        let domain = test_core(&env);
+
+        env.store()
+            .write(|w| {
+                steve_store::testkit::hub::deliveries::item(w, WS, "ST-EXP-HUB", 99)?;
+                steve_store::testkit::hub::deliveries::item(w, WS, "ST-ACT-HUB", 100)?;
+                DecisionRows(w).open(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "propose".into(),
+                    subject_type: "item".into(),
+                    subject_id: "ST-EXP-HUB".into(),
+                    item_id: Some("ST-EXP-HUB".into()),
+                    question: "Apply CI fix?".into(),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: "steve".into(),
+                    wait: Some(
+                        WaitContract::new(
+                            WaitOwner::Owner,
+                            Millis(base),
+                            Millis(deadline),
+                            WaitTimeoutAction::Close,
+                        )
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                })?;
+                DecisionRows(w).open(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "propose".into(),
+                    subject_type: "item".into(),
+                    subject_id: "ST-ACT-HUB".into(),
+                    item_id: Some("ST-ACT-HUB".into()),
+                    question: "Already started proposal".into(),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: "steve".into(),
+                    wait: Some(
+                        WaitContract::new(
+                            WaitOwner::Owner,
+                            Millis(base),
+                            Millis(deadline),
+                            WaitTimeoutAction::Close,
+                        )
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                })?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        steve_store::testkit::hub::authority::set_item_condition(
+            env.store(),
+            "ST-EXP-HUB",
+            steve_store::testkit::hub::authority::ItemCondition::Paused,
+            true,
+        )
+        .unwrap();
+
+        sweep_due_waits(&env.modules, &domain.core, deadline).unwrap();
+        let item = env.store().items().get("ST-EXP-HUB").unwrap().unwrap();
+        assert!(item.is_closed());
+        assert_eq!(item.outcome.as_deref(), Some("cancelled"));
+        let active_item = env.store().items().get("ST-ACT-HUB").unwrap().unwrap();
+        assert_eq!(active_item.phase, steve_types::ItemPhase::Active);
+        assert!(!active_item.is_closed());
+        assert!(env.store().decisions().open(WS).unwrap().is_empty());
     }
 }

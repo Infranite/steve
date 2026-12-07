@@ -22,6 +22,12 @@ export type ItemView = { placement?: PlacementExplanation, id: ItemId, ws: Works
  */
 title_fallback?: boolean, 
 /**
+ * True when this item carries a structured GitHub analysis report link (same predicate as
+ * statistics exclusion), independent of lifecycle state and whether `analysis_report`
+ * metadata could be decoded.
+ */
+is_analysis_report?: boolean, 
+/**
  * Structured metadata when this item carries an internal GitHub analysis report.
  */
 analysis_report?: ItemAnalysisReport, };

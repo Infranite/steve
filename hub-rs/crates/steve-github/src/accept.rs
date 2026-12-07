@@ -27,8 +27,6 @@ pub const PR_OPEN: &str = "gh_pr_open";
 pub const ISSUE_OPEN: &str = "gh_issue_open";
 /// `subject_type` of “merge this PR” (subject = the `ghp_…`).
 pub const PR_MERGE: &str = "gh_pr_merge";
-/// `subject_type` of “re-run failed GitHub Actions jobs” (subject = CI failure dedupe key).
-pub const CI_RERUN: &str = crate::ci_triage::CI_RERUN_SUBJECT;
 pub const OPTIONS: [&str; 2] = ["yes", "no"];
 /// The message to an agent's session after you said no to its PR, verbatim.
 pub const PR_DENIED: &str =
@@ -65,7 +63,10 @@ pub fn register(r: &mut Registry) -> Slot {
     r.decision(PR_OPEN, Box::new(PrOpenDecisions(slot.clone())));
     r.decision(ISSUE_OPEN, Box::new(IssueOpenDecisions(slot.clone())));
     r.decision(PR_MERGE, Box::new(PrMergeDecisions(slot.clone())));
-    r.decision(CI_RERUN, Box::new(CiRerunDecisions(slot.clone())));
+    r.decision(
+        steve_types::GH_CI_RERUN,
+        Box::new(CiRerunDecisions(slot.clone())),
+    );
     r.decision(
         steve_store::github::COMMENT_SUBJECT_TYPE,
         Box::new(crate::comment::CommentDecisions(slot.clone())),
@@ -1217,15 +1218,14 @@ impl GitHub {
                 "decision_id": d.id,
                 "runs": done_list,
             });
-            steve_store::notify::notify_in_with_code(
+            steve_store::notify::post_coded_in(
                 tx,
                 &ws,
                 "system",
-                "success",
+                steve_store::notify::NoticeClass::success(d.item_id.as_deref()),
                 &msg,
                 crate::ci_triage::CI_RERUN_DONE_NOTICE_CODE,
                 &notice_params,
-                d.item_id.as_deref(),
             )
             .map_err(ApiError::from)?;
             Ok::<_, ApiError>(())

@@ -868,13 +868,16 @@ async fn w34_thread_replay_hub_acl_04_attention_replies_isolates_users_guests_no
     let _ = e
         .store
         .write(|w| {
-            thread::post_notice(
+            thread::post_notice_with_causal_key(
                 w,
                 WS,
                 "system",
                 "fail",
                 "notice",
                 None,
+                None,
+                None,
+                Some("test.thread_replay.attention"),
                 true,
                 steve_store::now(),
             )
@@ -1182,13 +1185,16 @@ async fn w34_thread_replay_hub_proj_05_notice_dismiss_invalidates_message_projec
     let notice = e
         .store
         .write(|w| {
-            thread::post_notice(
+            thread::post_notice_with_causal_key(
                 w,
                 WS,
                 "release",
                 "fail",
                 "发布失败：冲突",
                 None,
+                None,
+                None,
+                Some("test.thread_replay.dismiss"),
                 true,
                 steve_store::now(),
             )

@@ -170,7 +170,7 @@ export function MuseItemStage({
   const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
   const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
   const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
-  const closedReport = closedAnalysisReport(state.kind, item.analysisReport)
+  const closedReport = closedAnalysisReport(state.kind, item.isAnalysisReport, item.analysisReport)
 
   const liveSlot = (() => {
     if (state.kind === "waitingSubtasks") {

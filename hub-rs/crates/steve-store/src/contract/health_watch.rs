@@ -540,7 +540,13 @@ pub fn record_dismissed_fault(
     map.insert(dismiss_entry_key(ws, fault_key), fingerprint.to_owned());
     save_dismissed_state(w, &map, at)?;
     let causal_key = health_notice_causal_key(fault_key);
-    close_open_notices_by_causal_key(w, ws, &causal_key, "dismissed", at)?;
+    close_open_notices_by_causal_key(
+        w,
+        ws,
+        &causal_key,
+        crate::notify::NoticeCloseReason::Dismissed,
+        at,
+    )?;
     Ok(())
 }
 
@@ -625,8 +631,13 @@ pub fn reconcile_workspace_alerts(
             None,
         )?;
         let causal_key = health_notice_causal_key(&fault_key);
-        summary.notices_closed +=
-            close_open_notices_by_causal_key(w, ws, &causal_key, "recovered", at)?;
+        summary.notices_closed += close_open_notices_by_causal_key(
+            w,
+            ws,
+            &causal_key,
+            crate::notify::NoticeCloseReason::Recovered,
+            at,
+        )?;
         if closed && let Some(c) = class {
             summary.recovered.push(c);
         }
