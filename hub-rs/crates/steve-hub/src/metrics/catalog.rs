@@ -184,11 +184,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Bytes written by repository initialization, completed backups or restores. Labels: operation, purpose.",
     ),
     MetricSpec::counter(
-        "steve_bot_notice_total",
-        Count,
-        "Bot DM notice pipeline outcomes. Label: outcome (created, folded, rate_limited, seen, switched_item, switched_record).",
-    ),
-    MetricSpec::counter(
         "steve_bot_selection_blocked_total",
         Count,
         "Requests with no eligible placement. Counted once for each distinct reason. Label: reason.",
@@ -853,6 +848,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Automatic infrastructure CI re-run outcomes on workspace-user pull requests. Terminal outcomes (done, reconciled, partial, failed, skipped_stale) increment once when claimed; unknown increments per transient attempt (including give-up); budget_exhausted increments when triage opens a manual card past budget.",
     ),
     MetricSpec::counter(
+        "steve_github_ci_dedupe_total",
+        Count,
+        "GitHub CI proposal dedupe outcomes. Labels: subject, outcome.",
+    ),
+    MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
@@ -870,7 +870,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_github_pr_link_total",
         Count,
-        "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
+        "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, ignored_recorded, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
     ),
     MetricSpec::counter(
         "steve_github_repo_resolve_total",
@@ -1108,11 +1108,37 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Automatic delivery checks. Label: result (verified or unverified).",
     ),
+    MetricSpec::counter(
+        "steve_item_create_total",
+        Count,
+        "Created work items by typed origin. Label: origin.",
+    ),
+    MetricSpec::counter(
+        "steve_item_intake_total",
+        Count,
+        "Inferred item intake gate outcomes. Labels: path, outcome.",
+    ),
     MetricSpec::histogram(
         "steve_item_owner_finish_seconds",
         Seconds,
         Buckets::Default,
         "Time to commit an owner's explicit item finish.",
+    ),
+    MetricSpec::histogram(
+        "steve_item_proposal_age_seconds",
+        Seconds,
+        Buckets::Default,
+        "Age of item_proposal cards when settled.",
+    ),
+    MetricSpec::counter(
+        "steve_item_proposal_settled_total",
+        Count,
+        "Settled item_proposal cards by intake path and choice. Labels: path, choice.",
+    ),
+    MetricSpec::gauge(
+        "steve_item_proposals_open",
+        Count,
+        "Currently open item_proposal decisions in the workspace.",
     ),
     MetricSpec::counter(
         "steve_item_stale_delivery_total",

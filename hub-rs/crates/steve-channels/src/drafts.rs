@@ -56,8 +56,9 @@ pub const TRIGGER_SELF_ONLY: &str = "触发语只用于以你本人接入的账�
 pub const TRIGGER_WORDS_MAX: usize = 10;
 pub const DUTY_MAX: usize = 4000;
 
-const WORKING: &str = "工作中";
-const MUTED: &str = "静默";
+const WORKING: &str = "正常参与";
+const RECORD_ONLY: &str = "只记录";
+const OFF_MODE: &str = "不处理";
 const ON: &str = "开";
 const OFF: &str = "关";
 const REVEAL: &str = "透露";
@@ -80,7 +81,7 @@ const REVEALS: [(&str, &str); 5] = [
 ];
 
 /// How the prompt explains the rule JSON, so the model can write a whole new list.
-const RULES_FORMAT: &str = "JSON 列表，整体替换。每条 {\"when\":{\"kind\":\"mention_or_dm|mention|dm|reply_to_me|keyword|intent|member|external|hours|all|other_group\", 参数: keyword 的 words、intent 的 text、member 的 parties/teams（名字）、hours 的 outside/start/end/days},\"act\":\"reply|draft|record|create_item|handoff\", create_item 可带 \"mode\":\"start|propose\"}；按顺序第一条命中的生效";
+const RULES_FORMAT: &str = "JSON 列表，整体替换。每条 {\"when\":{\"kind\":\"mention_or_dm|mention|dm|reply_to_me|keyword|intent|member|external|hours|all|other_group\", 参数: keyword 的 words、intent 的 text、member 的 parties/teams（名字）、hours 的 outside/start/end/days},\"act\":\"reply|draft|record|create_item|handoff\"}；按顺序第一条命中的生效";
 
 /// Registers the three targets and their operations.
 pub fn register(r: &mut Registry, clock: Arc<dyn Clock>) {
@@ -148,11 +149,30 @@ fn on_off_card(b: bool) -> String {
     }
 }
 
-fn muted_card(m: bool) -> String {
-    if m {
-        t!("channels.draft.value.muted")
-    } else {
-        t!("channels.draft.value.working")
+fn participation_mode_card(mode: steve_types::ParticipationMode) -> String {
+    match mode {
+        steve_types::ParticipationMode::Active => t!("channels.draft.value.active"),
+        steve_types::ParticipationMode::Record => t!("channels.draft.value.record"),
+        steve_types::ParticipationMode::Off => t!("channels.draft.value.mode_off"),
+    }
+}
+
+fn parse_participation_mode(v: &Value, said: &str) -> Option<steve_types::ParticipationMode> {
+    if let Some(code) = steve_types::ParticipationMode::parse(v.as_str().unwrap_or("")) {
+        return Some(code);
+    }
+    let trimmed = said.trim();
+    match trimmed {
+        s if s == WORKING || s.eq_ignore_ascii_case("active") => {
+            Some(steve_types::ParticipationMode::Active)
+        }
+        s if s == RECORD_ONLY || s.eq_ignore_ascii_case("record") => {
+            Some(steve_types::ParticipationMode::Record)
+        }
+        s if s == OFF_MODE || s.eq_ignore_ascii_case("off") => {
+            Some(steve_types::ParticipationMode::Off)
+        }
+        _ => None,
     }
 }
 
@@ -448,7 +468,7 @@ fn act_card(a: rules::Act) -> String {
         rules::Act::Reply => t!("channels.rules.act.reply"),
         rules::Act::Draft => t!("channels.rules.act.draft"),
         rules::Act::Record => t!("channels.rules.act.record"),
-        rules::Act::CreateItem(_) => t!("channels.rules.act.create_item"),
+        rules::Act::CreateItem => t!("channels.rules.act.create_item"),
         rules::Act::Handoff => t!("channels.rules.act.handoff"),
     }
 }
@@ -723,7 +743,7 @@ fn space_revision(r: &mut impl Read, ws: &str, id: &str) -> ApiResult<Option<i64
 }
 
 // Field labels of the prompt (Chinese); the card's labels are `channels.draft.label.*`.
-const L_MUTED: &str = "工作状态";
+const L_PARTICIPATION: &str = "参与方式";
 const L_RULES: &str = "响应规则";
 const L_MEMORY: &str = "记忆";
 const L_COLLAB: &str = "和其他机器人协作";
@@ -753,12 +773,16 @@ impl DraftTarget for SpaceTarget {
         }
         fields.extend([
             FieldSpec::new(
-                "muted",
-                L_MUTED,
+                "participation_mode",
+                L_PARTICIPATION,
                 "enum",
-                json!(if s.set.muted { MUTED } else { WORKING }),
+                json!(match s.set.participation_mode {
+                    steve_types::ParticipationMode::Active => WORKING,
+                    steve_types::ParticipationMode::Record => RECORD_ONLY,
+                    steve_types::ParticipationMode::Off => OFF_MODE,
+                }),
             )
-            .values(&[WORKING, MUTED]),
+            .values(&[WORKING, RECORD_ONLY, OFF_MODE]),
             FieldSpec::new(
                 "rules",
                 &format!("{L_RULES}（{RULES_FORMAT}；跟随账号写 null）"),
@@ -818,7 +842,7 @@ impl DraftTarget for SpaceTarget {
         let ws = &viewer.ws;
         let mut d = Lines::default();
         let l_persona = t!("channels.draft.label.persona");
-        let l_muted = t!("channels.draft.label.muted");
+        let l_participation = t!("channels.draft.label.participation_mode");
         let l_rules = t!("channels.draft.label.rules");
         let l_disclosure = t!("channels.draft.label.disclosure");
         let l_memory = t!("channels.draft.label.memory");
@@ -861,14 +885,18 @@ impl DraftTarget for SpaceTarget {
                     Some(_) => {}
                     None => d.line(not_recognized(&l_persona, &said)),
                 },
-                "muted" => match flag(v, &[MUTED, "是", "mute"], &[WORKING, "否"]) {
-                    Some(m) if m != s.set.muted => d.set(
-                        "muted",
-                        json!(m),
-                        Change::new(&l_muted, muted_card(s.set.muted), muted_card(m)),
+                "participation_mode" => match parse_participation_mode(v, &said) {
+                    Some(mode) if mode != s.set.participation_mode => d.set(
+                        "participation_mode",
+                        json!(mode.code()),
+                        Change::new(
+                            &l_participation,
+                            participation_mode_card(s.set.participation_mode),
+                            participation_mode_card(mode),
+                        ),
                     ),
                     Some(_) => {}
-                    None => d.line(not_recognized(&l_muted, &said)),
+                    None => d.line(not_recognized(&l_participation, &said)),
                 },
                 "rules" => {
                     if let Some(f) = &s.set.flow_id {
@@ -1104,7 +1132,8 @@ impl ChangeOp for SpaceOp {
                 "persona_id" => json!(bindings::space_binding(w, &s)?),
                 "duty" => json!(set.duty),
                 "rules" => json!(set.rules),
-                "muted" => json!(set.muted),
+                "participation_mode" => json!(set.participation_mode.code()),
+                "item_intake" => json!(set.item_intake.code()),
                 "collab" => json!(set.collab),
                 "memory_scope" => json!(set.memory_scope),
                 "disclosure" => json!(set.disclosure),

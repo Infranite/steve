@@ -59,8 +59,8 @@ pub fn graph() -> Value {
                 "branches": [BRANCH_REPLY, BRANCH_MONEY, BRANCH_OTHER]}},
             {"id": "r", "kind": "action", "title": "起草回复，等你确认", "note": "发送需你批准",
              "config": {"action": DRAFT_REPLY}},
-            {"id": "i", "kind": "action", "title": "建事项", "note": "建事项并开始",
-             "config": {"action": "item.create", "mode": "start"}},
+            {"id": "i", "kind": "action", "title": "建事项", "note": "提请建事项",
+             "config": {"action": "item.create"}},
             {"id": "o", "kind": "action", "title": "进汇报", "note": "离开期间汇报",
              "config": {"action": "digest"}}
         ],

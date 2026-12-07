@@ -88,6 +88,7 @@ struct H {
     env: TestEnv,
     _keys: TempDir,
     ch: Channels,
+    core: Arc<FakeCore>,
     fake: Arc<FakeChannel>,
     outbox: Arc<Outbox>,
     thread: Option<Arc<FakeThread>>,
@@ -179,7 +180,7 @@ fn activate_bot_group(h: &H, ext: &str, name: &str, external: bool) {
                     bot_count: None,
                     membership_verified_conn: None,
                     has_external: external,
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     now,
                     platform: Some(FakeChannel::SYSTEM),
                 },
@@ -264,6 +265,7 @@ async fn setup_with_groups(with_thread: bool, composed: &str, preseed_bot_groups
         env,
         _keys: keys,
         ch,
+        core,
         fake,
         outbox,
         thread,
@@ -415,10 +417,11 @@ fn drafting_bot(h: &H) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_keeps_the_ack_until_it_ends() {
     let h = setup(false).await;
+    h.core.set_direct_intake(true);
     set_rules(
         &h,
         &h.bot.clone(),
-        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item", "mode": "start"}]),
+        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item"}]),
     );
     let i = push(
         &h,
@@ -468,10 +471,11 @@ async fn remove_bot(h: &H) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reaction_ends_locally_once_the_connection_is_removed() {
     let h = setup(false).await;
+    h.core.set_direct_intake(true);
     set_rules(
         &h,
         &h.bot.clone(),
-        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item", "mode": "start"}]),
+        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item"}]),
     );
     let i = push(
         &h,
@@ -2995,11 +2999,12 @@ async fn the_routers_queue_and_question_never_become_your_draft() {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_your_account_no_receipt_is_said_as_you() {
     let h = setup_with_groups(false, REPLY, false).await;
+    h.core.set_direct_intake(true);
     let me = h.me.clone();
     set_rules(
         &h,
         &me,
-        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item", "mode": "start"}]),
+        json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item"}]),
     );
     let i = push(
         &h,
@@ -4899,10 +4904,11 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
 
     // 3c. write_blocks on automatic Purpose::Item must NOT overwrite ext_events to
     // ignored/write_blocked; created item keeps outcome='item' + work_item_id.
+    h_plain.core.set_direct_intake(true);
     set_rules(
         &h_plain,
         &h_plain.bot.clone(),
-        json!([{"when": {"kind": "all"}, "act": "create_item", "mode": "start"}]),
+        json!([{"when": {"kind": "all"}, "act": "create_item"}]),
     );
     let mut wb_item = h_plain
         .ch
@@ -5006,7 +5012,7 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now: h.ch.now(),
                 },
@@ -5665,7 +5671,7 @@ async fn conversation_list_last_sender_uses_only_explicit_display_names_and_enfo
                         membership_verified_conn: None,
                         has_external: false,
                         disclosure: "internal",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some(system),
                         now: h.ch.now(),
                     },
@@ -7079,11 +7085,9 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
         sender_name: "主人".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some(String::new()),
         burst_message_ids: vec![bare_msg.message_id.clone()],
-        proposal_prompt: None,
-        proposal_draft: None,
     };
     let bare_layers = compose::gather(
         h.env.store(),
@@ -7902,11 +7906,9 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         sender_name: "主人".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的日程与群聊".into()),
         burst_message_ids: Vec::new(),
-        proposal_prompt: None,
-        proposal_draft: None,
     };
     let d_trigger = h
         .outbox
@@ -8058,11 +8060,9 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         sender_name: "主人".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("总结刚才群聊".into()),
         burst_message_ids: Vec::new(),
-        proposal_prompt: None,
-        proposal_draft: None,
     };
     let d_hist = h
         .outbox
@@ -8178,11 +8178,9 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         sender_name: "主人".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的日程".into()),
         burst_message_ids: Vec::new(),
-        proposal_prompt: None,
-        proposal_draft: None,
     };
     let d_dm = h
         .outbox
@@ -8238,11 +8236,9 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
         sender_name: "主人".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的私密资料".into()),
         burst_message_ids: Vec::new(),
-        proposal_prompt: None,
-        proposal_draft: None,
     };
 
     // Case (a): Single private tool_result exceeding 6,000 chars (`MAX_PRIVATE_TOOL_KNOWLEDGE_ENTRY_CHARS`)

@@ -24,8 +24,19 @@ fn item(s: &Store, tags: Vec<String>) -> Result<Option<Item>> {
             title: "t".into(),
             goal: "g".into(),
             bot_id: "steve".into(),
+            project_id: None,
+            kind: None,
+            phase: None,
+            source: None,
+            parent: None,
             tags,
-            ..Default::default()
+            requested_by: Some("usr_dev".into()),
+            title_fallback: false,
+            origin: steve_types::ItemOrigin::Requested {
+                by: steve_types::RequestedBy::Member {
+                    id: "usr_dev".into(),
+                },
+            },
         },
     )
 }
@@ -380,9 +391,22 @@ fn a_chat_does_not_require_a_task_category() {
         .create(
             WS,
             &NewItem {
+                title: String::new(),
+                goal: String::new(),
                 kind: Some("chat".into()),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -408,8 +432,19 @@ mod delivery_seeds {
                     title: title.into(),
                     goal: title.into(),
                     bot_id: "steve".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags,
-                    ..Default::default()
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()

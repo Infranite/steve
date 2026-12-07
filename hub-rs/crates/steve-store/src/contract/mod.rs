@@ -56,6 +56,7 @@ mod grant_rows;
 pub mod grants;
 pub mod health_watch;
 pub mod item_delivery;
+pub mod item_proposals;
 pub mod items;
 mod knowledge_references;
 pub mod links;
@@ -130,6 +131,10 @@ pub use flow_sources::{FlowSources, SourceConfig};
 pub use flow_triggers::{DueTrigger, FlowTriggers};
 pub use flow_waits::{FlowWaits, NewWait};
 pub use grant_rows::{FlowGrant, GrantRows, NewVaultGrant, VaultGrant, VaultGrantRecord};
+pub use item_proposals::{
+    ItemProposalRow, NewItemProposal, PendingChatOrigin, PendingLinkSpec, ProposalStatus,
+    StoredProposalCandidate,
+};
 pub use knowledge_references::{
     FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
 };
@@ -174,9 +179,9 @@ pub struct R<'a> {
 /// The write transaction (or a scope of it).
 pub struct W<'a> {
     db: &'a mut dyn Backend,
-    store: &'a Store,
+    pub(crate) store: &'a Store,
     // SQLite repositories reuse the writer for SQLite-specific queries and fixtures.
-    pub(super) conn: &'a Connection,
+    pub(crate) conn: &'a Connection,
 }
 
 pub(crate) struct ReadConnection {

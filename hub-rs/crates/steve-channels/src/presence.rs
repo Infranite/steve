@@ -8,9 +8,10 @@
 //! 2. after the composer answered, before its draft or question opens ([`crate::replies`]);
 //! 3. before it is sent, unless you approved it yourself ([`crate::outbound`]'s send).
 //!
-//! The send check also holds what the space's `reply_as_you` no longer allows (a draft made before you
-//! changed it). And when your own message comes in, every draft and card about an older message in
-//! that space that you are now there for closes as superseded ([`supersede`], “你已亲自回复”).
+//! The send check also holds what the space's `participation_mode` no longer allows (a draft made
+//! before you changed it). And when your own message comes in, every draft and card about an
+//! older message in that space that you are now there for closes as superseded ([`supersede`],
+//! “你已亲自回复”).
 //!
 //! You are engaged for a message when you said something after it (`Replied`) — in a private chat
 //! anything; in a group only what is linked to it ([`about`]): a reply to it or to its sender's
@@ -48,7 +49,7 @@ use steve_store::{Read, W, channel_message_repo::presence as repo};
 
 use crate::ChannelResult;
 use crate::respond::SUBJECT_MESSAGE;
-use crate::spaces::ReplyAsYou;
+use crate::spaces::ParticipationMode;
 
 /// You said something in the space this long before the message, and it goes on with that
 /// conversation: you are there. In a group, its sender answering you within this after you spoke is
@@ -92,7 +93,7 @@ pub const REASON_REPLIED: &str = "owner_replied";
 pub const REASON_REACTED: &str = "owner_reacted";
 pub const REASON_LIVE: &str = "owner_live";
 pub const REASON_MERGED: &str = "merged";
-pub const REASON_SETTING: &str = "reply_as_you";
+pub const REASON_SETTING: &str = "participation_mode";
 
 /// One message of a space, as the presence rules see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -170,7 +171,9 @@ pub enum Stop {
     /// The sender went on: the message is answered with their later one, `into`.
     Merged { into: String },
     /// The space no longer lets Steve reply for you (gates 3 and 4).
-    Setting { reply_as_you: ReplyAsYou },
+    Setting {
+        participation_mode: ParticipationMode,
+    },
 }
 
 impl Stop {
@@ -888,8 +891,8 @@ pub fn answered_message(c: &mut impl Read, ws: &str, out: &str) -> ChannelResult
 }
 
 /// Gates 3 and 4 for outbound message `out` in your name answering someone else's message: the
-/// space's `reply_as_you` (a reply in your name is your own account speaking), then [`stop`]. `None`
-/// for anything else.
+/// space's `participation_mode` (a reply in your name is your own account speaking), then [`stop`].
+/// `None` for anything else.
 pub fn stop_out(c: &mut impl Read, ws: &str, out: &str, now: i64) -> ChannelResult<Option<Stop>> {
     let Some(src) = answered_message(c, ws, out)? else {
         return Ok(None);
@@ -897,10 +900,12 @@ pub fn stop_out(c: &mut impl Read, ws: &str, out: &str, now: i64) -> ChannelResu
     let space = steve_store::channel_message_repo::space_of(c, ws, out)?
         .ok_or_else(|| steve_modules::ApiError::not_found("消息"))?;
     let set = steve_store::channel_spaces::preferences::settings(c, &space)?
-        .and_then(|settings| settings.reply_as_you.as_deref().and_then(ReplyAsYou::parse))
+        .map(|settings| settings.participation_mode)
         .unwrap_or_default();
-    if set != ReplyAsYou::Draft {
-        return Ok(Some(Stop::Setting { reply_as_you: set }));
+    if set != ParticipationMode::Active {
+        return Ok(Some(Stop::Setting {
+            participation_mode: set,
+        }));
     }
     stop(c, ws, &src, now)
 }

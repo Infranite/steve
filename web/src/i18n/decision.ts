@@ -1,4 +1,5 @@
 import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
+import type { CiFailureProposalData } from "../gen/CiFailureProposalData.ts"
 import type { ProjectNodeAccessReason } from "../gen/ProjectNodeAccessReason.ts"
 import type { Said } from "../gen/Said.ts"
 import { t } from "./index.ts"
@@ -13,6 +14,44 @@ function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
   return t("views:decision.ciFailureChecksMore", {
     names: names.slice(0, CI_HEADLINE_MAX_CHECKS).join(sep),
     total: names.length,
+  })
+}
+
+function formatCiFailureHeadline(prompt: CiFailureProposalData): string {
+  const checks = formatCiChecks(prompt.failed)
+  const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
+  if (prompt.configured_goal?.trim()) {
+    if (prompt.target.kind === "pull_request") {
+      return t("views:decision.ciFailureProposalPrWithGoal", {
+        repo: prompt.repo,
+        number: prompt.target.number,
+        checks,
+        category,
+      })
+    }
+    return t("views:decision.ciFailureProposalBranchWithGoal", {
+      repo: prompt.repo,
+      branch: prompt.target.name,
+      checks,
+      category,
+    })
+  }
+  const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
+  if (prompt.target.kind === "pull_request") {
+    return t("views:decision.ciFailureProposalPr", {
+      repo: prompt.repo,
+      number: prompt.target.number,
+      checks,
+      category,
+      action,
+    })
+  }
+  return t("views:decision.ciFailureProposalBranch", {
+    repo: prompt.repo,
+    branch: prompt.target.name,
+    checks,
+    category,
+    action,
   })
 }
 
@@ -62,43 +101,7 @@ export function decisionText(said: Said): string {
         : t("views:decision.turnNoProgress")
     }
     case "merge_pull_request": return t("views:decision.mergePullRequest", { number: prompt.number, repo: prompt.repo })
-    case "ci_failure_proposal": {
-      const checks = formatCiChecks(prompt.failed)
-      const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
-      if (prompt.configured_goal?.trim()) {
-        if (prompt.target.kind === "pull_request") {
-          return t("views:decision.ciFailureProposalPrWithGoal", {
-            repo: prompt.repo,
-            number: prompt.target.number,
-            checks,
-            category,
-          })
-        }
-        return t("views:decision.ciFailureProposalBranchWithGoal", {
-          repo: prompt.repo,
-          branch: prompt.target.name,
-          checks,
-          category,
-        })
-      }
-      const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
-      if (prompt.target.kind === "pull_request") {
-        return t("views:decision.ciFailureProposalPr", {
-          repo: prompt.repo,
-          number: prompt.target.number,
-          checks,
-          category,
-          action,
-        })
-      }
-      return t("views:decision.ciFailureProposalBranch", {
-        repo: prompt.repo,
-        branch: prompt.target.name,
-        checks,
-        category,
-        action,
-      })
-    }
+    case "ci_failure_proposal": return formatCiFailureHeadline(prompt)
     case "open_github_issue": {
       const base = t(
         prompt.public_repo ? "views:decision.openGitHubIssuePublic" : "views:decision.openGitHubIssuePrivate",
@@ -190,11 +193,18 @@ export function decisionText(said: Said): string {
           return t("views:decision.healthAlert.title.pluginCredential", { name: d.name })
       }
     }
-    case "bot_notice_proposal": {
-      const space = prompt.space_name || prompt.space_id
+    case "item_proposal": {
+      if (prompt.ci_failure) return formatCiFailureHeadline(prompt.ci_failure)
       return prompt.total_count <= 1
-        ? t("views:decision.botNoticeProposalSingle", { space })
-        : t("views:decision.botNoticeProposalFolded", { space, count: prompt.total_count })
+        ? t("views:decision.itemProposalSingle", {
+            source: prompt.source_label,
+            title: prompt.title,
+          })
+        : t("views:decision.itemProposalFolded", {
+            source: prompt.source_label,
+            title: prompt.title,
+            count: prompt.total_count,
+          })
     }
     case "party_merge":
       return t("views:decision.partyMerge", {
