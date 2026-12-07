@@ -25,7 +25,7 @@ use steve_types::{
     HealthOrphanDisposition, HealthOrphanItem, HealthOrphanKind, HealthReclaimReason,
 };
 
-/// Exact label prefix created by `ops/rehearse-upgrade.py`.
+/// Label prefix for residual upgrade-rehearsal service units (tracked for removal in #1114).
 pub const REHEARSAL_LABEL_PREFIX: &str = "io.github.infranite.steve-rehearsal-";
 /// Bounded timeout for host service unload commands (`launchctl`, `systemctl`).
 const HOST_CMD_TIMEOUT: Duration = Duration::from_secs(10);
