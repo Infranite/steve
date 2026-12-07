@@ -610,6 +610,7 @@ fn insert_message(
     meta: &Value,
     at: i64,
 ) -> Result<String> {
+    crate::repo::validate_message_insert(space, author, item_id, meta)?;
     let id = uid("msg");
     let created = next_message_created(w, ws, space, at)?;
     let meta_str = truthy(meta)
@@ -1597,17 +1598,19 @@ pub fn commit_reply(w: &mut W<'_>, input: &CommitReplyInput<'_>) -> Result<Commi
     let at = now();
     let receipt_id = uid("rcpt");
     let reply_message_id = if let Some(text) = input.reply_text {
-        let mut meta = input.reply_meta.clone();
-        if let Some(obj) = meta.as_object_mut() {
-            obj.entry("origin")
-                .or_insert_with(|| Value::String(task.origin_message_id.clone()));
-            obj.entry("run")
-                .or_insert_with(|| Value::String(task.id.clone()));
-            obj.insert("receipt".into(), Value::String(receipt_id.clone()));
-            if input.record_attention_commit {
-                obj.insert("run_receipt".into(), Value::Bool(true));
-            }
+        let mut obj = match input.reply_meta {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        obj.entry("origin")
+            .or_insert_with(|| Value::String(task.origin_message_id.clone()));
+        obj.entry("run")
+            .or_insert_with(|| Value::String(task.id.clone()));
+        obj.insert("receipt".into(), Value::String(receipt_id.clone()));
+        if input.record_attention_commit {
+            obj.insert("run_receipt".into(), Value::Bool(true));
         }
+        let meta = Value::Object(obj);
         Some(insert_message(
             w,
             &task.workspace_id,
