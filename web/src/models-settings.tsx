@@ -26,6 +26,7 @@ import { CANONICAL_EFFORTS, EffortPicker, normalizeEffort } from "@/effort-picke
 import type { ReasoningEffort } from "@/gen"
 import { HarnessMark, modelStripPrefixes } from "@/components/harness-mark"
 import { SteveModelControl } from "@/steve-model"
+import { ScopeHint } from "@/settings-shell"
 import { RuntimeAvailability, RuntimeSelect, RuntimeSetupLink } from "@/runtime-access"
 import { reducedMotion } from "@/lib/motion"
 
@@ -108,13 +109,18 @@ export function ModelsSettingsPane() {
       {!wsOwner && <Notice tone="neutral" data-models-owner-only>{t("pages:models.ownerOnly")}</Notice>}
       <Section data-models-default label={t("pages:models.roles.primary")} note={t("pages:models.roles.primaryUses")}>
         <Card className="flex flex-col gap-3">
-          <div className="flex items-center gap-3.5">
-            <Robot k={s.bot_id ?? "steve"} size={40} className="shrink-0" />
-            <div className="min-w-0 flex-1">
-              <ChoiceLine c={{ ...steveChoice, effort: null }} wrap className="type-body" />
-              <p className="mt-0.5 type-footnote text-muted-foreground" data-steve-effort>{t("pages:models.effortLine", { effort: effortName(s.effort) })}{s.model_note && ` · ${s.model_note}`}{s.models.length > 1 && ` · ${t("pages:models.fallbackHint")}`}</p>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-3.5">
+              <Robot k={s.bot_id ?? "steve"} size={40} className="shrink-0" />
+              <div className="min-w-0 flex-1">
+                <ChoiceLine c={{ ...steveChoice, effort: null }} wrap className="type-body" />
+                <p className="mt-0.5 type-footnote text-muted-foreground" data-steve-effort>{t("pages:models.effortLine", { effort: effortName(s.effort) })}{s.model_note && ` · ${s.model_note}`}{s.models.length > 1 && ` · ${t("pages:models.fallbackHint")}`}</p>
+                <ScopeHint kind="hub" className="mt-1.5">{t("pages:models.roles.primaryHubScope")}</ScopeHint>
+              </div>
             </div>
-            <SteveModelControl label={t("pages:models.roles.configure")} />
+            <div className="shrink-0 self-start sm:self-center">
+              <SteveModelControl label={t("pages:models.roles.configure")} showDisabled />
+            </div>
           </div>
           {s.note && <Notice tone="attention" role="note" className="py-2.5">{s.note}</Notice>}
         </Card>
