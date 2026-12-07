@@ -4866,8 +4866,6 @@ async fn b46_owner_pr_auto_rerun_unknown_notifies_reconciles_and_gives_up() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn b46_owner_pr_auto_rerun_duplicate_after_event_is_idempotent() {
-    use steve_store::testkit::SqliteFixtures as _;
-
     let h = setup().await;
     connect_pat_for_owner(&h).await;
 
@@ -4915,13 +4913,18 @@ async fn b46_owner_pr_auto_rerun_duplicate_after_event_is_idempotent() {
     let count_signals = || {
         h.env
             .store()
-            .fixture_read(|c| {
-                let n: i64 = c.query_row(
-                    "SELECT count(*) FROM ext_events WHERE workspace_id = ?1 AND thread_key = ?2 AND type = 'github.ci_auto_rerun'",
-                    [WS, thread_key.as_str()],
-                    |r| r.get(0),
-                )?;
-                Ok::<_, steve_store::StoreError>(n)
+            .read(|c| {
+                let mut sr = steve_store::SignalRows(c);
+                let mut count = 0_usize;
+                for (id, _) in sr.thread_events(WS, &thread_key, "")? {
+                    if sr
+                        .event(&id)?
+                        .is_some_and(|ev| ev.kind == "github.ci_auto_rerun")
+                    {
+                        count += 1;
+                    }
+                }
+                Ok::<_, steve_store::StoreError>(count)
             })
             .expect("count ext_events")
     };
@@ -4941,50 +4944,20 @@ async fn b46_owner_pr_auto_rerun_duplicate_after_event_is_idempotent() {
     assert_eq!(count_signals(), 1);
     assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
 
-    let after_event: steve_store::outbox::Event = h
-        .env
-        .store()
-        .fixture_read(|c| {
-            let (seq, id, workspace_id, topic, version, payload_str, created): (
-                i64,
-                String,
-                String,
-                String,
-                i64,
-                String,
-                i64,
-            ) = c.query_row(
-                "SELECT seq, id, workspace_id, topic, version, payload, created
-                   FROM outbox_events
-                  WHERE topic = 'github.after'
-                  ORDER BY seq DESC
-                  LIMIT 1",
-                [],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )?;
-            let payload: Value =
-                serde_json::from_str(&payload_str).expect("valid outbox payload JSON");
-            Ok::<_, steve_store::StoreError>(steve_store::outbox::Event {
-                seq,
-                id,
-                workspace_id,
-                topic,
-                version,
-                payload,
-                created,
-            })
-        })
-        .expect("load latest github.after event");
+    let after_payload =
+        steve_store::testkit::flow::outbox_payloads::<Value>(h.env.store(), "github.after")
+            .expect("load github.after outbox payloads")
+            .pop()
+            .expect("latest github.after payload exists");
+    let after_event = steve_store::outbox::Event {
+        seq: 1,
+        id: "replay".into(),
+        workspace_id: WS.into(),
+        topic: "github.after".into(),
+        version: 1,
+        payload: after_payload,
+        created: 1,
+    };
 
     // Replay `effect()` directly on a blocking thread (Consumer::effect calls Handle::block_on).
     let consumer = h.gh.outbox_consumer();
