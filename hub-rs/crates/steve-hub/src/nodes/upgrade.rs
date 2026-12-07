@@ -3853,9 +3853,11 @@ mod tests {
     #[tokio::test]
     async fn an_outdated_node_is_staged_drained_and_switched_to_the_hubs_own_build() {
         let upgrades = Arc::new(std::sync::OnceLock::<std::sync::Weak<Upgrades>>::new());
+        let staged_bytes = Arc::new(Mutex::new(None::<Vec<u8>>));
         let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
         let publisher = steve_store::FnPublisher({
             let upgrades = upgrades.clone();
+            let staged_bytes = Arc::clone(&staged_bytes);
             move |_| {
                 let Some(up) = upgrades.get().and_then(std::sync::Weak::upgrade) else {
                     return;
@@ -3864,6 +3866,16 @@ mod tests {
                     .store
                     .read(|c| store_nodes::upgrade_latest(c, "n_a"))
                     .unwrap();
+                if let Some(row) = &latest
+                    && row.phase == "staging"
+                    && !row.file.is_empty()
+                {
+                    let mut guard = staged_bytes.lock().unwrap();
+                    if guard.is_none() {
+                        *guard =
+                            Some(std::fs::read(&row.file).expect("live staging bundle exists"));
+                    }
+                }
                 if latest.is_some_and(|row| row.phase == "succeeded") {
                     let _ = send.send(up.seen("n_a").and_then(|seen| seen.build));
                 }
@@ -3880,10 +3892,19 @@ mod tests {
             .expect("publication carried the observed build");
         assert_eq!(build_at_commit, Some(build("2.0.0", 'b')));
         assert_eq!(r.from_version.as_deref(), Some("1.0.0"));
-        // what the node was asked to stage is the archive the hub kept, checksum and all
+        // what the node was asked to stage is the archive the hub kept while live, checksum and all
         let staged = f.node.staged_upgrades();
         assert_eq!(staged.len(), 1);
-        let bytes = std::fs::read(&r.file).unwrap();
+        let bytes = staged_bytes
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured live staging bundle bytes");
+        // After UpgradeFinished cleanup runs, the unreferenced bundle is reclaimed from disk.
+        steve_runtime::testkit::eventually_sync("finished bundle is reclaimed", || {
+            !Path::new(&r.file).exists()
+        })
+        .await;
         assert_eq!(staged[0].sha256, hex::encode(Sha256::digest(&bytes)));
         assert_eq!(staged[0].size, bytes.len() as u64);
         assert_eq!(staged[0].build, build("2.0.0", 'b'));
@@ -6003,7 +6024,14 @@ mod tests {
 
         assert_eq!(up.cancel("n_a", Some("u")).await.unwrap(), op);
         assert!(!boards.is_active(&op));
-        assert!(rx.has_changed().is_ok_and(|changed| changed) && *rx.borrow_and_update());
+        assert!(
+            rx.has_changed().is_err(),
+            "finish_staging closes the watch sender"
+        );
+        assert!(
+            *rx.borrow_and_update(),
+            "finish_staging sends true before closing"
+        );
         assert_eq!(*disc.phase.lock().unwrap(), "abandoned");
 
         // Waiting for background run() to exit confirms it never overwrites `abandoned`.
