@@ -2,7 +2,6 @@
 export default {
   page: {
     title: "能力",
-    sub: "MCP 服务器、技能和远程 Agent 在这里定义一次，再到每个 Bot 的「能力」里选用。",
     tab_mcp: "MCP 服务器",
     tab_skills: "技能",
     tab_a2a: "A2A",

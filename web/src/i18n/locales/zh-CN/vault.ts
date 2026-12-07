@@ -1,7 +1,6 @@
 /* zh-CN strings for the "vault" namespace: the source text, byte-identical to the UI. Conventions: web/src/i18n/index.ts */
 export default {
   title: "保险箱",
-  backAccounts: "账号",
   /* the template ids' names until the API's names load */
   tpl: {
     login: "登录",
@@ -44,20 +43,15 @@ export default {
     note: "启用时会生成一个恢复码，只显示一次，请准备好抄下或打印。",
     ownerOnly: "只有工作空间主人能启用保险箱",
   },
-  keychainBanner: "保险箱暂时打不开：{{state}}",
-  recoverWithCode: "用恢复码恢复",
   home: {
-    sub: "密码、令牌、银行卡、证件。值加密保存，Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入",
     entriesLabel: "条目 · {{n}}",
     entriesNote: "值加密保存。Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入；你查看原值要本机验证（在 我的 · 我的设备 登记）。",
-    settings: "设置",
     newItem: "新建条目",
     noMatch: "没有符合的条目",
     noItems: "还没有条目",
     noItemsSub: "用右上角的“新建条目”保存第一个密码或令牌。",
     noItemsLockedSub: "保险箱打开后才能新建条目。",
     recentUses: "最近使用",
-    noUses: "还没有使用记录",
     rules: "规则",
     ruleBotTitle: "Bot 使用条目",
     ruleBotSub: "默认每次都要你批准；普通和敏感的条目可以授权给某个 Bot 在某个项目目录或网站上使用，最长 24 小时",

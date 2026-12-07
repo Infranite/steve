@@ -262,7 +262,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/contacts/me"], 1, "ProfileSettingsPane must refresh once on own party")
 
-    // B. VaultSettingsPane (#/settings/vault), VaultHome (#/vault), VaultItemView (#/vault/vi_1), PasskeysSection (#/passkeys)
+    // B. VaultSettingsPane (#/settings/vault), VaultItemView (#/settings/vault/vi_1), PasskeysSection (#/passkeys)
     await page.goto(base + "/test/fixtures/settings-panes.html#/settings/vault")
     await page.locator('[data-settings-pane="vault"]').waitFor()
     await page.waitForTimeout(80)
@@ -274,7 +274,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/vault/status"], 1, "VaultSettingsPane must refresh once on vault_config")
 
-    await page.goto(base + "/test/fixtures/settings-panes.html#/vault/vi_1")
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/vault/vi_1")
     await page.locator("[data-del-vault]").waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -300,8 +300,8 @@ try {
     assert.equal(gets["/api/passkeys"], 1, "PasskeysSection must refresh once on vault_config")
     assert.equal(gets["/api/vault/status"], 1, "PasskeysSection status must refresh once on vault_config")
 
-    // C. AccountsView (#/accounts) & AccountDetail + useMailSettings (#/accounts/acc_mail)
-    await page.goto(base + "/test/fixtures/settings-panes.html#/accounts")
+    // C. AccountsView (#/settings/connections/accounts) & AccountDetail + useMailSettings (#/settings/connections/accounts/acc_mail)
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/accounts")
     await page.locator("[data-add-account-menu]").waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -312,7 +312,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/accounts?scope=mine"], 1, "AccountsView must refresh once on account_config")
 
-    await page.goto(base + "/test/fixtures/settings-panes.html#/accounts/acc_mail")
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/accounts/acc_mail")
     await page.locator('[data-mail-settings="con_mail"]').waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -334,8 +334,8 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/accounts/acc_mail"], 1, "own account_config must refresh AccountDetail once")
 
-    // D. GitHub IndexView (#/github)
-    await page.goto(base + "/test/fixtures/settings-panes.html#/github")
+    // D. GitHub IndexView (#/settings/connections/github)
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/github")
     await page.locator('[data-gh-repo="acme/api"]').waitFor()
     await page.waitForTimeout(80)
     gets = {}
