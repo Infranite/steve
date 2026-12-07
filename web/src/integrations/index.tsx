@@ -34,6 +34,7 @@ import { ConnectDialog } from "@/accounts/dialogs"
 import { pluginsApi, type PluginsView } from "@/api/plugins"
 import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
 import {
+  filterInstalledProviderPlugins,
   findPluginEntry,
   installedProviderPlugins,
   isSharedCompanionUnconfigured,

@@ -1,4 +1,4 @@
-/* 账号 (accounts-vault.md §8): your and your company's accounts, grouped by system */
+/* 账号 (accounts-vault.md §8): your and your company's accounts, grouped
  * by system; connections to Steve with their health, capabilities, re-authorization, pause and disconnect. */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { PlugIcon, CloudIcon, CodeIcon, CalendarIcon, CreditCardIcon, GitPullRequestIcon, LockIcon, MailIcon, MessageSquareIcon, PhoneIcon, PlusIcon, RefreshCwIcon, KeyRoundIcon, WebhookIcon } from "lucide-react"
