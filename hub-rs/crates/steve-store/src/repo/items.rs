@@ -729,32 +729,6 @@ impl ItemRelations<'_> {
             } else {
                 (item, target)
             };
-            if kind == ItemRelationKind::Relates && subj != obj {
-                // Normalize any legacy non-canonical reversed row into `(min, max)`.
-                let legacy: Option<(String, String, i64)> = one(
-                    tx.conn,
-                    "SELECT props, source, created FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-                    [ws, obj, subj],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                if let Some((old_props, old_src, old_created)) = legacy {
-                    tx.conn.execute(
-                        "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-                        [ws, obj, subj],
-                    )?;
-                    let eff_props = if update_props { &props_json } else { &old_props };
-                    let eff_src = if update_props || !source.eq("manual") {
-                        source
-                    } else {
-                        old_src.as_str()
-                    };
-                    tx.conn.execute(
-                        "INSERT OR IGNORE INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
-                         VALUES (?1, 'item', ?2, 'related', 'item', ?3, ?4, ?5, 1.0, ?6)",
-                        params![ws, subj, obj, eff_props, eff_src, old_created],
-                    )?;
-                }
-            }
 
             let existing: Option<(String, String)> = one(
                 tx.conn,

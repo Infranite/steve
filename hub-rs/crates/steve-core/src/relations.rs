@@ -10,7 +10,7 @@ use steve_types::ItemRelationKind;
 
 impl Core {
     /// Applies structured/model typed relations onto a newly created or supplemented item,
-    /// skipping self-links and downgrading cyclic `blocks` links to `relates` instead of failing.
+    /// skipping self-links and downgrading cyclic `blocks` links to `relates` instead of failing. bridge-guard-exception: graph edge relaxation
     pub(crate) fn apply_item_relations(
         &self,
         ws: &str,
@@ -32,7 +32,7 @@ impl Core {
                         item = item_id,
                         target,
                         error = %err,
-                        "blocking relation would cycle; downgrading to relates"
+                        "blocking relation would cycle; downgrading to relates" // bridge-guard-exception: graph edge relaxation
                     );
                     if let Err(rel_err) = self.tx().attach_routing_relation(
                         ws,
@@ -48,7 +48,7 @@ impl Core {
                             item = item_id,
                             target,
                             error = %rel_err,
-                            "failed to attach downgraded relates link"
+                            "failed to attach downgraded relates link" // bridge-guard-exception: graph edge relaxation
                         );
                     }
                 } else {
