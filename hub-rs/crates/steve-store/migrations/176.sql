@@ -1,3 +1,5 @@
--- 176: record whether a pending attempt cancellation waits until session/prompt is written.
-ALTER TABLE runtime_attempts
-    ADD COLUMN cancel_after_prompt INTEGER NOT NULL DEFAULT 0 CHECK (cancel_after_prompt IN (0, 1) AND (cancel_after_prompt = 0 OR cancel_requested = 1));
+-- 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
+-- Removing the row restores the default 23:00 – 08:00 window until a workspace owner re-saves "off".
+DELETE FROM settings
+WHERE key = 'quiet'
+  AND (value IS NULL OR value NOT IN ('"23:00 – 08:00"', '"22:00 – 09:00"', '"off"'));

@@ -111,14 +111,31 @@ export function SteveModelForm({ first = false, onSaved, onDirty, onReady, after
 }
 
 /** Owners can reach this even when setup or a provider is failing. No model call until explicit retry. */
-export function SteveModelControl({ retry, label }: { retry?: () => Promise<unknown>; label?: string }) {
+export function SteveModelControl({ retry, label, showDisabled = false }: { retry?: () => Promise<unknown>; label?: string; showDisabled?: boolean }) {
   useShellStore()
   const t = useT(), [open, setOpen] = useState(false), ws = st.workspace?.id
   const bot = st.bots.steve
   useEffect(() => setOpen(false), [ws])
-  if (!st.owner) return null
+  const buttonLabel = label ?? (retry ? t("pages:models.setup.changeRetry") : `${harnessName(bot?.harness ?? "")} · ${bot?.model ?? t("pages:models.setup.adapterDefault")}`)
+  if (!st.owner) {
+    if (!showDisabled) return null
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant={retry || label ? "outline" : "ghost"}
+        className="max-w-full text-muted-foreground"
+        disabled
+        title={t("pages:models.roles.configureHubAdminTip")}
+        data-steve-model-control={retry ? "retry" : label ? "settings" : "chat"}
+        data-steve-model-disabled
+      >
+        <CpuIcon /><span className="truncate">{buttonLabel}</span>
+      </Button>
+    )
+  }
   return <>
-    <Button type="button" size="sm" variant={retry || label ? "outline" : "ghost"} className="max-w-full text-muted-foreground" onClick={() => setOpen(true)} data-steve-model-control={retry ? "retry" : label ? "settings" : "chat"}><CpuIcon /><span className="truncate">{label ?? (retry ? t("pages:models.setup.changeRetry") : `${harnessName(bot?.harness ?? "")} · ${bot?.model ?? t("pages:models.setup.adapterDefault")}`)}</span></Button>
+    <Button type="button" size="sm" variant={retry || label ? "outline" : "ghost"} className="max-w-full text-muted-foreground" onClick={() => setOpen(true)} data-steve-model-control={retry ? "retry" : label ? "settings" : "chat"}><CpuIcon /><span className="truncate">{buttonLabel}</span></Button>
     <Sheet open={open} onOpenChange={setOpen}><SheetContent className="w-full! sm:max-w-[480px]!" data-steve-model-sheet>
       <SheetHeader><SheetTitle>{t("pages:models.setup.title")}</SheetTitle><SheetDescription>{t("pages:models.setup.description")}</SheetDescription></SheetHeader>
       <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6"><SteveModelForm key={ws} afterSave={retry ? async () => { if (st.workspace?.id !== ws || chatBusy()) throw new Error(t("pages:models.setup.busy")); await retry(); setOpen(false) } : undefined} /></div>

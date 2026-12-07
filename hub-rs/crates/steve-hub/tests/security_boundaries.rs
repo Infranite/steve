@@ -2977,7 +2977,10 @@ async fn shared_workspace_settings_require_workspace_owner() {
     }
 
     // 4. Draft apply & undo over HTTP for shared workspace switches (`quiet`, `noExecutor`) require workspace owner.
-    for patch in [json!({ "quiet": "关闭" }), json!({ "noExecutor": "steve" })] {
+    for patch in [
+        json!({ "quiet": steve_types::settings::QUIET_HOURS_OFF }),
+        json!({ "noExecutor": "steve" }),
+    ] {
         let draft_id = hub
             .store
             .write::<_, steve_store::StoreError>(|w| {
