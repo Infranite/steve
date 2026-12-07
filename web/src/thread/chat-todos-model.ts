@@ -53,6 +53,7 @@ export type ChatTodoItemInput = {
   q?: unknown[] | null
   dispatching?: boolean
   waitingSubtasks?: boolean
+  isAnalysisReport?: boolean
   analysisReport?: ItemAnalysisReport
   created: number
   updated: number
@@ -93,6 +94,7 @@ export type ChatTodoRow = {
   urgent: boolean
   urgentDetail?: string
   todo?: Todo
+  isAnalysisReport?: boolean
   analysisReport?: ItemAnalysisReport
   sortAt: number
   priorityRank: number
@@ -585,7 +587,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const state = itemState(item, live)
     if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
       const key = `done:item:${item.id}`
-      if (isClosedAnalysisReport(state.kind, item.analysisReport)) closedReportKeys.add(key)
+      if (isClosedAnalysisReport(state.kind, Boolean(item.isAnalysisReport))) closedReportKeys.add(key)
       const proj = projectInfo(item.project)
       closedToday.push({
         key,
@@ -603,7 +605,8 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         time: { kind: "hm", at: item.updated },
         dueUrgent: false,
         urgent: false,
-        ...(item.analysisReport ? { analysisReport: item.analysisReport } : {}),
+        ...(item.isAnalysisReport ? { isAnalysisReport: true } : {}),
+        ...(item.isAnalysisReport && item.analysisReport ? { analysisReport: item.analysisReport } : {}),
         sortAt: item.updated,
         priorityRank: 0,
       })

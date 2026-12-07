@@ -62,9 +62,13 @@ test("every analysis report kind and publish state has distinct non-misleading l
     }
   }
 
-  assert.equal(isClosedAnalysisReport("done", { kind: "pr_review", state: "available" }), true)
-  assert.equal(isClosedAnalysisReport("run", { kind: "pr_review", state: "available" }), false)
-  assert.equal(isClosedAnalysisReport("fail", { kind: "pr_review", state: "available" }), false)
-  assert.equal(isClosedAnalysisReport("done", undefined), false)
-  assert.equal(closedAnalysisReport("done", undefined), undefined)
+  const sample = { kind: "pr_review", state: "available" }
+  assert.equal(isClosedAnalysisReport("done", true), true)
+  assert.equal(isClosedAnalysisReport("done", false), false)
+  assert.equal(isClosedAnalysisReport("working", true), false)
+  assert.equal(isClosedAnalysisReport("failed", true), false)
+  assert.equal(isClosedAnalysisReport("dropped", true), false)
+  assert.equal(closedAnalysisReport("done", true, undefined), undefined)
+  assert.equal(closedAnalysisReport("done", false, sample), undefined)
+  assert.deepEqual(closedAnalysisReport("done", true, sample), sample)
 })
