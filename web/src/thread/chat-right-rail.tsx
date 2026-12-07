@@ -637,7 +637,7 @@ function ItemOverviewView({
   const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
   const itemStateKind = itemDisplayState(item).kind
-  const closedReport = closedAnalysisReport(itemStateKind, item.analysisReport)
+  const closedReport = closedAnalysisReport(itemStateKind, item.isAnalysisReport, item.analysisReport)
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
       <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">

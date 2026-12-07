@@ -1152,15 +1152,15 @@ fn record_harness_block_notice_once(
             "minimum_version": u.minimum_version,
             "fix": "devices",
         });
-        let _ = steve_store::notify::notify_in_with_code(
+        let _ = steve_store::notify::post_coded_in(
             tx,
             ws,
             "system",
-            "warn",
+            steve_store::notify::NoticeClass::warn(None)
+                .with_cause(steve_store::notify::NoticeCause::GithubAnalysisHarnessBlocked),
             label,
             "github.analysis.harness_blocked",
             &params,
-            None,
         );
         Ok(())
     });
@@ -1174,6 +1174,13 @@ fn clear_harness_block_notice(store: &steve_store::Store, ws: &str, now: i64) {
         {
             steve_store::WorkspaceSettings(tx).set(ws, HARNESS_BLOCK_DEDUPE_KEY, "", now)?;
         }
+        steve_store::notify::close_cause_in(
+            tx,
+            ws,
+            steve_store::notify::NoticeCause::GithubAnalysisHarnessBlocked,
+            steve_store::notify::NoticeCloseReason::Recovered,
+            now,
+        )?;
         Ok(())
     });
 }
@@ -2079,6 +2086,16 @@ mod harness_block_tests {
         run_analysis_model(&mut cx3, "default", Tier::Smart, "review", &store)
             .await
             .expect("ok");
+
+        let closed_after_ok = store
+            .read(|r| steve_store::thread::list_notices(r, "default", 20))
+            .unwrap();
+        let first_notice = closed_after_ok
+            .iter()
+            .find(|n| n.code.as_deref() == Some("github.analysis.harness_blocked"))
+            .expect("initial blocked notice present");
+        assert!(first_notice.closed_at.is_some());
+        assert_eq!(first_notice.closed_by.as_deref(), Some("recovered"));
 
         env.env.gateway.fail_with(err_too_old());
         let mut cx4 = RunCx {

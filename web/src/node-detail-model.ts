@@ -364,7 +364,7 @@ export function nodeDiagnosticSnapshot(
     },
     upgrade: v.node?.upgrade
       ? {
-          build: v.node.upgrade.build ?? null,
+          build: v.node.upgrade.stale ? null : (v.node.upgrade.build ?? null),
           policy: v.node.upgrade.policy,
           own_policy: v.node.upgrade.own_policy ?? null,
           can: v.node.upgrade.can,

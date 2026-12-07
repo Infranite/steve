@@ -269,7 +269,18 @@ fn set_status(
     from: &[&str],
     to: &str,
 ) -> ChannelResult<bool> {
-    let changed = delivery_repo::transition(w, id, from, to, SentAt::Clear)?;
+    set_status_for_decision(w, id, from, to, None)
+}
+
+fn set_status_for_decision(
+    w: &mut steve_store::W<'_>,
+    id: &str,
+    from: &[&str],
+    to: &str,
+    except_decision: Option<&str>,
+) -> ChannelResult<bool> {
+    let changed =
+        delivery_repo::transition_for_decision(w, id, from, to, SentAt::Clear, except_decision)?;
     if changed && from.contains(&"draft") && to != "draft" {
         basis::checking_stopped(w, id, R_DEALT_FIRST)?;
     }
@@ -5437,7 +5448,14 @@ impl MessageDecisions {
                 if !cx.text.trim().is_empty() {
                     return Err(ApiError::invalid("text: use rewrite to edit and review"));
                 }
-                delivery_repo::transition(w, &row.id, &["failed"], "pending", SentAt::Clear)?;
+                delivery_repo::transition_for_decision(
+                    w,
+                    &row.id,
+                    &["failed"],
+                    "pending",
+                    SentAt::Clear,
+                    Some(&d.id),
+                )?;
                 result["hash"] = json!(text_hash(&row.text));
                 result["send_at"] = json!(now);
             }
@@ -5445,7 +5463,7 @@ impl MessageDecisions {
                 if cx.text.chars().count() > TEXT_MAX {
                     return Err(ApiError::invalid("text"));
                 }
-                set_status(w, &row.id, &["failed"], "draft")?;
+                set_status_for_decision(w, &row.id, &["failed"], "draft", Some(&d.id))?;
                 result["rewrite_mode"] = json!(if cx.text.trim().is_empty() {
                     "model"
                 } else {
@@ -5453,7 +5471,7 @@ impl MessageDecisions {
                 });
             }
             ("discard", "failed") => {
-                set_status(w, &row.id, &["failed"], DISCARDED)?;
+                set_status_for_decision(w, &row.id, &["failed"], DISCARDED, Some(&d.id))?;
                 send_state::forget(w, &row.id)?;
                 self.0.push(After::Discarded {
                     message_id: row.id.clone(),
@@ -5461,7 +5479,7 @@ impl MessageDecisions {
             }
             // may be out (no answer): you looked
             ("sent", "unknown") => {
-                set_status(w, &row.id, &["unknown"], "sent")?;
+                set_status_for_decision(w, &row.id, &["unknown"], "sent", Some(&d.id))?;
                 send_state::forget(w, &row.id)?;
             }
             ("retry", "unknown") => {
@@ -5470,12 +5488,19 @@ impl MessageDecisions {
                         "text: an uncertain send cannot be edited",
                     ));
                 }
-                delivery_repo::transition(w, &row.id, &["unknown"], "pending", SentAt::Clear)?;
+                delivery_repo::transition_for_decision(
+                    w,
+                    &row.id,
+                    &["unknown"],
+                    "pending",
+                    SentAt::Clear,
+                    Some(&d.id),
+                )?;
                 result["hash"] = json!(text_hash(&row.text));
                 result["send_at"] = json!(now);
             }
             ("discard", "unknown") => {
-                set_status(w, &row.id, &["unknown"], DISCARDED)?;
+                set_status_for_decision(w, &row.id, &["unknown"], DISCARDED, Some(&d.id))?;
                 // Keep the uncertainty evidence while discarded. An explicit undo must not turn
                 // an unanswered send into a definitely-unsent failure with a fresh retry window.
             }

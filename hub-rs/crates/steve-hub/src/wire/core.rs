@@ -544,6 +544,23 @@ impl RoutedRuntime {
         Ok(())
     }
 
+    fn stop_with_mode(
+        &self,
+        turn: &steve_core::Running,
+        mode: steve_node_api::CancelMode,
+    ) -> steve_core::Result<steve_core::Stop> {
+        match self.route(&turn.session) {
+            Backend::Node(n) => Ok(
+                if n.cancel_attempt_with_mode(&turn.session, &turn.attempt, mode)? {
+                    steve_core::Stop::Requested
+                } else {
+                    steve_core::Stop::NotRunning
+                },
+            ),
+            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
+        }
+    }
+
     fn route_to(&self, node: Option<String>) -> Backend {
         let Some(node) = node else {
             return Backend::Unbound;
@@ -936,14 +953,13 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     }
     /// A Node session's stop goes to its coordinator, only for the attempt it names.
     fn stop(&self, turn: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
-        match self.route(&turn.session) {
-            Backend::Node(n) => Ok(if n.cancel_attempt(&turn.session, &turn.attempt)? {
-                steve_core::Stop::Requested
-            } else {
-                steve_core::Stop::NotRunning
-            }),
-            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
-        }
+        self.stop_with_mode(turn, steve_node_api::CancelMode::Immediate)
+    }
+    fn stop_after_prompt(
+        &self,
+        turn: &steve_core::Running,
+    ) -> steve_core::Result<steve_core::Stop> {
+        self.stop_with_mode(turn, steve_node_api::CancelMode::AfterPrompt)
     }
     /// The user's Stop: a Node may also retire a control of the session whose outcome is unknown.
     fn user_stop(&self, session_id: &str) -> steve_core::Result<steve_core::Stop> {
@@ -1175,6 +1191,13 @@ impl CoreDomain {
                 None
             }
             fn stop(&self, _: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
+                Ok(steve_core::Stop::NotRunning)
+            }
+            fn stop_after_prompt(
+                &self,
+                _: &steve_core::Running,
+            ) -> steve_core::Result<steve_core::Stop> {
+                // NoSessions never executes live turns.
                 Ok(steve_core::Stop::NotRunning)
             }
             fn is_busy(&self, _: &str) -> bool {
@@ -2753,8 +2776,15 @@ mod routed_tests {
             rt.node_offline("s1").as_deref(),
             Some("internal: control message hello is 69214 bytes, over the 65536 limit")
         );
-        assert_eq!(fleet.link_failure("local").map(|f| f.0), Some(5));
-        assert_eq!(fleet.link_failure("n2"), None, "nothing reported yet");
+        assert_eq!(
+            fleet.link_snapshot("local").link_failure.map(|f| f.at),
+            Some(5)
+        );
+        assert_eq!(
+            fleet.link_snapshot("n2").link_failure,
+            None,
+            "nothing reported yet"
+        );
         // a remote Node's reason arrives in its handshake report, and goes once it links
         let n2 = steve_node_api::NodeId::new("n2").unwrap();
         let attempt = fleet.begin_link_attempt();
@@ -2769,8 +2799,11 @@ mod routed_tests {
                 .is_ok()
         );
         assert_eq!(
-            fleet.link_failure("n2"),
-            Some((7, "invalid: a welcome whose signature does not hold".into()))
+            fleet.link_snapshot("n2").link_failure,
+            Some(crate::nodes::LinkFailure {
+                at: 7,
+                reason: "invalid: a welcome whose signature does not hold".into(),
+            })
         );
         assert_eq!(
             fleet.offline(&n2).as_deref(),
@@ -2793,9 +2826,10 @@ mod routed_tests {
             Default::default(),
         );
         assert!(fleet.attach_link(&n2, hub_conn.clone(), false, steve_node_api::PROTOCOL));
-        assert_eq!(fleet.link_failure("n2"), None);
+        let n2_snap = fleet.link_snapshot("n2");
+        assert_eq!(n2_snap.link_failure, None);
         assert_eq!(fleet.offline(&n2), None);
-        assert_eq!(fleet.protocol("n2"), Some(steve_node_api::PROTOCOL));
+        assert_eq!(n2_snap.protocol, Some(steve_node_api::PROTOCOL));
         hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
         node_conn.close(None, steve_node_wire::close::GOODBYE, "done");
     }

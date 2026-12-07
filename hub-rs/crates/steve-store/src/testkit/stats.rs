@@ -1152,3 +1152,77 @@ pub fn seed_analysis_report_mix(s: &Store, m: impl Fn(i64) -> i64) -> Result<()>
 
     s.write_locked(|c| Ok(c.execute_batch(&sql)?))
 }
+
+/// Inserts a single `item_marks` row for workspace [`crate::WS`] in statistics tests.
+pub fn seed_item_mark(
+    s: &Store,
+    item_id: &str,
+    ts: i64,
+    kind: &str,
+    from_v: Option<&str>,
+    to_v: Option<&str>,
+    actor: &str,
+) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute(
+            "INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, ref, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, '{}')",
+            params![crate::WS, item_id, ts, kind, from_v, to_v, actor],
+        )?;
+        Ok(())
+    })
+}
+
+/// Inserts a resolved `accept`/`rework` decision row for [`crate::WS`] in statistics tests.
+pub fn seed_accept_rework(
+    s: &Store,
+    id: &str,
+    item_id: &str,
+    created: i64,
+    resolved: i64,
+) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute(
+            "INSERT INTO decisions (id, workspace_id, kind, subject_type, subject_id, item_id, question, status, result, requested_by, created, resolved)
+             VALUES (?1, ?2, 'accept', 'item', ?3, ?3, 'ok', 'resolved', '{\"choice\":\"rework\"}', 'dev', ?4, ?5)",
+            params![id, crate::WS, item_id, created, resolved],
+        )?;
+        Ok(())
+    })
+}
+
+/// Seeds a workspace (`UTC`, matching [`seed_analysis_report_mix`]) containing one report item with a
+/// structured `github_analysis` link and initial `active` status mark, and no non-report tasks.
+pub fn seed_only_report_item(s: &Store, item_id: &str, bot_id: &str, created: i64) -> Result<()> {
+    set_timezone(s, crate::WS, Some("UTC"))?;
+    let link_props = "{\"subject\":{\"kind\":\"pr_review\",\"repo_id\":\"ghr_1\",\"number\":1,\"head\":\"abc1234\",\"base\":\"main\"},\"report\":\"LGTM\"}";
+    s.write_locked(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO projects (id, workspace_id, name, path, created, updated)
+             VALUES ('p1', ?1, 'One', '/tmp/p1', 0, 0)",
+            params![crate::WS],
+        )?;
+        c.execute(
+            "INSERT INTO items (id, workspace_id, no, title, phase, outcome, bot_id, project_id, source, created, updated)
+             VALUES (?1, ?2, 1, 'PR #1 analysis report', 'active', NULL, ?3, 'p1', '[\"对话\",\"chat\"]', ?4, ?4)",
+            params![item_id, crate::WS, bot_id, created],
+        )?;
+        c.execute(
+            "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+             VALUES (?1, 'item', ?2, ?3, 'event', 'ev_only_report', ?4, 'github', 1.0, ?5)",
+            params![
+                crate::WS,
+                item_id,
+                crate::github::ANALYSIS_RESULT_PREDICATE,
+                link_props,
+                created,
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, ref, detail)
+             VALUES (?1, ?2, ?3, 'status', NULL, 'active', '', NULL, '{}')",
+            params![crate::WS, item_id, created],
+        )?;
+        Ok(())
+    })
+}

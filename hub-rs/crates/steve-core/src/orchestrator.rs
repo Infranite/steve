@@ -1021,6 +1021,10 @@ impl Core {
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
         self.tx().dismiss_decision_at(id, d.revision, actor)
     }
+    /// Expire an open non-module decision whose `WaitContract` has reached its deadline.
+    pub fn expire_decision(&self, id: &str, now: i64) -> Result<bool> {
+        self.tx().expire_decision_at(id, now)
+    }
     pub fn supplement(
         &self,
         item: &str,
@@ -1833,6 +1837,11 @@ fn verify_remove_bot_from_workspace(
     Ok((b, target))
 }
 
+struct ProposeSettled {
+    decision: Decision,
+    item_cancelled: bool,
+}
+
 impl Tx<'_> {
     pub(crate) fn item(&self, id: &str) -> Result<Item> {
         self.db()
@@ -2412,7 +2421,7 @@ impl Tx<'_> {
                 let existing_reruns = steve_store::decision_repo::recent_templated_proposals(
                     w,
                     ws,
-                    "gh_ci_rerun",
+                    steve_types::GH_CI_RERUN,
                     CI_PROPOSAL_DEDUPE_SCAN_LIMIT,
                 )?;
                 let mut open_reruns = Vec::new();
@@ -2424,7 +2433,10 @@ impl Tx<'_> {
                             .and_then(steve_types::DecisionPrompt::ci_failure_identity)
                             .as_ref()
                             == Some(&identity);
-                    if matches_key && rerun.status == steve_types::DecisionStatus::Open {
+                    if matches_key
+                        && rerun.status == steve_types::DecisionStatus::Open
+                        && rerun.result.get("expire_reason").is_none()
+                    {
                         if let Some(prev) = rerun.question_template.as_ref()
                             && let Some(merged) = prev.merge_ci_failure(&escalated_prompt)
                         {
@@ -2465,14 +2477,17 @@ impl Tx<'_> {
                     )?;
                     metrics::counter!(
                         "steve_github_ci_dedupe_total",
-                        "subject" => "gh_ci_rerun",
+                        "subject" => steve_types::GH_CI_RERUN,
                         "outcome" => "escalated"
                     )
                     .increment(1);
                 }
                 if let Some(open) = matching
                     .iter()
-                    .find(|d| d.status == steve_types::DecisionStatus::Open)
+                    .find(|d| {
+                        d.status == steve_types::DecisionStatus::Open
+                            && d.result.get("expire_reason").is_none()
+                    })
                     && let Some(item_id) = open.item_id.clone()
                 {
                     let mut merged_prompt = open
@@ -2758,6 +2773,19 @@ impl Tx<'_> {
                 {
                     proposal_draft = clean.render_draft();
                 }
+                let wait = if is_bot_notice_proposal {
+                    Some(
+                        steve_types::WaitContract::bounded(
+                            steve_types::WaitOwner::Owner,
+                            steve_store::now(),
+                            steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS,
+                            steve_types::WaitTimeoutAction::Close,
+                        )
+                        .map_err(|err| steve_store::StoreError::Rejected(err.into()))?,
+                    )
+                } else {
+                    None
+                };
                 steve_store::DecisionRows(w).open(&NewDecision {
                     workspace_id: ws.into(),
                     kind: "propose".into(),
@@ -2776,6 +2804,7 @@ impl Tx<'_> {
                     source: Some(steve_store::DecisionSource::Revision {
                         revision: format!("create:{}", item.cycle),
                     }),
+                    wait,
                     ..Default::default()
                 })?;
                 if is_ci_proposal {
@@ -5782,11 +5811,16 @@ impl Tx<'_> {
             let resolved = store.write::<_, CoreError>(|w| {
                 settle_answer_in(w, &d, &cx, result, DecisionChange::Resolve, None, delegated)?;
                 let causal = steve_store::health_watch::health_notice_causal_key(&d.subject_id);
+                let close_reason = match choice {
+                    "recovered" => steve_store::notify::NoticeCloseReason::Recovered,
+                    "dismissed" | "dismiss" => steve_store::notify::NoticeCloseReason::Dismissed,
+                    _ => steve_store::notify::NoticeCloseReason::Resolved,
+                };
                 steve_store::thread::close_open_notices_by_causal_key(
                     w,
                     &d.workspace_id,
                     &causal,
-                    choice,
+                    close_reason,
                     crate::util::now(),
                 )?;
                 steve_store::DecisionRows(w)
@@ -7194,9 +7228,12 @@ impl Tx<'_> {
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
     }
 
-    /// Take a card out of 待处理 without answering it: nothing is sent to the agent. Undoable like other
-    /// decisions, except a tool permission — dismissing that denies the call.
+    /// Take a card out of 待处理 without answering it: nothing is sent to the agent. Undoable like
+    /// other decisions, except tool permissions (dismissing denies the call) and `propose/item`
+    /// cards (dismissing cancels the proposed item cycle when not yet started, and cannot be
+    /// undone).
     fn dismiss_decision_at(&mut self, id: &str, revision: i64, actor: &str) -> Result<Decision> {
+        const DISMISS_TIMELINE_QUESTION_MAX_CHARS: usize = 80;
         let d = self
             .db()
             .decision(id)?
@@ -7209,6 +7246,24 @@ impl Tx<'_> {
         }
         if d.subject_type == "tool_call" {
             return self.settle_permission(&d, crate::PermissionAction::Dismiss, actor);
+        }
+        if d.subject_type == "item" && d.kind == "propose" && d.item_id.is_some() {
+            let bounded_question =
+                crate::thread::bound_chars(&d.question, DISMISS_TIMELINE_QUESTION_MAX_CHARS);
+            let timeline_note = format!("撤回了待处理：{bounded_question}");
+            return match self.settle_propose_item_cancel(
+                &d,
+                Some(revision),
+                None,
+                DecisionChange::Dismiss,
+                actor,
+                "你撤回了提议",
+                "me",
+                Some(&timeline_note),
+            )? {
+                Some(settled) => Ok(settled.decision),
+                None => Err(msg(steve_i18n::t!("core.decision.handled"))),
+            };
         }
         let is_no_executor = d.subject_type == steve_types::NO_EXECUTOR;
         let db = self.db().clone();
@@ -7224,7 +7279,6 @@ impl Tx<'_> {
             };
             let mut revision = None;
             if let Some(i) = i {
-                const DISMISS_TIMELINE_QUESTION_MAX_CHARS: usize = 80;
                 let bounded_question = crate::thread::bound_chars(
                     &d.question,
                     DISMISS_TIMELINE_QUESTION_MAX_CHARS,
@@ -7290,6 +7344,262 @@ impl Tx<'_> {
             self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_decision_dismissed")?;
         }
         Ok(dismissed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_propose_item_cancel(
+        &mut self,
+        initial: &Decision,
+        expected_revision: Option<i64>,
+        due_at: Option<i64>,
+        change: DecisionChange,
+        actor: &str,
+        cancel_reason: &str,
+        timeline_kind: &str,
+        timeline_note: Option<&str>,
+    ) -> Result<Option<ProposeSettled>> {
+        #[allow(clippy::too_many_arguments)]
+        fn apply_settlement(
+            w: &mut steve_store::W<'_>,
+            db: &crate::repo::Db,
+            id: &str,
+            expected_revision: Option<i64>,
+            due_at: Option<i64>,
+            change: DecisionChange,
+            actor: &str,
+            item_cancelled: bool,
+            timeline_kind: &str,
+            timeline_note: Option<&str>,
+            timeline_item_id: Option<&str>,
+        ) -> Result<Option<Decision>> {
+            let Some(cur) = steve_store::DecisionRows(w)
+                .get(id)?
+                .filter(|c| c.status == steve_types::DecisionStatus::Open)
+                .filter(|c| expected_revision.is_none_or(|r| c.revision == r))
+                .filter(|c| due_at.is_none_or(|now| c.wait.is_due(now)))
+            else {
+                return Ok(None);
+            };
+            let mut result = match cur.result.clone() {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            match change {
+                DecisionChange::Dismiss => {
+                    result.insert("dismissed".into(), json!(true));
+                    if item_cancelled {
+                        result.insert("item_cancelled".into(), json!(true));
+                    }
+                }
+                DecisionChange::Expire => {
+                    result.insert("expired".into(), json!(true));
+                    if !result.contains_key("reason") {
+                        let reason = result
+                            .get("expire_reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| "wait_timeout".to_owned());
+                        result.insert("reason".into(), json!(reason));
+                    }
+                }
+                _ => {}
+            }
+            let actor_opt = (change == DecisionChange::Dismiss).then_some(actor);
+            if !steve_store::DecisionRows(w).apply_by(
+                &cur,
+                change,
+                &Value::Object(result),
+                None,
+                actor_opt,
+            )? {
+                return Ok(None);
+            }
+            match change {
+                DecisionChange::Dismiss => {
+                    db.audit(actor, "decision.dismiss", id, &json!({}), &cur.workspace_id)?;
+                }
+                DecisionChange::Expire => {
+                    db.audit(
+                        actor,
+                        "wait.timeout",
+                        id,
+                        &json!({
+                            "kind": steve_types::WaitKind::Decision.as_str(),
+                            "subject_type": cur.subject_type,
+                            "action": cur.wait.on_timeout.as_str(),
+                        }),
+                        &cur.workspace_id,
+                    )?;
+                }
+                _ => {}
+            }
+            if let (Some(iid), Some(note)) = (timeline_item_id, timeline_note) {
+                db.timeline_add(iid, actor, timeline_kind, note, None)?;
+            }
+            Ok(steve_store::DecisionRows(w).get(id)?)
+        }
+
+        let db = self.db().clone();
+        let Some(item_id) = initial.item_id.as_deref() else {
+            return Ok(None);
+        };
+        let can_cancel_cycle = db.store().read::<_, CoreError>(|r| {
+            let Some(i) = db.item(item_id)? else {
+                return Ok(false);
+            };
+            crate::cycle::is_unstarted_cycle_in(r, &i)
+        })?;
+        let settled = if can_cancel_cycle {
+            let mut cancelled_decision: Option<Decision> = None;
+            let stop_outcome = self.stage_cycle_stop_with(
+                item_id,
+                crate::cycle::CloseKind::Cancel,
+                actor,
+                cancel_reason,
+                None,
+                |w, pre_item, written_item| {
+                    if !crate::cycle::is_unstarted_cycle_in(w, pre_item)? {
+                        return Err(crate::cycle::ProposeStopAbort::CycleStarted);
+                    }
+                    let Some(dec) = apply_settlement(
+                        w,
+                        &db,
+                        &initial.id,
+                        expected_revision,
+                        due_at,
+                        change,
+                        actor,
+                        true,
+                        timeline_kind,
+                        timeline_note,
+                        Some(&written_item.id),
+                    )?
+                    else {
+                        return Err(crate::cycle::ProposeStopAbort::AlreadyHandled);
+                    };
+                    cancelled_decision = Some(dec);
+                    Ok(())
+                },
+            );
+            match stop_outcome {
+                Ok(cancels) => {
+                    self.st.cancels.extend(cancels);
+                    self.evaluate_cycle_close(item_id)?;
+                    cancelled_decision.map(|decision| ProposeSettled {
+                        decision,
+                        item_cancelled: true,
+                    })
+                }
+                Err(crate::cycle::ProposeStopAbort::AlreadyHandled) => None,
+                Err(crate::cycle::ProposeStopAbort::CycleStarted) => db
+                    .store()
+                    .write::<_, CoreError>(|w| {
+                        apply_settlement(
+                            w,
+                            &db,
+                            &initial.id,
+                            expected_revision,
+                            due_at,
+                            change,
+                            actor,
+                            false,
+                            timeline_kind,
+                            None,
+                            None,
+                        )
+                    })?
+                    .map(|decision| ProposeSettled {
+                        decision,
+                        item_cancelled: false,
+                    }),
+                Err(crate::cycle::ProposeStopAbort::Core(e)) => return Err(e),
+            }
+        } else {
+            db.store()
+                .write::<_, CoreError>(|w| {
+                    apply_settlement(
+                        w,
+                        &db,
+                        &initial.id,
+                        expected_revision,
+                        due_at,
+                        change,
+                        actor,
+                        false,
+                        timeline_kind,
+                        None,
+                        None,
+                    )
+                })?
+                .map(|decision| ProposeSettled {
+                    decision,
+                    item_cancelled: false,
+                })
+        };
+        let Some(settled) = settled else {
+            return Ok(None);
+        };
+        let change_label = match change {
+            DecisionChange::Dismiss => "dismiss",
+            DecisionChange::Expire => "expire",
+            _ => "other",
+        };
+        let outcome_label = if settled.item_cancelled {
+            "cancelled"
+        } else {
+            "card_only"
+        };
+        metrics::counter!(
+            "steve_decision_propose_settled_total",
+            "change" => change_label,
+            "outcome" => outcome_label,
+        )
+        .increment(1);
+        if let Some(ref iid) = settled.decision.item_id {
+            let wake_reason = if change == DecisionChange::Dismiss {
+                "deferred_decision_dismissed"
+            } else {
+                "deferred_decision_expired"
+            };
+            self.flush_deferred_wf_wakeup_if_unblocked(iid, wake_reason)?;
+        }
+        Ok(Some(settled))
+    }
+
+    fn expire_decision_at(&mut self, id: &str, now: i64) -> Result<bool> {
+        let Some(d) = self.db().decision(id)? else {
+            return Ok(false);
+        };
+        if d.status != steve_types::DecisionStatus::Open || !d.wait.is_due(now) {
+            return Ok(false);
+        }
+        if d.subject_type == "item" && d.kind == "propose" && d.item_id.is_some() {
+            let cancel_reason = if d.result.get("expire_reason").is_some() {
+                "提议依据已失效"
+            } else {
+                "提议已过期"
+            };
+            return Ok(self
+                .settle_propose_item_cancel(
+                    &d,
+                    None,
+                    Some(now),
+                    DecisionChange::Expire,
+                    "steve",
+                    cancel_reason,
+                    "sys",
+                    None,
+                )?
+                .is_some());
+        }
+        let expired = self
+            .db()
+            .store()
+            .write(|w| steve_store::wait_repo::expire_core_decision(w, id, now))?;
+        if expired && let Some(ref iid) = d.item_id {
+            self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_decision_expired")?;
+        }
+        Ok(expired)
     }
 
     /* ── user actions on items and sessions ── */
@@ -7368,7 +7678,7 @@ impl Tx<'_> {
             }
         };
         if mode == SupplementMode::Steer && self.busy(&s.id) {
-            self.stop_now(&s.id);
+            self.stop_after_prompt(&s.id);
         }
         self.rt_prompt(&s.id, &format!("补充信息：{text}{suffix}"), "me", files)?;
         Ok(())
@@ -7747,7 +8057,7 @@ impl Tx<'_> {
             self.db().session_patch(sid, patch![status: "idle"])?;
         }
         if interrupt && self.busy(sid) {
-            self.stop_now(sid);
+            self.stop_after_prompt(sid);
         }
         self.rt_prompt(sid, text, "me", files)
     }
@@ -7829,9 +8139,10 @@ impl Tx<'_> {
             )));
         }
         let ev = |interrupted: bool| json!({"id": qid, "text": q.text, "interrupted": interrupted});
-        // a cancel while the adapter is still starting goes right after its prompt; false means the
-        // turn ended just now (and took the queue, or left it for the flush below)
-        if self.busy(sid) && self.stop_now(sid) {
+        // A follow-up send-now keeps a pending/starting/preparing turn's prompt ahead of its cancel
+        // so the agent sees the task before moving on; false means the turn ended just now (and took
+        // the queue, or left it for the flush below).
+        if self.busy(sid) && self.stop_after_prompt(sid) {
             self.db().event_add(sid, "queued_sent_now", ev(true))?;
             self.reactivate(s.item_id.as_deref())?;
             return Ok(SendNow::Interrupted);

@@ -143,6 +143,14 @@ pub fn default_decision_contract(
         ("chan_message", "approve") => limit_ms(r, &d.workspace_id, WaitKind::ChannelDraft)?,
         ("mail_draft", _) => limit_ms(r, &d.workspace_id, WaitKind::MailDraft)?,
         ("flow_step", _) => limit_ms(r, &d.workspace_id, WaitKind::FlowWait)?,
+        ("item", "propose")
+            if matches!(
+                d.question_template,
+                Some(steve_types::DecisionPrompt::BotNoticeProposal(_))
+            ) =>
+        {
+            steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS
+        }
         _ => limit_ms(r, &d.workspace_id, WaitKind::Decision)?,
     };
     WaitContract::bounded(WaitOwner::Owner, created, limit, WaitTimeoutAction::Close)
@@ -285,6 +293,45 @@ pub fn due_decisions(r: &mut impl Read, now: i64, limit: u64) -> Result<Vec<DueD
     )
 }
 
+/// Moves an open decision's `wait_deadline` to be due at `now` (while preserving
+/// `wait_deadline >= wait_started_at`) and merges `extra_result` fields into `result` so the
+/// next `decisions.expire` sweep settles it through the unified expiry path.
+pub fn mark_decision_due_now(
+    w: &mut W<'_>,
+    d: &crate::Decision,
+    now: i64,
+    extra_result: &Value,
+) -> Result<bool> {
+    if d.status != DecisionStatus::Open {
+        return Ok(false);
+    }
+    let (started_at, deadline) = if now < d.wait.started_at.0 {
+        (now, now)
+    } else {
+        (d.wait.started_at.0, d.wait.started_at.0)
+    };
+    let mut merged = match &d.result {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Value::Object(extra) = extra_result {
+        for (k, v) in extra {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let changed = w.exec(
+        Query::update()
+            .table("decisions")
+            .value("wait_started_at", started_at)
+            .value("wait_deadline", deadline)
+            .value("result", Value::Object(merged).to_string())
+            .and_where(Expr::col("id").eq(d.id.as_str()))
+            .and_where(Expr::col("revision").eq(d.revision))
+            .and_where(Expr::col("status").eq("open")),
+    )?;
+    Ok(changed > 0)
+}
+
 /// Expire a single non-module decision whose `WaitContract` reached its deadline.
 /// If an item was in `closing` waiting on this decision, return the item to `active` so it is
 /// never stranded in `closing`.
@@ -295,12 +342,21 @@ pub fn expire_core_decision(w: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
     if d.status != DecisionStatus::Open || !d.wait.is_due(now) {
         return Ok(false);
     }
-    let changed = DecisionRows(w).apply(
-        &d,
-        DecisionChange::Expire,
-        &json!({ "expired": true, "reason": "wait_timeout" }),
-        None,
-    )?;
+    let mut result = match d.result.clone() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    result.insert("expired".into(), json!(true));
+    if !result.contains_key("reason") {
+        let reason = result
+            .get("expire_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "wait_timeout".to_owned());
+        result.insert("reason".into(), json!(reason));
+    }
+    let changed =
+        DecisionRows(w).apply(&d, DecisionChange::Expire, &Value::Object(result), None)?;
     if !changed {
         return Ok(false);
     }

@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use steve_node_api::{self as na, Discovery as _};
+use steve_node_api as na;
 use steve_store::{Read, Store, StoreError, UserRows, W, WS, WorkspaceSettings, node_directory};
 use steve_types::devices::{
     ComponentUpdateState, DevicesEvent, HarnessAutoUpgradePolicy, HarnessComponentUpdateView,
@@ -425,7 +425,7 @@ async fn persist_receipt(
                     s.auto_failed.insert(harness_s.clone(), vers);
                 }
                 if let Some(ref info) = finished_notice {
-                    record_finished_notice_in(tx, &node_s, info);
+                    record_finished_notice_in(tx, &node_s, &harness_s, info);
                 }
                 save(tx, &node_s, &s)?;
                 Ok(finished_notice)
@@ -458,7 +458,12 @@ fn record_finished_metric(info: &FinishedNotice) {
     .increment(1);
 }
 
-fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotice) {
+fn record_finished_notice_in(
+    tx: &mut W<'_>,
+    node_id: &str,
+    harness_id: &str,
+    info: &FinishedNotice,
+) {
     let node_name = if node_id == "local" {
         "local".to_string()
     } else {
@@ -468,9 +473,24 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             .map(|n| n.name)
             .unwrap_or_else(|| node_id.to_string())
     };
-    let (level, code, text, params) = match (info.trigger, info.outcome) {
+    let cause = steve_store::notify::NoticeCause::HarnessUpgrade {
+        node_id,
+        harness_id,
+    };
+    if info.outcome == na::Outcome::Succeeded
+        && let Err(e) = steve_store::notify::close_cause_in(
+            tx,
+            WS,
+            cause,
+            steve_store::notify::NoticeCloseReason::Recovered,
+            steve_store::now(),
+        )
+    {
+        tracing::warn!("harness upgrade failure notice recovery close failed: {e}");
+    }
+    let (class, code, text, params) = match (info.trigger, info.outcome) {
         (HarnessUpgradeTrigger::Auto, na::Outcome::Succeeded) => (
-            "success",
+            steve_store::notify::NoticeClass::success(None),
             "hub.node.harness_auto_upgraded",
             format!(
                 "{} on “{node_name}” auto-upgraded to {}.",
@@ -483,7 +503,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Auto, _) => (
-            "fail",
+            steve_store::notify::NoticeClass::itemless_fail(cause),
             "hub.node.harness_auto_upgrade_failed",
             format!(
                 "{} auto-upgrade on “{node_name}” failed: {}",
@@ -496,7 +516,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Manual, na::Outcome::Succeeded) => (
-            "success",
+            steve_store::notify::NoticeClass::success(None),
             "hub.node.harness_upgraded",
             format!(
                 "{} on “{node_name}” upgraded to {}.",
@@ -509,7 +529,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Manual, _) => (
-            "fail",
+            steve_store::notify::NoticeClass::itemless_fail(cause),
             "hub.node.harness_upgrade_failed",
             format!(
                 "{} upgrade on “{node_name}” failed: {}",
@@ -522,9 +542,9 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
     };
-    if let Err(e) = steve_store::notify::notify_in_with_code(
-        tx, WS, "system", level, &text, code, &params, None,
-    ) {
+    if let Err(e) =
+        steve_store::notify::post_coded_in(tx, WS, "system", class, &text, code, &params)
+    {
         tracing::warn!("harness upgrade notice failed: {e}");
     }
 }
@@ -1108,13 +1128,12 @@ pub async fn run_auto_upgrade_pass(
     }
     if let Some(svc) = svc {
         for row in rows.into_iter().filter(|n| !n.local && n.state == "active") {
-            if svc.registry.current(&row.node_id).is_some()
+            let snap = svc.fleet.link_snapshot(&row.node_id);
+            if snap.linked()
+                && !snap.upgrade_only()
                 && let Ok(nid) = na::NodeId::new(row.node_id.clone())
             {
-                let remote = svc.fleet.remote(&nid);
-                if !remote.is_upgrade_only() {
-                    targets.push((row.node_id, remote));
-                }
+                targets.push((row.node_id, svc.fleet.remote(&nid)));
             }
         }
     }
@@ -1557,5 +1576,73 @@ mod tests {
             }
             other => panic!("expected typed contract error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn harness_upgrade_success_closes_prior_failure_as_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let failed_claude = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Auto,
+            outcome: na::Outcome::Failed,
+            harness_name: "Claude Code".into(),
+            versions: "1.2.0".into(),
+            error: "network timeout".into(),
+        };
+        let failed_codex = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Manual,
+            outcome: na::Outcome::Failed,
+            harness_name: "Codex".into(),
+            versions: "0.5.0".into(),
+            error: "checksum mismatch".into(),
+        };
+        let succeeded_claude = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Manual,
+            outcome: na::Outcome::Succeeded,
+            harness_name: "Claude Code".into(),
+            versions: "1.2.0".into(),
+            error: String::new(),
+        };
+
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                record_finished_notice_in(tx, "local", "claude-code", &failed_claude);
+                record_finished_notice_in(tx, "local", "codex", &failed_codex);
+                Ok(())
+            })
+            .unwrap();
+
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                record_finished_notice_in(tx, "local", "claude-code", &succeeded_claude);
+                Ok(())
+            })
+            .unwrap();
+
+        let notices = store
+            .read(|r| steve_store::thread::list_notices(r, WS, 20))
+            .unwrap();
+        let claude_fail = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_auto_upgrade_failed"))
+            .expect("claude auto failure notice");
+        assert!(claude_fail.closed_at.is_some());
+        assert_eq!(claude_fail.closed_by.as_deref(), Some("recovered"));
+
+        let claude_ok = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_upgraded"))
+            .expect("claude manual success notice");
+        assert_eq!(claude_ok.level, "success");
+        assert_eq!(claude_ok.closed_at, None);
+
+        let codex_fail = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_upgrade_failed"))
+            .expect("other harness failure remains open");
+        assert_eq!(codex_fail.closed_at, None);
     }
 }

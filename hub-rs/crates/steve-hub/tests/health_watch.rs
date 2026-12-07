@@ -749,15 +749,14 @@ async fn class3_disk_per_volume_hysteresis_legacy_notice_cleanup_and_dismiss_rul
     let hub = setup_hub(t0).await;
 
     // Seed a pre-B-24 legacy disk notice with causal_key = NULL.
-    steve_store::notify::notify_with_code(
+    steve_store::notify::post_coded(
         &hub.store,
         WS,
         "disk",
-        "info",
+        steve_store::notify::NoticeClass::info(None),
         "legacy disk low",
         "hub.notice.disk_low",
         &json!({ "free": "30 GB", "low": "40 GB", "floor": "10 GB" }),
-        None,
     )
     .unwrap();
 

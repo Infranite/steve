@@ -73,6 +73,7 @@ export type Item = {
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
+  isAnalysisReport: boolean
   analysisReport?: ItemAnalysisReport
   thread?: { follow: boolean; origin_msg: string } | null
 }
@@ -146,6 +147,8 @@ export const WACT: Record<string, string> = live(WAIT_TYPES, (k) => t(`core:wait
 /** what a card asks of you, in a line: `审批：推送到 main` */
 /** the card asking you whether to merge a change no independent review passed (only you answer it) */
 export const GITHUB_PR_MERGE = "gh_pr_merge"
+/** `decisions.subject_type` for GitHub CI infrastructure rerun proposals */
+export const GITHUB_CI_RERUN = "gh_ci_rerun"
 export const waitLine = (w: Wait) => t("core:wait.line", { kind: w.subject === "tool_call" ? t("core:wait.tool") : w.subject === "release" ? t("core:wait.release") : w.subject === GITHUB_PR_MERGE ? t("core:wait.prMerge") : WT[w.type] ?? t("core:wait.other"), q: w.q })
 /* the name a harness's runtime reports (an adapter of one's own included), when the Hub listed it */
 export const runtimeName = (h: string): string | undefined => runtimes().find((r) => r.id === h)?.name ?? shell()?.harnessNames?.[h]
@@ -622,6 +625,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     dispatching: !!i.waits?.includes("dispatching"),
     waitingSubtasks: !!i.waits?.includes("workflow"),
     placement: i.placement,
+    isAnalysisReport: !!i.is_analysis_report,
     analysisReport: i.analysis_report,
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],
@@ -1601,7 +1605,8 @@ export async function discardOut(decision: string) {
   finally { st.pendingActions.delete(key); emit() }
 }
 /** take one card out of 待处理 without answering it (the item's first one unless `decision` says which);
- *  undoable from the toast or from 已处理, except a tool permission, which this denies */
+ *  undoable from the toast or from 已处理, except tool permissions (denied) and `propose/item` cards
+ *  (cancels the proposed item cycle when not yet started, not undoable) */
 export async function dismiss(id: string, decision?: string) {
   const { w } = cardOf(id, decision); if (!w) return
   const view = decisionView(w.decision); if (!view) return
@@ -1613,7 +1618,8 @@ export async function dismiss(id: string, decision?: string) {
     unlockClosed()
     if (!d) return
     const isRejectedChannelReply = w.subject === "chan_message" && (w.type === "approve" || (w.type === "fail" && d.result?.choice === "discard"))
-    const msgKey = w.subject === "tool_call" ? "core:toast.dismissedTool" : isRejectedChannelReply ? "core:toast.dismissedReply" : "core:toast.dismissed"
+    const isCancelledProposal = w.subject === "item" && w.type === "propose" && d.result?.item_cancelled === true
+    const msgKey = w.subject === "tool_call" ? "core:toast.dismissedTool" : isRejectedChannelReply ? "core:toast.dismissedReply" : isCancelledProposal ? "core:toast.dismissedPropose" : "core:toast.dismissed"
     const undoable = w.subject !== "tool_call" && canUndoDecisionAnswer(d, decisionView(w.decision))
     toast(t(msgKey), undoable ? { action: { label: t("core:toast.undo"), onClick: () => void decisionCall(undone(w.decision, d.revision), id ? t("core:toast.backToPending", { id }) : t("core:toast.backToPendingIt")) } } : undefined)
   } finally {
@@ -1915,7 +1921,7 @@ export const itemDisplayState = (item: Item) => itemState(item, itemRunning(item
 export const itemDisplayStatus = (item: Item): Item["st"] => itemDisplayStatusOf(itemDisplayState(item))
 /** Single source of truth excluding closed GitHub analysis reports from "done" work surfaces. */
 export const isClosedReportItem = (item: Item): boolean =>
-  isClosedAnalysisReport(itemDisplayState(item).kind, item.analysisReport)
+  isClosedAnalysisReport(itemDisplayState(item).kind, item.isAnalysisReport)
 
 /* ───────── relation graph model ───────── */
 export type GNode = { id: string; k: "item" | "sess" | "proj" | "missing"; title: string; st: string; n?: number; b?: string | null; project?: string | null; itemId?: string | null; group?: string; arch?: boolean; sourceAt?: number }

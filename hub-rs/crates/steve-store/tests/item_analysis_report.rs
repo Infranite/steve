@@ -314,8 +314,10 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
     // Check hot(), of(), archived()
     let hot = t.store.read(|c| c.item_views().hot()).unwrap();
     let ord_view = hot.iter().find(|v| v.id.as_str() == ordinary.id).unwrap();
+    assert!(!ord_view.is_analysis_report);
     assert_eq!(ord_view.analysis_report, None);
     let rep_view = hot.iter().find(|v| v.id.as_str() == report.id).unwrap();
+    assert!(rep_view.is_analysis_report);
     assert_eq!(
         rep_view.analysis_report,
         Some(ItemAnalysisReport {
@@ -333,22 +335,12 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
                 .of(WS, &[ordinary.id.clone(), report.id.clone()])
         })
         .unwrap();
-    assert_eq!(
-        by_id
-            .iter()
-            .find(|v| v.id.as_str() == report.id)
-            .unwrap()
-            .analysis_report,
-        rep_view.analysis_report
-    );
-    assert_eq!(
-        by_id
-            .iter()
-            .find(|v| v.id.as_str() == ordinary.id)
-            .unwrap()
-            .analysis_report,
-        None
-    );
+    let by_id_rep = by_id.iter().find(|v| v.id.as_str() == report.id).unwrap();
+    assert!(by_id_rep.is_analysis_report);
+    assert_eq!(by_id_rep.analysis_report, rep_view.analysis_report);
+    let by_id_ord = by_id.iter().find(|v| v.id.as_str() == ordinary.id).unwrap();
+    assert!(!by_id_ord.is_analysis_report);
+    assert_eq!(by_id_ord.analysis_report, None);
 
     let (arch, _) = t
         .store
@@ -362,11 +354,13 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
             )
         })
         .unwrap();
+    let arch_rep = arch
+        .iter()
+        .find(|v| v.id.as_str() == archived_report.id)
+        .unwrap();
+    assert!(arch_rep.is_analysis_report);
     assert_eq!(
-        arch.iter()
-            .find(|v| v.id.as_str() == archived_report.id)
-            .unwrap()
-            .analysis_report,
+        arch_rep.analysis_report,
         Some(ItemAnalysisReport {
             kind: AnalysisReportKind::IssueTriage,
             state: AnalysisPublishState::Available,
@@ -954,6 +948,48 @@ fn carrier_link_without_index_links_does_not_emit_after_cutover() {
         !has_item_event(&t.events.take(), &legacy_item.id),
         "single-path invalidation must not range-scan carrier links on delete_repo"
     );
+
+    let carrier_only = create_completed_item(&t.store, "PR #78 carrier only", false);
+    t.store
+        .write(|tx| {
+            Links(tx).add(
+                WS,
+                &NewLink::new(
+                    ObjRef::new("item", &carrier_only.id),
+                    github::PR_CARRIER_PREDICATE,
+                    ObjRef::new(
+                        github::PR_TARGET_OBJECT_KIND,
+                        &github::target_object_id("ghr_leg", 78),
+                    ),
+                    "github",
+                ),
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let carrier_views = t
+        .store
+        .read(|c| {
+            c.item_views()
+                .of(WS, &[legacy_item.id.clone(), carrier_only.id.clone()])
+        })
+        .unwrap();
+    assert!(
+        carrier_views
+            .iter()
+            .find(|v| v.id.as_str() == legacy_item.id)
+            .unwrap()
+            .is_analysis_report,
+        "item with github_analysis link must report is_analysis_report=true even without index links"
+    );
+    assert!(
+        !carrier_views
+            .iter()
+            .find(|v| v.id.as_str() == carrier_only.id)
+            .unwrap()
+            .is_analysis_report,
+        "carrier link alone without github_analysis must keep is_analysis_report=false"
+    );
 }
 
 #[test]
@@ -1129,6 +1165,20 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
     let by_id: std::collections::HashMap<String, _> =
         views.into_iter().map(|v| (v.id.to_string(), v)).collect();
 
+    for expected in [
+        &ok1.id,
+        &corrupt.id,
+        &scalar.id,
+        &malformed.id,
+        &old_bad_new_good.id,
+        &old_good_new_bad.id,
+        &ok2.id,
+    ] {
+        assert!(
+            by_id[expected].is_analysis_report,
+            "github_analysis link owner {expected} must keep is_analysis_report=true even when analysis_report is None"
+        );
+    }
     assert_eq!(
         by_id[&ok1.id].analysis_report.as_ref().map(|r| r.state),
         Some(AnalysisPublishState::Available)
@@ -1152,6 +1202,11 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
     // hot() must also succeed despite malformed JSON props in active items.
     let hot = t.store.read(|c| c.item_views().hot()).unwrap();
     assert!(hot.iter().any(|v| v.id.as_str() == ok1.id));
+    for expected in [&corrupt.id, &scalar.id, &malformed.id, &old_good_new_bad.id] {
+        let view = hot.iter().find(|v| v.id.as_str() == expected).unwrap();
+        assert!(view.is_analysis_report);
+        assert_eq!(view.analysis_report, None);
+    }
 
     let lines = warns.0.lock().unwrap().clone();
     assert_eq!(

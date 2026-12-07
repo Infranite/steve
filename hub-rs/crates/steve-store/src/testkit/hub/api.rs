@@ -325,3 +325,24 @@ pub fn seed_bot_item(store: &crate::Store, ws: &str, id: &str, bot_id: &str) -> 
         Ok(())
     })
 }
+
+pub fn has_adapter_exited_diagnostic(path: &Path, session: &str) -> Result<bool> {
+    Ok(writable(path)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM diagnostic_events WHERE session_id=?1 AND kind='adapter.exited')",
+        [session],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn has_finished_cancel_command(path: &Path, session: &str) -> Result<bool> {
+    Ok(writable(path)?.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM node_commands c
+            JOIN runtime_attempts a ON a.attempt_id=c.target_attempt
+            JOIN runtime_turns t ON t.turn_id=a.turn_id
+            WHERE t.session_id=?1 AND c.method='cancel' AND c.state='finished'
+        )",
+        [session],
+        |r| r.get(0),
+    )?)
+}

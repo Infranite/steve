@@ -27,18 +27,18 @@ if (SHOTS) await mkdir(SHOTS, { recursive: true })
 const NOW = Date.UTC(2026, 10, 17, 12, 0), MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR, GIB = 2 ** 30, HUB = "0.2.112"
 const FP = "9e3f5a07c21b84d60f9a77e3b10c4d52"
 const run = (phase, extra = {}) => ({ operation_id: "nup_1", version: HUB, from_version: "0.2.109", phase, error: null, requested_by: "Owner", force: false, created: NOW - 6 * MIN, updated: NOW - 2 * MIN, ...extra })
-const up = (v, extra = {}) => ({ build: { version: v, commit: "abc", target: "x" }, policy: "notify", own_policy: null, can: true, reason: v === HUB ? "current" : "outdated", latest: null, ...extra })
+const up = (v, extra = {}) => ({ build: { version: v, commit: "abc", target: "x" }, stale: false, policy: "notify", own_policy: null, can: true, reason: v === HUB ? "current" : "outdated", latest: null, ...extra })
 const link = (route, via = "direct", tls = false) => ({ route, via, tls, since: NOW - DAY, latency_ms: 38, latency_at: NOW })
 const host = (os, os_version, arch, cpus, gb) => ({ os, os_version, arch, cpus, mem_total: gb * GIB })
-const node = (id, name, extra = {}) => ({ node_id: id, name, fingerprint: FP, state: "active", linked: true, local: false, max_sessions: 6, running: 0, waiting: 0, last_seen: NOW - 30_000, upgrade: up(HUB), link: link("lan"), ...extra })
+const node = (id, name, extra = {}) => ({ node_id: id, name, fingerprint: FP, state: "active", linked: true, local: false, node_version: HUB, hub_version: HUB, max_sessions: 6, running: 0, waiting: 0, last_seen: NOW - 30_000, upgrade: up(HUB), link: link("lan"), ...extra })
 const local = node("local", "Studio Mac", { local: true, max_sessions: 32, running: 3, upgrade: undefined, link: null, host: host("macos", "26.1", "aarch64", 14, 64) })
-const build = node("n-build", "build-linux-01", { running: 1, max_sessions: 4, upgrade: up("0.2.109"), link: link("public", "direct", true), host: host("linux", "24.04", "x86_64", 16, 32) })
+const build = node("n-build", "build-linux-01", { running: 1, max_sessions: 4, node_version: "0.2.109", upgrade: up("0.2.109"), link: link("public", "direct", true), host: host("linux", "24.04", "x86_64", 16, 32) })
 const mbp = node("n-mbp", "Studio MacBook Pro", { running: 2, link: link("loopback", "tailcat"), host: host("macos", "26.1", "aarch64", 12, 36) })
-const imac = node("n-imac", "studio-imac", { linked: false, last_seen: NOW - 3 * HOUR, link_error: { at: NOW - 3 * HOUR, error: "connection refused: tcp connect" }, upgrade: up("0.2.110", { reason: "unknown", can: false }), host: host("macos", "15.6", "x86_64", 8, 16) })
+const imac = node("n-imac", "studio-imac", { linked: false, node_version: null, last_seen: NOW - 3 * HOUR, link_error: { at: NOW - 3 * HOUR, error: "connection refused: tcp connect" }, upgrade: up("0.2.110", { reason: "unknown", can: false, stale: true }), host: host("macos", "15.6", "x86_64", 8, 16) })
 const scenes = {
   normal: () => [local, build, mbp, imac],
   empty: () => [local],
-  many: () => [local, ...Array.from({ length: 10 }, (_, i) => node("r" + i, "runner-" + String(i + 1).padStart(2, "0"), { running: i % 3, link: link(i % 2 ? "tailnet" : "lan"), host: host("linux", "24.04", "aarch64", 8, 16), ...(i === 3 ? { linked: false, last_seen: NOW - 2 * HOUR } : {}) }))],
+  many: () => [local, ...Array.from({ length: 10 }, (_, i) => node("r" + i, "runner-" + String(i + 1).padStart(2, "0"), { running: i % 3, link: link(i % 2 ? "tailnet" : "lan"), host: host("linux", "24.04", "aarch64", 8, 16), ...(i === 3 ? { linked: false, node_version: null, last_seen: NOW - 2 * HOUR, upgrade: up(HUB, { reason: "unknown", can: false, stale: true }) } : {}) }))],
   upgrading: () => [local, { ...build, upgrade: up("0.2.109", { latest: run("draining") }) }, mbp, imac],
   failed: () => [local, { ...build, upgrade: up("0.2.109", { latest: run("rolled_back", { error: "the new release did not link within 180 s; went back to 0.2.109" }) }) }, mbp, imac],
   pairing: () => [local, build, mbp, imac, node("n-new", "mac-studio-lab", { state: "pending", link: { ...link("lan"), peer: "192.168.1.42" }, host: host("macos", "26.1", "aarch64", 24, 96) })],

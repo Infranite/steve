@@ -176,7 +176,7 @@ export const ItemRow = memo(function ItemRow({
 }) {
   const t = useT()
   const on = selected.has(i.id), closed = closedSt(i.st), w = i.wait
-  const closedReport = closed ? closedAnalysisReport(itemDisplayState(i).kind, i.analysisReport) : undefined
+  const closedReport = closed ? closedAnalysisReport(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport) : undefined
   const executions = useItemRuntime(i.id)
   const work = useItemState(i.id)
   const displayStatus = itemDisplayStatus(i)
