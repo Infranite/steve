@@ -1001,13 +1001,13 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
 
     // 8b. gh_ci_rerun (module)
     {
-        covered_modules.insert("gh_ci_rerun".into());
+        covered_modules.insert(steve_types::GH_CI_RERUN.into());
         let d_missing = open_with_dedupe(
             store,
             NewDecision {
                 workspace_id: ws.into(),
                 kind: "propose".into(),
-                subject_type: "gh_ci_rerun".into(),
+                subject_type: steve_types::GH_CI_RERUN.into(),
                 subject_id: "ci_failure:acme/widget:branch:main:missing".into(),
                 question: String::new(),
                 question_template: Some(steve_types::DecisionPrompt::CiFailureProposal {
@@ -1065,7 +1065,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             &d_missing.id,
             "no",
             "yes",
-            "gh_ci_rerun",
+            steve_types::GH_CI_RERUN,
         );
     }
 

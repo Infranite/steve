@@ -586,17 +586,18 @@ impl<C: Read> StatRebuilds<'_, C> {
     }
 
     pub fn is_pending(&mut self, ws: &str) -> Result<bool> {
-        Ok(self
-            .0
-            .one(
-                Query::select()
-                    .expr(Expr::val(1_i64))
-                    .from("stat_rebuild_pending")
-                    .and_where(Expr::col("workspace_id").eq(ws)),
-                |row| row.get::<i64>(0),
-            )?
-            .is_some())
+        // Discard the dummy literal column so PostgreSQL INT4 (`SELECT 1`) is never decoded as INT8.
+        Ok(self.0.one(&is_pending_query(ws), |_| Ok(()))?.is_some())
     }
+}
+
+pub(crate) fn is_pending_query(ws: &str) -> SelectStatement {
+    Query::select()
+        // Literal `1` avoids an untyped bound `$n` parameter in PostgreSQL SELECT lists.
+        .expr(Expr::cust("1"))
+        .from("stat_rebuild_pending")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .take()
 }
 
 impl StatRebuilds<'_, W<'_>> {

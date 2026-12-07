@@ -658,10 +658,20 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Repeated permission requests suppressed by their existing attempt and request identity.",
     ),
+    MetricSpec::counter(
+        "steve_decision_fact_expired_total",
+        Count,
+        "Decisions expired or scheduled for immediate expiry because their underlying domain fact became false. Labels: subject_type, reason.",
+    ),
     MetricSpec::gauge(
         "steve_decision_open",
         Count,
         "Open decisions in the Hub projection. Label: tier (decide, draft, or folded).",
+    ),
+    MetricSpec::counter(
+        "steve_decision_propose_settled_total",
+        Count,
+        "Propose item decisions settled by dismissal or expiry. Labels: change (dismiss, expire), outcome (cancelled, card_only).",
     ),
     MetricSpec::histogram(
         "steve_decision_transition_seconds",
@@ -980,6 +990,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_upgrade_http_phase_check_errors_total",
         Count,
         "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_rate_limited_total",
+        Count,
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_http_requests_total",
