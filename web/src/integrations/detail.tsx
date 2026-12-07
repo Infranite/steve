@@ -26,7 +26,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
-import { Disclosure, Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
+import { Disclosure, Empty, go, Group, Row, SectionLabel } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
@@ -307,7 +307,6 @@ export function ConnectionDetailView({
   x,
   reload,
   onDisconnect,
-  embedded = false,
   back: backProp,
   paneId = "connections",
 }: {
@@ -316,7 +315,6 @@ export function ConnectionDetailView({
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
-  embedded?: boolean
   back?: [string, string]
   paneId?: string
 }) {
@@ -325,13 +323,9 @@ export function ConnectionDetailView({
   const back: [string, string] = backProp ?? ["#/settings/connections", t("integrations:page.title")]
   if (!resolved) {
     const empty = <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
-    return embedded ? (
-      <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
-    ) : (
-      <Page title={t("integrations:page.title")} back={back}>{empty}</Page>
-    )
+    return <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
   }
-  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} embedded={embedded} back={back} paneId={paneId} />
+  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} back={back} paneId={paneId} />
 }
 
 function DetailBody({
@@ -340,7 +334,6 @@ function DetailBody({
   x,
   reload,
   onDisconnect,
-  embedded,
   back,
   paneId,
 }: {
@@ -349,7 +342,6 @@ function DetailBody({
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
-  embedded: boolean
   back: [string, string]
   paneId: string
 }) {
@@ -673,14 +665,10 @@ function DetailBody({
       </div>
     </>
   )
-  return embedded ? (
+  return (
     <SettingsFrame title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} wide paneId={paneId}>
       {body}
     </SettingsFrame>
-  ) : (
-    <Page title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} max={760}>
-      {body}
-    </Page>
   )
 }
 

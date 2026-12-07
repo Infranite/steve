@@ -95,6 +95,38 @@ export function targetFromTodoRow(
   }
 }
 
+export function targetFromItemId(
+  itemId: string,
+  opts?: {
+    decisionId?: string | null
+    sessionId?: string | null
+    doneToday?: boolean
+    previous?: SelectedChatTarget | null
+  },
+): SelectedChatTarget {
+  const decisionId = opts?.decisionId ?? null
+  if (decisionId) {
+    const key = `decision:${decisionId}`
+    return {
+      key,
+      entityKind: "decision",
+      entityId: decisionId,
+      itemId,
+      sessionId: opts?.sessionId ?? null,
+      tab: opts?.previous?.key === key ? opts.previous.tab : "overview",
+    }
+  }
+  const key = opts?.doneToday ? `done:item:${itemId}` : `item:${itemId}`
+  return {
+    key,
+    entityKind: "item",
+    entityId: itemId,
+    itemId,
+    sessionId: opts?.sessionId ?? null,
+    tab: opts?.previous?.key === key ? opts.previous.tab : "overview",
+  }
+}
+
 export type StoredChatTargetEntry = {
   target: SelectedChatTarget | null
   savedAt: number | null

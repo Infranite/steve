@@ -113,7 +113,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_auto_output_total",
         Count,
-        "Typed automated outputs persisted into auto_outputs. Labels: producer_kind, audience_kind, ask_kind, severity.",
+        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
     ),
     MetricSpec::gauge(
         "steve_backup_destination_available_bytes",
@@ -730,7 +730,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_digest_batch_packets_total",
         Count,
-        "Packets finalized inside digest batch runs. Label: kind (done, failed).",
+        "Packets claimed or finalized inside digest batch runs. Label: kind (leased, done, failed).",
     ),
     MetricSpec::counter(
         "steve_digest_batches_total",
@@ -745,7 +745,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_digest_parent_summary_updates_total",
         Count,
-        "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_closed, packet_done, packet_failed, chunk).",
+        "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
     ),
     MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
@@ -2255,6 +2255,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_todo_inferred_removed_total",
         Count,
         "Inferred todos dismissed/undone by the owner. Label: source_kind.",
+    ),
+    MetricSpec::counter(
+        "steve_tool_journal_resets_total",
+        Count,
+        "Host tool journals dropped and recreated because their on-disk user_version was incompatible.",
     ),
     MetricSpec::histogram(
         "steve_transcript_page_events",

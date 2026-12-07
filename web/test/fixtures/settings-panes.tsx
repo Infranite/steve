@@ -46,9 +46,9 @@ function Fixture() {
   const parts = clean.split("/")
   const view =
     parts[0] === "profile" ? <ProfileSettingsPane /> :
-    parts[0] === "accounts" ? <AccountsRoute route={hash} id={parts[1]} embedded /> :
-    parts[0] === "github" ? <GitHubView embedded /> :
-    parts[0] === "vault" ? <VaultRoute id={parts[1]} embedded /> :
+    parts[0] === "settings" && parts[1] === "connections" && parts[2] === "accounts" ? <AccountsRoute route={hash} id={parts[3]} /> :
+    parts[0] === "settings" && parts[1] === "connections" && parts[2] === "github" ? <GitHubView repo={parts[3]} /> :
+    parts[0] === "settings" && parts[1] === "vault" && parts[2] ? <VaultRoute id={parts[2]} /> :
     parts[0] === "passkeys" ? <PasskeysSection /> :
     <SettingsView />
   return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}>{view}</main></SidebarProvider>

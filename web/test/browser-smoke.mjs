@@ -58,7 +58,6 @@ export const SMOKE = Object.freeze([
   "delivery-offers",
   "devices",
   "devices-install",
-  "devices-map",
   "devices-monitor",
   "disk",
   "effort-mapping",

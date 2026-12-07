@@ -1,7 +1,7 @@
-// Screenshot check of the devices pages: every page and its main states (the overview with a few, many and no Nodes,
-// the Hub, the Node list, a Node in each of its version states and with its limit's tip tapped open, the clients, a
-// client's sign-out, the Add device steps) at 1440 and 390 px (390 px as a touch screen), light and dark, on the real
-// pages with an isolated owner API and example names only.
+// Screenshot check of the device and health settings panes: My devices (#/settings/mydevices with a few, many and
+// one Node), the Hub (#/settings/devices), a Node in each of its version states and with its limit's tip tapped open,
+// Health (#/settings/health), the clients, a client's sign-out, and the Add device steps at 1440 and 390 px (390 px
+// as a touch screen), light and dark, on the real panes with an isolated owner API and example names only.
 //
 // Each screen is checked as it is drawn: nothing runs past the window or is cut off at its right edge, no text key is
 // shown instead of its words, the dark theme is on when asked, and the page logs no error and asks the Hub for nothing
@@ -59,23 +59,27 @@ const metadata = { contract: 1, capabilities: { shared_metadata: 1, addresses: 1
  *  and what it must show (`check`). Read-only screens of the same scene are grouped so one loaded page can walk their
  *  routes without reloading the Vite module graph every time; any screen with `then` leaves a fresh page for the next. */
 const screens = [
-  { name: "overview", scene: "normal", hash: "#/devices", ready: '[data-map-card="hub"]' },
-  { name: "nodes-list", scene: "normal", hash: "#/devices/nodes", ready: '[data-node-row="n-imac"]' },
-  { name: "node-local", scene: "normal", hash: "#/devices/nodes/local", ready: "[data-node-figures]" },
-  { name: "node-remote-mbp", scene: "normal", hash: "#/devices/nodes/n-mbp", ready: '[data-node-panel="overview"]' },
-  { name: "node-local-work", scene: "normal", hash: "#/devices/nodes/local/work", ready: "[data-node-trends]" },
-  { name: "node-remote-mbp-version", scene: "normal", hash: "#/devices/nodes/n-mbp/version", ready: '[data-node-upgrade="current"]' },
-  { name: "node-outdated", scene: "normal", hash: "#/devices/nodes/n-build/version", ready: '[data-node-upgrade="outdated"]' },
-  { name: "node-offline", scene: "normal", hash: "#/devices/nodes/n-imac", ready: "[data-node-offline]" },
-  { name: "clients", scene: "normal", hash: "#/devices/clients", ready: '[data-client="c4"]' },
-  { name: "monitor", scene: "normal", hash: "#/devices/monitor", ready: "[data-monitor-overview]" },
+  { name: "nodes-list", scene: "normal", hash: "#/settings/mydevices", ready: '[data-node-row="n-imac"]' },
+  { name: "node-local", scene: "normal", hash: "#/settings/mydevices/nodes/local", ready: "[data-node-figures]" },
+  { name: "node-remote-mbp", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp", ready: '[data-node-panel="overview"]' },
+  { name: "node-local-work", scene: "normal", hash: "#/settings/mydevices/nodes/local/work", ready: "[data-node-trends]" },
+  { name: "node-remote-mbp-version", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/version", ready: '[data-node-upgrade="current"]' },
+  { name: "node-outdated", scene: "normal", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="outdated"]' },
+  { name: "node-offline", scene: "normal", hash: "#/settings/mydevices/nodes/n-imac", ready: "[data-node-offline]" },
+  { name: "clients", scene: "normal", hash: "#/settings/mydevices", ready: '[data-client="c4"]' },
+  { name: "monitor", scene: "normal", hash: "#/settings/health", ready: "[data-monitor-overview]" },
   /* hub reads /api/hub-metadata which updates the shared Hub display name in useHubs(); run it after the other
-   * DevicesPage tabs and right before node-limit-tip (which is a NodePage and closes the page after its `then`). */
-  { name: "hub", scene: "normal", hash: "#/devices/hub", ready: "[data-hub-edit]:not([disabled])", check: async (page) => {
+   * My devices panes and right before node-limit-tip (which is a NodePage and closes the page after its `then`). */
+  { name: "hub", scene: "normal", hash: "#/settings/devices", ready: "[data-hub-edit]:not([disabled])", check: async (page) => {
     /* the Hub's own addresses, each with its kind, not only the one this client uses */
     assert.deepEqual(await page.locator("[data-hub-addresses]").evaluateAll((xs) => xs.map((x) => x.dataset.hubAddresses)), ["public", "lan"])
+    const adminSelector = page.viewportSize().width < 768
+      ? '[data-hub-all-nodes-slot] [data-admin-node-mobile="n-build"]'
+      : '[data-hub-all-nodes-slot] [data-admin-node="n-build"]'
+    await page.locator(adminSelector).waitFor()
+    assert.ok((await page.locator("[data-hub-all-nodes-slot] [data-admin-node]").count()) >= 1)
   } },
-  { name: "node-limit-tip", scene: "normal", hash: "#/devices/nodes/n-mbp/work", ready: "[data-limit-how]", then: async (page) => {
+  { name: "node-limit-tip", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/work", ready: "[data-limit-how]", then: async (page) => {
     /* what changing the limit does opens on a tap (390 px is a touch screen here) or a click, not only on hover or focus */
     const how = page.locator("[data-limit-how]")
     if (page.viewportSize().width < 600) await how.tap(); else await how.click()
@@ -84,21 +88,23 @@ const screens = [
     assert.match(await page.locator("[data-limit-semantics]").innerText(), /无需重启[\s\S]*不打断/)
     assert.equal(await page.locator("[data-limit-how]").getAttribute("aria-expanded"), "true")
   } },
-  { name: "clients-revoke", scene: "normal", hash: "#/devices/clients", ready: '[data-client="c4"]', then: async (page) => { await page.locator('[data-client="c3"] [data-revoke-client]').click(); await page.locator("[data-revoke-dialog]").waitFor() } },
-  { name: "pairing", scene: "normal", hash: "#/devices", ready: '[data-map-card="hub"]', then: async (page) => {
-    await page.locator("[data-add-device-open]").click(); await page.locator("[data-add-kind=node]").click(); await page.locator(".ui-stpc__btn-primary").click()
+  { name: "clients-revoke", scene: "normal", hash: "#/settings/mydevices", ready: '[data-client="c4"]', then: async (page) => { await page.locator('[data-client="c3"] [data-revoke-client]').click(); await page.locator("[data-revoke-dialog]").waitFor() } },
+  { name: "pairing", scene: "normal", hash: "#/settings/mydevices", ready: "[data-pair]", then: async (page) => {
+    await page.locator("[data-pair]").click()
     await page.locator('[data-add-via="direct"]').waitFor(); await page.locator(".ui-stpc__btn-primary").click(); await page.locator("[data-pair-code]").getByText("stv1-fixture-code").waitFor()
   } },
-  { name: "pairing-client", scene: "normal", hash: "#/devices", ready: '[data-map-card="hub"]', then: async (page) => {
-    await page.locator("[data-add-device-open]").click(); await page.locator("[data-add-kind=client]").click(); await page.locator(".ui-stpc__btn-primary").click()
+  { name: "pairing-client", scene: "normal", hash: "#/settings/mydevices", ready: "[data-open-pair-qr]", then: async (page) => {
+    await page.locator("[data-open-pair-qr]").click()
     await page.locator('[data-add-device][data-add-step="scan"] svg').first().waitFor()
   } },
-  { name: "overview-10-nodes", scene: "many", hash: "#/devices", ready: '[data-map-node="r9"]' },
-  { name: "overview-empty", scene: "empty", hash: "#/devices", ready: '[data-map-card="add"]' },
-  { name: "node-upgrading", scene: "upgrading", hash: "#/devices/nodes/n-build/version", ready: '[data-node-upgrade="running"]' },
-  { name: "node-upgrade-failed", scene: "failed", hash: "#/devices/nodes/n-build/version", ready: '[data-node-upgrade="failed"]' },
-  { name: "pairing-connect", scene: "pairing", hash: "#/devices", ready: '[data-attention-confirm="n-new"]', then: async (page) => {
-    await page.locator('[data-attention-confirm="n-new"]').click(); await page.locator('[data-add-confirm="n-new"]').waitFor()
+  { name: "mydevices-10-nodes", scene: "many", hash: "#/settings/mydevices", ready: '[data-node-row="r9"]' },
+  { name: "mydevices-empty", scene: "empty", hash: "#/settings/mydevices", ready: '[data-node-row="local"]', check: async (page) => {
+    assert.equal(await page.locator("[data-node-row]").count(), 1)
+  } },
+  { name: "node-upgrading", scene: "upgrading", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="running"]' },
+  { name: "node-upgrade-failed", scene: "failed", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="failed"]' },
+  { name: "pairing-connect", scene: "pairing", hash: "#/settings/mydevices/nodes/n-new", ready: '[data-node-action-run="confirmPairing"]', then: async (page) => {
+    await page.locator('[data-node-action-run="confirmPairing"]').click(); await page.locator('[data-add-confirm="n-new"]').waitFor()
     await page.locator('[data-fp-group="0"] input').evaluate((el) => { const dt = new DataTransfer(); dt.setData("text", "9e3f 5a07 c21b 84d6"); el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })) })
     await page.locator('[data-fp-group="3"][data-fp-state="match"]').waitFor()
   } },
@@ -154,6 +160,26 @@ const json = (route, body, code = 200) => route.fulfill({ status: code, contentT
 /** the owner's Hub for one scene: what it answers, every path it was asked that it does not know, and in-flight API count */
 async function hub(page, scene, state) {
   const nodes = scenes[scene]()
+  const adminNodes = nodes.map((n, i) => ({
+    node_id: n.node_id,
+    name: n.name,
+    local: !!n.local,
+    owner_kind: n.local ? "hub" : "user",
+    owner: n.local ? "hub" : i % 2 ? "u1" : "u2",
+    owner_name: n.local ? null : i % 2 ? "Owner" : "Member",
+    owner_is_hub_admin: !!n.local || i % 2 === 1,
+    is_mine: !!n.local || i % 2 === 1,
+    state: n.state ?? "active",
+    linked: !!n.linked,
+    ...(n.linked ? {} : { offline: { reason: n.state === "pending" ? "awaiting_confirmation" : "unreachable", since: n.last_seen ?? NOW - HOUR, duration_ms: HOUR } }),
+    node_version: n.node_version ?? null,
+    version_behind: !!(n.node_version && n.node_version !== HUB),
+    last_seen: n.last_seen ?? null,
+    max_sessions: n.max_sessions ?? 4,
+    running: n.running ?? 0,
+    waiting: n.waiting ?? 0,
+    created: NOW - (10 - i) * DAY,
+  }))
   const isApi = (u) => u.origin === base && (u.pathname.startsWith("/api/") || u.pathname.startsWith("/auth/"))
   const trackDone = (req) => {
     const u = new URL(req.url())
@@ -175,6 +201,7 @@ async function hub(page, scene, state) {
   await page.route(`${base}/api/**`, async (route) => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, get = request.method() === "GET"
     if (path === "/api/nodes") return json(route, { nodes })
+    if (path === "/api/admin/nodes") return json(route, { hub_version: HUB, nodes: adminNodes })
     if (path === "/api/node-harnesses") return json(route, { nodes: {} })
     if (path.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: path.split("/")[3], checking: false, harnesses: [] }, runs: {}, at: NOW, error: null })
     if (path === "/api/vitals") return json(route, { nodes: vitals(nodes) })
@@ -197,6 +224,7 @@ async function hub(page, scene, state) {
     if (path === "/api/me/contact") return json(route, {}, 404)
     /* the page header's account button asks who is signed in */
     if (path === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: HUB, web_version: HUB })
+    if (path === "/api/vault/status") return json(route, { initialized: false })
     state.unknown.add(request.method() + " " + path)
     return json(route, { error: "fixture" }, 404)
   })

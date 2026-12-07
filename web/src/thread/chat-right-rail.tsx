@@ -84,7 +84,6 @@ import {
   useScrollMore,
 } from "@/ui"
 import {
-  CHAT_RIGHT_RAIL_TRIGGER,
   NoticesSection,
   setRailSheetOpen,
   toggleRail,
@@ -1480,9 +1479,11 @@ function ItemChangesView({
 function TodayRightView({
   open,
   tz,
+  onOpenItem,
 }: {
   open: boolean
   tz: string
+  onOpenItem?: (itemId: string) => void
 }) {
   const t = useT()
   const currentLang = lang()
@@ -1557,8 +1558,8 @@ function TodayRightView({
         </>
       )}
       <PanelHead
-        title={t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
-        closeLabel={t(CHAT_RIGHT_RAIL_TRIGGER.hideKey)}
+        title={t("pages:chatRight.today.title")}
+        closeLabel={t("pages:chatRight.hideRail")}
         onClose={toggleRail}
         closeTest="data-rail-close"
         data-rail-head
@@ -1853,7 +1854,7 @@ function TodayRightView({
             )}
           </section>
 
-          {noticesRequested && <NoticesSection active={open} />}
+          {noticesRequested && <NoticesSection active={open} onOpenItem={onOpenItem} />}
         </div>
       </ScrollPane>
     </>
@@ -1935,11 +1936,13 @@ export function ChatRightRail({
   selectedTarget,
   onSelectTab,
   onClearTarget,
+  onOpenItem,
   tz,
 }: {
   selectedTarget: SelectedChatTarget | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
+  onOpenItem?: (itemId: string) => void
   tz: string
 }) {
   const t = useT()
@@ -2028,6 +2031,7 @@ export function ChatRightRail({
     <TodayRightView
       open={isWide ? railOpen : sheetOpen}
       tz={tz}
+      onOpenItem={onOpenItem}
     />
   )
 
@@ -2067,7 +2071,7 @@ export function ChatRightRail({
             data-rail="sheet"
           >
             <SheetTitle className="sr-only">
-              {selectedTarget ? panelLabel : t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+              {selectedTarget ? panelLabel : t("pages:chatRight.today.title")}
             </SheetTitle>
             {content}
           </SheetContent>

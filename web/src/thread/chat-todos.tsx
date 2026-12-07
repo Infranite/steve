@@ -558,16 +558,14 @@ export function ChatTodosPane({
 
   return (
     <aside
-      aria-label={t("pages:chatTodos.title")}
+      aria-label={t("pages:chatTodos.paneLabel")}
       className="relative hidden h-full min-h-0 w-[280px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar lg:flex xl:w-[300px]"
       data-chat-todos
     >
       {wsId && <WorkspaceTodosReader onTodos={setWsTodos} />}
 
-      {/* Header: title + single "All projects" filter + New todo button */}
+      {/* Header: single "All projects" filter + New todo button */}
       <div className="flex h-13 shrink-0 items-center gap-1 px-3.5" data-chat-todos-header>
-        <span className="shrink-0 type-headline">{t("pages:chatTodos.title")}</span>
-
         {filter.kind === "all" ? (
           <button
             ref={triggerRef}
@@ -593,16 +591,16 @@ export function ChatTodosPane({
             data-chat-todos-filter-trigger
             data-filter-kind="all"
             className={cn(
-              "ml-1 flex h-6 min-w-0 items-center gap-1 rounded-md px-1.5 type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              menuOpen && "bg-sidebar-accent text-foreground",
+              "-ml-1.5 flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 type-headline text-foreground transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              menuOpen && "bg-sidebar-accent",
             )}
           >
             <span className="truncate">{t("pages:chatTodos.allProjects")}</span>
-            <ChevronDownIcon className="size-3 shrink-0" />
+            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
           </button>
         ) : (
           <div
-            className="ml-1 flex h-6 min-w-0 max-w-[146px] items-center rounded-md bg-sidebar-accent pr-0.5 pl-1.5"
+            className="flex h-7 min-w-0 max-w-[calc(100%-2.25rem)] items-center rounded-md bg-sidebar-accent pr-0.5 pl-1.5"
             data-chat-todos-filter-pill
           >
             <button
