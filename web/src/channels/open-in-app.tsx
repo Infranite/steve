@@ -67,9 +67,9 @@ export function OpenInSourceApp({ url, provider, className, compact }: {
   if (!href) return null
   const label = openInSourceAppLabel(provider, href)
   return (
-    <Button size="xs" variant="ghost" className={cn("shrink-0 text-muted-foreground", className)} nativeButton={false}
+    <Button size="xs" variant="ghost" className={cn("max-w-full shrink-0 text-muted-foreground", className)} nativeButton={false}
       render={<a href={href} target="_blank" rel="noopener noreferrer" />} data-open-in-app>
-      <ExternalLinkIcon /><span className={cn(compact && "max-sm:sr-only")}>{label}</span>
+      <ExternalLinkIcon /><span className={cn("truncate", compact && "max-sm:sr-only")}>{label}</span>
     </Button>
   )
 }
@@ -91,9 +91,9 @@ export function OpenInSteveConversation({ spaceId, messageId, className }: {
   if (!trimmed) return null
   const href = conversationMessageHref(trimmed, messageId)
   return (
-    <Button size="xs" variant="outline" className={cn("shrink-0", className)} nativeButton={false}
+    <Button size="xs" variant="outline" className={cn("max-w-full shrink-0", className)} nativeButton={false}
       render={<a href={href} />} data-open-in-steve data-open-in-steve-space={trimmed} data-open-in-steve-message={messageId || undefined}>
-      <MessagesSquareIcon /><span>{t("channels:word.openInSteve")}</span>
+      <MessagesSquareIcon /><span className="truncate">{t("channels:word.openInSteve")}</span>
     </Button>
   )
 }

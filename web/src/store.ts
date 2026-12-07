@@ -11,7 +11,7 @@ import { isCancelledError, useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react"
 import { toast as notify, type ToastOptions } from "./components/ui/toaster"
 import { promptNeedle, withDecisionNotes } from "./decision-notes"
-import { OPTION_IDS, canUndoDecisionAnswer, optionKey } from "./decision-options"
+import { AMBIGUOUS_NAMESAKE_REASON, OPTION_IDS, canUndoDecisionAnswer, isAmbiguousNamesakeExpired, optionKey } from "./decision-options"
 import { blockSlots, type FeedRow } from "./feed-order"
 import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
 import { cue } from "./bus"
@@ -483,7 +483,10 @@ export async function closeRel(i: Item) {
 function choiceLabel(d: DecisionView) {
   const r = resultOf(d)
   if (r.dismissed) return t("core:choice.dismissed")
-  if (d.status === "expired") return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
+  if (d.status === "expired") {
+    if (r.reason === AMBIGUOUS_NAMESAKE_REASON) return t("people:pending.expiredAmbiguous")
+    return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
+  }
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
   if (d.subject_type === "space") return (r.choice ?? r.answer) === "mute" ? t("core:choice.mute") : t("core:choice.setup")
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
@@ -1259,11 +1262,12 @@ export function useItemRuntime(id: string) {
 export const nextItemNumber = () => 1 + Math.max(0, ...itemViews().filter((v) => v.id.startsWith(st.prefix + "-")).map((v) => v.no))
 export const pending = () => getItems().filter((i) => (i.st === "wait" || i.st === "prop" || !!i.wait) && !!i.wait && !i.snooze && !i.arch)
 const itemOfDecision = (d: DecisionView) => d.item_id ? getItem(d.item_id) : undefined
-const cardFrom = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
+/** Build the `{ i, w }` card input for one decision, shared by `pendingCards` (`inbox.tsx`) and the chat right rail. */
+export const decisionCard = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
 export const orphans = (): Orphan[] => openDecisions().filter((d) => !itemOfDecision(d)).map(orphanOf)
 const allCards = (decisions = openDecisions()): Orphan[] => decisions.flatMap((d) => {
   const i = itemOfDecision(d)
-  return i?.arch || i?.snooze ? [] : [cardFrom(d, i)]
+  return i?.arch || i?.snooze ? [] : [decisionCard(d, i)]
 })
 /** a memory to confirm: it blocks nothing, so it is counted on one line of 待处理, not shown as a card */
 export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem"
@@ -1271,6 +1275,18 @@ export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem
 export const pendingCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => !isMemCard(c.w))
 /** the open cards that ask you (tier `decide`): what the badge counts and what reminds you */
 export const decideCards = (views = openDecisions()): Orphan[] => pendingCards(views).filter((c) => c.w.tier === "decide")
+/** Open non-memory decision cards attached to `item`, with `preferDecisionId` placed first when present. */
+export const itemDecisionCards = (
+  item: Item,
+  decisions: readonly DecisionView[],
+  preferDecisionId?: string | null,
+): Orphan[] => {
+  const matched = decisions.filter((d) => d.status === "open" && d.item_id === item.id)
+  const ordered = preferDecisionId
+    ? [...matched.filter((d) => d.id === preferDecisionId), ...matched.filter((d) => d.id !== preferDecisionId)]
+    : matched
+  return ordered.map((d) => decisionCard(d, item)).filter((c) => !isMemCard(c.w))
+}
 export const decisionBadgeCount = () => {
   const now = Date.now()
   return openDecisions().filter((d) => {
@@ -1283,12 +1299,12 @@ export const useDecisionBadgeCount = () => useSyncExternalStore(onDecisionBadge,
 /** the memories waiting to be confirmed (their batch page is 知识 › 待确认) */
 export const memCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => isMemCard(c.w))
 /** the open cards a session is waiting on, with or without an item */
-export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => cardFrom(d))
+export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => decisionCard(d))
 /** "" is the stand-in id of a card without an item */
 function cardOf(id: string, decision?: string): { i?: Item; w?: Wait } {
   if (decision) {
     const d = decisionView(decision)
-    return d?.status === "open" ? cardFrom(d) : {}
+    return d?.status === "open" ? decisionCard(d) : {}
   }
   const i = it(id)
   return { i, w: i?.wait }
@@ -1596,7 +1612,16 @@ export async function decide(id: string, c: string, text?: string, decision?: st
       if (d) { const rel = relOf(d); toast(rel?.text ?? t("core:decided.releaseApproved")); if (rel?.tone === "fail") cue("failure") }
       return
     }
-    const result = await decisionCall(answer(w.decision, c, text), decidedText(w, c, i?.b ?? null))
+    const result = await decisionCall(answer(w.decision, c, text))
+    if (result) {
+      if (isAmbiguousNamesakeExpired(result)) {
+        toast(t("people:pending.expiredAmbiguous"))
+      } else if (result.status === "expired") {
+        toast(t("core:choice.expired"))
+      } else {
+        toast(decidedText(w, c, i?.b ?? null))
+      }
+    }
     if (result && c === "pass") cue("success")
     if (result && w.subject === "no_executor" && (c === "later" || c === "confirm_proposal")) void refresh()
   } finally { st.pendingActions.delete(key); emit() }

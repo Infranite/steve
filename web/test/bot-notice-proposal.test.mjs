@@ -37,18 +37,18 @@ test("decisionText formats bot_notice_proposal for single and folded counts in z
     ],
   }
 
-  const zhSingle = decisionText({ kind: "template", template: basePrompt })
+  const zhSingle = decisionText({ kind: "key", template: basePrompt })
   assert.ok(zhSingle.includes("告警机器人"), zhSingle)
   assert.ok(!zhSingle.includes("共 1 条"), zhSingle)
 
-  const enSingle = await inLang("en", () => decisionText({ kind: "template", template: basePrompt }))
+  const enSingle = await inLang("en", () => decisionText({ kind: "key", template: basePrompt }))
   assert.ok(enSingle.includes("Bot notice from"), enSingle)
 
   const foldedPrompt = { ...basePrompt, total_count: 7 }
-  const zhFolded = decisionText({ kind: "template", template: foldedPrompt })
+  const zhFolded = decisionText({ kind: "key", template: foldedPrompt })
   assert.ok(zhFolded.includes("共 7 条"), zhFolded)
 
-  const enFolded = await inLang("en", () => decisionText({ kind: "template", template: foldedPrompt }))
+  const enFolded = await inLang("en", () => decisionText({ kind: "key", template: foldedPrompt }))
   assert.ok(enFolded.includes("7 similar bot notices"), enFolded)
 })
 

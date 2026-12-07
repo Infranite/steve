@@ -4,6 +4,7 @@ import { isClosedAnalysisReport, partitionDoneAndReports } from "../analysis-rep
 import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
+import { inboxDecisionHref } from "../inbox-link.ts"
 import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
@@ -504,7 +505,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       ? `#/items/${linked.id}`
       : session
         ? `#/sessions/${session.id}`
-        : "#/inbox"
+        : inboxDecisionHref(d.id)
     const escalated = isDecideEscalated(d)
 
     decideCandidates.push({
