@@ -7,7 +7,9 @@ use steve_stats::metrics::{Query, summary, wip_by_day};
 use steve_stats::refresh;
 use steve_stats::views::{self, Bucket, Metric};
 use steve_store::statistics::{ItemStats, ReportScope};
-use steve_store::testkit::stats::seed_analysis_report_mix;
+use steve_store::testkit::stats::{
+    seed_accept_rework, seed_analysis_report_mix, seed_item_mark, seed_only_report_item,
+};
 use steve_store::{NewBot, NoPublisher, Store, WS};
 
 const T0: i64 = 1_793_491_200_000;
@@ -18,7 +20,7 @@ fn m(x: i64) -> i64 {
     T0 + x * MIN
 }
 
-fn store() -> (tempfile::TempDir, Store) {
+fn base_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
     s.ensure_workspace().unwrap();
@@ -37,6 +39,11 @@ fn store() -> (tempfile::TempDir, Store) {
             )
             .unwrap();
     }
+    (dir, s)
+}
+
+fn store() -> (tempfile::TempDir, Store) {
+    let (dir, s) = base_store();
     seed_analysis_report_mix(&s, m).unwrap();
     refresh::rebuild(&s, WS).unwrap();
     (dir, s)
@@ -95,10 +102,11 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
 
     // Derived per-done & quality rates exclude analysis report interactions/stalls/reopens while keeping total counts visible:
     // - ST-1 has 3 resolved decisions + 1 owner message; ST-10 report publish approval + note are excluded from human.per_done (4 / 2 = 2.0).
-    // - ST-10 and ST-3 both stall (fails["stall"] == 2), but stalled_then_done excludes ST-10 (0 / 1 = 0.0).
+    // - ST-10 and ST-3 both stall (fails["stall"] == 2), while fails_per_done (0.5) and stalled_then_done (0.0) exclude ST-10.
     // - ST-12's report reopen mark is excluded from quality.reopened (0).
     assert_eq!(sm.quality.reworks_per_done, Some(0.5));
     assert_eq!(sm.quality.fails.get("stall"), Some(&2));
+    assert_eq!(sm.quality.fails_per_done, Some(0.5));
     assert_eq!(sm.quality.stalled_then_done, Some(0.0));
     assert_eq!(sm.quality.reopened, 0);
     assert_eq!(sm.human.decisions, 4);
@@ -137,6 +145,17 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
         assert_eq!(bs.time.lead.n, expected_done as usize, "bot {bot} lead.n");
         assert_eq!(bs.quality.reopened, 0, "bot {bot} reopened");
         if bot == "dev" {
+            assert_eq!(bs.throughput.drop_rate, Some(0.5), "bot dev drop_rate");
+            assert_eq!(
+                bs.quality.reworks_per_done,
+                Some(1.0),
+                "bot dev reworks_per_done"
+            );
+            assert_eq!(
+                bs.quality.fails_per_done,
+                Some(1.0),
+                "bot dev fails_per_done excludes ST-10"
+            );
             assert_eq!(
                 bs.human.per_done,
                 Some(4.0),
@@ -148,6 +167,17 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
                 "bot dev stalled_then_done excludes ST-10"
             );
         } else {
+            assert_eq!(bs.throughput.drop_rate, Some(0.0), "bot rev drop_rate");
+            assert_eq!(
+                bs.quality.reworks_per_done,
+                Some(0.0),
+                "bot rev reworks_per_done"
+            );
+            assert_eq!(
+                bs.quality.fails_per_done,
+                Some(0.0),
+                "bot rev fails_per_done"
+            );
             assert_eq!(bs.human.per_done, Some(0.0), "bot rev per_done");
             assert_eq!(
                 bs.quality.stalled_then_done, None,
@@ -268,4 +298,156 @@ fn closed_analysis_reports_are_excluded_consistently_across_summary_series_and_d
         .expect("ST-10 detail")
         .1;
     assert_eq!(detail.facts.done_at, Some(m(65)));
+}
+
+#[test]
+fn reworks_per_done_excludes_analysis_report_reworks() {
+    let (_d, s) = store();
+    // Reopened analysis report ST-12 gets a rework verdict: total reworks rises to 2,
+    // while reworks_per_done must still exclude ST-12 on both sides (1 / 2 = 0.5, not 1.0).
+    seed_accept_rework(&s, "d_reopen_rework", "ST-12", m(45), m(50)).unwrap();
+    refresh::rebuild(&s, WS).unwrap();
+
+    let q = day_query();
+    let sm = s.read(|c| summary(c, &q)).unwrap().unwrap();
+    assert_eq!(sm.throughput.done, 2);
+    assert_eq!(sm.quality.reworks, 2);
+    assert_eq!(sm.quality.reworks_per_done, Some(0.5));
+
+    let dev = Query {
+        bot: Some("dev".into()),
+        ..q.clone()
+    };
+    let dev_sm = s.read(|c| summary(c, &dev)).unwrap().unwrap();
+    assert_eq!(dev_sm.throughput.done, 1);
+    assert_eq!(dev_sm.quality.reworks, 2);
+    assert_eq!(dev_sm.quality.reworks_per_done, Some(1.0));
+
+    // When only a reworked analysis report exists (`done == 0`), `reworks_per_done` must be `None`.
+    let (_d2, only) = base_store();
+    seed_only_report_item(&only, "R-1", "dev", m(0)).unwrap();
+    seed_item_mark(
+        &only,
+        "R-1",
+        m(10),
+        "status",
+        Some("active"),
+        Some("completed"),
+        "steve",
+    )
+    .unwrap();
+    seed_accept_rework(&only, "d_r1", "R-1", m(5), m(8)).unwrap();
+    refresh::rebuild(&only, WS).unwrap();
+
+    let only_sm = only.read(|c| summary(c, &day_query())).unwrap().unwrap();
+    assert_eq!(only_sm.throughput.done, 0);
+    assert_eq!(only_sm.quality.reworks, 1);
+    assert_eq!(only_sm.quality.reworks_per_done, None);
+}
+
+#[test]
+fn drop_rate_excludes_analysis_report_cancellations() {
+    let (_d, s) = store();
+    // Reopened analysis report ST-12 is cancelled: raw `dropped` rises to 2 (net = 6 - 5 - 2 = -1),
+    // while `drop_rate` excludes ST-12 on both sides (1 / (2 + 1), not 2 / (2 + 2) = 0.5).
+    seed_item_mark(
+        &s,
+        "ST-12",
+        m(45),
+        "status",
+        Some("active"),
+        Some("cancelled"),
+        "usr_1",
+    )
+    .unwrap();
+    refresh::rebuild(&s, WS).unwrap();
+
+    let q = day_query();
+    let sm = s.read(|c| summary(c, &q)).unwrap().unwrap();
+    assert_eq!(sm.throughput.done, 2);
+    assert_eq!(sm.throughput.dropped, 2);
+    assert_eq!(sm.throughput.net, -1);
+    assert_eq!(sm.throughput.drop_rate, Some(1.0 / 3.0));
+
+    let dev = Query {
+        bot: Some("dev".into()),
+        ..q.clone()
+    };
+    let dev_sm = s.read(|c| summary(c, &dev)).unwrap().unwrap();
+    assert_eq!(dev_sm.throughput.done, 1);
+    assert_eq!(dev_sm.throughput.dropped, 2);
+    assert_eq!(dev_sm.throughput.drop_rate, Some(0.5));
+
+    // When only a cancelled analysis report exists (`done == 0`), `drop_rate` must be `None`, not `1.0`.
+    let (_d2, only) = base_store();
+    seed_only_report_item(&only, "R-1", "dev", m(0)).unwrap();
+    seed_item_mark(
+        &only,
+        "R-1",
+        m(10),
+        "status",
+        Some("active"),
+        Some("cancelled"),
+        "usr_1",
+    )
+    .unwrap();
+    refresh::rebuild(&only, WS).unwrap();
+
+    let only_sm = only.read(|c| summary(c, &day_query())).unwrap().unwrap();
+    assert_eq!(only_sm.throughput.done, 0);
+    assert_eq!(only_sm.throughput.dropped, 1);
+    assert_eq!(only_sm.throughput.drop_rate, None);
+}
+
+#[test]
+fn fails_per_done_excludes_analysis_report_failures() {
+    let (_d, s) = store();
+    // Add an error failure on reopened report ST-12 in addition to ST-10's stall:
+    // raw `fails` keeps both visible (stall=2, error=1), while `fails_per_done` only counts ST-3 (1 / 2 = 0.5).
+    seed_item_mark(&s, "ST-12", m(45), "fail", None, Some("error"), "dev").unwrap();
+    refresh::rebuild(&s, WS).unwrap();
+
+    let q = day_query();
+    let sm = s.read(|c| summary(c, &q)).unwrap().unwrap();
+    assert_eq!(sm.quality.fails.get("stall"), Some(&2));
+    assert_eq!(sm.quality.fails.get("error"), Some(&1));
+    assert_eq!(sm.quality.fails_per_done, Some(0.5));
+
+    let dev = Query {
+        bot: Some("dev".into()),
+        ..q.clone()
+    };
+    let dev_sm = s.read(|c| summary(c, &dev)).unwrap().unwrap();
+    assert_eq!(dev_sm.throughput.done, 1);
+    assert_eq!(dev_sm.quality.fails.get("stall"), Some(&2));
+    assert_eq!(dev_sm.quality.fails.get("error"), Some(&1));
+    assert_eq!(dev_sm.quality.fails_per_done, Some(1.0));
+
+    let rev = Query {
+        bot: Some("rev".into()),
+        ..q
+    };
+    let rev_sm = s.read(|c| summary(c, &rev)).unwrap().unwrap();
+    assert_eq!(rev_sm.quality.fails_per_done, Some(0.0));
+
+    // When only a failed analysis report exists (`done == 0`), `fails_per_done` must be `None`.
+    let (_d2, only) = base_store();
+    seed_only_report_item(&only, "R-1", "dev", m(0)).unwrap();
+    seed_item_mark(
+        &only,
+        "R-1",
+        m(10),
+        "status",
+        Some("active"),
+        Some("completed"),
+        "steve",
+    )
+    .unwrap();
+    seed_item_mark(&only, "R-1", m(5), "fail", None, Some("error"), "dev").unwrap();
+    refresh::rebuild(&only, WS).unwrap();
+
+    let only_sm = only.read(|c| summary(c, &day_query())).unwrap().unwrap();
+    assert_eq!(only_sm.throughput.done, 0);
+    assert_eq!(only_sm.quality.fails.get("error"), Some(&1));
+    assert_eq!(only_sm.quality.fails_per_done, None);
 }

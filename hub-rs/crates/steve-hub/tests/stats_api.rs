@@ -1665,6 +1665,37 @@ async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
             Ok::<_, steve_store::StoreError>(())
         })
         .unwrap();
+        // Seed failure, rework, and cancellation marks on `report_item` to verify
+        // all three completion ratios exclude report work on both numerator and denominator
+        // while keeping raw counters (`dropped`, `reworks`, `fails`) honest.
+        steve_store::testkit::stats::seed_item_mark(
+            &s,
+            &report_item.id,
+            closed_at,
+            "fail",
+            None,
+            Some("error"),
+            "dev",
+        )
+        .unwrap();
+        steve_store::testkit::stats::seed_accept_rework(
+            &s,
+            "d_stats_rework",
+            &report_item.id,
+            closed_at,
+            closed_at,
+        )
+        .unwrap();
+        steve_store::testkit::stats::seed_item_mark(
+            &s,
+            &report_item.id,
+            closed_at,
+            "status",
+            Some("active"),
+            Some("cancelled"),
+            "usr_1",
+        )
+        .unwrap();
         steve_stats::refresh::rebuild(&s, WS).unwrap();
         (real_item.id, report_item.id)
     };
@@ -1672,7 +1703,14 @@ async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
     let (status, sm) = e.call("GET", "/api/stats/summary?range=today", None).await;
     assert_eq!(status, 200, "{sm}");
     assert_eq!(sm["throughput"]["done"], json!(1), "{sm}");
-    assert_eq!(sm["throughput"]["net"], json!(0), "{sm}");
+    assert_eq!(sm["throughput"]["dropped"], json!(1), "{sm}");
+    assert_eq!(sm["throughput"]["drop_rate"], json!(0.0), "{sm}");
+    // created(2) - all_done(2) - dropped(1) = -1
+    assert_eq!(sm["throughput"]["net"], json!(-1), "{sm}");
+    assert_eq!(sm["quality"]["reworks"], json!(1), "{sm}");
+    assert_eq!(sm["quality"]["reworks_per_done"], json!(0.0), "{sm}");
+    assert_eq!(sm["quality"]["fails"]["error"], json!(1), "{sm}");
+    assert_eq!(sm["quality"]["fails_per_done"], json!(0.0), "{sm}");
     assert_eq!(sm["time"]["lead"]["n"], json!(1), "{sm}");
     assert_eq!(sm["per_item"]["tokens"]["n"], json!(1), "{sm}");
 
