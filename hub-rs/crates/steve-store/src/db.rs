@@ -362,6 +362,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/173.sql"),
     // 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing `github_analysis` rows.
     include_str!("../migrations/174.sql"),
+    // 175: per-Node Hub-enforced upgrade download rate limit in bytes/sec (NULL = unlimited).
+    include_str!("../migrations/175.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

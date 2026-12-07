@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  canCancelUpgradePhase,
+  formatUpgradeRateLimit,
   nodeAlerts,
   nodeStatus,
   statusText,
@@ -8,6 +10,7 @@ import {
   upgradeFailureReason,
   upgradeFailureTitle,
   upgradeInitiatorText,
+  upgradeRetryHint,
   upgradeTransferSummary,
 } from "../src/device-model.ts"
 
@@ -426,4 +429,77 @@ test("upgradeInitiatorText uses strictly server-supplied requester fields", asyn
     assert.equal(upgradeInitiatorText({ requested_by: "owner" }), "started by an unknown user")
     assert.equal(upgradeInitiatorText({ requested_by: "usr_99" }), "started by an unknown user")
   })
+})
+
+test("cancel eligibility, rate-limit formatting, retry hints, and cancelled outdated cards", async () => {
+  await i18n.loadLanguages(["zh-CN", "en"])
+
+  for (const phase of ["preparing", "staging", "staged", "draining"]) {
+    assert.equal(canCancelUpgradePhase(phase), true, `${phase} should be cancellable`)
+  }
+  for (const phase of ["switching", "succeeded", "failed", "rolled_back", "abandoned", "unknown", null, undefined]) {
+    assert.equal(canCancelUpgradePhase(phase), false, `${String(phase)} should not be cancellable`)
+  }
+
+  assert.equal(formatUpgradeRateLimit(null), "不限速")
+  assert.equal(formatUpgradeRateLimit(undefined), "不限速")
+  assert.equal(formatUpgradeRateLimit(0), "不限速")
+  assert.equal(formatUpgradeRateLimit(512 * 1024), "512 KB/s")
+  assert.equal(formatUpgradeRateLimit(2 * MB), "2.0 MB/s")
+  await inLang("en", () => {
+    assert.equal(formatUpgradeRateLimit(null), "Unlimited")
+    assert.equal(formatUpgradeRateLimit(512 * 1024), "512 KB/s")
+    assert.equal(formatUpgradeRateLimit(2 * MB), "2.0 MB/s")
+  })
+
+  assert.equal(upgradeRetryHint(null), "自动升级不会对同一版本重试。")
+  assert.equal(
+    upgradeRetryHint({ policy: "auto", auto_retry: { attempts: 1, max_attempts: 3, will_retry: true } }),
+    "将在下次检查时自动重试（第 2/3 次尝试）。",
+  )
+  assert.equal(
+    upgradeRetryHint({ policy: "auto", auto_retry: { attempts: 3, max_attempts: 3, will_retry: false } }),
+    "同一版本已尝试 3 次，不再自动重试；可点击下方手动重试。",
+  )
+  assert.equal(
+    upgradeRetryHint({ policy: "notify", auto_retry: { attempts: 3, max_attempts: 3, will_retry: false } }),
+    "自动升级不会对同一版本重试。",
+  )
+  await inLang("en", () => {
+    assert.equal(upgradeRetryHint(undefined), "An automatic upgrade is not tried again for the same version.")
+    assert.equal(
+      upgradeRetryHint({ policy: "auto", auto_retry: { attempts: 1, max_attempts: 3, will_retry: true } }),
+      "Automatic retry will resume on the next check (attempt 2/3).",
+    )
+    assert.equal(
+      upgradeRetryHint({ policy: "auto", auto_retry: { attempts: 3, max_attempts: 3, will_retry: false } }),
+      "Automatic retries stopped after 3 attempts; you can still retry manually below.",
+    )
+    assert.equal(
+      upgradeRetryHint({ policy: "notify", auto_retry: { attempts: 3, max_attempts: 3, will_retry: false } }),
+      "An automatic upgrade is not tried again for the same version.",
+    )
+  })
+
+  const cancelledRun = {
+    operation_id: "nup_cancel",
+    version: "0.25.0",
+    from_version: "0.24.0",
+    phase: "abandoned",
+    error: null,
+    requested_by: "usr_1",
+    force: false,
+    created: NOW - 60_000,
+    updated: NOW - 10_000,
+  }
+  const matchCard = upgradeCard(makeView(cancelledRun), "0.25.0")
+  assert.equal(matchCard.kind, "outdated")
+  if (matchCard.kind === "outdated") {
+    assert.equal(matchCard.lastCancelled?.operation_id, "nup_cancel")
+  }
+  const newerTargetCard = upgradeCard(makeView(cancelledRun), "0.26.0")
+  assert.equal(newerTargetCard.kind, "outdated")
+  if (newerTargetCard.kind === "outdated") {
+    assert.equal(newerTargetCard.lastCancelled, undefined)
+  }
 })

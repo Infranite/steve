@@ -30,6 +30,8 @@ pub struct NodeRow {
     /// `auto` | `notify` | `off`, as its owner set it; `None`: the Hub's default
     /// ([`upgrade_default`]).
     pub upgrade_policy: Option<String>,
+    /// Optional Hub-enforced download rate limit for Node upgrades (bytes/sec; `None` = unlimited).
+    pub upgrade_rate_limit_bps: Option<i64>,
     /// What its machine is, as it last said (`node.host`, JSON).
     #[serde(skip)]
     pub host: Option<String>,
@@ -38,7 +40,7 @@ pub struct NodeRow {
     pub link: Option<String>,
 }
 
-const COLS: &str = "node_id,owner,name,pubkey,fingerprint,state,generation,incarnation,local,created,last_seen,revoked_at,revoked_by,max_sessions,owner_context,upgrade_policy,host,link";
+const COLS: &str = "node_id,owner,name,pubkey,fingerprint,state,generation,incarnation,local,created,last_seen,revoked_at,revoked_by,max_sessions,owner_context,upgrade_policy,host,link,upgrade_rate_limit_bps";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
     Ok(NodeRow {
@@ -60,6 +62,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
         upgrade_policy: r.get(15)?,
         host: r.get(16)?,
         link: r.get(17)?,
+        upgrade_rate_limit_bps: r.get(18)?,
     })
 }
 
@@ -275,6 +278,38 @@ pub fn set_upgrade_policy(
         params![node_id, owner, policy],
     )?;
     told(tx, node_id, n)
+}
+
+/// Sets or clears (`None`) the per-Node Hub-enforced upgrade download bandwidth cap in bytes/sec.
+/// Returns `false` when `bytes_per_sec` is out of bounds or the target is local/missing/revoked.
+pub fn set_upgrade_rate_limit(
+    tx: &mut W<'_>,
+    node_id: &str,
+    bytes_per_sec: Option<i64>,
+) -> Result<bool> {
+    if bytes_per_sec.is_some_and(|bps| {
+        !(steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MIN_BPS
+            ..=steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MAX_BPS)
+            .contains(&bps)
+    }) {
+        return Ok(false);
+    }
+    let n = tx.conn.execute(
+        "UPDATE nodes SET upgrade_rate_limit_bps=?2 WHERE node_id=?1 AND local=0 AND state!='revoked'",
+        params![node_id, bytes_per_sec],
+    )?;
+    told(tx, node_id, n)
+}
+
+pub(crate) fn upgrade_rate_limit_on(c: &Connection, node_id: &str) -> Result<Option<i64>> {
+    let bps: Option<Option<i64>> = c
+        .query_row(
+            "SELECT upgrade_rate_limit_bps FROM nodes WHERE node_id=?",
+            [node_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bps.flatten())
 }
 
 /// The Hub's default policy for Nodes without their own.
@@ -514,6 +549,95 @@ pub fn upgrade_force(tx: &mut W<'_>, operation_id: &str) -> Result<bool> {
         ),
         params![operation_id],
     )? == 1)
+}
+
+/// Result of attempting to cancel a Node's in-progress upgrade before switch execution begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeCancelTransition {
+    Cancelled {
+        operation_id: String,
+        previous_phase: String,
+    },
+    NotUpgrading,
+    AlreadySwitching,
+}
+
+/// Marks a Node's active pre-switch upgrade (`preparing`, `staging`, `staged`, or `draining`)
+/// `abandoned` in SQLite. Refuses once `switching` has begun or when no upgrade is active.
+pub fn upgrade_cancel(tx: &mut W<'_>, node_id: &str, now: i64) -> Result<UpgradeCancelTransition> {
+    let Some(row) = upgrade_latest_on(tx.conn, node_id)? else {
+        return Ok(UpgradeCancelTransition::NotUpgrading);
+    };
+    if UPGRADE_DONE.contains(&row.phase.as_str()) {
+        return Ok(UpgradeCancelTransition::NotUpgrading);
+    }
+    if !matches!(
+        row.phase.as_str(),
+        "preparing" | "staging" | "staged" | "draining"
+    ) {
+        return Ok(UpgradeCancelTransition::AlreadySwitching);
+    }
+    let n = tx.conn.execute(
+        "UPDATE node_upgrades SET phase='abandoned', error=NULL, failure=NULL, updated=?2
+         WHERE operation_id=?1 AND phase IN ('preparing','staging','staged','draining')",
+        params![row.operation_id, now],
+    )?;
+    if n == 1 {
+        changed(tx, node_id)?;
+        return Ok(UpgradeCancelTransition::Cancelled {
+            operation_id: row.operation_id,
+            previous_phase: row.phase,
+        });
+    }
+    match upgrade_get_on(tx.conn, &row.operation_id)? {
+        Some(cur) if !UPGRADE_DONE.contains(&cur.phase.as_str()) => {
+            Ok(UpgradeCancelTransition::AlreadySwitching)
+        }
+        _ => Ok(UpgradeCancelTransition::NotUpgrading),
+    }
+}
+
+pub(crate) fn upgrade_attempts_for_build_on(
+    c: &Connection,
+    node_id: &str,
+    version: &str,
+    commit_sha: &str,
+) -> Result<usize> {
+    let mut st = c.prepare(
+        "SELECT version, commit_sha FROM node_upgrades
+         WHERE node_id=?1 AND version=?2 AND phase != 'abandoned'",
+    )?;
+    let rows = st.query_map(params![node_id, version], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut count = 0usize;
+    for row in rows {
+        let (v, csha) = row?;
+        if upgrade_build_matches(&v, &csha, version, commit_sha) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub(crate) fn upgrade_live_bundles_on(c: &Connection) -> Result<Vec<(String, String)>> {
+    let mut st = c.prepare(&format!(
+        "SELECT file, sha256 FROM node_upgrades WHERE phase NOT IN ({})",
+        UPGRADE_DONE
+            .iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    ))?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (file, sha) = row?;
+        if !(file.is_empty() && sha.is_empty()) {
+            out.push((file, sha));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn upgrade_get_on(c: &Connection, operation_id: &str) -> Result<Option<UpgradeRow>> {
@@ -976,6 +1100,23 @@ pub fn upgrade_default(r: &mut impl crate::Read) -> Result<String> {
     upgrade_default_on(r.connection())
 }
 
+pub fn upgrade_rate_limit(r: &mut impl crate::Read, node_id: &str) -> Result<Option<i64>> {
+    upgrade_rate_limit_on(r.connection(), node_id)
+}
+
+pub fn upgrade_attempts_for_build(
+    r: &mut impl crate::Read,
+    node_id: &str,
+    version: &str,
+    commit_sha: &str,
+) -> Result<usize> {
+    upgrade_attempts_for_build_on(r.connection(), node_id, version, commit_sha)
+}
+
+pub fn upgrade_live_bundles(r: &mut impl crate::Read) -> Result<Vec<(String, String)>> {
+    upgrade_live_bundles_on(r.connection())
+}
+
 pub fn owner_context(r: &mut impl crate::Read, node: &str) -> Result<bool> {
     owner_context_on(r.connection(), node)
 }
@@ -1123,5 +1264,194 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("node_upgrades.failure"), "err: {msg}");
         assert!(msg.contains("nup_store_1"), "err: {msg}");
+    }
+
+    #[test]
+    fn rate_limit_cancel_attempt_counts_and_live_bundles_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        let pubkey = [7u8; 32];
+        let commit_b = "b".repeat(40);
+        let commit_c = "c".repeat(40);
+
+        store
+            .write(|tx| {
+                create_pairing(tx, "code_h", "u1", 1, 100)?;
+                assert_eq!(
+                    claim_pairing(
+                        tx,
+                        "code_h",
+                        &NewNode {
+                            node_id: "n_1",
+                            name: "Remote",
+                            pubkey: &pubkey,
+                            fingerprint: "fp1",
+                        },
+                        2,
+                    )?,
+                    Some("u1".into())
+                );
+                tx.conn.execute(
+                    "INSERT INTO nodes(node_id,owner,name,pubkey,fingerprint,state,local,created)
+                     VALUES ('local','u1','Local',zeroblob(32),'fpl','active',1,1)",
+                    [],
+                )?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+
+        // 1. Rate limit bounds + persistence + reset to None.
+        assert_eq!(store.read(|r| upgrade_rate_limit(r, "n_1")).unwrap(), None);
+        assert!(
+            !store
+                .write(|tx| set_upgrade_rate_limit(
+                    tx,
+                    "n_1",
+                    Some(steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MIN_BPS - 1),
+                ))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .write(|tx| set_upgrade_rate_limit(
+                    tx,
+                    "n_1",
+                    Some(steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MAX_BPS + 1),
+                ))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .write(|tx| set_upgrade_rate_limit(
+                    tx,
+                    "local",
+                    Some(steve_types::devices::NODE_UPGRADE_RATE_LIMIT_MIN_BPS),
+                ))
+                .unwrap()
+        );
+        assert!(
+            store
+                .write(|tx| set_upgrade_rate_limit(tx, "n_1", Some(256 * 1024)))
+                .unwrap()
+        );
+        let row = store.read(|r| get(r, "n_1")).unwrap().unwrap();
+        assert_eq!(row.upgrade_rate_limit_bps, Some(256 * 1024));
+        assert_eq!(
+            store.read(|r| upgrade_rate_limit(r, "n_1")).unwrap(),
+            Some(256 * 1024)
+        );
+        assert!(
+            store
+                .write(|tx| set_upgrade_rate_limit(tx, "n_1", None))
+                .unwrap()
+        );
+        assert_eq!(store.read(|r| upgrade_rate_limit(r, "n_1")).unwrap(), None);
+
+        // 2. Cancel transitions, attempt counting (excluding abandoned & distinct commits), live bundles.
+        let mk =
+            |op: &str, phase: &str, commit: &str, created: i64, file: &str, sha: &str| UpgradeRow {
+                operation_id: op.into(),
+                node_id: "n_1".into(),
+                version: "0.25.0".into(),
+                commit_sha: commit.into(),
+                target: "aarch64-apple-darwin".into(),
+                from_version: Some("0.24.0".into()),
+                artifact: format!("node-upgrade.{op}"),
+                file: file.into(),
+                sha256: sha.into(),
+                size: 100,
+                requested_by: "u1".into(),
+                force: false,
+                phase: phase.into(),
+                error: None,
+                failure: None,
+                created,
+                updated: created,
+            };
+
+        assert_eq!(
+            store.write(|tx| upgrade_cancel(tx, "n_1", 10)).unwrap(),
+            UpgradeCancelTransition::NotUpgrading
+        );
+        for (i, phase) in ["preparing", "staging", "staged", "draining"]
+            .into_iter()
+            .enumerate()
+        {
+            let op = format!("nup_cancel_{i}");
+            let mut r = mk(
+                &op,
+                phase,
+                &commit_b,
+                10 + i as i64,
+                &format!("/tmp/{op}.tar.gz"),
+                "aa",
+            );
+            r.error = Some("temp note".into());
+            store.write(|tx| upgrade_insert(tx, &r)).unwrap();
+            assert_eq!(
+                store.read(|rd| upgrade_live_bundles(rd)).unwrap(),
+                vec![(format!("/tmp/{op}.tar.gz"), "aa".into())]
+            );
+            assert_eq!(
+                store
+                    .write(|tx| upgrade_cancel(tx, "n_1", 20 + i as i64))
+                    .unwrap(),
+                UpgradeCancelTransition::Cancelled {
+                    operation_id: op.clone(),
+                    previous_phase: phase.into(),
+                }
+            );
+            let done = store.read(|rd| upgrade_get(rd, &op)).unwrap().unwrap();
+            assert_eq!(done.phase, "abandoned");
+            assert_eq!(done.error, None);
+            assert!(
+                store
+                    .read(|rd| upgrade_live_bundles(rd))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store
+                .read(|rd| upgrade_attempts_for_build(rd, "n_1", "0.25.0", &commit_b))
+                .unwrap(),
+            0,
+            "abandoned runs must not consume auto-retry attempt budget"
+        );
+
+        let r_switch = mk(
+            "nup_switch",
+            "switching",
+            &commit_b,
+            30,
+            "/tmp/sw.tar.gz",
+            "bb",
+        );
+        store.write(|tx| upgrade_insert(tx, &r_switch)).unwrap();
+        assert_eq!(
+            store.write(|tx| upgrade_cancel(tx, "n_1", 31)).unwrap(),
+            UpgradeCancelTransition::AlreadySwitching
+        );
+        store
+            .write(|tx| upgrade_phase(tx, "nup_switch", "failed", None, None, 32))
+            .unwrap();
+        assert_eq!(
+            store.write(|tx| upgrade_cancel(tx, "n_1", 33)).unwrap(),
+            UpgradeCancelTransition::NotUpgrading
+        );
+        let r_other = mk("nup_other_c", "failed", &commit_c, 34, "", "");
+        store.write(|tx| upgrade_insert(tx, &r_other)).unwrap();
+        assert_eq!(
+            store
+                .read(|rd| upgrade_attempts_for_build(rd, "n_1", "0.25.0", &commit_b))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .read(|rd| upgrade_attempts_for_build(rd, "n_1", "0.25.0", &commit_c))
+                .unwrap(),
+            1
+        );
     }
 }

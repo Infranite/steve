@@ -19,13 +19,14 @@ use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
 use steve_hub::nodes::upgrade::{LiveFleet, Timing, Upgrades};
-use steve_hub::nodes::{self, NodeRegistry, node_router, now};
+use steve_hub::nodes::{self, NodeRegistry, api_router, node_router, now};
 use steve_node_api::upgrade_bridge::ARTIFACT_PREFIX;
 use steve_node_wire::{Identity, identity};
 use steve_store::Store;
-use steve_store::nodes::{self as store_nodes, UpgradeRow};
+use steve_store::nodes::{self as store_nodes, UPGRADE_DONE, UpgradeRow};
 use steve_types::devices::{
-    NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep, NodeUpgradeTransferPath,
+    NODE_UPGRADE_RATE_LIMIT_MAX_BPS, NODE_UPGRADE_RATE_LIMIT_MIN_BPS, NodeUpgradeFailure,
+    NodeUpgradeFailureCode, NodeUpgradeStep, NodeUpgradeTransferPath,
 };
 use tower::ServiceExt;
 
@@ -1295,4 +1296,372 @@ async fn progress_endpoint_updates_transfer_board_and_enforces_auth_bounds_and_s
         .status(),
         StatusCode::CONFLICT
     );
+}
+
+#[tokio::test]
+async fn owner_cancel_and_rate_limit_endpoints_enforce_ownership_and_bounds() {
+    let h = Hub::start().await;
+    let (id_a, node_a) = h.paired("u1").await;
+    let payload = b"archive-bytes-for-cancel-and-rate-limit";
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_http_cancel",
+        node_a.as_str(),
+        "staging",
+        payload,
+    );
+    h.svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_http_cancel", payload.len() as u64);
+
+    let up = Upgrades::with(
+        h.store.clone(),
+        h.fleet.data_dir().to_path_buf(),
+        Arc::new(LiveFleet {
+            fleet: h.fleet.clone(),
+            registry: h.svc.registry.clone(),
+        }),
+        Timing::from_vars(|_| None),
+        None,
+        None,
+    );
+    h.svc.upgrades.set(up).ok().unwrap();
+
+    let call_api = |user: &str, method: &str, uri: &str, body: Option<Value>| {
+        let app = api_router(h.svc.clone());
+        let user = user.to_string();
+        let method = method.to_string();
+        let uri = uri.to_string();
+        async move {
+            let mut builder = Request::builder().method(method.as_str()).uri(&uri);
+            let bytes = match body {
+                Some(v) => {
+                    builder = builder.header("content-type", "application/json");
+                    serde_json::to_vec(&v).unwrap()
+                }
+                None => Vec::new(),
+            };
+            let mut req = builder.body(Body::from(bytes)).unwrap();
+            req.extensions_mut().insert(steve_modules::Caller {
+                ws: "default".into(),
+                me: user,
+            });
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    // 1. Non-owner is rejected with 403 for both cancel and rate-limit, leaving state intact.
+    assert_eq!(
+        call_api(
+            "non_owner",
+            "POST",
+            &format!("/nodes/{}/upgrade/cancel", node_a.as_str()),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.store
+            .read(|c| store_nodes::upgrade_get(c, "nup_http_cancel"))
+            .unwrap()
+            .unwrap()
+            .phase,
+        "staging"
+    );
+    assert_eq!(
+        call_api(
+            "non_owner",
+            "PUT",
+            &format!("/nodes/{}/upgrade/rate-limit", node_a.as_str()),
+            Some(json!({ "bytes_per_sec": 262_144 })),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.store
+            .read(|c| store_nodes::upgrade_rate_limit(c, node_a.as_str()))
+            .unwrap(),
+        None
+    );
+
+    // 2. Owner rate-limit validation, persistence, GET /api/nodes exposure, and clear to unlimited.
+    for invalid in [
+        0,
+        -5,
+        NODE_UPGRADE_RATE_LIMIT_MIN_BPS - 1,
+        NODE_UPGRADE_RATE_LIMIT_MAX_BPS + 1,
+    ] {
+        assert_eq!(
+            call_api(
+                "u1",
+                "PUT",
+                &format!("/nodes/{}/upgrade/rate-limit", node_a.as_str()),
+                Some(json!({ "bytes_per_sec": invalid })),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST,
+            "invalid rate {invalid} must be rejected"
+        );
+    }
+    assert_eq!(
+        call_api(
+            "u1",
+            "PUT",
+            "/nodes/local/upgrade/rate-limit",
+            Some(json!({ "bytes_per_sec": 262_144 })),
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let ok_set = call_api(
+        "u1",
+        "PUT",
+        &format!("/nodes/{}/upgrade/rate-limit", node_a.as_str()),
+        Some(json!({ "bytes_per_sec": 262_144 })),
+    )
+    .await;
+    assert_eq!(ok_set.status(), StatusCode::OK);
+    let list_res = call_api("u1", "GET", "/nodes", None).await;
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let listed_node = list_json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == node_a.as_str())
+        .unwrap();
+    assert_eq!(listed_node["upgrade"]["rate_limit_bps"], 262_144);
+
+    let cleared = call_api(
+        "u1",
+        "PUT",
+        &format!("/nodes/{}/upgrade/rate-limit", node_a.as_str()),
+        Some(json!({ "bytes_per_sec": null })),
+    )
+    .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(
+        h.store
+            .read(|c| store_nodes::upgrade_rate_limit(c, node_a.as_str()))
+            .unwrap(),
+        None
+    );
+
+    // 3. Cancel active `staging` upgrade: returns 202, marks `abandoned`, terminates archive route & link chunk reads.
+    assert_eq!(
+        call_api("u1", "POST", "/nodes/local/upgrade/cancel", None)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let cancel_res = call_api(
+        "u1",
+        "POST",
+        &format!("/nodes/{}/upgrade/cancel", node_a.as_str()),
+        None,
+    )
+    .await;
+    assert_eq!(cancel_res.status(), StatusCode::ACCEPTED);
+    let cancel_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cancel_res.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_body["operation"], "nup_http_cancel");
+    assert_eq!(
+        h.store
+            .read(|c| store_nodes::upgrade_get(c, "nup_http_cancel"))
+            .unwrap()
+            .unwrap()
+            .phase,
+        "abandoned"
+    );
+    assert!(!h.svc.fleet.upgrade_transfers().is_active("nup_http_cancel"));
+
+    let node_app = node_router(h.svc.clone());
+    let local: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let sig = signed_headers(
+        &h.svc.hub_id,
+        node_a.as_str(),
+        "nup_http_cancel",
+        now(),
+        &id_a,
+    );
+    let hdrs: Vec<(&str, &str)> = sig.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        send_router(&node_app, local, "/node/upgrades/nup_http_cancel", &hdrs)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let op_id = steve_node_api::OperationId::new("nup_http_cancel").unwrap();
+    let art_id =
+        steve_node_api::ArtifactId::new(format!("{ARTIFACT_PREFIX}nup_http_cancel")).unwrap();
+    assert_eq!(
+        steve_hub::nodes::upgrade::read_chunk(
+            &h.store,
+            h.fleet.data_dir(),
+            &node_a,
+            &op_id,
+            &art_id,
+            0,
+            64,
+            Some(h.svc.fleet.upgrade_transfers().as_ref()),
+        )
+        .unwrap_err()
+        .code,
+        steve_node_api::Code::Forbidden
+    );
+    assert_eq!(
+        call_api(
+            "u1",
+            "POST",
+            &format!("/nodes/{}/upgrade/cancel", node_a.as_str()),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let _ = UPGRADE_DONE;
+}
+
+#[tokio::test]
+async fn serve_archive_enforces_per_node_rate_limit_deterministically_and_stops_on_cancel() {
+    let h = Hub::start().await;
+    let (id_a, node_a) = h.paired("u1").await;
+    let payload = vec![0x5au8; 512 * 1024];
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_paced",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    h.store
+        .write(|tx| store_nodes::set_upgrade_rate_limit(tx, node_a.as_str(), Some(128 * 1024)))
+        .unwrap();
+    h.svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_paced", payload.len() as u64);
+
+    let app = node_router(h.svc.clone());
+    let local: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+
+    tokio::time::pause();
+    let sig = signed_headers(&h.svc.hub_id, node_a.as_str(), "nup_paced", now(), &id_a);
+    let hdrs: Vec<(&str, &str)> = sig.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let t0 = tokio::time::Instant::now();
+    let resp = send_router(&app, local, "/node/upgrades/nup_paced", &hdrs).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut received = Vec::with_capacity(payload.len());
+    let mut stream = resp.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        received.extend_from_slice(&chunk.unwrap());
+    }
+    let elapsed_paced = t0.elapsed();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+    // 512 KiB at 128 KiB/s = 4.000 s (check within +-5%).
+    assert!(
+        elapsed_paced >= Duration::from_millis(3_800)
+            && elapsed_paced <= Duration::from_millis(4_200),
+        "paced download duration {elapsed_paced:?} outside +-5% tolerance around 4s"
+    );
+
+    // Unlimited node completes the same 512 KiB stream with negligible mocked delay.
+    h.store
+        .write(|tx| store_nodes::set_upgrade_rate_limit(tx, node_a.as_str(), None))
+        .unwrap();
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_unlim",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    h.svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_unlim", payload.len() as u64);
+    let sig_unlim = signed_headers(&h.svc.hub_id, node_a.as_str(), "nup_unlim", now(), &id_a);
+    let hdrs_unlim: Vec<(&str, &str)> = sig_unlim
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let t1 = tokio::time::Instant::now();
+    let resp_unlim = send_router(&app, local, "/node/upgrades/nup_unlim", &hdrs_unlim).await;
+    assert_eq!(resp_unlim.status(), StatusCode::OK);
+    let mut stream_unlim = resp_unlim.into_body().into_data_stream();
+    let mut unlim_len = 0usize;
+    while let Some(chunk) = stream_unlim.next().await {
+        unlim_len += chunk.unwrap().len();
+    }
+    let elapsed_unlim = t1.elapsed();
+    assert_eq!(unlim_len, payload.len());
+    assert!(
+        elapsed_unlim < Duration::from_millis(50),
+        "unlimited download should not be paced: {elapsed_unlim:?}"
+    );
+
+    // Cancelling a paced stream mid-transfer aborts the body promptly without finishing the transfer.
+    h.store
+        .write(|tx| store_nodes::set_upgrade_rate_limit(tx, node_a.as_str(), Some(64 * 1024)))
+        .unwrap();
+    seed_upgrade(
+        &h.store,
+        h.fleet.data_dir(),
+        "nup_cancel_paced",
+        node_a.as_str(),
+        "staging",
+        &payload,
+    );
+    h.svc
+        .fleet
+        .upgrade_transfers()
+        .begin("nup_cancel_paced", payload.len() as u64);
+    let sig_c = signed_headers(
+        &h.svc.hub_id,
+        node_a.as_str(),
+        "nup_cancel_paced",
+        now(),
+        &id_a,
+    );
+    let hdrs_c: Vec<(&str, &str)> = sig_c
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let resp_c = send_router(&app, local, "/node/upgrades/nup_cancel_paced", &hdrs_c).await;
+    assert_eq!(resp_c.status(), StatusCode::OK);
+    let mut stream_c = resp_c.into_body().into_data_stream();
+    let first_chunk = stream_c.next().await.unwrap().unwrap();
+    assert!(!first_chunk.is_empty());
+    assert!(first_chunk.len() < payload.len());
+    h.svc
+        .fleet
+        .upgrade_transfers()
+        .finish_staging("nup_cancel_paced");
+    let after_cancel = stream_c.next().await;
+    assert!(
+        matches!(after_cancel, Some(Err(_)) | None),
+        "cancelled paced stream must terminate promptly: {after_cancel:?}"
+    );
+    tokio::time::resume();
 }

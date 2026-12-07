@@ -423,6 +423,17 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 .into_iter()
                 .map(|n| {
                     let latest = steve_store::nodes::upgrade_latest(c, &n.node_id)?;
+                    let attempts = match latest.as_ref() {
+                        Some(run) if run.phase == "failed" => {
+                            Some(steve_store::nodes::upgrade_attempts_for_build(
+                                c,
+                                &n.node_id,
+                                &run.version,
+                                &run.commit_sha,
+                            )?)
+                        }
+                        _ => None,
+                    };
                     let removal = steve_store::nodes::removal_latest(c, &n.node_id)?;
                     let requester = if let Some(run) = latest.as_ref()
                         && run.requested_by != steve_types::devices::NODE_UPGRADE_REQUESTER_HUB
@@ -446,6 +457,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                         steve_store::runtime::session_room(c, &n.node_id)?,
                         n,
                         latest,
+                        attempts,
                         requester,
                         removal,
                     ))
@@ -467,7 +479,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
         crate::wire::local_service::running_version(&svc.fleet.data_dir().join("node"));
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(room, n, latest, requester, removal)| {
+        .map(|(room, n, latest, attempts, requester, removal)| {
             let linked = svc.registry.current(&n.node_id).is_some();
             let mut v = serde_json::to_value(&n).unwrap_or(Value::Null);
             v["linked"] = json!(linked);
@@ -529,7 +541,13 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 }
             }
             if let Some(up) = &up {
-                v["upgrade"] = up.view(&n, &default, latest.as_ref(), requester.as_ref());
+                v["upgrade"] = up.view_with_attempts(
+                    &n,
+                    &default,
+                    latest.as_ref(),
+                    requester.as_ref(),
+                    attempts,
+                );
                 // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
                 if linked && !n.local && up.seen(&n.node_id).is_none() {
                     up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());

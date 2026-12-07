@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
+import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgrade, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
 import { bytesLine, formatBytes, percentOf } from "./devices-install.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
@@ -29,6 +29,45 @@ export const CLIENT_UNUSED_MS = 30 * DAY
 /** the upgrade phases after which nothing more happens on its own */
 const SETTLED = new Set(["succeeded", "failed", "rolled_back", "abandoned", "unknown"])
 const FAILED = new Set(["failed", "rolled_back", "unknown"])
+/** Pre-switch upgrade phases that can still be cancelled by the instance owner. */
+export const UPGRADE_CANCELLABLE_PHASES = new Set(["preparing", "staging", "staged", "draining"])
+/** Standard per-Node Hub download rate-limit presets in bytes/sec (powers of 1024 matching `formatBytes`). */
+export const UPGRADE_RATE_LIMIT_PRESETS_BPS = [
+  256 * 1024,
+  512 * 1024,
+  1024 * 1024,
+  2 * 1024 * 1024,
+  5 * 1024 * 1024,
+  10 * 1024 * 1024,
+  25 * 1024 * 1024,
+  50 * 1024 * 1024,
+] as const
+
+export function canCancelUpgradePhase(phase: string | null | undefined): boolean {
+  return !!phase && UPGRADE_CANCELLABLE_PHASES.has(phase)
+}
+
+export function formatUpgradeRateLimit(bps: number | null | undefined): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) return t("devices:upgrade.rateLimitUnlimited")
+  return `${formatBytes(bps)}/s`
+}
+
+export function upgradeRetryHint(
+  u: (Pick<RNodeUpgrade, "auto_retry"> & { policy?: RNodeUpgrade["policy"] }) | null | undefined,
+): string {
+  const ar = u?.auto_retry
+  if (!ar) return t("devices:upgrade.noRetry")
+  if (ar.will_retry) {
+    return t("devices:upgrade.autoRetryScheduled", {
+      attempt: Math.min(ar.attempts + 1, ar.max_attempts),
+      max: ar.max_attempts,
+    })
+  }
+  if (ar.attempts >= ar.max_attempts && (u?.policy == null || u.policy === "auto")) {
+    return t("devices:upgrade.autoRetryExhausted", { max: ar.max_attempts })
+  }
+  return t("devices:upgrade.noRetry")
+}
 
 export type NodeView = {
   /** the Node's id (`local` for the Hub's own) */
@@ -305,7 +344,7 @@ export type UpgradeCard =
   | { kind: "running"; run: RNodeUpgradeRun; steps: StepState[] }
   | { kind: "offline"; last: string | null }
   | { kind: "failed"; run: RNodeUpgradeRun; rolledBack: boolean; steps: StepState[] | null }
-  | { kind: "outdated"; from: string | null; to: string }
+  | { kind: "outdated"; from: string | null; to: string; lastCancelled?: RNodeUpgradeRun }
   | { kind: "manual"; from: string | null; to: string; behind: boolean }
   | { kind: "current"; last: RNodeUpgradeRun | null }
 
@@ -344,7 +383,10 @@ export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
     return { kind: "failed", run: latest, rolledBack: isUpgradeRolledBack(latest), steps: upgradeFailureSteps(latest) }
   }
   const to = hubVersion || u.build?.version || ""
-  if (u.reason === "outdated" && u.can) return { kind: "outdated", from: v.version ?? null, to }
+  if (u.reason === "outdated" && u.can) {
+    const lastCancelled = latest?.phase === "abandoned" && (!to || latest.version === to) ? latest : undefined
+    return { kind: "outdated", from: v.version ?? null, to, ...(lastCancelled ? { lastCancelled } : {}) }
+  }
   if (u.reason === "manual") {
     const behind = (!!v.version && !!hubVersion && v.version !== hubVersion)
       || (isUpgradeOnlyLink(v) && (v.protocolOlder ?? v.node?.protocol_older) !== "hub")
