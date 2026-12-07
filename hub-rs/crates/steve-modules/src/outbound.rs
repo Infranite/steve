@@ -193,14 +193,10 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 clean_opt(&mut sample.url);
             }
         }
-        DecisionPrompt::PartyMerge {
-            handle,
-            into_name,
-            reason,
-        } => {
-            clean(handle);
-            clean(into_name);
-            match reason {
+        DecisionPrompt::PartyMerge(prompt) => {
+            clean(&mut prompt.handle);
+            clean(&mut prompt.into_name);
+            match &mut prompt.reason {
                 steve_types::MergeProposalReason::VerifiedSelfHandle { handle } => clean(handle),
                 steve_types::MergeProposalReason::ExternalHandleMatch { name } => clean(name),
                 steve_types::MergeProposalReason::SameNameSameOrg {
@@ -225,15 +221,15 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                     clean(email);
                     clean(me_name);
                 }
-                steve_types::MergeProposalReason::MeNameAndDomain {
-                    name,
-                    domain,
-                    me_name,
-                } => {
-                    clean(name);
-                    clean(domain);
-                    clean(me_name);
-                }
+            }
+            for card in [&mut prompt.from, &mut prompt.into] {
+                clean(&mut card.name);
+                clean_opt(&mut card.org);
+                clean_opt(&mut card.dept);
+                clean_opt(&mut card.title);
+                clean_opt(&mut card.email);
+                clean_opt(&mut card.handle);
+                clean_opt(&mut card.system_name);
             }
         }
         _ => {}

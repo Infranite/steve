@@ -1482,14 +1482,19 @@ async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() 
         .expect("party_merge decision");
     assert!(dec.draft.is_empty());
     assert!(dec.question.is_empty());
-    assert_eq!(
-        dec.question_template,
-        Some(DecisionPrompt::PartyMerge {
-            handle: "split_conf@example.com".into(),
-            into_name: api_prop.into.head.name.clone(),
-            reason: expected_reason,
-        })
-    );
+    match dec.question_template {
+        Some(DecisionPrompt::PartyMerge(prompt)) => {
+            assert_eq!(prompt.handle, "split_conf@example.com");
+            assert_eq!(prompt.into_name, api_prop.into.head.name);
+            assert_eq!(prompt.reason, expected_reason);
+            assert_eq!(prompt.from, api_prop.from_card);
+            assert_eq!(prompt.into, api_prop.into_card);
+            assert_eq!(prompt.from.party_id, confirmed_contact);
+            assert_eq!(prompt.from.email.as_deref(), Some("split_conf@example.com"));
+            assert_eq!(prompt.into.party_id, me_id);
+        }
+        other => panic!("expected PartyMerge prompt, got {other:?}"),
+    }
 
     // Merge the confirmed contact too, then split both merges (LIFO) back to their own contacts.
     let conf_merge_id = h

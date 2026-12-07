@@ -1,3 +1,4 @@
+import type { MergePartyCard } from "../gen/MergePartyCard.ts"
 import type { MergeProposalReason } from "../gen/MergeProposalReason.ts"
 import { t } from "../i18n/index.ts"
 
@@ -25,11 +26,31 @@ export function formatMergeProposalReason(reason: MergeProposalReason): string {
         email: reason.email,
         meName: reason.me_name,
       })
-    case "me_name_and_domain":
-      return t("people:mergeReason.meNameAndDomain", {
-        name: reason.name,
-        domain: reason.domain,
-        meName: reason.me_name,
-      })
+    default: {
+      const _exhaustive: never = reason
+      return _exhaustive
+    }
   }
+}
+
+export type FormattedMergePartyDetails = {
+  orgLine: string
+  email: string | null
+  handle: string | null
+  opaqueSystem: string | null
+}
+
+/** Pure formatting of distinguishing contact metadata (`org · dept · title`, email / handle). */
+export function formatMergePartyDetails(card: MergePartyCard): FormattedMergePartyDetails {
+  const orgLine = [card.org, card.dept, card.title]
+    .map((part) => part?.trim())
+    .filter((part): part is string => Boolean(part))
+    .join(" · ")
+  const email = card.email?.trim() || null
+  const rawHandle = !card.handle_opaque ? card.handle?.trim() || null : null
+  const handle =
+    rawHandle && (!email || rawHandle.toLowerCase() !== email.toLowerCase()) ? rawHandle : null
+  const opaqueSystem =
+    card.handle_opaque && !email && !handle ? card.system_name?.trim() || null : null
+  return { orgLine, email, handle, opaqueSystem }
 }

@@ -592,7 +592,9 @@ pub struct Proposal {
     pub from_label: String,
     /// `true` when `from.name` is still a raw/opaque handle rather than a real display name.
     pub from_nameless: bool,
+    pub from_card: steve_types::MergePartyCard,
     pub into: ContactBrief,
+    pub into_card: steve_types::MergePartyCard,
     pub account: Option<ProposalAccount>,
     pub reason: steve_types::MergeProposalReason,
     pub decision_id: Option<String>,
@@ -752,22 +754,23 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 ) else {
                     continue;
                 };
-                let account = match account {
-                    Some(a) => match steve_store::Accounts(r).get(&a)? {
-                        Some(a) => {
-                            let sys = platforms.resolve_system(r, &a)?;
-                            let opaque =
-                                crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
-                            Some(ProposalAccount {
-                                id: a.id,
-                                handle: a.handle_display,
-                                opaque,
-                                system: sys.id,
-                                system_name: sys.name,
-                            })
-                        }
-                        None => None,
-                    },
+                let acc_row = match account {
+                    Some(a) => steve_store::Accounts(r).get(&a)?,
+                    None => None,
+                };
+                let account = match acc_row.as_ref() {
+                    Some(a) => {
+                        let sys = platforms.resolve_system(r, a)?;
+                        let opaque =
+                            crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
+                        Some(ProposalAccount {
+                            id: a.id.clone(),
+                            handle: a.handle_display.clone(),
+                            opaque,
+                            system: sys.id,
+                            system_name: sys.name,
+                        })
+                    }
                     None => None,
                 };
                 let mut from_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
@@ -786,12 +789,24 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 } else {
                     f.name.clone()
                 };
+                let from_card = crate::accounts::identify::build_merge_party_card(
+                    r,
+                    &viewer,
+                    &f,
+                    acc_row.as_ref(),
+                    &platforms,
+                )?;
+                let into_card = crate::accounts::identify::build_merge_party_card(
+                    r, &viewer, &i, None, &platforms,
+                )?;
                 proposals.push(Proposal {
                     id,
                     from: svc::brief(r, &viewer, ports, &f)?,
                     from_label,
                     from_nameless,
+                    from_card,
                     into: svc::brief(r, &viewer, ports, &i)?,
+                    into_card,
                     account,
                     reason,
                     decision_id,

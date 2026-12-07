@@ -127,7 +127,8 @@ pub use item_workbench::{
 };
 pub use knowledge::KnowledgeEvent;
 pub use people::{
-    AvatarRef, MemberIdentity, MergeProposalReason, PeopleEvent, TimezoneSource, UserTimezone,
+    AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
+    TimezoneSource, UserTimezone,
 };
 pub use stats::StatsEvent;
 pub use vault::{VaultEvent, VaultReason};

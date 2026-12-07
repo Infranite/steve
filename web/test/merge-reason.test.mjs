@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import * as ui from "../src/i18n/index.ts"
 import { decisionText } from "../src/i18n/decision.ts"
-import { formatMergeProposalReason } from "../src/people/merge-reason.ts"
+import { formatMergePartyDetails, formatMergeProposalReason } from "../src/people/merge-reason.ts"
 
 await ui.languageReady
 
@@ -16,7 +16,7 @@ const inLang = async (lang, fn) => {
   }
 }
 
-test("formatMergeProposalReason renders all 6 typed variants identically to prior Hub copy in zh-CN and en", async () => {
+test("formatMergeProposalReason renders all 5 typed variants identically in zh-CN and en", async () => {
   const cases = [
     {
       reason: { code: "verified_self_handle", handle: "user@example.com" },
@@ -53,22 +53,66 @@ test("formatMergeProposalReason renders all 6 typed variants identically to prio
       zh: "邮箱 me@acme.io 是「Morgan」用过的邮箱",
       en: "Email me@acme.io was previously used by Morgan",
     },
-    {
-      reason: {
-        code: "me_name_and_domain",
-        name: "Morgan",
-        domain: "corp.example",
-        me_name: "Morgan Taylor",
-      },
-      zh: "Morgan 和「Morgan Taylor」同名，邮箱域名 corp.example 也是「Morgan Taylor」在用的",
-      en: "Morgan shares a name with Morgan Taylor, and Morgan Taylor also uses email domain corp.example",
-    },
   ]
 
   for (const c of cases) {
     assert.equal(await inLang("zh-CN", () => formatMergeProposalReason(c.reason)), c.zh)
     assert.equal(await inLang("en", () => formatMergeProposalReason(c.reason)), c.en)
   }
+})
+
+test("formatMergePartyDetails formats org/dept/title, dedupes email vs handle, and hides opaque handles", () => {
+  assert.deepEqual(
+    formatMergePartyDetails({
+      party_id: "ct_1",
+      name: "Sarah Chen",
+      org: "Acme",
+      dept: "平台研发",
+      title: "产品经理",
+      email: "sarah@acme.com",
+      handle: "sarah@acme.com",
+      system_name: "邮件",
+    }),
+    {
+      orgLine: "Acme · 平台研发 · 产品经理",
+      email: "sarah@acme.com",
+      handle: null,
+      opaqueSystem: null,
+    },
+  )
+
+  assert.deepEqual(
+    formatMergePartyDetails({
+      party_id: "ct_2",
+      name: "林小北",
+      org: "Acme",
+      title: "架构师",
+      email: "lin@acme.com",
+      handle: "@linbei",
+      system_name: "GitHub",
+    }),
+    {
+      orgLine: "Acme · 架构师",
+      email: "lin@acme.com",
+      handle: "@linbei",
+      opaqueSystem: null,
+    },
+  )
+
+  assert.deepEqual(
+    formatMergePartyDetails({
+      party_id: "ct_3",
+      name: "",
+      handle_opaque: true,
+      system_name: "飞书",
+    }),
+    {
+      orgLine: "",
+      email: null,
+      handle: null,
+      opaqueSystem: "飞书",
+    },
+  )
 })
 
 test("decisionText localizes party_merge prompt in zh-CN and en", async () => {
@@ -83,6 +127,18 @@ test("decisionText localizes party_merge prompt in zh-CN and en", async () => {
         display_name: "Sarah Chen",
         signature_org: "Acme",
         contact_name: "Sarah Chen",
+      },
+      from: {
+        party_id: "ct_from",
+        name: "Sarah Chen",
+        email: "sarah.c.design@gmail.com",
+      },
+      into: {
+        party_id: "ct_into",
+        name: "Sarah Chen",
+        org: "Acme",
+        title: "产品经理",
+        email: "sarah@acme.com",
       },
     },
   }

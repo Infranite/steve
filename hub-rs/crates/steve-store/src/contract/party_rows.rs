@@ -470,6 +470,9 @@ impl Contacts<'_, W<'_>> {
     }
 }
 
+/// Number of active human contact rows queried to distinguish uniqueness (`1`) from ambiguity (`>= 2`).
+pub const AMBIGUOUS_NAME_MATCH_LIMIT: u64 = 2;
+
 /// Filters of the contact list. Zero limit returns no rows; a negative limit returns every match.
 #[derive(Debug, Clone, Default)]
 pub struct ContactQuery {
@@ -767,5 +770,111 @@ impl<C: Read> Contacts<'_, C> {
             q.limit(limit);
         }
         self.0.all(&q, party)
+    }
+
+    /// Returns up to [`AMBIGUOUS_NAME_MATCH_LIMIT`] active non-bot/non-virtual contact rows in
+    /// `ws` whose trimmed name or alias matches `name_lower` (across all visibility scopes,
+    /// including `unconfirmed` and `"me"`), so callers can tell whether a name is unique or ambiguous.
+    pub fn active_humans_matching_name(
+        &mut self,
+        ws: &str,
+        name_lower: &str,
+    ) -> Result<Vec<Party>> {
+        let dialect = self.0.db().dialect();
+        let name_eq = Func::lower(Func::cust("trim").arg(Expr::col(("p", "name")))).eq(name_lower);
+        let alias_eq =
+            Func::lower(Func::cust("trim").arg(Expr::col(("arr", "value")))).eq(name_lower);
+        let mut q = Query::select();
+        q.from_as("parties", "p")
+            .columns(PARTY_COLUMNS.map(|col| ("p", col)))
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "type")).eq("contact"))
+            .and_where(Expr::col(("p", "status")).eq("active"))
+            .and_where(
+                Func::coalesce([Expr::col(("p", "contact_kind")), Expr::value("")])
+                    .is_not_in(["bot", "virtual"]),
+            )
+            .cond_where(
+                Cond::any()
+                    .add(name_eq)
+                    .add(json_match(dialect, "aliases", alias_eq)),
+            )
+            .order_by(("p", "id"), Order::Asc)
+            .limit(AMBIGUOUS_NAME_MATCH_LIMIT);
+        self.0.all(&q, party)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoPublisher, Store};
+
+    #[test]
+    fn active_humans_matching_name_counts_all_human_contacts_across_visibility_and_excludes_bots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db.sqlite"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                let mut real = NewParty::new("contact", "  Alex Chen ", "usr_a");
+                real.contact_kind = Some("real".into());
+                real.visibility = Visibility::Private;
+                let _p_real = w.contacts().insert("default", &real)?;
+
+                let mut bot = NewParty::new("contact", "Alex Chen", "usr_a");
+                bot.contact_kind = Some("bot".into());
+                w.contacts().insert("default", &bot)?;
+
+                let mut virt = NewParty::new("contact", "Alex Chen", "usr_a");
+                virt.contact_kind = Some("virtual".into());
+                w.contacts().insert("default", &virt)?;
+
+                let mut merged = NewParty::new("contact", "Alex Chen", "usr_a");
+                merged.contact_kind = Some("real".into());
+                let m = w.contacts().insert("default", &merged)?;
+                w.contacts().set_merged_into(&m.id, Some("other"))?;
+                w.exec(
+                    Query::update()
+                        .table("parties")
+                        .value("status", "merged")
+                        .and_where(Expr::col("id").eq(m.id)),
+                )?;
+
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+
+        let one = store
+            .read(|r| {
+                r.contacts()
+                    .active_humans_matching_name("default", "alex chen")
+            })
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].contact_kind.as_deref(), Some("real"));
+
+        // Adding an unconfirmed contact with matching alias brings count to 2 (capped at AMBIGUOUS_NAME_MATCH_LIMIT).
+        store
+            .write(|w| {
+                let mut unc = NewParty::new("contact", "Stranger", "usr_b");
+                unc.contact_kind = Some("unconfirmed".into());
+                unc.aliases = vec!["ALEX CHEN".into()];
+                w.contacts().insert("default", &unc)?;
+
+                let mut real2 = NewParty::new("contact", "alex chen", "usr_b");
+                real2.contact_kind = Some("real".into());
+                w.contacts().insert("default", &real2)?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+
+        let two = store
+            .read(|r| {
+                r.contacts()
+                    .active_humans_matching_name("default", "alex chen")
+            })
+            .unwrap();
+        assert_eq!(two.len(), AMBIGUOUS_NAME_MATCH_LIMIT as usize);
     }
 }

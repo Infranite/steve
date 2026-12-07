@@ -383,7 +383,6 @@ export default {
     sameNameSameOrg: "{{displayName}}'s email domain belongs to {{orgName}}, matching {{contactName}}'s name and organization",
     signatureSameOrg: "Email signature lists {{displayName}} · {{signatureOrg}}, matching {{contactName}}'s name and organization",
     meEmail: "Email {{email}} was previously used by {{meName}}",
-    meNameAndDomain: "{{name}} shares a name with {{meName}}, and {{meName}} also uses email domain {{domain}}",
   },
   decision: {
     party_merge: "Two contacts may be the same person. Merging combines their details, accounts and memories, and can be split back.",

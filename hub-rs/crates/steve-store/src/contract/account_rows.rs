@@ -414,6 +414,8 @@ impl<C: Read> Accounts<'_, C> {
                         .column("handle")
                         .and_where(Expr::col("workspace_id").eq(ws))
                         .and_where(Expr::col("family").eq("email"))
+                        .and_where(Expr::col("status").eq("active"))
+                        .and_where(Expr::col("verified").eq(1_i64))
                         .and_where(Expr::col("party_id").is_in(ids.iter().map(String::as_str))),
                     |row| row.get::<String>(0),
                 )?,

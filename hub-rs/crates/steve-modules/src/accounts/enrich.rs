@@ -355,7 +355,6 @@ impl Enriching<'_, '_> {
                         &op.id,
                         &party.id,
                         &acc.id,
-                        e.name.as_deref(),
                         &candidate_handles,
                     )?;
                     if proposed.is_none() {
@@ -443,6 +442,9 @@ impl Enriching<'_, '_> {
             if out.promoted {
                 let src = if e.directory { "sync" } else { "chat" };
                 tx.contacts().set_source(&party.id, src)?;
+            }
+            if let Some(n) = &patch.name {
+                super::identify::expire_ambiguous_name_proposals(tx, ws, &[n.as_str()])?;
             }
         }
 

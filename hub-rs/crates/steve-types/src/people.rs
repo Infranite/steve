@@ -30,12 +30,49 @@ pub enum MergeProposalReason {
     },
     /// Contact's email matched an email previously associated with owner `"me"`.
     MeEmail { email: String, me_name: String },
-    /// Contact matched owner `"me"` by name and email domain.
-    MeNameAndDomain {
-        name: String,
-        domain: String,
-        me_name: String,
-    },
+}
+
+/// Distinguishing details shown on both sides of a `party_merge` confirmation card so a user
+/// can tell apart contacts who happen to share a name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct MergePartyCard {
+    pub party_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dept: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub system_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handle_opaque: bool,
+    #[serde(default, skip_serializing_if = "AvatarRef::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<AvatarRef>", optional))]
+    pub avatar: AvatarRef,
+}
+
+/// Structured prompt payload carried by `DecisionPrompt::PartyMerge`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PartyMergePrompt {
+    pub handle: String,
+    pub into_name: String,
+    pub reason: MergeProposalReason,
+    pub from: MergePartyCard,
+    pub into: MergePartyCard,
 }
 
 /// A person's picture reference: uploaded Hub file (`file`) or external provider URL (`url`).

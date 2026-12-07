@@ -637,6 +637,27 @@ async fn me_match_proposes_without_auto_merge_and_folds_out_of_decide_tier() {
         json!({ "aliases": ["owner@corp.example"] }),
     )
     .await;
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Corp", "domains": ["corp.example"] }),
+    )
+    .await);
+    ok(
+        &r,
+        "POST",
+        &format!("/contacts/{me_id}/jobs"),
+        json!({ "org_id": org, "title": "创始人" }),
+    )
+    .await;
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}/jobs/{org}"),
+        json!({ "dept": "产品", "title": "创始人" }),
+    )
+    .await;
     let seen = t
         .store()
         .write(|tx| {
@@ -663,13 +684,23 @@ async fn me_match_proposes_without_auto_merge_and_folds_out_of_decide_tier() {
                 &me_id,
                 &seen.party_id,
                 &seen.account_id,
-                Some("Owner Alt"),
                 &["owner@corp.example"],
             )
         })
         .unwrap()
         .expect("merge proposal id");
     assert!(mp.starts_with("mp_"), "{mp}");
+    let pending_resp = ok(&r, "GET", "/merges", Value::Null).await;
+    let prop_json = pending_resp["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == mp)
+        .expect("proposal in GET /merges");
+    assert_eq!(prop_json["from_card"]["email"], "owner@corp.example");
+    assert_eq!(prop_json["into_card"]["org"], "Corp");
+    assert_eq!(prop_json["into_card"]["dept"], "产品");
+    assert_eq!(prop_json["into_card"]["title"], "创始人");
     // Safety rule: an unconfirmed inbound contact is never silently merged into “我”.
     assert_eq!(
         fixture::party_status(t.store(), &seen.party_id).unwrap(),
@@ -827,4 +858,189 @@ async fn party_merge_decision_expires_cleanly_after_proposal_deleted() {
     fixture::delete_proposal(t.store(), &mp).unwrap();
     assert!(decisions::expire(&t.modules, &d).unwrap());
     assert_eq!(decision(&t, &d).status.as_str(), "expired");
+}
+
+#[tokio::test]
+async fn propose_if_me_rejects_unverified_129_me_party_and_unverified_email_accounts() {
+    let t = env();
+    // Create an unverified legacy-129-like party with user_id set, without `rels: ["me"]` or `party.create {me:true}` audit.
+    let unproven_me = t
+        .store()
+        .write(|tx| {
+            steve_store::UserRows(tx).insert(
+                "usr_unproven",
+                WS,
+                "unproven",
+                "Unproven Me",
+                "member",
+                2,
+            )?;
+            tx.members().add(WS, "usr_unproven", "member", 2)?;
+            let mut p = steve_store::NewParty::new("contact", "Unproven Me", "usr_unproven");
+            p.user_id = Some("usr_unproven".into());
+            p.aliases = vec!["unproven@corp.example".into()];
+            Ok::<_, steve_store::StoreError>(tx.contacts().insert(WS, &p)?.id)
+        })
+        .unwrap();
+    let seen_1 = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "unproven@corp.example",
+                &Hints {
+                    display_name: Some("Other".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let prop_1 = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &unproven_me,
+                &seen_1.party_id,
+                &seen_1.account_id,
+                &["unproven@corp.example"],
+            )
+        })
+        .unwrap();
+    assert!(
+        prop_1.is_none(),
+        "unverified 129 me row must never receive proposals"
+    );
+
+    // Verified "me" party whose only matching email account is unverified (`verified = 0`) must also be skipped.
+    let r = app(&t);
+    let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
+    t.store()
+        .write(|tx| {
+            steve_modules::accounts::repo::insert(
+                tx,
+                WS,
+                &steve_modules::accounts::repo::NewAccount {
+                    system_id: "mail".into(),
+                    family: "email".into(),
+                    party_id: me_id.clone(),
+                    kind: "work_email".into(),
+                    handle: "unverified@corp.example".into(),
+                    handle_display: "unverified@corp.example".into(),
+                    display_name: "Me".into(),
+                    verified: false,
+                    confidence: 0.6,
+                    source: "identify".into(),
+                    source_label: String::new(),
+                },
+            )
+        })
+        .unwrap();
+    let seen_2 = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "unverified@corp.example",
+                &Hints {
+                    display_name: Some("Maybe Me".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let prop_2 = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &me_id,
+                &seen_2.party_id,
+                &seen_2.account_id,
+                &["unverified@corp.example"],
+            )
+        })
+        .unwrap();
+    assert!(
+        prop_2.is_none(),
+        "unverified email on me must not trigger MeEmail"
+    );
+}
+
+#[tokio::test]
+async fn creating_second_namesake_expires_open_name_proposal_but_keeps_me_email_proposal() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": org }),
+    )
+    .await;
+    let (mp_name, d_name, _from) = propose(&t);
+
+    // Also open a verified-email MeEmail proposal that must survive namesake creation.
+    let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}"),
+        json!({ "aliases": ["sarah.me@corp.example"] }),
+    )
+    .await;
+    let seen_me = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "sarah.me@corp.example",
+                &Hints {
+                    display_name: Some("Sarah Chen".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let mp_me = t
+        .store()
+        .write(|tx| {
+            steve_modules::accounts::identify::propose_if_me(
+                tx,
+                WS,
+                &me_id,
+                &seen_me.party_id,
+                &seen_me.account_id,
+                &["sarah.me@corp.example"],
+            )
+        })
+        .unwrap()
+        .expect("me email proposal");
+
+    // Creating a second contact named "Sarah Chen" expires mp_name + d_name, while keeping mp_me open.
+    ok(&r, "POST", "/contacts", json!({ "name": "Sarah Chen" })).await;
+    assert_eq!(
+        fixture::proposal_status(t.store(), &mp_name).unwrap(),
+        "expired"
+    );
+    assert_eq!(decision(&t, &d_name).status.as_str(), "expired");
+    assert_eq!(fixture::proposal_status(t.store(), &mp_me).unwrap(), "open");
 }

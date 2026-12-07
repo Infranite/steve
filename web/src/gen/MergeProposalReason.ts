@@ -5,4 +5,4 @@
  * Structured reason attached to a `party_merge` proposal so user-facing copy is localized at
  * the UI edge instead of hardcoded in Hub business logic.
  */
-export type MergeProposalReason = { "code": "verified_self_handle", handle: string, } | { "code": "external_handle_match", name: string, } | { "code": "same_name_same_org", display_name: string, org_name: string, contact_name: string, } | { "code": "signature_same_org", display_name: string, signature_org: string, contact_name: string, } | { "code": "me_email", email: string, me_name: string, } | { "code": "me_name_and_domain", name: string, domain: string, me_name: string, };
+export type MergeProposalReason = { "code": "verified_self_handle", handle: string, } | { "code": "external_handle_match", name: string, } | { "code": "same_name_same_org", display_name: string, org_name: string, contact_name: string, } | { "code": "signature_same_org", display_name: string, signature_org: string, contact_name: string, } | { "code": "me_email", email: string, me_name: string, };
