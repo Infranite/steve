@@ -701,11 +701,15 @@ async fn sync_live_pause_state(svc: &NodeService, id: &str) {
     {
         Ok(Ok(Some(row))) if matches!(row.state.as_str(), "paused" | "active") => {
             let paused = row.state == "paused";
-            if let Some(c) = svc.registry.conn(id) {
+            let conn = svc.registry.conn(id);
+            let upgrade_only = conn
+                .as_ref()
+                .is_some_and(|c| !c.is_closed() && c.is_upgrade());
+            if let Some(c) = conn {
                 c.notify("paused", json!({ "paused": paused }));
             }
             if let Some(rt) = svc.fleet.runtime_for(id) {
-                rt.set_paused(paused);
+                rt.set_paused(paused || upgrade_only);
             }
         }
         Ok(Ok(_)) => {}

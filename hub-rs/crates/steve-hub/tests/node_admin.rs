@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use node_harness::{Hub, dial};
+use node_harness::{Hub, dial, dial_url_as};
 use serde_json::{Value, json};
 use steve_node_api::NodeId;
 use steve_node_api::testkit::FakeNode;
@@ -802,4 +802,117 @@ async fn off_router_rejects_non_admin_with_403_and_allows_admin_empty_list() {
         .unwrap();
     let admin_post_json: Value = serde_json::from_slice(&admin_post_bytes).unwrap();
     assert_eq!(admin_post_json["reason"], "node.admin_nodes_off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_resume_keeps_upgrade_only_link_runtime_paused() {
+    use steve_node_wire::RemoteSink;
+
+    let h = Hub::start().await;
+    // Keep ADMIN1 outside `default` so MEMBER remains the sole workspace member when binding the remote Node.
+    h.store
+        .write(|w| {
+            steve_store::Workspaces(w).insert("ws_admin", "Admin Workspace", 1)?;
+            UserRows(w).insert(ADMIN1, "ws_admin", ADMIN1, "Lin Zhou", "owner", 1)?;
+            steve_store::Members::new(w).add("ws_admin", ADMIN1, "owner", 1)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let (member_id, member_node) = h.paired(MEMBER).await;
+    h.store
+        .write(|w| UserRows(w).set_role(MEMBER, "member"))
+        .unwrap();
+
+    let fake = FakeNode::new(member_node.as_str());
+    let first = dial(&h, &member_id, &member_node, fake.clone(), 1)
+        .await
+        .unwrap();
+    fake.connect(Arc::new(RemoteSink(first.link.clone())));
+    h.session("s_upgrade_pause");
+    let rt = h.bind(&member_node, "s_upgrade_pause");
+    eventually_sync("session reconciled and ready", || {
+        node_checks::binding_phase_by_session(&h.store, "s_upgrade_pause").unwrap() == "ready"
+    })
+    .await;
+
+    // Hub admin pauses the member's Node while it is on a normal link.
+    let (s, body) = h
+        .post(
+            ADMIN1,
+            &format!("/api/admin/nodes/{member_node}/pause"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    eventually_sync("runtime paused after admin pause", || rt.is_paused()).await;
+
+    // Detach the normal link and reconnect with a future/incompatible protocol -> upgrade-only link.
+    first
+        .conn
+        .close(None, steve_node_wire::close::GOODBYE, "replacing release");
+    eventually_sync("first link detached", || {
+        h.svc.registry.current(member_node.as_str()).is_none()
+    })
+    .await;
+    let incompatible = dial_url_as(
+        &h.ws_url(),
+        &h.svc.hub_id,
+        &member_id,
+        &member_node,
+        fake.clone(),
+        1,
+        steve_node_api::PROTOCOL + 1,
+    )
+    .await
+    .unwrap();
+    eventually_sync("upgrade link attached", || {
+        h.fleet.remote(&member_node).is_upgrade()
+    })
+    .await;
+    assert!(rt.is_paused());
+
+    // Admin resumes the Node in DB while the link is still upgrade-only:
+    // DB becomes `active`, but the runtime stays paused until a compatible link attaches.
+    let (s, body) = h
+        .post(
+            ADMIN1,
+            &format!("/api/admin/nodes/{member_node}/resume"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    let row = h
+        .store
+        .read(|r| steve_store::nodes::get(r, member_node.as_str()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "active");
+    assert!(
+        rt.is_paused(),
+        "admin resume must keep an upgrade-only runtime paused"
+    );
+
+    rt.prompt("s_upgrade_pause", "queued while upgrade-only", "user", &[])
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // While held by `paused`, turns stay waiting and no `start_turn` command is planned yet.
+    assert!(node_checks::command_state_by_method(&h.store, "start_turn").is_err());
+    assert!(!fake.log().iter().any(|(method, _)| *method == "start_turn"));
+
+    // Once a compatible protocol link connects, the runtime pause clears and dispatches the queued turn.
+    incompatible
+        .conn
+        .close(None, steve_node_wire::close::GOODBYE, "upgraded");
+    eventually_sync("upgrade link detached", || {
+        h.svc.registry.current(member_node.as_str()).is_none()
+    })
+    .await;
+    let restored = dial(&h, &member_id, &member_node, fake.clone(), 1)
+        .await
+        .unwrap();
+    fake.connect(Arc::new(RemoteSink(restored.link.clone())));
+    eventually_sync("compatible link clears pause and dispatches turn", || {
+        !rt.is_paused() && fake.log().iter().any(|(method, _)| *method == "start_turn")
+    })
+    .await;
 }

@@ -13,7 +13,6 @@ const ALLOW_FILES: &[&str] = &[
 
 /// Non-account / non-workspace domain roles (IM space roles, calendar ACL roles, steward roles).
 const NON_AUTHZ_ROLE_ALLOWLIST: &[&str] = &[
-    "crates/steve-channels/src/disclosure.rs",
     "crates/steve-calendar/src/sync.rs",
     "crates/steve-modules/src/contacts/stewards.rs",
     "crates/steve-store/src/contract/channel_spaces/members.rs",
