@@ -1085,3 +1085,38 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
     )
   }
 })
+
+test("isClosedReportItem reads Hub is_analysis_report flag without client-side derivation", async () => {
+  const h = harness()
+  const s = h.store
+  const finished = { kind: "closed", outcome: "finished", by: "owner" }
+  const sampleReport = { kind: "pr_review", state: "available" }
+  h.snapshot.item = [
+    { id: "ST-ORD", state: finished, cycle: 1, revision: 1, delivery: [], title: "PR 评审会议纪要" },
+    { id: "ST-RPT-VALID", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+    { id: "ST-RPT-CORRUPT", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true },
+    { id: "ST-STRAY-META", state: finished, cycle: 1, revision: 1, delivery: [], analysis_report: sampleReport },
+    { id: "ST-REOPENED", state: { kind: "active" }, cycle: 2, revision: 2, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+    { id: "ST-FAILED", state: { kind: "closed", outcome: "failed", by: "agent" }, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+  ]
+  s.start()
+  await flush()
+
+  assert.equal(s.getItem("ST-ORD").isAnalysisReport, false)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-ORD")), false)
+
+  assert.equal(s.getItem("ST-RPT-VALID").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-VALID")), true)
+
+  assert.equal(s.getItem("ST-RPT-CORRUPT").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-CORRUPT")), true)
+
+  assert.equal(s.getItem("ST-STRAY-META").isAnalysisReport, false)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-STRAY-META")), false)
+
+  assert.equal(s.getItem("ST-REOPENED").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-REOPENED")), false)
+
+  assert.equal(s.getItem("ST-FAILED").isAnalysisReport, true)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-FAILED")), false)
+})

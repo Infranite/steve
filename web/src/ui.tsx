@@ -647,7 +647,7 @@ export function ItemRef({ id }: { id: string }) {
   if (!i) return null
   const bot = botName(i.b)
   const progress = i.progress.trim()
-  const closedReport = closedAnalysisReport(itemDisplayState(i).kind, i.analysisReport)
+  const closedReport = closedAnalysisReport(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport)
   return (
     <UIItem variant="outline" size="sm" render={<button type="button" onClick={() => go("#/items/" + id)} />} data-item-ref={id} className="mt-3 w-full max-w-md rounded-xl border-transparent bg-card text-left shadow-[var(--lift)] hover:bg-card hover:shadow-[var(--lift-hover)] anim-in">
       <ItemMedia variant="icon" className="rounded-lg bg-muted text-muted-foreground"><ListTodoIcon className="size-4" strokeWidth={1.5} /></ItemMedia>

@@ -64,7 +64,7 @@ export function fixtureItem(overrides: Partial<Item> & Pick<Item, "id" | "t">): 
   return {
     b: "dev", st: "run", src: ["", ""], ws: "default", project: null, up: "", acc: "inherit",
     goals: [], progress: "", rounds: [], waits: [], ss: [], tl: [], outs: [], anns: [], q: [], qs: null,
-    branch: null, cwd: null, detail: false, dependents: [], created: 0, updated: 0,
+    branch: null, cwd: null, detail: false, isAnalysisReport: false, dependents: [], created: 0, updated: 0,
     ...overrides,
   }
 }
@@ -161,6 +161,8 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
       tags: i.tags ?? [], deps: i.deps ?? [], plan_total: i.plan?.length ?? 0,
       plan_done: i.plan?.filter((p) => p[1] === 1).length ?? 0,
       has_branch: !!i.branch,
+      is_analysis_report: !!i.isAnalysisReport,
+      ...(i.analysisReport ? { analysis_report: i.analysisReport } : {}),
     })
     ops.push({ type: "item", op: "upsert", id: i.id, view })
     for (const [n, w] of (i.waits ?? []).entries()) {
