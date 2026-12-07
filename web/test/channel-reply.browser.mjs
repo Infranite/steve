@@ -78,7 +78,6 @@ async function open(kind, { width = 1280, lang = "zh-CN", dark = true, fail = fa
     return route.fulfill({ status: 404, json: { error: "fixture: unavailable" } })
   })
   await page.goto(`${base}/test/fixtures/channel-reply.html?case=${kind}${dark ? "&dark" : ""}`)
-  await page.waitForFunction((l) => document.documentElement.lang === l, lang)
   await page.locator(kind === "composer" ? "[data-pending-strip]" : "[data-decision-id]").first().waitFor()
   return {
     page, calls,
@@ -139,7 +138,7 @@ try {
     await x.shot(`submitting-${width}-${lang}`)
     eq(x.calls[0].body, { revision: 1, choice: "yes" }, "original approval uses yes without replacing text")
     x.release()
-    await p.locator("[data-reply-result='yes']").filter({ hasText: lang === "en" ? "waiting" : "等待" }).waitFor()
+    await p.locator("[data-reply-result='yes']").waitFor()
     ok((await p.locator("[data-reply-result]").textContent()).includes(lang === "en" ? "waiting" : "等待"), "approval stays queued, never sent")
     eq(await p.locator("[data-reply-error]").count(), 0, "refresh failure is not a failed submission")
     eq(await p.locator("[data-reply-send]").count(), 0, "accepted snapshot cannot be sent again")

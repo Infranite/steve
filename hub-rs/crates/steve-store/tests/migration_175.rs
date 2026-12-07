@@ -1,461 +1,332 @@
-//! 175: mark already-invalidated open decision cards due via `wait_deadline` so the startup
-//! `decisions.expire` sweep closes them through the normal expiry path without deleting rows.
+//! Migration 175: purge historical untyped Steve main-thread notices and obsolete `gh_notice`
+//! dedupe links while structurally preserving normal replies, onboard messages, and any referenced
+//! rows.
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
-use steve_types::{BOT_NOTICE_PROPOSAL_WAIT_MS, GH_CI_RERUN};
 
-const START: i64 = 1_700_000_000_000;
-const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn surviving_message_ids(c: &Connection) -> Vec<String> {
+    let mut stmt = c.prepare("SELECT id FROM messages ORDER BY id").unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+fn surviving_link_keys(c: &Connection) -> Vec<(String, String, String, String, String)> {
+    let mut stmt = c
+        .prepare(
+            "SELECT workspace_id, subject_type, subject_id, predicate, object_type || ':' || object_id
+               FROM links
+              ORDER BY workspace_id, subject_type, subject_id, predicate, object_type, object_id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
 
 #[test]
-fn migration_175_marks_stale_open_cards_due_and_is_idempotent() {
-    let before = db::MIGRATIONS
+fn migration_175_purges_untyped_github_notices_and_preserves_referenced_rows_idempotently() {
+    let idx = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("bot_notice_proposal") && sql.contains("ci_failure_proposal"))
-        .expect("175.sql registered in MIGRATIONS");
+        .position(|sql| sql.contains("AND object_type = 'gh_notice'"))
+        .expect("migration 175 in MIGRATIONS");
+
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_175.sqlite3");
-    db::testkit::migrate_to(&path, before).unwrap();
+    let path = dir.path().join("steve.sqlite3");
+    db::testkit::migrate_to(&path, idx).unwrap();
 
-    let dead_long = START + SEVEN_DAYS_MS;
-    let dead_short = START + 3_600_000;
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO workspaces(id, name, created) VALUES
+           ('ws1', 'Primary', 1),
+           ('ws2', 'Secondary', 2);
 
-    let bot_auto = serde_json::json!({
-        "code": "bot_notice_proposal",
-        "space_id": "sp_1",
-        "space_name": "Ops Alerts",
-        "sender_id": "bot_1",
-        "sender_name": "AlertBot",
-        "kind_key": "alarm",
-        "bot_notices": "auto",
-        "total_count": 3,
-        "first_at": START,
-        "last_at": START + 1000,
-        "recent": []
-    })
-    .to_string();
-    let bot_auto_short = bot_auto.clone();
-    let bot_item_long = serde_json::json!({
-        "code": "bot_notice_proposal",
-        "space_id": "sp_2",
-        "space_name": "Release Bot",
-        "sender_id": "bot_2",
-        "sender_name": "Rel",
-        "kind_key": "alarm",
-        "bot_notices": "item",
-        "total_count": 1,
-        "first_at": START,
-        "last_at": START,
-        "recent": []
-    })
-    .to_string();
-    let bot_item_short = bot_item_long.clone();
+         INSERT INTO items(id, workspace_id, no, kind, title, phase, cycle, created, updated) VALUES
+           ('ST-1', 'ws1', 1, 'task', 'Linked item', 'active', 1, 1, 1);
 
-    let pr_prompt = |number: i64, sha: &str| {
-        serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "Acme/Widget",
-            "target": { "kind": "pull_request", "number": number, "title": "Fix", "branch": "feat" },
-            "head_sha": sha,
-            "failed": [{ "name": "rust-test", "conclusion": "failure" }],
-            "category": "infrastructure",
-            "suggested_action": "rerun_failed_jobs"
-        })
-        .to_string()
-    };
-    let branch_prompt = |sha: &str| {
-        serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "acme/widget",
-            "target": { "kind": "branch", "name": "main" },
-            "head_sha": sha,
-            "failed": [{ "name": "ci-gate", "conclusion": "failure" }],
-            "category": "code_failure",
-            "suggested_action": "fix_code"
-        })
-        .to_string()
-    };
+         INSERT INTO thread_notices(id, workspace_id, causal_key, host_message_id, kind, level, item_id, text, code, params, created) VALUES
+           ('ntc_host', 'ws1', 'ck:1', 'msg_keep_notice_host', 'system', 'fail', NULL, 'disk low', 'hub.notice.disk_low', '{}', 10);
 
-    let expected_row_count;
-    {
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(
-            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
-             INSERT INTO parties(id,workspace_id,type,name,created_by,created,updated)
-               VALUES('pty_1','default','org','Org','usr_1',1,1);
-             INSERT INTO accounts(id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,verified,confidence,source,source_label,created,updated)
-               VALUES('acc_1','default','github','github','pty_1','app_bot','bot','bot','bot',1,1.0,'connect','',1,1);
-             INSERT INTO connections(id,workspace_id,account_id,adapter,auth,granted_scopes,caps,disabled_caps,status,health,config,created_by,revision,created,updated)
-               VALUES('con_1','default','acc_1','github_app','none','[]','[]','[]','ok','{}','{}','usr_1',1,1,1);
-             INSERT INTO spaces(id,workspace_id,system_id,kind,external_id,name,created,updated)
-               VALUES('sp_msg','default','feishu','group','oc_1','Team',1,1);
-             INSERT INTO gh_repos(id,workspace_id,connection_id,gh_id,owner,name,full_name,default_branch,private,ingest,poll_state,settings,enabled,revision,created,updated)
-               VALUES
-                 ('ghr_1','default','con_1',1,'acme','widget','acme/widget','main',0,'poll','{\"default_branch_head_sha\":\"sha_main_live\"}','{}',1,1,1,1),
-                 ('ghr_2','default','con_1',2,'acme','failing-branch','acme/failing-branch','main',0,'poll','{\"default_branch_head_sha\":\"sha_main_still_bad\"}','{}',1,1,1,1);",
-        )
-        .unwrap();
+         -- Messages to DELETE (unreferenced empty-object Steve main-thread GitHub notice rows).
+         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
+           ('msg_del_gh_empty_obj', 'ws1', 'steve', 'steve', 'PR #1046 check failed', NULL, '{}', 10),
+           ('msg_del_spaced_obj', 'ws2', 'steve', 'steve', 'Spaced empty obj notice', NULL, ' { } ', 14);
 
-        // Channel messages for fail/chan_message cases.
-        for (id, status, dec_id) in [
-            ("cm_sent", "sent", Some("d_fail_sent")),
-            ("cm_discarded", "discarded", Some("d_fail_discarded")),
-            ("cm_draft", "draft", Some("d_fail_draft")),
-            ("cm_relinked", "failed", Some("d_fail_current")),
-            ("cm_active", "unknown", Some("d_fail_active")),
-        ] {
-            c.execute(
-                "INSERT INTO chan_messages(id,workspace_id,space_id,direction,text,status,decision_id,created,seen_by)
-                 VALUES(?1,'default','sp_msg','out','hi',?2,?3,1,0)",
-                params![id, status, dec_id],
-            )
-            .unwrap();
-        }
+         -- Messages to KEEP: user / non-main-space / item-linked / typed meta / pre-11-04 NULL replies / blank / JSON null / invalid JSON.
+         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
+           ('msg_keep_ts_null', 'ws1', 'steve', 'steve', 'Pre-11-04 reply null meta', NULL, NULL, 11),
+           ('msg_keep_ts_stop_ack', 'ws1', 'steve', 'steve', '好，停下了。要我换个方式就直接说。', NULL, NULL, 1101),
+           ('msg_keep_ts_digest_reply', 'ws1', 'steve', 'steve', '现在：0 件等你，1 件在进行', NULL, NULL, 1102),
+           ('msg_keep_blank', 'ws1', 'steve', 'steve', 'Blank meta message', NULL, '   ', 12),
+           ('msg_keep_json_null', 'ws2', 'steve', 'steve', 'JSON null meta message', NULL, 'null', 13),
+           ('msg_keep_onboard_meta', 'ws1', 'steve', 'steve', 'Hi, I am Steve.', NULL, '{\"onboard\":true}', 20),
+           ('msg_keep_item_null', 'ws1', 'steve', 'steve', 'Item msg null meta', 'ST-1', NULL, 21),
+           ('msg_keep_item_empty', 'ws1', 'steve', 'steve', 'Item msg empty meta', 'ST-1', '{}', 22),
+           ('msg_keep_typed_notice', 'ws1', 'steve', 'steve', 'System fail', NULL, '{\"notice\":{\"kind\":\"system\",\"level\":\"fail\",\"ref\":\"ntc_host\"}}', 23),
+           ('msg_keep_user_null', 'ws1', 'steve', 'me', 'User question', NULL, NULL, 24),
+           ('msg_keep_user_empty', 'ws1', 'steve', 'me', 'User empty obj', NULL, '{}', 25),
+           ('msg_keep_channel_null', 'ws1', 'chan:sp_1', 'steve', 'Channel reply', NULL, NULL, 26),
+           ('msg_keep_channel_empty', 'ws1', 'chan:sp_1', 'steve', 'Channel empty obj', NULL, '{}', 27),
+           ('msg_keep_invalid_json', 'ws1', 'steve', 'steve', 'Malformed non-empty', NULL, 'not-json', 28);
 
-        // PRs and checks for CI cases.
-        c.execute_batch(
-            "INSERT INTO gh_prs(id,workspace_id,repo_id,number,gh_id,title,url,state,draft,head_ref,head_sha,base_ref,author_login,checks_state,review_state,created,updated) VALUES
-               ('pr_1','default','ghr_1',1,101,'Merged','','merged',0,'f1','sha_1','main','me','failure','none',1,1),
-               ('pr_2','default','ghr_1',2,102,'Closed','','closed',0,'f2','sha_2','main','me','failure','none',1,1),
-               ('pr_3','default','ghr_1',3,103,'Superseded','','open',0,'f3','sha_3_new','main','me','failure','none',1,1),
-               ('pr_4','default','ghr_1',4,104,'Passed','','open',0,'f4','sha_4','main','me','success','none',1,1),
-               ('pr_5','default','ghr_1',5,105,'StillFailing','','open',0,'f5','sha_5','main','me','failure','none',1,1);
-             INSERT INTO gh_checks(repo_id,workspace_id,head_sha,kind,ext_id,name,status,conclusion,url,updated,completed) VALUES
-               ('ghr_1','default','sha_main_live','check_run','chk_1','ci-gate','completed','failure','',10,10),
-               ('ghr_1','default','sha_main_live','check_run','chk_2','ci-gate','completed','success','',20,20),
-               ('ghr_2','default','sha_main_still_bad','check_run','chk_3','ci-gate','completed','failure','',10,10);",
-        )
-        .unwrap();
+         -- Messages with untyped signature that MUST BE KEPT via structural exclusions.
+         INSERT INTO messages(id, workspace_id, space, author, text, item_id, meta, created) VALUES
+           ('msg_keep_reply_receipt', 'ws1', 'steve', 'steve', 'Reply via reply_meta=Null', NULL, NULL, 30),
+           ('msg_keep_reply_commit', 'ws1', 'steve', 'steve', 'Reply referenced by commit', NULL, '{}', 31),
+           ('msg_keep_task_origin', 'ws1', 'steve', 'steve', 'Task origin ref', NULL, NULL, 32),
+           ('msg_keep_task_reply_to', 'ws1', 'steve', 'steve', 'Task reply_to ref', NULL, NULL, 33),
+           ('msg_keep_rcpt_origin', 'ws1', 'steve', 'steve', 'Receipt origin ref', NULL, NULL, 34),
+           ('msg_keep_disp_origin', 'ws1', 'steve', 'steve', 'Dispatch origin ref', NULL, NULL, 35),
+           ('msg_keep_disp_reply', 'ws1', 'steve', 'steve', 'Dispatch reply ref', NULL, NULL, 36),
+           ('msg_keep_submit_key', 'ws1', 'steve', 'steve', 'Submit key ref', NULL, NULL, 37),
+           ('msg_keep_forwarded', 'ws1', 'steve', 'steve', 'Forwarded origin ref', NULL, NULL, 38),
+           ('msg_keep_deliv_origin', 'ws1', 'steve', 'steve', 'Delivery origin ref', NULL, NULL, 39),
+           ('msg_keep_deliv_out', 'ws1', 'steve', 'steve', 'Delivery outbound ref', NULL, NULL, 40),
+           ('msg_keep_notice_host', 'ws1', 'steve', 'steve', 'Notice host ref', NULL, NULL, 41),
+           ('msg_keep_onboard_plain', 'ws1', 'steve', 'steve', 'Onboard plain setting', NULL, NULL, 42),
+           ('msg_keep_onboard_json', 'ws2', 'steve', 'steve', 'Onboard json setting', NULL, NULL, 43),
+           ('msg_keep_kb_use', 'ws1', 'steve', 'steve', 'KB use ref', NULL, NULL, 44),
+           ('msg_keep_mems_chat', 'ws1', 'steve', 'steve', 'Mems chat ref', NULL, NULL, 45),
+           ('msg_keep_mems_msg', 'ws1', 'steve', 'steve', 'Mems message ref', NULL, NULL, 46),
+           ('msg_keep_mem_cand', 'ws1', 'steve', 'steve', 'Mem candidate ref', NULL, NULL, 47),
+           ('msg_keep_mem_evidence', 'ws1', 'steve', 'steve', 'Memory evidence ref', NULL, NULL, 48),
+           ('msg_keep_mem_about', 'ws1', 'steve', 'steve', 'Mem about ref', NULL, NULL, 49),
+           ('msg_keep_link_subj', 'ws1', 'steve', 'steve', 'Link subject ref', NULL, NULL, 50),
+           ('msg_keep_link_obj', 'ws1', 'steve', 'steve', 'Link object ref', NULL, NULL, 51);
 
-        let insert_dec = |id: &str,
-                          kind: &str,
-                          subj_ty: &str,
-                          subj_id: &str,
-                          item_id: Option<&str>,
-                          q: &str,
-                          tpl: Option<&str>,
-                          deadline: i64| {
-            c.execute(
-                "INSERT INTO decisions
-                 (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
-                 VALUES(?1,'default',?2,?3,?4,?5,?6,'{}','[]','open','steve',1,'owner',?7,?8,'close')",
-                params![id, kind, subj_ty, subj_id, item_id, q, START, deadline],
-            )
-            .unwrap();
-            if let Some(tpl_json) = tpl {
-                c.execute(
-                    "UPDATE decisions SET question_template = ?2 WHERE id = ?1",
-                    params![id, tpl_json],
-                )
-                .unwrap();
-            }
-        };
+         INSERT INTO thread_reply_tasks(
+           id, workspace_id, space, origin_message_id, reply_revision, origin_version,
+           input_seq, status, generation, reply_to_message_id, created, updated
+         ) VALUES
+           ('tr_1', 'ws1', 'steve', 'msg_keep_task_origin', 0, 1, 1, 'settled', 1, 'msg_keep_task_reply_to', 1, 1),
+           ('tr_2', 'ws1', 'steve', 'msg_keep_rcpt_origin', 0, 1, 2, 'settled', 1, NULL, 1, 1);
 
-        insert_dec(
-            "d_bot_auto",
-            "propose",
-            "item",
-            "ST-A",
-            Some("ST-A"),
-            "",
-            Some(&bot_auto),
-            dead_long,
-        );
-        insert_dec(
-            "d_bot_auto_short",
-            "propose",
-            "item",
-            "ST-A2",
-            Some("ST-A2"),
-            "",
-            Some(&bot_auto_short),
-            dead_short,
-        );
-        insert_dec(
-            "d_bot_item_long",
-            "propose",
-            "item",
-            "ST-B",
-            Some("ST-B"),
-            "",
-            Some(&bot_item_long),
-            dead_long,
-        );
-        insert_dec(
-            "d_bot_item_short",
-            "propose",
-            "item",
-            "ST-C",
-            Some("ST-C"),
-            "",
-            Some(&bot_item_short),
-            dead_short,
-        );
+         INSERT INTO thread_reply_receipts(
+           id, task_id, workspace_id, space, origin_message_id, reply_revision, outcome,
+           reply_message_id, route_kind, model_kind, generation, committed_at
+         ) VALUES
+           ('rcpt_1', 'tr_1', 'ws1', 'steve', 'msg_keep_task_origin', 0, 'answered', 'msg_keep_reply_receipt', 'answer', 'answer', 1, 10),
+           ('rcpt_2', 'tr_2', 'ws1', 'steve', 'msg_keep_rcpt_origin', 0, 'answered', NULL, 'answer', 'answer', 1, 11);
 
-        insert_dec(
-            "d_fail_sent",
-            "fail",
-            "chan_message",
-            "cm_sent",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_discarded",
-            "fail",
-            "chan_message",
-            "cm_discarded",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_draft",
-            "fail",
-            "chan_message",
-            "cm_draft",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_missing",
-            "fail",
-            "chan_message",
-            "cm_missing",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_old_link",
-            "fail",
-            "chan_message",
-            "cm_relinked",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_current",
-            "fail",
-            "chan_message",
-            "cm_relinked",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
-        insert_dec(
-            "d_fail_active",
-            "fail",
-            "chan_message",
-            "cm_active",
-            None,
-            "failed",
-            None,
-            dead_long,
-        );
+         INSERT INTO thread_reply_commits(message_id, receipt_id, workspace_id, user_id) VALUES
+           ('msg_keep_reply_commit', 'rcpt_1', 'ws1', 'usr_1');
 
-        let p1 = pr_prompt(1, "sha_1");
-        let p2 = pr_prompt(2, "sha_2");
-        let p3 = pr_prompt(3, "sha_3_old");
-        let p4 = pr_prompt(4, "sha_4");
-        let p5 = pr_prompt(5, "sha_5");
-        let bm_sup = branch_prompt("sha_main_old");
-        let bm_passed = branch_prompt("sha_main_live");
-        let bm_bad_repo = serde_json::json!({
-            "code": "ci_failure_proposal",
-            "repo": "acme/failing-branch",
-            "target": { "kind": "branch", "name": "main" },
-            "head_sha": "sha_main_still_bad",
-            "failed": [{ "name": "ci-gate", "conclusion": "failure" }],
-            "category": "code_failure",
-            "suggested_action": "fix_code"
-        })
-        .to_string();
+         INSERT INTO thread_dispatch_refs(
+           id, workspace_id, origin_message_id, effect_kind, dispatch_slot,
+           target_item_id, reply_message_id, state, created, updated
+         ) VALUES
+           ('disp_1', 'ws1', 'msg_keep_disp_origin', 'create_item', '', 'ST-1', 'msg_keep_disp_reply', 'applied', 1, 1);
 
-        insert_dec(
-            "d_ci_pr_merged",
-            "propose",
-            GH_CI_RERUN,
-            "k1",
-            None,
-            "",
-            Some(&p1),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_closed",
-            "propose",
-            "item",
-            "ST-P2",
-            Some("ST-P2"),
-            "",
-            Some(&p2),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_superseded",
-            "propose",
-            GH_CI_RERUN,
-            "k3",
-            None,
-            "",
-            Some(&p3),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_passed",
-            "propose",
-            "item",
-            "ST-P4",
-            Some("ST-P4"),
-            "",
-            Some(&p4),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_pr_failing",
-            "propose",
-            GH_CI_RERUN,
-            "k5",
-            None,
-            "",
-            Some(&p5),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_superseded",
-            "propose",
-            GH_CI_RERUN,
-            "kb1",
-            None,
-            "",
-            Some(&bm_sup),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_passed",
-            "propose",
-            "item",
-            "ST-B2",
-            Some("ST-B2"),
-            "",
-            Some(&bm_passed),
-            dead_long,
-        );
-        insert_dec(
-            "d_ci_br_failing",
-            "propose",
-            GH_CI_RERUN,
-            "kb_bad",
-            None,
-            "",
-            Some(&bm_bad_repo),
-            dead_long,
-        );
-        // Bypass `decisions.question_template`'s `json_valid` CHECK constraint from 124.sql solely to
-        // seed a corrupt row and verify 175.sql's `json_valid(...)` guard skips it safely.
-        c.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
-        insert_dec(
-            "d_ci_bad_json",
-            "propose",
-            GH_CI_RERUN,
-            "k_bad",
-            None,
-            "",
-            Some("{not-json"),
-            dead_long,
-        );
-        c.pragma_update(None, "ignore_check_constraints", false)
-            .unwrap();
+         INSERT INTO thread_submit_keys(
+           workspace_id, space, actor_key, submit_key, payload_digest, message_id, input_seq, created, updated
+         ) VALUES
+           ('ws1', 'steve', 'u1', 'sk_1', 'dig_1', 'msg_keep_submit_key', 10, 1, 1);
 
-        expected_row_count = c
-            .query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))
-            .unwrap();
+         INSERT INTO thread_forwarded(item_id, workspace_id, origin_message_id, asked, created) VALUES
+           ('ST-1', 'ws1', 'msg_keep_forwarded', 'forwarded', 1);
+
+         INSERT INTO thread_delivery_refs(
+           id, workspace_id, space, origin_message_id, purpose, outbound_op_id, outbound_message_id, state, created, updated
+         ) VALUES
+           ('deliv_1', 'ws1', 'steve', 'msg_keep_deliv_origin', 'reply', 'op_1', 'msg_keep_deliv_out', 'sent', 1, 1);
+
+         INSERT INTO settings(workspace_id, key, value, updated) VALUES
+           ('ws1', 'onboardFrom', 'msg_keep_onboard_plain', 1),
+           ('ws2', 'onboardFrom', '\"msg_keep_onboard_json\"', 1);
+
+         INSERT INTO kb_sources(id, workspace_id, kind, name, created_by, created, updated) VALUES
+           ('kbs_1', 'ws1', 'chat', 'Chat', 'me', 1, 1);
+         INSERT INTO kb_uses(id, workspace_id, consumer_type, consumer_id, query, hits, created) VALUES
+           ('kbu_1', 'ws1', 'chat', 'msg_keep_kb_use', 'q', '[]', 1);
+
+         INSERT INTO mems(id, workspace_id, kind, text, source_type, source_id, writer, created_by, created, updated) VALUES
+           ('mem_1', 'ws1', 'fact', 'f1', 'chat', 'msg_keep_mems_chat', 'steve', 'me', 1, 1),
+           ('mem_2', 'ws1', 'fact', 'f2', 'message', 'msg_keep_mems_msg', 'steve', 'me', 1, 1);
+
+         INSERT INTO mem_candidates(mem_id, workspace_id, origin, origin_id, origin_label, created) VALUES
+           ('mem_1', 'ws1', 'chat', 'msg_keep_mem_cand', 'chat', 1);
+
+         INSERT INTO memory_entries(
+           id, workspace_id, source_id, rel_path, block_anchor, content_sha256,
+           origin_class, created_at, updated_at
+         ) VALUES
+           ('me_1', 'ws1', 'kbs_1', 'notes/a.md', 'b1', 'h', 'owner_explicit', 1, 1);
+
+         INSERT INTO memory_evidence(
+           id, workspace_id, entry_id, origin_kind, origin_id, episode_key, created_at
+         ) VALUES
+           ('mev_1', 'ws1', 'me_1', 'chat', 'msg_keep_mem_evidence', 'ep_1', 1);
+
+         INSERT INTO mem_about(mem_id, workspace_id, object_type, object_id) VALUES
+           ('me_1', 'ws1', 'message', 'msg_keep_mem_about');
+
+         INSERT INTO links(workspace_id, subject_type, subject_id, predicate, object_type, object_id, source, confidence, created) VALUES
+           ('ws1', 'workspace', 'ws1', 'from', 'gh_notice', 'conn1:ci_owner:ghp_1:sha1:gate', 'github', 1.0, 1),
+           ('ws2', 'workspace', 'ws2', 'from', 'gh_notice', 'conn2:ci_infra_streak:ghr_1:main:sha2:k', 'github', 1.0, 2),
+           ('ws1', 'item', 'ST-1', 'from', 'gh_signal', 'conn1:comment:99', 'github', 1.0, 3),
+           ('ws1', 'message', 'msg_keep_link_subj', 'from', 'item', 'ST-1', 'core', 1.0, 4),
+           ('ws1', 'item', 'ST-1', 'about', 'message', 'msg_keep_link_obj', 'core', 1.0, 5);
+
+         INSERT INTO parties(id, workspace_id, type, name, created_by, created, updated) VALUES
+           ('pty_1', 'ws1', 'person', 'Owner', 'me', 1, 1);
+         INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES
+           ('acc_1', 'ws1', 'github', 'github_user', 'pty_1', 'personal', 'owner', 'owner', 'connect', 1, 1);
+         INSERT INTO connections(id, workspace_id, account_id, adapter, auth, created_by, created, updated) VALUES
+           ('conn_1', 'ws1', 'acc_1', 'github_pat', 'credential', 'me', 1, 1);
+         INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, poll_state, created, updated) VALUES
+           ('ghr_1', 'ws1', 'conn_1', 101, 'org', 'one', 'org/one', 'main', 0, '{\"pulls_etag\":\"e1\",\"pr_ci_notices\":{\"ghp_1\":{\"sha\":\"abc\"}}}', 1, 1),
+           ('ghr_2', 'ws1', 'conn_1', 102, 'org', 'two', 'org/two', 'main', 0, '{\"pr_ci_notices\":null,\"keep\":1}', 1, 1),
+           ('ghr_3', 'ws1', 'conn_1', 103, 'org', 'three', 'org/three', 'main', 0, '{\"pulls_etag\":\"e2\"}', 1, 1),
+           ('ghr_bad_json', 'ws1', 'conn_1', 104, 'org', 'bad', 'org/bad', 'main', 0, 'not-json', 1, 1);",
+    )
+    .unwrap();
+
+    assert_eq!(count(&c, "SELECT count(*) FROM messages"), 38);
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM links WHERE object_type = 'gh_notice'"
+        ),
+        2
+    );
+
+    db::migrate(&c).unwrap();
+    assert_eq!(db::compat(&c).unwrap().schema, db::SCHEMA_VERSION);
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+
+    let after_first = surviving_message_ids(&c);
+    assert_eq!(after_first.len(), 36);
+    for deleted_id in ["msg_del_gh_empty_obj", "msg_del_spaced_obj"] {
+        assert!(
+            !after_first.contains(&deleted_id.to_string()),
+            "{deleted_id} must be deleted"
+        );
     }
+    for kept_id in [
+        "msg_keep_ts_null",
+        "msg_keep_ts_stop_ack",
+        "msg_keep_ts_digest_reply",
+        "msg_keep_blank",
+        "msg_keep_json_null",
+        "msg_keep_onboard_meta",
+        "msg_keep_item_null",
+        "msg_keep_item_empty",
+        "msg_keep_typed_notice",
+        "msg_keep_user_null",
+        "msg_keep_user_empty",
+        "msg_keep_channel_null",
+        "msg_keep_channel_empty",
+        "msg_keep_invalid_json",
+        "msg_keep_reply_receipt",
+        "msg_keep_reply_commit",
+        "msg_keep_task_origin",
+        "msg_keep_task_reply_to",
+        "msg_keep_rcpt_origin",
+        "msg_keep_disp_origin",
+        "msg_keep_disp_reply",
+        "msg_keep_submit_key",
+        "msg_keep_forwarded",
+        "msg_keep_deliv_origin",
+        "msg_keep_deliv_out",
+        "msg_keep_notice_host",
+        "msg_keep_onboard_plain",
+        "msg_keep_onboard_json",
+        "msg_keep_kb_use",
+        "msg_keep_mems_chat",
+        "msg_keep_mems_msg",
+        "msg_keep_mem_cand",
+        "msg_keep_mem_evidence",
+        "msg_keep_mem_about",
+        "msg_keep_link_subj",
+        "msg_keep_link_obj",
+    ] {
+        assert!(
+            after_first.contains(&kept_id.to_string()),
+            "{kept_id} must be preserved"
+        );
+    }
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM thread_reply_commits WHERE message_id = 'msg_keep_reply_commit'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM links WHERE object_type = 'gh_notice'"
+        ),
+        0
+    );
+    let links_after_first = surviving_link_keys(&c);
+    assert_eq!(links_after_first.len(), 3);
+
+    let poll_state_of = |repo_id: &str| -> String {
+        c.query_row(
+            "SELECT poll_state FROM gh_repos WHERE id = ?",
+            [repo_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let ps1: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_1")).unwrap();
+    let ps2: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_2")).unwrap();
+    let ps3: serde_json::Value = serde_json::from_str(&poll_state_of("ghr_3")).unwrap();
+    assert_eq!(ps1, serde_json::json!({"pulls_etag": "e1"}));
+    assert_eq!(ps2, serde_json::json!({"keep": 1}));
+    assert_eq!(ps3, serde_json::json!({"pulls_etag": "e2"}));
+    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
+
+    // Executing migration 175 a second time must be idempotent and leave identical rows.
+    c.execute_batch(db::MIGRATIONS[idx]).unwrap();
+    assert_eq!(surviving_message_ids(&c), after_first);
+    assert_eq!(surviving_link_keys(&c), links_after_first);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_1")).unwrap(),
+        ps1
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_2")).unwrap(),
+        ps2
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&poll_state_of("ghr_3")).unwrap(),
+        ps3
+    );
+    assert_eq!(poll_state_of("ghr_bad_json"), "not-json");
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    drop(c);
 
     let store = Store::open(&path, NoPublisher).unwrap();
-    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
-    drop(store);
-
-    let check_state = |db_path: &std::path::Path| {
-        let c = Connection::open(db_path).unwrap();
-        let total: i64 = c
-            .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            total, expected_row_count,
-            "175.sql must never delete decisions"
-        );
-
-        let bad_order: i64 = c
-            .query_row(
-                "SELECT count(*) FROM decisions WHERE wait_deadline < wait_started_at",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(bad_order, 0, "wait_deadline >= wait_started_at must hold");
-
-        let deadline_of = |id: &str| -> i64 {
-            c.query_row(
-                "SELECT wait_deadline FROM decisions WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
+    assert!(
+        store
+            .messages()
+            .get("msg_keep_reply_receipt")
             .unwrap()
-        };
-
-        assert_eq!(
-            deadline_of("d_bot_auto"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
-        );
-        assert_eq!(deadline_of("d_bot_auto_short"), dead_short);
-        assert_eq!(
-            deadline_of("d_bot_item_long"),
-            START + BOT_NOTICE_PROPOSAL_WAIT_MS
-        );
-        assert_eq!(deadline_of("d_bot_item_short"), dead_short);
-
-        assert_eq!(deadline_of("d_fail_sent"), START);
-        assert_eq!(deadline_of("d_fail_discarded"), START);
-        assert_eq!(deadline_of("d_fail_draft"), START);
-        assert_eq!(deadline_of("d_fail_missing"), START);
-        assert_eq!(deadline_of("d_fail_old_link"), START);
-        assert_eq!(deadline_of("d_fail_current"), dead_long);
-        assert_eq!(deadline_of("d_fail_active"), dead_long);
-
-        assert_eq!(deadline_of("d_ci_pr_merged"), START);
-        assert_eq!(deadline_of("d_ci_pr_closed"), START);
-        assert_eq!(deadline_of("d_ci_pr_superseded"), START);
-        assert_eq!(deadline_of("d_ci_pr_passed"), START);
-        assert_eq!(deadline_of("d_ci_pr_failing"), dead_long);
-        assert_eq!(deadline_of("d_ci_br_superseded"), START);
-        assert_eq!(deadline_of("d_ci_br_passed"), START);
-        assert_eq!(deadline_of("d_ci_br_failing"), dead_long);
-        assert_eq!(deadline_of("d_ci_bad_json"), dead_long);
-    };
-
-    check_state(&path);
-
-    // Idempotency: re-running 175.sql directly changes zero rows and preserves state.
-    {
-        let c = Connection::open(&path).unwrap();
-        let before_total = c.total_changes();
-        c.execute_batch(db::MIGRATIONS[before]).unwrap();
-        assert_eq!(c.total_changes() - before_total, 0);
-    }
-    let store_again = Store::open(&path, NoPublisher).unwrap();
-    drop(store_again);
-    check_state(&path);
+            .is_some()
+    );
+    assert!(
+        store
+            .messages()
+            .get("msg_del_gh_empty_obj")
+            .unwrap()
+            .is_none()
+    );
 }

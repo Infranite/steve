@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api, type REvent, type RItemDetail, type Shell } from "../../src/api"
 import { stats, type ItemDetail, type ItemFacts, type Usage, type UsageCoverage } from "../../src/api/stats"
@@ -114,4 +114,4 @@ function Fixture() {
   const session = useSession("s1")
   return <TooltipProvider><SidebarProvider><div className="h-dvh w-full"><SessionView k="s1" s={session} />{coverageState && <div className="p-6"><ItemStatsRows id="ST-2" render={(u) => <p data-item-usage-text>{u}</p>} /><StatsItemView id="ST-2" /></div>}</div></SidebarProvider></TooltipProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

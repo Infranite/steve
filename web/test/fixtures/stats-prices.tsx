@@ -1,6 +1,6 @@
 /* 设置 · 统计夹具（ST-52）：真实的 StatsSettingsPane，价格接口由浏览器测试拦截。?theme=dark 切深色。 */
 import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { StatsSettingsPane } from "../../src/stats/prices"
@@ -14,6 +14,6 @@ const ws = { id: "ws_1", name: "Steve", description: "", item_prefix: "ST", sort
 st.workspace = ws
 st.workspaces = [ws]
 
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   <StrictMode><TooltipProvider delay={0}><main className="mx-auto max-w-3xl p-4 sm:p-8"><StatsSettingsPane /></main></TooltipProvider></StrictMode>,
 )

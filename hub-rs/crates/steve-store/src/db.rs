@@ -362,8 +362,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/173.sql"),
     // 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing `github_analysis` rows.
     include_str!("../migrations/174.sql"),
-    // 175: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
+    // 175: remove unreferenced empty-object (`{}`) Steve main-thread notices, obsolete `gh_notice` dedupe links, and stale `gh_repos.poll_state.pr_ci_notices` keys.
     include_str!("../migrations/175.sql"),
+    // 176: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
+    include_str!("../migrations/176.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

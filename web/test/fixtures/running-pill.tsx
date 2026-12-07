@@ -1,5 +1,5 @@
 import { fixtureItem, fixtureWait, seedItems } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarInset, SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, useStore, type Item, type Bot, type Wait } from "../../src/store"
@@ -41,4 +41,4 @@ function App() {
     </SidebarProvider>
   )
 }
-createRoot(document.getElementById("root")!).render(<App />)
+void mountFixture(<App />)

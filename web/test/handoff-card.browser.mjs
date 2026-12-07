@@ -37,7 +37,6 @@ try {
       status = q.includes("unknown") ? "unknown" : (q.includes("blocked") && !q.includes("blocked-legacy")) ? "blocked" : "failed"
       await page.goto(base + "/test/fixtures/handoff-card.html" + q)
       await page.locator("[data-decision-id]").first().waitFor()
-      if (q.includes("en")) await page.waitForFunction(() => document.documentElement.lang === "en")
       if (q.includes("blocked") || q.includes("fail") || q.includes("unknown")) await page.locator(`[data-send-status="${status}"]`).waitFor()
     }
     const calls = () => page.evaluate(() => JSON.parse(JSON.stringify(window.__calls)))

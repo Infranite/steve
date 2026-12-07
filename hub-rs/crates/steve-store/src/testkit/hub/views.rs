@@ -46,7 +46,8 @@ pub fn seed_channel_tiers(store: &Store) -> Result<()> {
         tx.conn.execute(
             "INSERT INTO chan_messages (id, workspace_id, space_id, reply_to, direction, text, status, created)
                VALUES ('tier-out-a', 'default', 'tier-space-a', 'a-1', 'out', 'reply A', 'draft', ?1),
-                      ('tier-out-b', 'default', 'tier-space-b', 'b-1', 'out', 'reply B', 'draft', ?1)",
+                      ('tier-out-b', 'default', 'tier-space-b', 'b-1', 'out', 'reply B', 'draft', ?1),
+                      ('tier-out-b-failed', 'default', 'tier-space-b', 'b-1', 'out', 'failed B', 'failed', ?1)",
             [draft_at],
         )?;
         Ok(())
@@ -69,8 +70,13 @@ pub fn channel_decisions(store: &Store) -> Result<(String, String, String)> {
         };
         let star = decision("approve", "tier-out-a")?;
         let quiet = decision("approve", "tier-out-b")?;
-        let failed = decision("fail", "tier-out-b")?;
-        for (id, message) in [(&star, "tier-out-a"), (&quiet, "tier-out-b")] {
+        // A live `fail` decision must own its own `'failed'` outbound row under fact-driven expiry.
+        let failed = decision("fail", "tier-out-b-failed")?;
+        for (id, message) in [
+            (&star, "tier-out-a"),
+            (&quiet, "tier-out-b"),
+            (&failed, "tier-out-b-failed"),
+        ] {
             crate::channel_message_repo::outbound::link_decision(tx, message, id)?;
         }
         Ok((star, quiet, failed))
