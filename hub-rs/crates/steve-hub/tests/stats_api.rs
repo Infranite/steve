@@ -21,7 +21,7 @@ struct Env {
     http: reqwest::Client,
     cookie: String,
     db: std::path::PathBuf,
-    projection: Option<steve_hub::projection::Projection>,
+    projection: Option<Arc<steve_hub::projection::Projection>>,
 }
 
 impl Env {
