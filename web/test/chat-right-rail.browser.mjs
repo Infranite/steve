@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
 import { NOTICE_READ_DWELL_MS } from "../src/notify-cursor.ts"
+import { INITIAL_EAGER_DIFF_FILES } from "../src/thread/chat-right-model.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
   headless: true,
@@ -40,7 +41,7 @@ const baseDecisions = [
 ]
 
 const baseItems = [
-  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["decision"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-205", ws: "ws_c2", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 25 * 60_000, updated: NOW - 2 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
   { id: "ST-207", ws: "ws_c2", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "steve", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 1, plan_total: 2, detail_stamp: 0, has_branch: false },
   { id: "ST-190", ws: "ws_c2", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: at(0, 8, 20), updated: at(0, 10, 45), goals: 1, tags: [], plan_done: 2, plan_total: 2, detail_stamp: 0, has_branch: false },
@@ -470,11 +471,26 @@ try {
 
     await page.goto(`${base}/#/`)
     await page.locator('[data-chat-right-panel="today"]').waitFor()
+    const headerGeo1512 = await page.evaluate(() => {
+      const h = document.querySelector("[data-chat-header]")?.getBoundingClientRect()
+      const dot = document.querySelector("[data-hero-status-dot]")
+      const label = document.querySelector("[data-hero-label]")?.textContent?.trim() ?? ""
+      return { h: h?.height ?? 0, hasDot: Boolean(dot), state: dot?.getAttribute("data-hero-state") ?? "", label }
+    })
+    assert.ok(headerGeo1512.h > 0 && headerGeo1512.h <= 54, `desktop header must stay compact single row, got ${headerGeo1512.h}`)
+    assert.equal(headerGeo1512.hasDot, true, "hero avatar must render semantic status dot")
+    assert.equal(headerGeo1512.state, "idle", `expected idle hero state on quiet home, got ${headerGeo1512.state}`)
+    assert.ok(headerGeo1512.label.length > 0, "accessible hero status label must remain populated")
     await page.locator('[data-chat-right-now-line]').waitFor()
     const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
     assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)
     assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "2", "sidebar items badge matches running + idle")
-    assert.equal((await page.locator('[data-rail-toggle]').innerText()).trim(), "今天", "right rail toggle must be named 今天")
+    assert.equal((await page.locator('[data-rail-toggle]').innerText()).trim(), "", "right rail toggle must be icon-only")
+    assert.equal(await page.locator('[data-rail-toggle]').getAttribute("aria-label"), "今天 / 打开的那件事", "right rail toggle aria-label must describe Today / Open item")
+    await page.locator('[data-rail-toggle]').hover()
+    await page.locator('[role="tooltip"]').waitFor()
+    assert.ok((await page.locator('[role="tooltip"]').innerText()).includes("今天 / 打开的那件事"), "hover tooltip must say 今天 / 打开的那件事")
+    await page.mouse.move(0, 0)
     const headText1512 = (await page.locator('[data-rail-head]').innerText()).trim()
     assert.ok(headText1512.includes("今天"), `expected 今天 in rail header, got: ${headText1512}`)
     assert.equal(/场会议|项已办|份报告/.test(headText1512), false, `Today header must omit manual counts, got: ${headText1512}`)
@@ -762,7 +778,11 @@ try {
     const mountReg = async (page) => {
       const calls = []
       const regItems = [
-        ...baseItems,
+        ...baseItems.map((it) =>
+          it.id === "ST-205"
+            ? { ...it, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" } }
+            : it,
+        ),
         { id: "ST-MULTI", ws: "ws_c2", no: 208, title: "多 PR 与无起因事项", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
         { id: "ST-8F", ws: "ws_c2", no: 209, title: "8 文件懒加载测试", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 8 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: true },
       ]
@@ -808,7 +828,7 @@ try {
             goalsList: [{ version: 1, text: "修复对账任务凌晨超时", created: NOW - 25 * 60_000 }],
             planRounds: [], timeline: [],
             artifacts: [{ id: "art_pr_218", kind: "pr", title: "PR #218 · 并发拉取对账流水", location: "https://github.com/acme/billing-api/pull/218", created: NOW - 4 * 60_000, delivery_id: null }],
-            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
+            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
             dependents: [], annotations: [], thread: { follow: true, origin_msg: "m_origin_205" },
           })
         }
@@ -944,6 +964,11 @@ try {
         await page.locator('[data-chat-todo-row="item:ST-MULTI"]').click()
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.waitForFunction(() => document.querySelector('[data-chat-right-section="outputs"]')?.textContent?.includes("Update docs"))
+        const git205Reload = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/items/ST-205/git"
+            && res.request().method() === "GET",
+        )
         await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
         await page.keyboard.press("Enter")
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
@@ -953,11 +978,12 @@ try {
         const resetVisible = Number(await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count"))
         assert.ok(resetVisible >= 2 && resetVisible < resetTotal && resetVisible <= 28, `item switch must reset expanded state, got ${resetVisible}/${resetTotal}`)
         assert.equal(await page.locator('[data-chat-right-actions-toggle]').count(), 1, "expand toggle must reappear after item switch collapse")
-        await page.waitForTimeout(100)
+        assert.equal((await git205Reload).status(), 200, "switching back to ST-205 must settle /git before M7")
       })
 
       await check("M7 no redundant /git fetch on tab switch & M6 1280 single-line summary", async () => {
         const before = calls.filter((c) => c.path === "/api/items/ST-205/git").length
+        assert.ok(before > 0, "expected /api/items/ST-205/git to be fetched before tab switching")
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-panel="changes"]').waitFor()
         await page.waitForTimeout(150)
@@ -1025,13 +1051,27 @@ try {
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-diff-files]').waitFor()
-        await page.waitForTimeout(300)
+        for (let i = 1; i <= INITIAL_EAGER_DIFF_FILES; i += 1) {
+          const fp = `src/f${i}.rs`
+          await page.waitForFunction(
+            (p) => document.querySelector(`[data-chat-right-diff-card="${p}"]`)?.textContent?.includes(`changed ${p}`),
+            fp,
+          )
+        }
         const summaryText = await page.locator('[data-chat-right-diff-summary]').innerText()
         assert.ok(summaryText.includes("12 个文件"), `expected git.total_files (12 个文件), got: ${summaryText}`)
         const initialDiffs = calls.filter((c) => c.path === "/api/items/ST-8F/git/diff")
-        assert.ok(initialDiffs.length > 0 && initialDiffs.length <= 3, `expected lazy initial diffs <= 3, got ${initialDiffs.length}`)
+        assert.ok(
+          initialDiffs.length > 0 && initialDiffs.length <= INITIAL_EAGER_DIFF_FILES,
+          `expected lazy initial diffs <= ${INITIAL_EAGER_DIFF_FILES}, got ${initialDiffs.length}`,
+        )
         assert.equal(initialDiffs.some((c) => c.search.includes("f8.rs")), false, "8th file diff should not be fetched upfront")
+        const f8DiffResponse = page.waitForResponse((res) => {
+          const u = new URL(res.url())
+          return u.pathname === "/api/items/ST-8F/git/diff" && u.searchParams.get("path") === "src/f8.rs"
+        })
         await page.locator('[data-chat-right-file-jump="src/f8.rs"]').click()
+        assert.equal((await f8DiffResponse).status(), 200, "jumping to src/f8.rs must fetch its lazy diff")
         await page.waitForFunction(() => document.querySelector('[data-chat-right-diff-card="src/f8.rs"]')?.textContent?.includes("changed src/f8.rs"))
       })
 
@@ -1078,7 +1118,7 @@ try {
       design_gate: false,
       project_id: "proj_ba",
       bot_id: "steve",
-      source: "GitHub",
+      source: "sig",
       created: at(0, h, m) - 60_000,
       updated: at(0, h, m),
       goals: 1,
@@ -1223,6 +1263,8 @@ try {
       { id: "m_notice_419", ws: "ws_c2", author: "steve", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000, meta: { notice: { kind: "system", level: "fail", ref: "n_419" } } },
     ]
     let denseEventsOverride = null
+    let denseNotificationsOverride = null
+    let denseMessagesOverride = null
     let denseSeenAt = null
     let readNoticeCalls = 0
     let readNoticeStatus = 200
@@ -1244,14 +1286,14 @@ try {
         const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) }).catch(() => {})
         if (p === "/auth/hello") return json({ name: "steve", api: 2, version: "0.4.12", login: { token: false, oidc: false } })
         if (p === "/api/stream") return
-        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotifications, notifySeen: denseNow - 30 * 60_000 })
-        if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: denseMessages, next: null, rev: 1 } } })
+        if (p === "/api/shell") return json({ version: "0.4.12", web_version: "0.4.12", owner: true, me: { user_id: "u1", name: "Alex Lin", login: "alex", email: "alex@example.test", role: "owner" }, update: null, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_c2"] })), projects, tags: [], tagUses: {}, settings: { theme: "light", onboard: "done", awayH: "1" }, devices: [], runtimes: [], notifications: denseNotificationsOverride ?? denseNotifications, notifySeen: denseNow - 30 * 60_000 })
+        if (p === "/api/snapshot") return json({ epoch: "ep1", rev: 1, cursor: "1", views: { decision: [], item: denseItems, session: [], message: { views: denseMessagesOverride ?? denseMessages, next: null, rev: 1 } } })
         if (p === "/api/views") return json({ rev: 1, views: [], missing: [] })
         if (p === "/api/me") return json({ user: { id: "u1", name: "Alex Lin", email: "alex@example.test", role: "owner" }, version: "0.4.12", web_version: "0.4.12" })
         if (p === "/api/people/me/avatar") return route.fulfill({ status: 404, body: "" }).catch(() => {})
         if (p === "/api/plugins/themes") return json({ themes: [] })
         if (p === "/api/summary") return json({ ws: "ws_c2", workspace_name: ws.name, thinking: false, hold: null })
-        if (p === "/api/notifications") return json(denseNotifications)
+        if (p === "/api/notifications") return json(denseNotificationsOverride ?? denseNotifications)
         if (p === "/api/notifications/read" && req.method() === "POST") {
           readNoticeCalls += 1
           if (readNoticeStatus >= 400) return json({ error: "read notifications unavailable" }, readNoticeStatus)
@@ -1474,7 +1516,8 @@ try {
       await page.locator('[data-analysis-prepare-comment]').waitFor()
 
       // Close rail ("0" pref) + HTTP 500 on /api/notifications/read:
-      // showNotices() opens wide inline rail without touching steve-chat-rail pref, stays open >3s, and calls readNotifications at most once!
+      // 1) Itemless notice opens inline Today panel, highlights target row, auto-expands older read notices, never opens legacy Sheet
+      // 2) Item-linked notice stays on #/, opens item overview in right rail, and highlights item row in left pane
       {
         const pNotices = await ctx.newPage()
         pNotices.setDefaultTimeout(10_000)
@@ -1482,26 +1525,111 @@ try {
         pNotices.on("pageerror", (e) => errors.push(`dense-notices: ${e.message}`))
         await pNotices.addInitScript(() => {
           localStorage.setItem("steve-chat-rail", "0")
+          const origScrollIntoView = Element.prototype.scrollIntoView
+          window.__scrollIntoViewCalls = []
+          Element.prototype.scrollIntoView = function (arg) {
+            window.__scrollIntoViewCalls.push({
+              target: this.hasAttribute?.("data-rail-notices")
+                ? "section"
+                : this.getAttribute?.("data-rail-row") || "other",
+              block: typeof arg === "object" && arg ? arg.block ?? null : null,
+            })
+            return origScrollIntoView.apply(this, arguments)
+          }
         })
+        denseNotificationsOverride = [
+          ...denseNotifications,
+          { id: "n_older_1", kind: "archive", level: "info", text: "旧通知：归档清理已完成", item_id: null, created: denseNow - 40 * 60_000 },
+          { id: "n_item_419", kind: "release", level: "fail", text: "ST-419 PR 自动评审评论发送失败", item_id: "ST-419", created: denseNow - 10 * 60_000 },
+        ]
+        denseMessagesOverride = [
+          ...denseMessages,
+          { id: "m_notice_older_1", ws: "ws_c2", author: "steve", text: "旧通知：归档清理已完成", item_id: null, created: denseNow - 40 * 60_000, meta: { notice: { kind: "archive", level: "info", ref: "n_older_1" } } },
+          { id: "m_notice_missing", ws: "ws_c2", author: "steve", text: "已过期的系统摘要通知", item_id: null, created: denseNow - 25 * 60_000, meta: { notice: { kind: "archive", level: "info", ref: "n_missing" } } },
+          { id: "m_notice_item_419", ws: "ws_c2", author: "steve", text: "ST-419 PR 自动评审评论发送失败", item_id: "ST-419", created: denseNow - 10 * 60_000, meta: { notice: { kind: "release", level: "fail", ref: "n_item_419" } } },
+        ]
         readNoticeStatus = 500
         readNoticeCalls = 0
         await mountDense(pNotices, { preserveRailPref: true })
         await pNotices.goto(`${base}/#/`)
         await pNotices.reload()
         assert.equal(await pNotices.locator('[data-rail-notices]').count(), 0)
-        await pNotices.locator('[data-notice-line] [data-notice-open]').click()
+        const firstReadNotice = pNotices.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/notifications/read"
+            && res.request().method() === "POST",
+        )
+        await pNotices.locator('[data-notice-line="n_419"] [data-notice-open]').click()
         await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
+        await pNotices.locator('[data-rail-row="notice-n_419"][data-notice-highlight="true"]').waitFor()
         assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
         assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
-        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal((await firstReadNotice).status(), 500, "initial readNotifications POST must receive simulated HTTP 500")
         assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, `requested notices must remain visible after ${NOTICE_READ_DWELL_MS}ms auto-read tick`)
         await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
         assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
+
+        // Unmatched itemless notice: section highlights and actually runs fallback scrollIntoView inside raf1 after same-frame rerender
+        await pNotices.locator('[data-rail-close]').click()
+        await pNotices.evaluate(() => { window.__scrollIntoViewCalls = [] })
+        await pNotices.locator('[data-notice-line="n_missing"] [data-notice-trigger]').click()
+        await pNotices.locator('[data-rail="aside"] [data-rail-notices][data-notice-highlight="true"]').waitFor()
+        await pNotices.waitForFunction(
+          () => window.__scrollIntoViewCalls.some((c) => c.target === "section" && c.block === "start"),
+        )
+
+        // Selecting a left-pane todo clears noticesRequested so returning to Today never replays notice highlight/scroll
+        await pNotices.locator('[data-chat-todo-row="item:ST-419"]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
+        await pNotices.evaluate(() => { window.__scrollIntoViewCalls = [] })
+        await pNotices.locator('[data-chat-right-clear]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="today"]').waitFor()
+        await pNotices.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 0, "returning to Today after selecting a todo must not replay notices section")
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-notice-highlight="true"]').count(), 0)
+        assert.equal(await pNotices.evaluate(() => window.__scrollIntoViewCalls.filter((c) => c.target === "section").length), 0)
+
+        // Folded older read itemless notice: clicking notice trigger auto-expands [data-older] and highlights the matching row
+        await pNotices.locator('[data-rail-close]').click()
+        await pNotices.locator('[data-notice-line="n_older_1"] [data-notice-trigger]').click()
+        await pNotices.locator('[data-rail="aside"] [data-rail-notices] [data-older][aria-expanded="true"]').waitFor()
+        await pNotices.locator('[data-rail-row="notice-n_older_1"][data-notice-highlight="true"]').waitFor()
+
+        // Navigating away from #/ into #/im unmounts ChatView and clears noticesRequested so IM Today rail does not replay notice highlight
+        await pNotices.evaluate(() => {
+          window.__scrollIntoViewCalls = []
+          window.location.hash = "#/im"
+        })
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="today"]').waitFor()
+        await pNotices.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 0, "navigating to #/im must not leak notice highlight/section from #/")
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-notice-highlight="true"]').count(), 0)
+        assert.equal(await pNotices.evaluate(() => window.__scrollIntoViewCalls.filter((c) => c.target === "section").length), 0)
+        await pNotices.evaluate(() => { window.location.hash = "#/" })
+        await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').waitFor()
+
+        // Item-linked notice: clicking text trigger opens ST-419 in right rail on #/ and highlights left pane row
+        await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
+        assert.ok(pNotices.url().endsWith("#/"), `clicking item notice must stay on #/, got: ${pNotices.url()}`)
+        assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 0)
+        assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0)
+        await pNotices.locator('[data-chat-todo-row="item:ST-419"][data-selected="true"]').waitFor()
+
+        // Go-item button also opens ST-419 in right rail cleanly after clearing selection and closing rail
+        await pNotices.locator('[data-chat-right-clear]').click()
+        await pNotices.locator('[data-rail-close]').click()
+        await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-item="ST-419"]').click()
+        await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
+        assert.ok(pNotices.url().endsWith("#/"), `clicking item action must stay on #/, got: ${pNotices.url()}`)
+
+        denseNotificationsOverride = null
+        denseMessagesOverride = null
         readNoticeStatus = 200
         await pNotices.close()
       }
 
-      // IM page retains unread indicator on closed rail toggle when unread notifications exist
+      // IM page uses unified icon-only toggle and renders ChatRightRail Today view (wide aside + mobile sheet), never legacy rail
       {
         const pIm = await ctx.newPage()
         pIm.setDefaultTimeout(10_000)
@@ -1513,8 +1641,18 @@ try {
         await mountDense(pIm, { preserveRailPref: true })
         await pIm.goto(`${base}/#/im`)
         await pIm.locator('[data-rail-toggle]').waitFor()
-        await pIm.locator('[data-rail-toggle] [data-unread]').waitFor()
-        assert.equal(await pIm.locator('[data-rail-toggle] [data-unread]').count(), 1, "IM rail toggle must show unread dot when unread notifications exist")
+        assert.equal((await pIm.locator('[data-rail-toggle]').innerText()).trim(), "", "IM rail toggle must be icon-only")
+        assert.equal(await pIm.locator('[data-rail-toggle] [data-unread]').count(), 0, "IM rail toggle must not show legacy unread dot")
+        assert.equal(await pIm.locator('[data-rail-toggle]').getAttribute("aria-label"), "今天 / 打开的那件事")
+        await pIm.locator('[data-rail-toggle]').click()
+        await pIm.locator('[data-rail="aside"] [data-chat-right-panel="today"]').waitFor()
+        assert.equal(await pIm.locator('[data-rail-body]').count(), 0, "IM page must not render legacy RailBody")
+        assert.equal(await pIm.locator('[data-rail-run]').count(), 0)
+        assert.equal(await pIm.locator('[data-rail-done]').count(), 0)
+        await pIm.setViewportSize({ width: 390, height: 844 })
+        await pIm.locator('[data-rail-toggle]').click()
+        await pIm.locator('[data-rail="sheet"] [data-chat-right-panel="today"]').waitFor()
+        assert.equal(await pIm.locator('[data-rail-body]').count(), 0)
         await pIm.close()
       }
 
@@ -1577,7 +1715,14 @@ try {
       const itemTitleState = await page.locator('[data-state-title]').innerText()
       assert.ok(itemTitleState.includes("评审报告已生成 · 未发到 GitHub"), `expected truthful item headline, got: ${itemTitleState}`)
       assert.equal(itemTitleState.includes("已完成"), false, `report item page must not say 已完成: ${itemTitleState}`)
+      const commentDraftResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/github/analysis/ST-410/comment-draft"
+          && res.request().method() === "POST",
+      )
       await page.locator('[data-analysis-prepare-comment]').click()
+      assert.equal((await commentDraftResponse).status(), 200, "Prepare GitHub Comment POST must succeed")
+      await page.locator('[data-analysis-report-prepared]').waitFor()
       assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
 
       // Items list (#/items): 最近完成 count excludes reports; reports live in [data-items-group="reports"]; ST-419 stays open
@@ -1617,18 +1762,19 @@ try {
       assert.equal(openStageTitle.includes("评审报告已生成"), false, `open item stage must not say report status, got: ${openStageTitle}`)
       assert.equal(await page.locator('[data-analysis-prepare-comment]').count(), 0, "open item stage must not offer Prepare Comment")
 
-      // Mobile 390x844: sheet opens unified Today panel (never legacy RecentDeliveries) & showNotices scrolls in sheet
+      // Mobile 390x844: sheet opens unified Today panel & clicking notice scrolls/highlights inside sheet
       await page.setViewportSize({ width: 390, height: 844 })
       await page.goto(`${base}/#/`)
       await page.locator('[data-rail-toggle]').click()
       await page.locator('[data-rail="sheet"] [data-chat-right-panel="today"]').waitFor()
       await page.locator('[data-rail="sheet"] [data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
-      assert.equal(await page.locator('[data-rail="sheet"] [data-rail-done]').count(), 0, "mobile sheet must use unified Today panel, not legacy RecentDeliveries")
+      assert.equal(await page.locator('[data-rail="sheet"] [data-rail-done]').count(), 0, "mobile sheet must render unified Today content")
       await noHorizontalOverflow(page, "390-dense-rail")
       await page.keyboard.press("Escape")
       await page.locator('[data-rail="sheet"]').waitFor({ state: "detached" })
-      await page.locator('[data-notice-line] [data-notice-open]').click()
+      await page.locator('[data-notice-line="n_419"] [data-notice-trigger]').click()
       await page.locator('[data-rail="sheet"] [data-rail-notices]').waitFor()
+      await page.locator('[data-rail="sheet"] [data-rail-row="notice-n_419"][data-notice-highlight="true"]').waitFor()
       await page.goto(`${base}/#/items/ST-410`)
       await page.locator('[data-analysis-prepare-comment]').waitFor()
       await noHorizontalOverflow(page, "390-dense-item-report")

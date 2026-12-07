@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { st, tm, toast } from "@/store"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ItemNo, Segmented, Chips } from "@/ui"
+import { go, Group, Row, SectionLabel, Meta, Empty, StatusDot, ItemNo, Segmented, Chips } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { Select } from "@/view-shared"
 import { gh, type GhRepo, type GhPr, type GhIssue, type GhDelivery, type GhRun, type GhTrace, type GhSettings } from "@/api/github"
@@ -24,22 +24,20 @@ const review = (k: string): string | undefined =>
 const delivery = (k: string): [string, string] =>
   k === "received" ? ["run", t("github:delivery.received")] : k === "ok" ? ["done", t("github:delivery.ok")] : k === "failed" ? ["fail", t("github:delivery.failed")] : ["idle", t("github:delivery.ignored")]
 
-export function RepoView({ id, embedded = false }: { id: string; embedded?: boolean }) {
+export function RepoView({ id }: { id: string }) {
   const t = useT()
   const [ov, load] = useOverview()
   const back: [string, string] = ["#/settings/connections/github", "GitHub"]
   const wrap = (children: ReactNode) =>
-    embedded
-      ? <SettingsFrame title={t("github:repo.title")} back={back} wide paneId="connections">{children}</SettingsFrame>
-      : <Page title={t("github:repo.title")} back={back}>{children}</Page>
+    <SettingsFrame title={t("github:repo.title")} back={back} wide paneId="connections">{children}</SettingsFrame>
   const r = ov.s === "ok" ? ov.v.repos.find((x) => x.id === id) : undefined
   if (ov.s === "ok" && !r) return wrap(<Empty title={t("github:repo.notFound")} sub={t("github:repo.notFoundSub")} />)
-  return r ? <Repo key={r.id + ":" + r.revision} r={r} reload={load} embedded={embedded} /> : (
+  return r ? <Repo key={r.id + ":" + r.revision} r={r} reload={load} /> : (
     wrap(ov.s === "error" ? <Failed msg={ov.msg} retry={load} /> : <Loading />)
   )
 }
 
-function Repo({ r: r0, reload, embedded }: { r: GhRepo; reload: () => void; embedded: boolean }) {
+function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
   const t = useT()
   const [r, setR] = useState(r0), [tab, setTab] = useState<"prs" | "issues" | "deliveries">("prs"), [syncing, setSyncing] = useState(false), [unlink, setUnlink] = useState(false)
   const saving = useRef(false), [settingsBusy, setSettingsBusy] = useState(false)
@@ -102,9 +100,7 @@ function Repo({ r: r0, reload, embedded }: { r: GhRepo; reload: () => void; embe
       </AlertDialog>
     </>
   )
-  return embedded
-    ? <SettingsFrame title={r.full_name} back={back} sub={subNode} actions={actionsNode} wide paneId="connections">{content}</SettingsFrame>
-    : <Page title={r.full_name} back={back} max={760} sub={subNode} actions={actionsNode}>{content}</Page>
+  return <SettingsFrame title={r.full_name} back={back} sub={subNode} actions={actionsNode} wide paneId="connections">{content}</SettingsFrame>
 }
 
 function ListOf<T>({ v, empty, row }: { v: HubQuery<T[]>; empty: [string, string]; row: (x: T) => ReactNode }) {
@@ -176,7 +172,7 @@ function RunTrace({ run }: { run: GhRun }) {
   const requesting = useRef(false), [busy, setBusy] = useState(false)
   const report = run.item_id
   const publish = run.publication
-  const status = run.outcome === "ignored" && run.status === "done" ? "skipped" : run.status
+  const status = run.status
   const draft = async () => {
     if (!report || requesting.current) return
     requesting.current = true

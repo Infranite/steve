@@ -5,7 +5,9 @@ import type { DeliveryRef } from "./DeliveryRef";
 import type { ItemAnalysisReport } from "./ItemAnalysisReport";
 import type { ItemId } from "./ItemId";
 import type { ItemParent } from "./ItemParent";
+import type { ItemReleaseStatus } from "./ItemReleaseStatus";
 import type { ItemSnooze } from "./ItemSnooze";
+import type { ItemSourceKind } from "./ItemSourceKind";
 import type { ItemState } from "./ItemState";
 import type { ItemWait } from "./ItemWait";
 import type { Millis } from "./Millis";
@@ -16,7 +18,7 @@ import type { TagId } from "./TagId";
 import type { WaitContract } from "./WaitContract";
 import type { WorkspaceId } from "./WorkspaceId";
 
-export type ItemView = { placement?: PlacementExplanation, id: ItemId, ws: WorkspaceId, no: number, title: string, state: ItemState, cycle: number, revision: number, delivery_revision: number, delivery: Array<DeliveryRef>, bot_id?: BotId, project_id?: ProjectId, parent?: ItemParent, priority: string, star?: boolean, archived?: boolean, due?: string, snooze?: ItemSnooze, accept_mode?: string, design_gate?: boolean, source: string, created: Millis, updated: Millis, plan_done?: number, plan_total?: number, goals: number, tags: Array<TagId>, deps?: Array<ItemId>, waits?: Array<ItemWait>, prerequisite_wait?: WaitContract, op_blockers?: Array<OperationBlocker>, detail_stamp: number, active_operations?: number, has_branch?: boolean, 
+export type ItemView = { placement?: PlacementExplanation, id: ItemId, ws: WorkspaceId, no: number, title: string, state: ItemState, cycle: number, revision: number, delivery_revision: number, delivery: Array<DeliveryRef>, bot_id?: BotId, project_id?: ProjectId, parent?: ItemParent, priority: string, star?: boolean, archived?: boolean, due?: string, snooze?: ItemSnooze, accept_mode?: string, design_gate?: boolean, source: ItemSourceKind, created: Millis, updated: Millis, plan_done?: number, plan_total?: number, goals: number, tags: Array<TagId>, deps?: Array<ItemId>, waits?: Array<ItemWait>, prerequisite_wait?: WaitContract, op_blockers?: Array<OperationBlocker>, detail_stamp: number, active_operations?: number, has_branch?: boolean, 
 /**
  * True when the item's title came from deterministic fallback and should be reviewed/renamed.
  */
@@ -30,4 +32,14 @@ is_analysis_report?: boolean,
 /**
  * Structured metadata when this item carries an internal GitHub analysis report.
  */
-analysis_report?: ItemAnalysisReport, };
+analysis_report?: ItemAnalysisReport, 
+/**
+ * True when the item's working directory was cleared (for example after changing project)
+ * while at least one non-ended session still runs in the previous directory.
+ */
+project_pending_next_session?: boolean, 
+/**
+ * Structured status summary of the item's newest approved release decision, omitted when
+ * superseded by an open release decision, resolved away on close, or dismissed.
+ */
+release_status?: ItemReleaseStatus, };

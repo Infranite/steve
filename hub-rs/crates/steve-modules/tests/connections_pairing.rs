@@ -18,7 +18,7 @@ use steve_modules::accounts::connections::{
     StartCx,
 };
 use steve_modules::accounts::{Hints, identify};
-use steve_modules::testkit::{ME, WS, caller};
+use steve_modules::testkit::{ME, OTHER, WS, caller};
 use zeroize::Zeroizing;
 
 /// A credential side: `test_bot` (an app bot, no pair) or `test_self` (you, paired with a bot).
@@ -751,4 +751,849 @@ async fn a_connection_without_its_adapter_is_listed_as_not_installed() {
     )
     .await;
     assert!(s == 200 || s == 204, "{s} {v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reauth_reclaims_post_connect_contact_and_attaches_unclaimed_key() {
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    // After initial connect, a channel or peer sync sees two separate unconfirmed contacts via
+    // keys that the provider will only later report upon reauth.
+    let seen_extra = seen_by_a_channel(&h, "feishu", "ou_me_after");
+    let seen_mail = seen_by_a_channel(&h, "mail", "lilei_after@example.com");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_me_after")
+            .alias("mail", "LiLei_After@example.com")
+            .alias("github", "lilei_after"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+
+    for p in [&seen_extra, &seen_mail] {
+        assert_eq!(
+            (
+                fixture::party_status(h.env.store(), p).unwrap(),
+                fixture::merged_into(h.env.store(), p).unwrap(),
+            ),
+            (json!("merged"), json!(me_id)),
+            "reauth must reclaim post-connect contact {p} into 我"
+        );
+    }
+    assert_eq!(
+        fixture::github_party(h.env.store(), "lilei_after").unwrap(),
+        json!(me_id),
+        "reauth must attach newly discovered unclaimed alias to 我"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reauth_to_wrong_account_refuses_and_leaves_unconfirmed_contact_active() {
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+
+    let other = seen_by_a_channel(&h, "feishu", "on_other");
+    me.set(AccountInfo::new("on_other", "其他人"));
+    let res = h
+        .conns
+        .connect(
+            &caller(WS, ME),
+            "test_self",
+            vec![("token".into(), Zeroizing::new("t-other".into()))],
+            config_of(&h, &conn),
+            Vec::new(),
+            None,
+            Some(conn.clone()),
+        )
+        .await;
+    assert!(res.is_err(), "reauth to another account must be refused");
+    assert_eq!(
+        (
+            fixture::party_status(h.env.store(), &other).unwrap(),
+            fixture::merged_into(h.env.store(), &other).unwrap(),
+        ),
+        (json!("active"), Value::Null),
+        "refused wrong-account reauth must roll back and leave other contact active"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reclaim_proposes_merge_once_for_confirmed_contact_and_respects_not_same() {
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    let confirmed_extra = seen_by_a_channel(&h, "feishu", "ou_confirmed");
+    let confirmed_mail = seen_by_a_channel(&h, "mail", "confirmed@example.com");
+    fixture::confirm_contact(h.env.store(), &confirmed_extra).expect("confirm extra");
+    fixture::confirm_contact(h.env.store(), &confirmed_mail).expect("confirm mail");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_confirmed")
+            .alias("mail", "confirmed@example.com"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+
+    for p in [&confirmed_extra, &confirmed_mail] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), p).unwrap(),
+            json!("active"),
+            "manually confirmed contact {p} must never be auto-merged"
+        );
+        let open = fixture::open_merge_proposals(h.env.store(), p, &me_id).unwrap();
+        assert_eq!(
+            open.len(),
+            1,
+            "confirmed contact {p} must open exactly one party_merge proposal"
+        );
+        assert!(open[0].1.is_some(), "proposal must link a decision");
+    }
+
+    // Re-running reclaim/reauth must not create duplicate open proposals.
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+    let extra_open =
+        fixture::open_merge_proposals(h.env.store(), &confirmed_extra, &me_id).unwrap();
+    let mail_open = fixture::open_merge_proposals(h.env.store(), &confirmed_mail, &me_id).unwrap();
+    assert_eq!(extra_open.len(), 1);
+    assert_eq!(mail_open.len(), 1);
+
+    // Resolving a proposal as not_same (rejected) suppresses future re-proposals.
+    fixture::reject_merge_proposal(h.env.store(), &extra_open[0].0).expect("reject");
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+    assert_eq!(
+        fixture::open_merge_proposals(h.env.store(), &confirmed_extra, &me_id)
+            .unwrap()
+            .len(),
+        0,
+        "rejected proposal must not be re-proposed on subsequent reauth"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reclaim_ignores_bot_contacts_other_me_and_display_name_only_contacts() {
+    use steve_modules::accounts::service::{self as asvc, NewAccountBody};
+
+    let (h, bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let self_conn = v["id"].as_str().expect("id").to_string();
+    let (_, bot_v) = create(&h, "test_bot", json!({})).await;
+    let bot_conn = bot_v["id"].as_str().expect("bot id").to_string();
+    let me_id = me_party(&h);
+
+    // 1. A bot contact holding a key never merges or gets proposed.
+    let bot_contact = h
+        .env
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "feishu",
+                "ou_bot_contact",
+                &Hints {
+                    kind: Some("bot".into()),
+                    ..Hints::default()
+                },
+            )
+        })
+        .unwrap()
+        .party_id;
+
+    // 2. Another workspace member's “我” holding a key never merges or gets proposed.
+    let (_other_viewer, other_me) =
+        asvc::start(&h.env.modules, &caller(WS, OTHER)).expect("other me");
+    asvc::create(
+        &h.env.modules,
+        &h.conns,
+        &caller(WS, OTHER),
+        NewAccountBody {
+            system_id: "mail".into(),
+            party_id: None,
+            kind: "personal".into(),
+            handle: "other_me@example.com".into(),
+            display_name: Some("Other".into()),
+        },
+    )
+    .expect("other mail record");
+
+    // 3. Same display name without a matching structured handle never merges or proposes.
+    let namesake = h
+        .env
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "feishu",
+                "ou_unrelated_namesake",
+                &Hints {
+                    display_name: Some("李雷".into()),
+                    ..Hints::default()
+                },
+            )
+        })
+        .unwrap()
+        .party_id;
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_bot_contact")
+            .alias("mail", "other_me@example.com"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &self_conn), &self_conn).await;
+
+    // Bot provider reauth also never claims any unconfirmed contact.
+    let seen_by_bot = seen_by_a_channel(&h, "feishu_app", "cli_extra");
+    bot.set(
+        AccountInfo::new("cli_one", "测试机器人")
+            .kind("app_bot")
+            .owner(Owner::Bot)
+            .extra_handle("cli_extra"),
+    );
+    finish_flow(&h, "test_bot", config_of(&h, &bot_conn), &bot_conn).await;
+    assert_eq!(
+        fixture::party_status(h.env.store(), &seen_by_bot).unwrap(),
+        json!("active"),
+        "bot reauth must never claim an unconfirmed contact"
+    );
+    assert!(
+        fixture::open_merge_proposals(h.env.store(), &seen_by_bot, &me_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    for p in [&bot_contact, &other_me.id, &namesake] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), p).unwrap(),
+            json!("active"),
+            "{p} must remain active"
+        );
+        assert!(
+            fixture::open_merge_proposals(h.env.store(), p, &me_id)
+                .unwrap()
+                .is_empty(),
+            "{p} must not open any merge proposal"
+        );
+    }
+}
+
+fn assert_github_party_absent(store: &steve_store::Store, handle: &str) {
+    assert_eq!(
+        store
+            .read(|r| steve_store::Accounts(r).by_handle(WS, "github_user", handle))
+            .unwrap(),
+        None,
+        "expected no github_user handle for {handle}"
+    );
+    assert_eq!(
+        fixture::github_party_opt(store, handle).expect("query github_party_opt"),
+        None,
+        "expected no github account row for {handle}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reclaim_refuses_legacy_unproven_me_party_without_me_rel() {
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    // Simulate legacy 129.sql:5-59 name-matched user_id backfill (lacks `"me"` rel and `party.create` audit).
+    fixture::strip_me_proof(h.env.store(), &me_id).expect("strip me proof");
+
+    let unconfirmed_extra = seen_by_a_channel(&h, "feishu", "ou_unproven");
+    let confirmed_mail = seen_by_a_channel(&h, "mail", "unproven_conf@example.com");
+    fixture::confirm_contact(h.env.store(), &confirmed_mail).expect("confirm");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_unproven")
+            .alias("mail", "unproven_conf@example.com")
+            .alias("github", "unproven_gh"),
+    );
+
+    let info = me.account.lock().expect("lock").clone();
+    let report = h
+        .conns
+        .reclaim_self(WS, &conn, info)
+        .await
+        .expect("reclaim_self");
+    assert!(report.skipped_unproven_me);
+    assert!(report.merged.is_empty());
+    assert!(report.proposed.is_empty());
+    assert_eq!(report.attached, 0);
+
+    for p in [&unconfirmed_extra, &confirmed_mail] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), p).unwrap(),
+            json!("active")
+        );
+        assert!(
+            fixture::open_merge_proposals(h.env.store(), p, &me_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        fixture::handle_row_count(h.env.store(), WS, "github_user", "unproven_gh").unwrap(),
+        0
+    );
+    assert_github_party_absent(h.env.store(), "unproven_gh");
+
+    // Reauth on the unproven `me` row must refuse merging/proposing contacts AND must not attach
+    // newly introduced unclaimed `extra_handles` or `aliases` onto the unproven row.
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_unproven")
+            .extra_handle("ou_unproven_new")
+            .alias("mail", "unproven_conf@example.com")
+            .alias("github", "unproven_gh_reauth"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+    for p in [&unconfirmed_extra, &confirmed_mail] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), p).unwrap(),
+            json!("active")
+        );
+        assert!(
+            fixture::open_merge_proposals(h.env.store(), p, &me_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let reauth_extra = h
+        .env
+        .store()
+        .read(|r| steve_store::Accounts(r).by_handle(WS, "feishu_user", "ou_unproven_new"))
+        .unwrap();
+    assert!(
+        reauth_extra.is_none(),
+        "reauth must not attach new extra_handle onto unproven me row: feishu={reauth_extra:?}"
+    );
+    assert_github_party_absent(h.env.store(), "unproven_gh_reauth");
+    assert_eq!(
+        fixture::handle_row_count(h.env.store(), WS, "feishu_user", "ou_unproven_new").unwrap(),
+        0
+    );
+    assert_eq!(
+        fixture::handle_row_count(h.env.store(), WS, "github_user", "unproven_gh_reauth").unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reauth_without_claims_self_skips_unclaimed_attach_on_unproven_me() {
+    let (h, _bot, me) = sides(Side::me("test_self_noclaim", false, false, "on_me"));
+    let (s, v) = create(&h, "test_self_noclaim", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    fixture::strip_me_proof(h.env.store(), &me_id).expect("strip me proof");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_noclaim_new")
+            .alias("github", "noclaim_gh_new"),
+    );
+    finish_flow(&h, "test_self_noclaim", config_of(&h, &conn), &conn).await;
+
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Accounts(r).by_handle(WS, "feishu_user", "ou_noclaim_new"))
+            .unwrap(),
+        None,
+        "reauth without claims_self must not attach extra_handle onto unproven me row"
+    );
+    assert_eq!(
+        fixture::handle_row_count(h.env.store(), WS, "feishu_user", "ou_noclaim_new").unwrap(),
+        0
+    );
+    assert_eq!(
+        fixture::handle_row_count(h.env.store(), WS, "github_user", "noclaim_gh_new").unwrap(),
+        0
+    );
+    assert_github_party_absent(h.env.store(), "noclaim_gh_new");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_reclaim_self_across_two_connections_is_order_independent() {
+    // Store writes are serialized by the write mutex + `BEGIN IMMEDIATE`, and every input used to
+    // decide merge/propose/attach is re-read inside the write transaction; SQL idempotency is
+    // locked directly in `merge_proposals::tests` and `account_rows::tests`. Here we verify
+    // both explicit execution orders succeed without error and converge to identical state.
+    async fn run_order(first_is_a: bool) {
+        let bot = Arc::new(Side::bot("cli_one"));
+        let me_a = Arc::new(Side::me("test_self_a", false, true, "on_me_a"));
+        let me_b = Arc::new(Side::me("test_self_b", false, true, "on_me_b"));
+        let h = setup(vec![bot, me_a, me_b]);
+
+        let (s, v) = create(&h, "test_self_a", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let conn_a = v["id"].as_str().expect("id").to_string();
+        let (s, v) = create(&h, "test_self_b", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let conn_b = v["id"].as_str().expect("id").to_string();
+        let me_id = me_party(&h);
+
+        let claimable = seen_by_a_channel(&h, "feishu", "ou_conc_claim");
+        let confirmed = seen_by_a_channel(&h, "feishu", "ou_conc_conf");
+        fixture::confirm_contact(h.env.store(), &confirmed).expect("confirm");
+
+        let info_a = AccountInfo::new("on_me_a", "李雷")
+            .extra_handle("ou_conc_claim")
+            .extra_handle("ou_conc_conf")
+            .alias("github", "conc_gh")
+            .alias("mail", "conc_mail@example.com");
+        let info_b = AccountInfo::new("on_me_b", "李雷")
+            .extra_handle("ou_conc_claim")
+            .extra_handle("ou_conc_conf")
+            .alias("github", "conc_gh")
+            .alias("mail", "conc_mail@example.com");
+
+        let (r_first, r_second) = if first_is_a {
+            let a = h
+                .conns
+                .reclaim_self(WS, &conn_a, info_a)
+                .await
+                .expect("first reclaim_self (conn_a)");
+            let b = h
+                .conns
+                .reclaim_self(WS, &conn_b, info_b)
+                .await
+                .expect("second reclaim_self (conn_b)");
+            (a, b)
+        } else {
+            let b = h
+                .conns
+                .reclaim_self(WS, &conn_b, info_b)
+                .await
+                .expect("first reclaim_self (conn_b)");
+            let a = h
+                .conns
+                .reclaim_self(WS, &conn_a, info_a)
+                .await
+                .expect("second reclaim_self (conn_a)");
+            (b, a)
+        };
+        assert_eq!(r_first.merged.len(), 1);
+        assert!(r_second.merged.is_empty());
+        assert_eq!(
+            fixture::merge_count(h.env.store(), &claimable, &me_id).unwrap(),
+            1
+        );
+        assert_eq!(
+            (
+                fixture::party_status(h.env.store(), &claimable).unwrap(),
+                fixture::merged_into(h.env.store(), &claimable).unwrap(),
+            ),
+            (json!("merged"), json!(me_id))
+        );
+        assert_eq!(
+            fixture::party_status(h.env.store(), &confirmed).unwrap(),
+            json!("active")
+        );
+        assert_eq!(
+            fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        // Primary key guarantees <= 1 handle row; assert it is present and resolves to `me_id`.
+        assert_eq!(
+            fixture::handle_row_count(h.env.store(), WS, "github_user", "conc_gh").unwrap(),
+            1
+        );
+        assert_eq!(
+            fixture::handle_row_count(h.env.store(), WS, "email", "conc_mail@example.com").unwrap(),
+            1
+        );
+        assert_eq!(
+            fixture::github_party(h.env.store(), "conc_gh").unwrap(),
+            json!(me_id)
+        );
+        let email_acc = h
+            .env
+            .store()
+            .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "conc_mail@example.com"))
+            .unwrap()
+            .expect("email account attached");
+        assert_eq!(
+            fixture::party_for_account(h.env.store(), &email_acc).unwrap(),
+            json!(me_id)
+        );
+    }
+
+    run_order(true).await;
+    run_order(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reclaim_self_and_reauth_are_order_independent() {
+    // Verify both sequential orderings (reclaim then reauth, and reauth then reclaim)
+    // succeed without error and produce identical converged ownership and open proposals.
+    async fn run_order(reclaim_first: bool) {
+        let bot = Arc::new(Side::bot("cli_one"));
+        let me_a = Arc::new(Side::me("test_self_a", false, true, "on_me_a"));
+        let me_b = Arc::new(Side::me("test_self_b", false, true, "on_me_b"));
+        let h = setup(vec![bot, me_a, me_b.clone()]);
+
+        let (s, v) = create(&h, "test_self_a", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let conn_a = v["id"].as_str().expect("id").to_string();
+        let (s, v) = create(&h, "test_self_b", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let conn_b = v["id"].as_str().expect("id").to_string();
+        let me_id = me_party(&h);
+
+        let claimable = seen_by_a_channel(&h, "feishu", "ou_race_claim");
+        let confirmed = seen_by_a_channel(&h, "feishu", "ou_race_conf");
+        fixture::confirm_contact(h.env.store(), &confirmed).expect("confirm");
+
+        let info_a = AccountInfo::new("on_me_a", "李雷")
+            .extra_handle("ou_race_claim")
+            .extra_handle("ou_race_conf")
+            .alias("github", "race_gh")
+            .alias("mail", "race_mail@example.com");
+        me_b.set(
+            AccountInfo::new("on_me_b", "李雷")
+                .extra_handle("ou_race_claim")
+                .extra_handle("ou_race_conf")
+                .alias("github", "race_gh")
+                .alias("mail", "race_mail@example.com"),
+        );
+
+        let cfg_b = config_of(&h, &conn_b);
+        if reclaim_first {
+            h.conns
+                .reclaim_self(WS, &conn_a, info_a)
+                .await
+                .expect("reclaim_self before reauth");
+            finish_flow(&h, "test_self_b", cfg_b, &conn_b).await;
+        } else {
+            finish_flow(&h, "test_self_b", cfg_b, &conn_b).await;
+            h.conns
+                .reclaim_self(WS, &conn_a, info_a)
+                .await
+                .expect("reclaim_self after reauth");
+        }
+
+        assert_eq!(
+            fixture::merge_count(h.env.store(), &claimable, &me_id).unwrap(),
+            1
+        );
+        assert_eq!(
+            (
+                fixture::party_status(h.env.store(), &claimable).unwrap(),
+                fixture::merged_into(h.env.store(), &claimable).unwrap(),
+            ),
+            (json!("merged"), json!(me_id))
+        );
+        assert_eq!(
+            fixture::party_status(h.env.store(), &confirmed).unwrap(),
+            json!("active")
+        );
+        assert_eq!(
+            fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture::handle_row_count(h.env.store(), WS, "github_user", "race_gh").unwrap(),
+            1
+        );
+        assert_eq!(
+            fixture::handle_row_count(h.env.store(), WS, "email", "race_mail@example.com").unwrap(),
+            1
+        );
+        assert_eq!(
+            fixture::github_party(h.env.store(), "race_gh").unwrap(),
+            json!(me_id)
+        );
+        let email_acc = h
+            .env
+            .store()
+            .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "race_mail@example.com"))
+            .unwrap()
+            .expect("email account attached");
+        assert_eq!(
+            fixture::party_for_account(h.env.store(), &email_acc).unwrap(),
+            json!(me_id)
+        );
+    }
+
+    run_order(true).await;
+    run_order(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reclaim_accepts_me_party_proven_by_create_audit_without_me_rel() {
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    // Strip `"me"` rel while keeping the `party.create { "me": true }` audit written by `ensure_base`.
+    fixture::strip_me_rel(h.env.store(), &me_id).expect("strip me rel");
+
+    let claimable_extra = seen_by_a_channel(&h, "feishu", "ou_audit_proven");
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_audit_proven")
+            .alias("github", "audit_proven_gh"),
+    );
+
+    let info = me.account.lock().expect("lock").clone();
+    let report = h
+        .conns
+        .reclaim_self(WS, &conn, info)
+        .await
+        .expect("reclaim_self");
+    assert!(
+        !report.skipped_unproven_me,
+        "party.create me:true audit must satisfy verified me check"
+    );
+    assert_eq!(report.merged.len(), 1);
+    assert_eq!(
+        (
+            fixture::party_status(h.env.store(), &claimable_extra).unwrap(),
+            fixture::merged_into(h.env.store(), &claimable_extra).unwrap(),
+        ),
+        (json!("merged"), json!(me_id))
+    );
+    assert_eq!(
+        fixture::github_party(h.env.store(), "audit_proven_gh").unwrap(),
+        json!(me_id)
+    );
+
+    // Audit-only proof must also let reauth `Upserting::finish` attach unclaimed keys cleanly.
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_audit_reauth_new")
+            .alias("github", "audit_reauth_gh"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| steve_store::Accounts(r).by_handle(WS, "feishu_user", "ou_audit_reauth_new"))
+            .unwrap()
+            .map(|acc_id| fixture::party_for_account(h.env.store(), &acc_id).unwrap()),
+        Some(json!(me_id)),
+        "reauth on audit-proven me row must attach new extra_handle"
+    );
+    assert_eq!(
+        fixture::github_party(h.env.store(), "audit_reauth_gh").unwrap(),
+        json!(me_id),
+        "reauth on audit-proven me row must attach new alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_contacts_are_not_remerged_or_reproposed_on_reconnect_or_reauth() {
+    use steve_modules::contacts::merge::{merge_tx_confirmed, pending, split_tx};
+    use steve_store::base::Viewer;
+    use steve_store::{Accounts, MergeProposals};
+    use steve_types::{DecisionPrompt, MergeProposalReason};
+
+    let (h, _bot, me) = sides(Side::me("test_self", false, true, "on_me"));
+    let (s, v) = create(&h, "test_self", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let conn = v["id"].as_str().expect("id").to_string();
+    let me_id = me_party(&h);
+
+    let claimable_contact = seen_by_a_channel(&h, "feishu", "ou_split_claim");
+    let confirmed_contact = seen_by_a_channel(&h, "mail", "split_conf@example.com");
+    fixture::confirm_contact(h.env.store(), &confirmed_contact).expect("confirm contact");
+
+    let claim_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_split_claim"))
+        .unwrap()
+        .expect("claimable account");
+    let conf_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "email", "split_conf@example.com"))
+        .unwrap()
+        .expect("confirmed account");
+
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_split_claim")
+            .alias("mail", "split_conf@example.com"),
+    );
+    let info = me.account.lock().expect("lock").clone();
+    let first = h
+        .conns
+        .reclaim_self(WS, &conn, info.clone())
+        .await
+        .expect("first reclaim_self");
+    assert_eq!(first.merged.len(), 1);
+    assert_eq!(first.proposed.len(), 1);
+    let claim_merge_id = first.merged[0].clone();
+
+    let expected_reason = MergeProposalReason::VerifiedSelfHandle {
+        handle: "split_conf@example.com".into(),
+    };
+    let stored = h
+        .env
+        .store()
+        .read(|r| MergeProposals(r).pending(WS))
+        .unwrap();
+    let stored_prop = stored
+        .iter()
+        .find(|p| p.from == confirmed_contact && p.into == me_id)
+        .expect("stored proposal");
+    assert_eq!(stored_prop.reason, expected_reason);
+
+    let ports = steve_modules::accounts::ports();
+    let api_pending = pending(&h.env.modules, &ports, &caller(WS, ME)).expect("GET /merges");
+    let api_prop = api_pending
+        .proposals
+        .iter()
+        .find(|p| p.id == stored_prop.id)
+        .expect("api proposal");
+    assert_eq!(api_prop.reason, expected_reason);
+
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::DecisionRows(r).get(stored_prop.decision.as_deref().unwrap()))
+        .unwrap()
+        .expect("party_merge decision");
+    assert!(dec.draft.is_empty());
+    assert!(dec.question.is_empty());
+    match dec.question_template {
+        Some(DecisionPrompt::PartyMerge(prompt)) => {
+            assert_eq!(prompt.handle, "split_conf@example.com");
+            assert_eq!(prompt.into_name, api_prop.into.head.name);
+            assert_eq!(prompt.reason, expected_reason);
+            assert_eq!(prompt.from, api_prop.from_card);
+            assert_eq!(prompt.into, api_prop.into_card);
+            assert_eq!(prompt.from.party_id, confirmed_contact);
+            assert_eq!(prompt.from.email.as_deref(), Some("split_conf@example.com"));
+            assert_eq!(prompt.into.party_id, me_id);
+        }
+        other => panic!("expected PartyMerge prompt, got {other:?}"),
+    }
+
+    // Merge the confirmed contact too, then split both merges (LIFO) back to their own contacts.
+    let conf_merge_id = h
+        .env
+        .store()
+        .write(|tx| {
+            let viewer = Viewer::bare(WS, ME);
+            merge_tx_confirmed(tx, &ports.hooks, &viewer, ME, &confirmed_contact, &me_id)
+        })
+        .expect("merge confirmed");
+
+    h.env
+        .store()
+        .write(|tx| {
+            let viewer = Viewer::bare(WS, ME);
+            split_tx(tx, &ports.hooks, &viewer, ME, &conf_merge_id)?;
+            split_tx(tx, &ports.hooks, &viewer, ME, &claim_merge_id)?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .expect("split both merges");
+
+    for (party, acc) in [
+        (&claimable_contact, &claim_acc),
+        (&confirmed_contact, &conf_acc),
+    ] {
+        assert_eq!(
+            (
+                fixture::party_status(h.env.store(), party).unwrap(),
+                fixture::merged_into(h.env.store(), party).unwrap(),
+                fixture::party_for_account(h.env.store(), acc).unwrap(),
+            ),
+            (json!("active"), Value::Null, json!(party)),
+            "split must restore {party} and move its account back"
+        );
+    }
+
+    // Subsequent reclaim_self (next reconnect handshake) must NOT re-merge or re-propose split contacts.
+    let second = h
+        .conns
+        .reclaim_self(WS, &conn, info)
+        .await
+        .expect("second reclaim_self");
+    assert!(
+        second.merged.is_empty(),
+        "split contact must not re-merge on reconnect: {second:?}"
+    );
+    assert!(
+        second.proposed.is_empty(),
+        "split contact must not re-propose on reconnect: {second:?}"
+    );
+
+    // Subsequent reauth carrying both split keys + one fresh key leaves split contacts untouched while still attaching fresh key.
+    me.set(
+        AccountInfo::new("on_me", "李雷")
+            .extra_handle("ou_split_claim")
+            .extra_handle("ou_split_fresh")
+            .alias("mail", "split_conf@example.com"),
+    );
+    finish_flow(&h, "test_self", config_of(&h, &conn), &conn).await;
+
+    for (party, acc) in [
+        (&claimable_contact, &claim_acc),
+        (&confirmed_contact, &conf_acc),
+    ] {
+        assert_eq!(
+            fixture::party_status(h.env.store(), party).unwrap(),
+            json!("active"),
+            "split contact {party} must stay active across reconnect and reauth"
+        );
+        assert_eq!(
+            fixture::merged_into(h.env.store(), party).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            fixture::merge_count(h.env.store(), party, &me_id).unwrap(),
+            1,
+            "split contact {party} must not merge a second time"
+        );
+        assert!(
+            fixture::open_merge_proposals(h.env.store(), party, &me_id)
+                .unwrap()
+                .is_empty(),
+            "split contact {party} must not open a new merge proposal"
+        );
+        assert_eq!(
+            fixture::party_for_account(h.env.store(), acc).unwrap(),
+            json!(party),
+            "account {acc} must remain on split contact {party}"
+        );
+    }
+
+    let fresh_acc = h
+        .env
+        .store()
+        .read(|r| Accounts(r).by_handle(WS, "feishu_user", "ou_split_fresh"))
+        .unwrap()
+        .expect("fresh extra handle must attach to me");
+    assert_eq!(
+        fixture::party_for_account(h.env.store(), &fresh_acc).unwrap(),
+        json!(me_id)
+    );
 }

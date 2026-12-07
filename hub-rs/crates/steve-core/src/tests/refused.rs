@@ -56,7 +56,7 @@ fn a_bot_that_cannot_run_gets_no_session_and_one_clear_error() {
         ws: WS.into(),
         goal: "g".into(),
         title: "整理记忆".into(),
-        source: Some(("定时".into(), "sched".into())),
+        source: Some(("定时".into(), steve_types::ItemSourceKind::Sched)),
         ..Default::default()
     });
     let i = match e {

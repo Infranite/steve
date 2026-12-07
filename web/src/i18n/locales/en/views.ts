@@ -14,6 +14,7 @@ export default {
       native_workflow: "workflow",
     },
     mergePullRequest: "Merge PR #{{number}} ({{repo}})?",
+    partyMerge: "{{handle}} may be {{intoName}}",
     ciFailureProposalPr: "CI failed on {{repo}} PR #{{number}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",
     ciFailureProposalBranch: "CI failed on {{repo}} branch {{branch}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",
     ciFailureProposalPrWithGoal: "CI failed on {{repo}} PR #{{number}} ({{checks}}). Category: {{category}}. Confirm whether to run the configured goal.",
@@ -300,6 +301,7 @@ export default {
       closed: "Approval closed",
       stale: "Stale report",
     },
+    unreadable: "Report unreadable",
   },
   /* the items board (affectUI Agent Inbox): four columns from each item's one state – whose move it is */
   board: {

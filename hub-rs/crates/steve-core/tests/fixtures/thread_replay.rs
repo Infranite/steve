@@ -3461,7 +3461,7 @@ async fn w34_thread_replay_core_restart_14_boot_postback_no_unsolicited_message(
             ws: WS.into(),
             goal: "问题事项".into(),
             title: "问题".into(),
-            source: Some(("对话".into(), "chat".into())),
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
             propose: true,
             ..Default::default()
         })

@@ -3,7 +3,7 @@ import { lazyView } from "@/lazy"
 import { useEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
-import { CHAT_SIDEBAR_COOKIE_NAME, SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Input } from "@/components/ui/input"
@@ -24,6 +24,7 @@ import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Trans } from "react-i18next"
 import { isChatRoute, navItemOf } from "@/nav"
+import { parseInboxFocus } from "@/inbox-link"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -300,7 +301,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="mine"
         baseHref="#/settings/myconn"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         wsScope={wsName}
@@ -314,8 +314,8 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
     )
   }
   if (cat === "connections") {
-    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} embedded />
-    if (seg1 === "github") return <GitHubView repo={seg2} embedded />
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
+    if (seg1 === "github") return <GitHubView repo={seg2} />
     return (
       // Pass raw `c`/`d` so IntegrationsRoute preserves query parameters such as `?focus=calendar`.
       <IntegrationsRoute
@@ -323,7 +323,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="shared"
         baseHref="#/settings/connections"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         paneId="connections"
@@ -342,16 +341,16 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
   if (cat === "caps") {
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="caps">
-        <CapabilitiesView tab={seg1} embedded />
+        <CapabilitiesView tab={seg1} />
       </SettingsFrame>
     )
   }
   if (cat === "vault") {
     const itemId = seg1 && seg1 !== "items" ? seg1 : undefined
-    if (itemId) return <VaultRoute id={itemId} embedded />
+    if (itemId) return <VaultRoute id={itemId} />
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="vault">
-        <VaultRoute embedded />
+        <VaultRoute />
       </SettingsFrame>
     )
   }
@@ -398,7 +397,7 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
   const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
-    a === "inbox" ? <InboxView /> :
+    a.split("?")[0] === "inbox" ? <InboxView focusDecisionId={parseInboxFocus(a.split("?")[1])} /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
@@ -429,10 +428,10 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      {/* Chat defaults collapsed via sidebar_state_chat so the todos pane + chat stay roomy; other pages default
-       * expanded via sidebar_state; Settings locks expanded without overwriting either cookie. */}
+      {/* Chat defaults collapsed in memory only (reset on reload/re-entry); other pages persist via
+       * sidebar_state; Settings locks expanded without overwriting sidebar_state. */}
       <SidebarProvider
-        cookieName={inChat ? CHAT_SIDEBAR_COOKIE_NAME : SIDEBAR_COOKIE_NAME}
+        cookieName={inChat ? null : SIDEBAR_COOKIE_NAME}
         defaultOpen={!inChat}
         open={inSettings ? true : undefined}
         className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]"

@@ -751,7 +751,10 @@ async fn create_item_answers_its_number_and_links_it() {
     assert_eq!(created.len(), 1);
     let q = &created[0];
     assert_eq!(q.bot.as_deref(), Some("ops"), "the persona's Bot");
-    assert_eq!(q.source, ("运维群".to_string(), "chan".to_string()));
+    assert_eq!(
+        q.source,
+        ("运维群".to_string(), steve_types::ItemSourceKind::Chan)
+    );
     assert!(!q.propose);
     // somebody else's message: all of it is quoted data for the agent
     let open = steve_modules::outbound::UNTRUSTED_OPEN;

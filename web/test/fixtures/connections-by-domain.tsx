@@ -13,7 +13,7 @@ window.addEventListener("fixture-hub-event", (e) => {
 })
 
 document.documentElement.classList.toggle("dark", location.search.includes("dark"))
-const withEmbedded = location.search.includes("embedded")
+const withSections = location.search.includes("sections")
 
 function Fixture() {
   useStore()
@@ -35,8 +35,8 @@ function Fixture() {
         <IntegrationsRoute
           id={id}
           sub={sub}
-          repoExtra={withEmbedded ? <GitHubReposSection /> : undefined}
-          footerSlot={withEmbedded ? <AccountsSummarySection /> : undefined}
+          repoExtra={withSections ? <GitHubReposSection /> : undefined}
+          footerSlot={withSections ? <AccountsSummarySection /> : undefined}
         />
       </main>
     </SidebarProvider>

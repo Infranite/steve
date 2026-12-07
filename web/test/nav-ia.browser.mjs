@@ -21,12 +21,12 @@ const steveBot = { id: "steve", name: "Steve", role: "Assistant", main: true, ha
 const decisions = [
   { id: "dec_1", ws: "ws_1", kind: "approve", subject_type: "item", subject_id: "ST-1", item_id: "ST-1", session_id: null, question: { kind: "raw", text: "Approve deploy?" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
   { id: "dec_2", ws: "ws_1", kind: "ask", subject_type: "item", subject_id: "ST-2", item_id: "ST-2", session_id: null, question: { kind: "raw", text: "Which target?" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 120_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
-  { id: "dec_3", ws: "ws_1", kind: "confirm", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "raw", text: "Low-priority folded card" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 180_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
+  { id: "dec_3", ws: "ws_1", kind: "propose", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "key", template: { code: "party_merge", handle: "alex.work@example.test", into_name: "Alex", reason: { code: "external_handle_match", name: "Alex" }, from: { party_id: "ct_alex_from", name: "Alex", email: "alex.work@example.test" }, into: { party_id: "ct_alex_me", name: "Alex", org: "Acme", email: "alex@acme.example" } } }, draft: "", options: ["merge", "not_same"], status: "open", result: null, requested_by: "steve", created: NOW - 180_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
 ]
 const chatItems = [
-  { id: "ST-1", ws: "ws_1", no: 1, title: "Deploy check", state: { kind: "active" }, waits: [], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 60_000, updated: NOW - 60_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "运行中", plan_done: 1, plan_total: 2, parent: null, sessions: [], queued: 0 },
+  { id: "ST-1", ws: "ws_1", no: 1, title: "Deploy check", state: { kind: "active" }, waits: ["decision"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 60_000, updated: NOW - 60_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "运行中", plan_done: 1, plan_total: 2, parent: null, sessions: [], queued: 0 },
   { id: "ST-3", ws: "ws_1", no: 3, title: "Sync release notes", state: { kind: "active" }, waits: [], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 90_000, updated: NOW - 90_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "整理中", plan_done: 0, plan_total: 1, parent: null, sessions: [], queued: 0 },
-  { id: "ST-2", ws: "ws_1", no: 2, title: "Waiting task", state: { kind: "active" }, waits: ["dec_2"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 120_000, updated: NOW - 120_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "", plan_done: 0, plan_total: 0, parent: null, sessions: [], queued: 0 },
+  { id: "ST-2", ws: "ws_1", no: 2, title: "Waiting task", state: { kind: "active" }, waits: ["decision"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 120_000, updated: NOW - 120_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "", plan_done: 0, plan_total: 0, parent: null, sessions: [], queued: 0 },
 ]
 const todos = [
   { id: "td_1", text: "Reply to Morgan", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-11-16", source: "you", writer: "owner", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
@@ -416,15 +416,15 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await state(), "collapsed", "⌘B ignored inside contentEditable")
 
-      // Outside editable controls, ⌘B expands Chat cleanly, persists across reload via sidebar_state_chat, and opens Settings
+      // Outside editable controls, ⌘B expands Chat cleanly in memory without persisting cookies, and reload returns to icon rail
       await page.evaluate(() => { (document.activeElement)?.blur?.() })
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
-      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /sidebar_state_chat/)
       assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
       await page.reload()
       await page.locator('[data-composer="chat"]').waitFor()
-      assert.equal(await state(), "expanded", "expanded Chat sidebar survives reload")
+      assert.equal(await state(), "collapsed", "reloading Chat resets temporary sidebar expansion to icon rail")
       await page.keyboard.press("ControlOrMeta+,")
       await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
       await page.evaluate(() => { location.hash = "#/" })

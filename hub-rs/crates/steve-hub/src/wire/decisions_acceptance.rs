@@ -1270,7 +1270,9 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                     from: &party_b,
                     into: &party_a,
                     account: &account_id,
-                    reason: "same person",
+                    reason: &steve_types::MergeProposalReason::ExternalHandleMatch {
+                        name: "Same Person".into(),
+                    },
                     confidence: 0.9,
                 })?;
                 Ok::<_, StoreError>(())
@@ -1311,7 +1313,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
         assert_eq!(
             store
-                .read(|r| MergeProposals(r).get(prop_id))
+                .read(|r| MergeProposals(r).get_meta(prop_id))
                 .unwrap()
                 .unwrap()
                 .status,

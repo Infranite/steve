@@ -5055,7 +5055,7 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
             tags: vec![("v1.0.0".into(), main)]
         }
     );
-    // a remote that is not there: the fetch says so, nothing else is answered
+    // a remote that is not there: fetch refuses cleanly
     git_in(
         &repo,
         &["remote", "set-url", "origin", "/nonexistent/x.git"],

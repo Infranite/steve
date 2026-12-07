@@ -2,7 +2,6 @@
 export default {
   page: {
     title: "Capabilities",
-    sub: "MCP servers, skills and remote agents are defined here once, then chosen for each bot on its Capabilities tab.",
     tab_mcp: "MCP servers",
     tab_skills: "Skills",
     tab_a2a: "A2A",

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon, CircleAlertIcon, CircleSlashIcon } from "lucide-react"
-import { analysisReportDotStatus, analysisReportLabelKey, analysisReportTone, closedAnalysisReport } from "@/analysis-report"
+import { ANALYSIS_REPORT_UNREADABLE_KEY, analysisReportDotStatus, analysisReportLabelKey, analysisReportTone, closedAnalysisReportDisplay } from "@/analysis-report"
 import { AnalysisReportActions } from "@/github/analysis-report-actions"
 import type { HeroCue } from "@/bus"
 import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
@@ -170,7 +170,8 @@ export function MuseItemStage({
   const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
   const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
   const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
-  const closedReport = closedAnalysisReport(state.kind, item.isAnalysisReport, item.analysisReport)
+  const reportDisplay = closedAnalysisReportDisplay(state.kind, item.isAnalysisReport, item.analysisReport)
+  const closedReport = reportDisplay?.kind === "report" ? reportDisplay.report : undefined
 
   const liveSlot = (() => {
     if (state.kind === "waitingSubtasks") {
@@ -312,6 +313,17 @@ export function MuseItemStage({
                   data-analysis-report-status={closedReport.state}
                 >
                   {t(analysisReportLabelKey(closedReport))}
+                </h2>
+              </>
+            ) : reportDisplay?.kind === "unreadable" ? (
+              <>
+                <StatusDot s="idle" />
+                <h2
+                  className={cn("type-headline", STATE_INK.neutral)}
+                  data-state-title
+                  data-analysis-report-status="unreadable"
+                >
+                  {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
                 </h2>
               </>
             ) : (
