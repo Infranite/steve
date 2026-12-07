@@ -226,6 +226,7 @@ pub struct OpCx<'a> {
     kept: &'a RefCell<Vec<String>>,
     extra: &'a RefCell<Map<String, Value>>,
     prepared: &'a RefCell<Value>,
+    post_commit: &'a RefCell<Vec<PostCommitHook>>,
 }
 
 impl OpCx<'_> {
@@ -247,6 +248,12 @@ impl OpCx<'_> {
     /// The pre-transaction payload returned by [`ChangeOp::prepare`] for the current operation.
     pub fn prepared(&self) -> Value {
         self.prepared.borrow().clone()
+    }
+
+    /// Schedules `hook` to run once strictly after the enclosing changeset write transaction
+    /// commits; dropped without running if the transaction rolls back or returns stale.
+    pub fn after_commit(&self, hook: impl FnOnce() + 'static) {
+        self.post_commit.borrow_mut().push(Box::new(hook));
     }
 }
 
@@ -547,8 +554,10 @@ fn op_of<'a>(m: &'a Modules, op: &Value) -> ApiResult<&'a dyn ChangeOp> {
         .ok_or_else(|| ApiError::Internal(format!("unknown change op {name}")))
 }
 
+type PostCommitHook = Box<dyn FnOnce() + 'static>;
+
 enum Outcome {
-    Applied(Map<String, Value>),
+    Applied(Map<String, Value>, Vec<PostCommitHook>),
     Stale,
 }
 
@@ -627,6 +636,7 @@ fn apply_prepared(
         let kept = RefCell::new(Vec::new());
         let extra = RefCell::new(Map::new());
         let prepared = RefCell::new(Value::Null);
+        let post_commit = RefCell::new(Vec::new());
         let cx = OpCx {
             ws: &cs.workspace_id,
             actor: &caller.me,
@@ -635,6 +645,7 @@ fn apply_prepared(
             kept: &kept,
             extra: &extra,
             prepared: &prepared,
+            post_commit: &post_commit,
         };
         let mut before = Vec::with_capacity(cs.ops.len());
         for (idx, raw) in cs.ops.iter().enumerate() {
@@ -655,10 +666,16 @@ fn apply_prepared(
             &cs.id,
             &json!({ "target": { "kind": cs.target_type, "id": cs.target_id }, "ops": cs.ops.len() }),
         )?;
-        Ok(Outcome::Applied(extra.into_inner()))
+        Ok(Outcome::Applied(
+            extra.into_inner(),
+            post_commit.into_inner(),
+        ))
     })?;
     match outcome {
-        Outcome::Applied(extra) => {
+        Outcome::Applied(extra, hooks) => {
+            for hook in hooks {
+                hook();
+            }
             let mut r = Map::new();
             r.insert("ok".into(), Value::Bool(true));
             r.insert("undo".into(), json!(id));
@@ -686,7 +703,7 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
     if cs.workspace_id != caller.ws || !cs.undoable(at) {
         return Err(ApiError::conflict(not_undoable()));
     }
-    m.store.write(|tx| {
+    let (r, hooks) = m.store.write(|tx| {
         let cs = ChangeSets(tx)
             .get(id)?
             .filter(|c| c.undoable(at))
@@ -695,6 +712,7 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
         let kept = RefCell::new(Vec::new());
         let extra = RefCell::new(Map::new());
         let prepared = RefCell::new(Value::Null);
+        let post_commit = RefCell::new(Vec::new());
         let cx = OpCx {
             ws: &cs.workspace_id,
             actor: &caller.me,
@@ -703,6 +721,7 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
             kept: &kept,
             extra: &extra,
             prepared: &prepared,
+            post_commit: &post_commit,
         };
         for entry in cs.before.iter().flatten().rev() {
             let op = entry.get("op").cloned().unwrap_or(Value::Null);
@@ -724,8 +743,12 @@ pub fn undo_at(m: &Modules, caller: &Caller, id: &str, at: i64) -> ApiResult<Val
         if !kept.is_empty() {
             r["kept"] = json!(kept);
         }
-        Ok(r)
-    })
+        Ok::<_, ApiError>((r, post_commit.into_inner()))
+    })?;
+    for hook in hooks {
+        hook();
+    }
+    Ok(r)
 }
 
 /// Throws a draft away (`dropped`). Check order: `409` if missing or another workspace; `403`
@@ -810,5 +833,126 @@ mod tests {
         let long = "一".repeat(41);
         assert_eq!(show(&long), format!("{}…", "一".repeat(40)));
         assert_eq!(show(&"a".repeat(40)), "a".repeat(40));
+    }
+
+    #[test]
+    fn after_commit_runs_only_after_apply_and_undo_commit_and_drops_on_rollback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use serde_json::{Value, json};
+        use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+        use super::{ChangeOp, OpCx, apply, undo};
+        use crate::{
+            ApiError, ApiResult,
+            testkit::{ME, TestEnv, WS, caller},
+        };
+
+        struct HookOp(Arc<AtomicUsize>);
+        impl ChangeOp for HookOp {
+            fn apply(
+                &self,
+                tx: &mut steve_store::W<'_>,
+                cx: &OpCx,
+                op: &Value,
+            ) -> ApiResult<Value> {
+                let c = self.0.clone();
+                // Must still be 0 inside the active write tx even if an earlier op queued a hook.
+                assert_eq!(c.load(Ordering::SeqCst), 0);
+                cx.after_commit(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx;
+                if op["fail"].as_bool() == Some(true) {
+                    return Err(ApiError::conflict("abort tx"));
+                }
+                Ok(Value::Null)
+            }
+
+            fn undo(
+                &self,
+                _tx: &mut steve_store::W<'_>,
+                cx: &OpCx,
+                op: &Value,
+                _before: &Value,
+            ) -> ApiResult<()> {
+                let c = self.0.clone();
+                cx.after_commit(move || {
+                    c.fetch_add(10, Ordering::SeqCst);
+                });
+                if op["fail_undo"].as_bool() == Some(true) {
+                    return Err(ApiError::conflict("abort undo tx"));
+                }
+                Ok(())
+            }
+        }
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_reg = fired.clone();
+        let env = TestEnv::new(move |r| {
+            r.op("hook.test", Box::new(HookOp(fired_reg.clone())));
+        });
+        let who = caller(WS, ME);
+
+        let fail_id = env
+            .store()
+            .write(|tx| {
+                ChangeSets(tx).create(
+                    WS,
+                    &NewChangeset {
+                        target_type: "test".into(),
+                        target_id: None,
+                        target_revision: None,
+                        title: "rollback".into(),
+                        href: "#/".into(),
+                        changes: vec![],
+                        ops: vec![
+                            json!({"op": "hook.test"}),
+                            json!({"op": "hook.test", "fail": true}),
+                        ],
+                        origin: "test".into(),
+                        request: String::new(),
+                        basis: String::new(),
+                        created_by: ME.into(),
+                    },
+                )
+            })
+            .unwrap()
+            .id;
+        assert!(apply(&env.modules, &who, &fail_id).is_err());
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "rolled-back apply must drop post-commit hooks"
+        );
+
+        let ok_id = env
+            .store()
+            .write(|tx| {
+                ChangeSets(tx).create(
+                    WS,
+                    &NewChangeset {
+                        target_type: "test".into(),
+                        target_id: None,
+                        target_revision: None,
+                        title: "commit".into(),
+                        href: "#/".into(),
+                        changes: vec![],
+                        ops: vec![json!({"op": "hook.test"})],
+                        origin: "test".into(),
+                        request: String::new(),
+                        basis: String::new(),
+                        created_by: ME.into(),
+                    },
+                )
+            })
+            .unwrap()
+            .id;
+        apply(&env.modules, &who, &ok_id).unwrap();
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        undo(&env.modules, &who, &ok_id).unwrap();
+        assert_eq!(fired.load(Ordering::SeqCst), 11);
     }
 }

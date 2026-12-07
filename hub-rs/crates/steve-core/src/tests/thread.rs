@@ -512,7 +512,7 @@ async fn following_steves_proposal_drafts_new_and_existing_bots_from_it() {
             "steve",
             "建议补齐分工：新增「设计」Bot 负责交互方案；开发 Bot 交付要附复现步骤。",
             None,
-            None,
+            Some(&json!({"origin": "msg_proposal_q"})),
         )
         .unwrap();
     k.gw.set(|p, _| {

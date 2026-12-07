@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use serde_json::Value;
 use steve_core::{Core, ItemAction};
 use steve_modules::Modules;
 use steve_store::Store;
@@ -142,20 +141,6 @@ impl steve_flow::Core for FlowCore {
         let (c, id) = (self.core.clone(), item_id.to_string());
         blocking(move || {
             c.item_action(&id, ItemAction::Resume, "steve")
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
-        .await
-    }
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String> {
-        let (s, ws, text) = (
-            self.core.store().store().clone(),
-            ws.to_string(),
-            text.to_string(),
-        );
-        blocking(move || {
-            s.messages()
-                .add(&ws, "steve", &text, None, &meta, "steve")
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })

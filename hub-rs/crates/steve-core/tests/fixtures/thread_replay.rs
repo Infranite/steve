@@ -667,7 +667,13 @@ async fn w34_thread_replay_core_submit_07_cross_ws_reply_to_rejected() {
     let ws2 = second_ws(&k);
     let foreign_msg = k
         .db()
-        .message_add(&ws2, "steve", "外部工作区消息", None, None)
+        .message_add(
+            &ws2,
+            "steve",
+            "外部工作区消息",
+            None,
+            Some(&json!({"origin": "msg_foreign_q"})),
+        )
         .unwrap();
     set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "ok");
     let res = k.core.say_to(
@@ -779,7 +785,7 @@ async fn w34_thread_replay_core_submit_10_a2ui_double_submit_idempotent() {
             "steve",
             "请确认：\n```a2ui\n{\"surfaceId\":\"surf1\"}\n```",
             None,
-            None,
+            Some(&json!({"origin": "msg_a2ui_q"})),
         )
         .unwrap();
     let act = A2uiAction {
