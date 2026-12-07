@@ -1944,7 +1944,7 @@ fn decision_to_obj(decision: &Decision) -> Result<Obj, ApiError> {
 }
 
 fn decision_handled() -> ApiError {
-    ApiError::Json(409, steve_i18n::t!("core.decision.handled"))
+    ApiError::Json(409, steve_i18n::t!("hub.decision.handled"))
 }
 
 fn require_owner_tx(

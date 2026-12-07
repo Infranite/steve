@@ -59,6 +59,7 @@
   "hub.check.principal_state": "STEVE_PRINCIPAL_STATE=on（默认）：新会话用各自独立的 harness 目录，已有会话沿用记录下来的状态。每个主体的会话都用 harness 在所在 Node 上自己的登录（不会复制），所以请在 Node 上让各 harness 自己登录；Steve 从不配置模型提供方或密钥。见 docs/deployment.md#harness-setup。STEVE_PRINCIPAL_STATE=off 只让新会话回到共用状态。",
   "hub.check.tailcat_missing": "STEVE_TAILCAT：tailcat 可执行文件不在 %{tailcat}；请确保 tailcat 在 PATH 中，或把 STEVE_TAILCAT 设成绝对路径",
   "hub.check.unconfined": "STEVE_CONFINE：运行不会放进沙箱：%{why}",
+  "hub.decision.handled": "这个决定已经处理过了",
   "hub.decision_q.remember": "记住这条吗？%{text}",
   "hub.decision_q.save_memory": "存为长期记忆吗？%{text}",
   "hub.decision_q.save_record": "存为知识条目吗？%{text}",

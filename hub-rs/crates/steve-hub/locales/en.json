@@ -59,6 +59,7 @@
   "hub.check.principal_state": "STEVE_PRINCIPAL_STATE=on (default): new sessions use a separate harness directory; existing sessions keep their recorded state. Every principal's session uses the harness's own sign-in on its Node (never a copy), so sign each harness in on the Node itself; Steve never configures a model provider or key. See docs/deployment.md#harness-setup. STEVE_PRINCIPAL_STATE=off restores shared state for new sessions only.",
   "hub.check.tailcat_missing": "STEVE_TAILCAT: tailcat executable is unavailable at %{tailcat}; install tailcat on PATH or set STEVE_TAILCAT to its absolute path",
   "hub.check.unconfined": "STEVE_CONFINE: runs will not be sandboxed: %{why}",
+  "hub.decision.handled": "This decision has already been handled",
   "hub.decision_q.remember": "Remember this? %{text}",
   "hub.decision_q.save_memory": "Save as a long-term memory? %{text}",
   "hub.decision_q.save_record": "Save as a knowledge entry? %{text}",
