@@ -1269,7 +1269,7 @@ export const decideCards = (views = openDecisions()): Orphan[] => pendingCards(v
 /** Open non-memory decision cards attached to `item`, with `preferDecisionId` placed first when present. */
 export const itemDecisionCards = (
   item: Item,
-  decisions: readonly DecisionView[] = decisionsForItem(item.id),
+  decisions: readonly DecisionView[],
   preferDecisionId?: string | null,
 ): Orphan[] => {
   const matched = decisions.filter((d) => d.status === "open" && d.item_id === item.id)

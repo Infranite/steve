@@ -20,6 +20,7 @@ import { ChannelConversationLinks } from "@/channels/open-in-app"
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
+import { inboxDecisionHref } from "@/inbox-link"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
@@ -283,7 +284,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
   }
   if (hasOwnBody(w)) {
     if (where === "inline") return null
-    const href = i.id ? "#/items/" + i.id : "#/inbox"
+    const href = i.id ? "#/items/" + i.id : inboxDecisionHref(w.decision)
     return { d: { ...base, detail: <div className="type-footnote text-muted-foreground">{tr("core:card.openToAnswerSub")}</div>, options: [opt("open", tr("core:card.openToAnswer"))], own: false }, answer: () => { location.hash = href } }
   }
   if (isToolCall(w)) {

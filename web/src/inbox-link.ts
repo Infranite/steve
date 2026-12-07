@@ -1,5 +1,11 @@
 export const INBOX_FOCUS_PARAM = "focus"
 
+/** Focus highlight ring applied when `#/inbox?focus=<id>` scrolls to a decision card or settled row. */
+export const FOCUSED_CARD_RING_CLS = "ring-2 ring-blue/70 ring-offset-2 ring-offset-background"
+
+/** How long a focused card keeps its highlight ring after scrolling into view. */
+export const FOCUS_HIGHLIGHT_DURATION_MS = 2400
+
 /** Canonical hash link opening the 「待我决定」 page scrolled to and highlighting `decisionId`. */
 export function inboxDecisionHref(decisionId: string): string {
   const id = decisionId.trim()

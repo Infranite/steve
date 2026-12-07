@@ -943,6 +943,7 @@ export default {
     hideRail: "收起今天",
     showRail: "展开今天",
     openDetail: "打开完整事项详情",
+    openSessionDetail: "打开完整会话详情",
     clearSelection: "回到今天",
     tabListLabel: "事项详情视图",
     tabs: {

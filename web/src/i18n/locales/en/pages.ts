@@ -979,6 +979,7 @@ export default {
     hideRail: "Hide Today",
     showRail: "Show Today",
     openDetail: "Open item details",
+    openSessionDetail: "Open session details",
     clearSelection: "Back to Today",
     tabListLabel: "Item detail view",
     tabs: {

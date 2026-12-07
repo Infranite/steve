@@ -11,6 +11,8 @@ import { clip } from "@/thread/topics"
 import { Chips, Empty, go, Group, ItemNo, permissionQuestion, RelNote, SectionLabel } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor, type Actor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { FOCUSED_CARD_RING_CLS } from "@/inbox-link"
+import { reducedMotion } from "@/lib/motion"
 
 /* 已处理: the decisions of the last 7 days, read back to check what was decided and by whom. A day holds one row per
  * item, the latest outcome first, so an item that stalled ten times is one line, not ten; the row opens to every
@@ -44,13 +46,33 @@ function Outcome({ d, who, actor, extra, line }: { d: Done; who: Who; actor: Act
   )
 }
 
-function ItemDay({ id, xs, focusDecisionId }: { id: string; xs: Entry[]; focusDecisionId?: string | null }) {
+function ItemDay({
+  id,
+  xs,
+  focusDecisionId,
+  highlightedId,
+  onFocusLanded,
+}: {
+  id: string
+  xs: Entry[]
+  focusDecisionId?: string | null
+  highlightedId?: string | null
+  onFocusLanded?: (id: string) => void
+}) {
   const t = useT()
   const hasFocus = !!focusDecisionId && xs.some((x) => x.d.decision === focusDecisionId)
   const [open, setOpen] = useState(hasFocus)
+  const focusedRef = useRef<HTMLDivElement>(null)
+  const scrolledIdRef = useRef<string | null>(null)
   useEffect(() => {
     if (hasFocus) setOpen(true)
   }, [hasFocus])
+  useEffect(() => {
+    if (!open || !hasFocus || !focusDecisionId || scrolledIdRef.current === focusDecisionId || !focusedRef.current) return
+    scrolledIdRef.current = focusDecisionId
+    focusedRef.current.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "center" })
+    onFocusLanded?.(focusDecisionId)
+  }, [open, hasFocus, focusDecisionId, onFocusLanded])
   const last = xs[0], item = getItem(id)
   const title = item?.t ?? clip(permissionQuestion(last.d.q), 60)
   const more = xs.length - 1
@@ -70,15 +92,17 @@ function ItemDay({ id, xs, focusDecisionId }: { id: string; xs: Entry[]; focusDe
       </button>
       {open && <div className="anim-in mb-2 ml-[1.625rem] flex flex-col gap-3 border-l border-border pl-4 pt-1">
         {xs.map(({ d, who, actor, extra }) => {
-          const focused = focusDecisionId === d.decision
+          const isTarget = focusDecisionId === d.decision
+          const focused = highlightedId === d.decision
           return (
           <div
             key={d.decision}
-            data-decision-id={d.decision}
+            ref={isTarget ? focusedRef : undefined}
+            data-done-decision-id={d.decision}
             data-decision-focused={focused ? "true" : undefined}
             className={cn(
               "flex min-w-0 items-start gap-3 scroll-mt-6 rounded-md transition-shadow duration-300",
-              focused && "-mx-2 px-2 py-1 ring-2 ring-blue/70 ring-offset-2 ring-offset-background",
+              focused && cn("-mx-2 px-2 py-1", FOCUSED_CARD_RING_CLS),
             )}
           >
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -99,7 +123,15 @@ function ItemDay({ id, xs, focusDecisionId }: { id: string; xs: Entry[]; focusDe
   )
 }
 
-export function InboxDone({ focusDecisionId = null }: { focusDecisionId?: string | null }) {
+export function InboxDone({
+  focusDecisionId = null,
+  highlightedId = focusDecisionId,
+  onFocusLanded,
+}: {
+  focusDecisionId?: string | null
+  highlightedId?: string | null
+  onFocusLanded?: (id: string) => void
+}) {
   useSettledVersion()
   useShellStore()
   const t = useT()
@@ -160,7 +192,7 @@ export function InboxDone({ focusDecisionId = null }: { focusDecisionId?: string
       {days.map(([day, items]) => (
         <section key={day} className="anim-in">
           {day && <SectionLabel className="mb-1 text-tertiary">{day}</SectionLabel>}
-          <Group>{[...items].map(([id, g]) => <ItemDay key={id} id={g[0].d.id} xs={g} focusDecisionId={focusDecisionId} />)}</Group>
+          <Group>{[...items].map(([id, g]) => <ItemDay key={id} id={g[0].d.id} xs={g} focusDecisionId={focusDecisionId} highlightedId={highlightedId} onFocusLanded={onFocusLanded} />)}</Group>
         </section>))}
     </div>
     {hasMoreSettled() && <Button className="mt-4" variant="outline" disabled={loading} onClick={() => void more()}>{t("views:inbox.loadMore")}</Button>}
