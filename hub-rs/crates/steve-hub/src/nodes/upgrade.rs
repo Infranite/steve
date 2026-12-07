@@ -7001,7 +7001,7 @@ mod tests {
             }
             async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
                 let mut res = self.base.probe_build().await?;
-                res.running = self.running_turns.load(Ordering::SeqCst) as u32;
+                res.running = self.running_turns.load(Ordering::SeqCst) as u64;
                 Ok(res)
             }
             async fn upgrade_stage(&self, upgrade: NodeUpgrade) -> ApiResult<NodeUpgradeState> {
