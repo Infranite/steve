@@ -6080,7 +6080,7 @@ mod tests {
             &"b".repeat(40),
             "2.0.0",
             "switching",
-            50,
+            now() + 1,
         );
         drain_f
             .store
