@@ -35,8 +35,9 @@ try {
     await page.goto(base + "/test/fixtures/chat-layout.html")
     await page.locator('[data-msg="answer"]').waitFor()
     await page.waitForTimeout(400)
-    // Keyboard users must see the action they have focused, without requiring hover.
+    // Keyboard users must see the action they have focused (and quiet timestamp), without requiring hover.
     const actions = page.locator('[data-msg="answer"] [data-msg-actions]')
+    assert.equal(await actions.locator("[data-msg-time]").count(), 1)
     await actions.getByRole("button", { name: "复制", exact: true }).focus()
     await page.waitForFunction(() => {
       const actions = document.querySelector('[data-msg="answer"] [data-msg-actions]')
@@ -64,6 +65,9 @@ try {
       const expected = getComputedStyle(document.body).color
       return [...document.querySelectorAll("[data-hero] .type-headline, [data-me-msg] .md")].every(el => getComputedStyle(el).color === expected)
     }, null, { timeout: 3000 })
+    assert.equal(await page.locator("[data-me-msg] [data-actor-avatar]").count(), 0, "owner bubble omits avatar")
+    assert.equal(await page.locator("[data-chat-messages]").evaluate(el => getComputedStyle(el).maxWidth), "840px")
+    assert.equal(await page.locator("[data-chat-input]").evaluate(el => getComputedStyle(el).maxWidth), "840px")
     await page.waitForTimeout(250)
     if (shots) await page.screenshot({ path: `${shots}/chat-${width}-${theme}.png`, animations: "disabled" })
     // A long reply may scroll inside its code/table, but never widen the document.
@@ -133,9 +137,11 @@ try {
     await page.locator('[data-item-card="ST-47"]').waitFor()
     await page.waitForTimeout(400)
     if (shots) await page.screenshot({ path: `${shots}/chat-rich-${width}-${theme}.png`, animations: "disabled" })
-    // Steve's name heads a run of his messages once; a quote of the message right above is left out.
-    assert.equal(await page.locator('[data-msg="offer"] [data-chat-author]').count(), 1)
-    assert.equal(await page.locator('[data-msg="upd"] [data-chat-author]').count(), 0)
+    // Steve's replies read as body text with no avatar or author header; a quote of the message right above is left out.
+    assert.equal(await page.locator("[data-chat-author]").count(), 0)
+    assert.equal(await page.locator('[data-msg="offer"] [data-steve-msg]').count(), 1)
+    assert.equal(await page.locator('[data-msg="offer"] [data-actor-avatar]').count(), 0)
+    assert.equal(await page.locator('[data-msg="upd"] [data-actor-avatar]').count(), 0)
     assert.ok(await page.locator("[data-notice-line]").evaluate(el => el.scrollWidth <= el.clientWidth), "a long link in a notice wraps")
     for (const sel of ["[data-chat-scroll]", ...(width === 1440 ? ['[data-rail="aside"]'] : [])]) {
       const pane = page.locator(sel)
@@ -163,5 +169,5 @@ try {
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "keyboard actions", "steps disclosure", "draft reload", "slash menu", "steady header", "long Markdown overflow", "follow new messages at the bottom", "no sideways scroll", "rail/sheet", "thinking and stop", "empty conversation", "one name per run of replies"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "keyboard actions", "steps disclosure", "draft reload", "slash menu", "steady header", "long Markdown overflow", "follow new messages at the bottom", "no sideways scroll", "rail/sheet", "thinking and stop", "empty conversation", "body-text Steve replies & 840px column"] }))
 } finally { await browser.close() }

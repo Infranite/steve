@@ -795,7 +795,7 @@ test("ImRow uses single card frame without outer bubble chrome for standalone ca
   const imSrc = readFileSync(new URL("../src/channels/im.tsx", import.meta.url), "utf8")
   assert.match(imSrc, /isStandaloneCardMessage\(r\)/)
   assert.match(imSrc, /data-im-card-frame/)
-  assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
+  assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*isSteve\b/)
 })
 
 test("ReactionPills displays actor names visibly and summarizes overflow and unnamed reactors", () => {

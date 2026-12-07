@@ -470,6 +470,16 @@ try {
 
     await page.goto(`${base}/#/`)
     await page.locator('[data-chat-right-panel="today"]').waitFor()
+    const headerGeo1512 = await page.evaluate(() => {
+      const h = document.querySelector("[data-chat-header]")?.getBoundingClientRect()
+      const dot = document.querySelector("[data-hero-status-dot]")
+      const label = document.querySelector("[data-hero-label]")?.textContent?.trim() ?? ""
+      return { h: h?.height ?? 0, hasDot: Boolean(dot), state: dot?.getAttribute("data-hero-state") ?? "", label }
+    })
+    assert.ok(headerGeo1512.h > 0 && headerGeo1512.h <= 54, `desktop header must stay compact single row, got ${headerGeo1512.h}`)
+    assert.equal(headerGeo1512.hasDot, true, "hero avatar must render semantic status dot")
+    assert.equal(headerGeo1512.state, "idle", `expected idle hero state on quiet home, got ${headerGeo1512.state}`)
+    assert.ok(headerGeo1512.label.length > 0, "accessible hero status label must remain populated")
     await page.locator('[data-chat-right-now-line]').waitFor()
     const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
     assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)

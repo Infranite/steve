@@ -248,8 +248,63 @@ try {
       assert.equal(await tabs.locator('[data-channel="con_bot"]').getAttribute("aria-current"), "page")
       assert.equal(await tabs.locator('[data-channel="steve"]').getAttribute("href"), "#/")
       assert.equal(await tabs.locator('[data-channel="all"]').getAttribute("href"), "#/im")
+      const headerGeo = await page.evaluate(() => {
+        const header = document.querySelector("[data-chat-header]")
+        const tabsEl = document.querySelector("[data-channel-tabs]")
+        const heroEl = document.querySelector("[data-hero]")
+        const railEl = document.querySelector("[data-rail-toggle]")
+        const dotEl = document.querySelector("[data-hero-status-dot]")
+        const hr = header?.getBoundingClientRect()
+        const tr = tabsEl?.getBoundingClientRect()
+        const her = heroEl?.getBoundingClientRect()
+        const rr = railEl?.getBoundingClientRect()
+        return {
+          insideHeader: Boolean(header && tabsEl && header.contains(tabsEl)),
+          headerH: hr?.height ?? 0,
+          headerTop: hr?.top ?? 0,
+          headerBottom: hr?.bottom ?? 0,
+          headerRight: hr?.right ?? 0,
+          tabsTop: tr?.top ?? 0,
+          tabsBottom: tr?.bottom ?? 0,
+          heroBottom: her?.bottom ?? 0,
+          railTop: rr?.top ?? 0,
+          railW: rr?.width ?? 0,
+          railRight: rr?.right ?? 0,
+          hasDot: Boolean(dotEl),
+        }
+      })
+      assert.equal(headerGeo.insideHeader, true, "ChannelTabs must live inside [data-chat-header]")
+      assert.equal(headerGeo.hasDot, true, "Hero must render avatar status dot")
+      if (width >= 640) {
+        assert.ok(headerGeo.headerH <= 54, `desktop merged header height=${headerGeo.headerH} > 54`)
+        assert.ok(headerGeo.tabsTop >= headerGeo.headerTop - 1 && headerGeo.tabsBottom <= headerGeo.headerBottom + 1, `tabs must align inside desktop header: ${JSON.stringify(headerGeo)}`)
+        assert.ok(headerGeo.railW >= 56 && headerGeo.railRight <= headerGeo.headerRight + 1, `rail toggle must not be squeezed: ${JSON.stringify(headerGeo)}`)
+        await tabs.locator('[data-channel="steve"]').focus()
+        const tabStops = []
+        for (let step = 0; step < 3; step += 1) {
+          await page.keyboard.press("Tab")
+          tabStops.push(await page.evaluate(() => document.activeElement?.getAttribute("data-channel") ?? (document.activeElement?.hasAttribute("data-channel-identity") ? "identity" : "")))
+        }
+        assert.deepEqual(tabStops, ["con_bot", "identity", "all"], `keyboard Tab must traverse channel tabs and identity menu: ${JSON.stringify(tabStops)}`)
+      } else {
+        assert.ok(headerGeo.headerH > 54 && headerGeo.headerH <= 104, `mobile header must wrap cleanly into 2 compact rows, got height=${headerGeo.headerH}`)
+        assert.ok(headerGeo.tabsTop >= headerGeo.heroBottom - 2, `mobile tabs must wrap cleanly below Hero: ${JSON.stringify(headerGeo)}`)
+        assert.ok(headerGeo.railTop < headerGeo.tabsTop, `mobile rail toggle must stay on top row: ${JSON.stringify(headerGeo)}`)
+      }
       // every message of the chat by time, each once, as the chat reads: no one here is you, so all on the left
       await page.locator('[data-record="in"][data-msg="cm_ai"]').waitFor()
+      assert.equal(await page.locator("[data-im-timeline]").evaluate((el) => getComputedStyle(el).maxWidth), "840px")
+      // human speakers retain avatar and name; Steve's replies render as body text with no avatar/name/bubble
+      assert.match(await page.locator('[data-msg="cm_in1"] [data-im-sender]').innerText(), /李雷/)
+      assert.equal(await page.locator('[data-msg="cm_in1"] [data-actor-avatar]').count(), 1)
+      assert.match(await page.locator('[data-msg="cm_q2"] [data-im-sender]').innerText(), /韩梅梅/)
+      assert.equal(await page.locator('[data-msg="cm_q2"] [data-actor-avatar]').count(), 1)
+      const steveOut = page.locator('[data-msg="cm_out1"]')
+      assert.notEqual(await steveOut.getAttribute("data-im-steve"), null)
+      assert.equal(await steveOut.locator("[data-im-sender]").count(), 0)
+      assert.equal(await steveOut.locator("[data-actor-avatar]").count(), 0)
+      assert.equal(await steveOut.locator("[data-msg-time]").count(), 1)
+      assert.equal(await steveOut.locator("[data-im-bubble]").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)")
       // #4: cold opening #/c/chan:sp_ops never fires an unfiltered "" list request before badge.connection resolves
       assert.ok(!lists.includes(""), `unexpected unfiltered list request on cold open: ${JSON.stringify(lists)}`)
       // #2: short message's StepsBlock uses full row width instead of squishing to bubble width
@@ -464,5 +519,63 @@ try {
       checks++
     } catch (e) { if (shots) await page.screenshot({ path: `${shots}/channel-record-failure-${width}.png`, fullPage: true }); console.error(errors); throw e } finally { await page.close() }
   }
-  console.log(JSON.stringify({ passed: true, widths: [1280, 390], checks, source: "fixture-only; no real Hub" }))
+  // Overflow channels on narrow desktop: inline horizontal scroll with edge fade without squeezing right controls
+  {
+    const overflowChannels = [
+      ...channels,
+      { connection: "con_slack", name: "Engineering Operations", provider: "Slack", mode: "bot", status: "ok", conversations: 4, unread: 14 },
+      { connection: "con_discord", name: "OnCall Escalations", provider: "Discord", mode: "bot", status: "ok", conversations: 2, unread: 5 },
+      { connection: "con_teams", name: "Release Pipelines", provider: "Teams", mode: "bot", status: "ok", conversations: 1, unread: 1 },
+      { connection: "con_matrix", name: "Infrastructure Matrix", provider: "Matrix", mode: "bot", status: "ok", conversations: 1, unread: 3 },
+      { connection: "con_telegram", name: "Support Triage", provider: "Telegram", mode: "bot", status: "ok", conversations: 2, unread: 7 },
+    ]
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN", reducedMotion: "reduce" })
+    page.setDefaultTimeout(12000)
+    const errors = []
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.route("**/*", async (route) => {
+      const req = route.request(), u = new URL(req.url())
+      if (u.origin !== base) return route.abort()
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = decodeURIComponent(u.pathname)
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: overflowChannels } })
+      if (p === "/api/conversations/chan:sp_ops/messages") return route.fulfill({ json: { conversation: badge, messages } })
+      if (p === "/api/conversations/chan:sp_ops/record") return route.fulfill({ json: { records: page1, has_more: false, next: null } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [row("sp_ops", "运维群", { unread: 2 })], total: 1, has_more: false, next_offset: null } })
+      return route.fulfill({ status: 404, json: {} })
+    })
+    try {
+      await page.goto(base + "/test/fixtures/chat-layout.html?conv=chan:sp_ops")
+      const tabs = page.locator("[data-channel-tabs]")
+      await tabs.waitFor()
+      await page.waitForFunction(() => (document.querySelector("[data-channel-tabs]")?.getAttribute("data-more") ?? "").includes("end"))
+      const geo = await page.evaluate(() => {
+        const header = document.querySelector("[data-chat-header]")
+        const tabsEl = document.querySelector("[data-channel-tabs]")
+        const railEl = document.querySelector("[data-rail-toggle]")
+        const hr = header.getBoundingClientRect()
+        const rr = railEl.getBoundingClientRect()
+        return {
+          headerH: hr.height,
+          scrollW: tabsEl.scrollWidth,
+          clientW: tabsEl.clientWidth,
+          more: tabsEl.getAttribute("data-more") ?? "",
+          railW: rr.width,
+          railRight: rr.right,
+          headerRight: hr.right,
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        }
+      })
+      assert.ok(geo.headerH <= 54, `overflow header must stay single row, got ${geo.headerH}`)
+      assert.ok(geo.scrollW > geo.clientW + 20, `overflow tabs must scroll horizontally: ${JSON.stringify(geo)}`)
+      assert.ok(geo.more.includes("end"), `overflow tabs must mark data-more=end: ${JSON.stringify(geo)}`)
+      assert.ok(geo.railW >= 56 && geo.railRight <= geo.headerRight + 1, `overflow must not squeeze right rail toggle: ${JSON.stringify(geo)}`)
+      assert.equal(geo.docOverflow, false, "overflow header must not cause document horizontal scroll")
+      assert.deepEqual(errors, [])
+      checks++
+    } finally {
+      await page.close()
+    }
+  }
+  console.log(JSON.stringify({ passed: true, widths: [1280, 390, "1280-overflow"], checks, source: "fixture-only; no real Hub" }))
 } finally { await browser.close() }

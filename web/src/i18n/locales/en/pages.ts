@@ -414,6 +414,7 @@ export default {
     waiting_other: "{{count}} waiting on your decision",
     doing: { route: "Understanding", answer: "Thinking", research: "Looking it up", item: "Creating an item", config: "Drafting changes", supplement: "Passing it to the item", reply: "Replying" },
     idle: "Idle",
+    heroStatus: "{{name}} · {{status}}",
     quote: "Quote reply",
     quoteTo: "Quote reply, sent to {{item}}",
     makeItem: "Make an item",
