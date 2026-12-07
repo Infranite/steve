@@ -73,6 +73,10 @@ function RunLine({ run }: { run: RNodeUpgradeRun }) {
 const KB = 1024
 const RATE_MIN_KB = NODE_UPGRADE_RATE_LIMIT_MIN_BPS / KB
 const RATE_MAX_KB = NODE_UPGRADE_RATE_LIMIT_MAX_BPS / KB
+/** Default custom throttle prefilled when switching from unlimited (gentle midpoint below 1 MB/s). */
+const DEFAULT_CUSTOM_RATE_KB = 512
+/** Increment step for the custom throttle field, aligned with `RATE_MIN_KB` (64 KB/s). */
+const CUSTOM_RATE_STEP_KB = 64
 const isPresetRate = (bps: number | null | undefined) =>
   bps != null && (UPGRADE_RATE_LIMIT_PRESETS_BPS as readonly number[]).includes(bps)
 
@@ -87,11 +91,11 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
   const c = upgradeCard(v, effectiveHub), node = v.node, u = node?.upgrade
   const storedRate = u?.rate_limit_bps ?? null
   const [customMode, setCustomMode] = useState(() => storedRate != null && !isPresetRate(storedRate))
-  const [customKb, setCustomKb] = useState<number | null>(() => (storedRate != null ? Math.round(storedRate / KB) : 512))
+  const [customKb, setCustomKb] = useState<number | null>(() => (storedRate != null ? Math.round(storedRate / KB) : DEFAULT_CUSTOM_RATE_KB))
   useEffect(() => {
     const next = u?.rate_limit_bps ?? null
     setCustomMode(next != null && !isPresetRate(next))
-    setCustomKb(next != null ? Math.round(next / KB) : 512)
+    setCustomKb(next != null ? Math.round(next / KB) : DEFAULT_CUSTOM_RATE_KB)
   }, [u?.rate_limit_bps])
   const now = useNow(c.kind === "builtInUpdating" && !c.updating.switching && c.updating.running > 0)
   /* the Hub's own Node is the Hub's build: when an older local service Node is draining, show
@@ -329,7 +333,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
                           if (storedRate != null) void actions.setUpgradeRateLimit(null)
                         } else if (choice === "custom") {
                           setCustomMode(true)
-                          setCustomKb(storedRate != null ? Math.round(storedRate / KB) : 512)
+                          setCustomKb(storedRate != null ? Math.round(storedRate / KB) : DEFAULT_CUSTOM_RATE_KB)
                         } else {
                           const nextBps = Number(choice)
                           setCustomMode(false)
@@ -349,7 +353,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
                           size="sm"
                           min={RATE_MIN_KB}
                           max={RATE_MAX_KB}
-                          step={64}
+                          step={CUSTOM_RATE_STEP_KB}
                           unit="KB/s"
                           value={customKb}
                           onValueChange={setCustomKb}

@@ -1019,7 +1019,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_hub_node_upgrade_abandon_reconcile_total",
         Count,
-        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, status_error, abandon_error, timeout).",
+        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, store_error, status_error, status_timeout, abandon_error, abandon_timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_rpc_total",
+        Count,
+        "Best-effort abandon switch RPCs sent to Nodes across upgrade termination paths. Labels: site (cancel, drain_timeout, switch_refused, settle, phase_write), outcome (ok, error, timeout).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_auto_retries_total",
@@ -1045,11 +1050,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_upgrade_bundle_cleanup_runs_total",
         Count,
         "Executions of unreferenced Node upgrade bundle cleanup. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
-    ),
-    MetricSpec::counter(
-        "steve_hub_node_upgrade_cancel_abandon_total",
-        Count,
-        "Abandon switch RPCs sent to Nodes when cancelling an active upgrade. Label: outcome (ok, error, timeout).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_cancel_total",

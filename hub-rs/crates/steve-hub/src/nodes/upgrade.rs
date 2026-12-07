@@ -65,9 +65,10 @@ const WAITING: &[&str] = &["preparing", "staging", "staged", "draining"];
 /// Hard per-Node deadline for `probe_build` RPCs: bounded well below the 30 s WebSocket
 /// `dead_after` window so a half-open or hanging link fails fast without stalling fleet sweeps.
 pub const BUILD_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Hard deadline when asking a paired Node to abandon an interrupted upgrade over its WS link.
-/// Matches [`BUILD_PROBE_TIMEOUT`] so an unresponsive Node cannot stall an owner HTTP request.
-const CANCEL_ABANDON_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard per-Node deadline for best-effort abandon `upgrade_switch` and reconciliation
+/// `upgrade_status` RPCs over the WS link. Matches [`BUILD_PROBE_TIMEOUT`] so an unresponsive
+/// Node cannot stall owner requests or fleet sweeps.
+const ABANDON_RPC_TIMEOUT: Duration = BUILD_PROBE_TIMEOUT;
 /// How long a cached `probe_build` observation counts as fresh before `GET /api/nodes` marks the
 /// cached build info stale.
 const BUILD_PROBE_FRESH_MS: i64 = 5 * 60 * 1_000;
@@ -271,6 +272,28 @@ impl BundleCleanupTrigger {
     }
 }
 
+/// Closed call-site label for `steve_hub_node_upgrade_abandon_rpc_total{site, outcome}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbandonSite {
+    Cancel,
+    DrainTimeout,
+    SwitchRefused,
+    Settle,
+    PhaseWrite,
+}
+
+impl AbandonSite {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::DrainTimeout => "drain_timeout",
+            Self::SwitchRefused => "switch_refused",
+            Self::Settle => "settle",
+            Self::PhaseWrite => "phase_write",
+        }
+    }
+}
+
 /// Counts of bundles reclaimed and protected during one cleanup pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BundleCleanupReport {
@@ -370,13 +393,11 @@ async fn wait_for_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Any Hub-settled upgrade row may still have a pre-switch `staging`/`staged` record on the Node
+/// (including `unknown` rows after a Hub restart or `failed` rows from a phase-write error);
+/// whether an abandon RPC is actually sent is decided by the Node's live `upgrade_status`.
 fn needs_abandon_reconcile(row: &UpgradeRow) -> bool {
-    row.phase == "abandoned"
-        || (row.phase == "failed"
-            && row.failure.as_ref().is_some_and(|f| {
-                matches!(f.step, NodeUpgradeStep::Staging | NodeUpgradeStep::Draining)
-                    || f.code == NodeUpgradeFailureCode::SwitchRefused
-            }))
+    UPGRADE_DONE.contains(&row.phase.as_str())
 }
 
 fn phase_write_error(step: NodeUpgradeStep, message: String) -> Box<UpgradeEndError> {
@@ -982,9 +1003,10 @@ impl Upgrades {
         operation: &OperationId,
         op: &str,
         node: &str,
+        site: AbandonSite,
     ) -> bool {
         let res = tokio::time::timeout(
-            CANCEL_ABANDON_RPC_TIMEOUT,
+            ABANDON_RPC_TIMEOUT,
             d.upgrade_switch(UpgradeSwitch {
                 operation: operation.clone(),
                 abandon: true,
@@ -995,14 +1017,15 @@ impl Upgrades {
         let (outcome, cleared) = match &res {
             Ok(Ok(_)) => ("ok", true),
             Ok(Err(e)) => {
-                tracing::warn!(node, op, error = %e, "node upgrade abandon RPC failed");
+                tracing::warn!(node, op, site = site.as_str(), error = %e, "node upgrade abandon RPC failed");
                 ("error", false)
             }
             Err(_) => {
                 tracing::warn!(
                     node,
                     op,
-                    timeout_ms = CANCEL_ABANDON_RPC_TIMEOUT.as_millis() as u64,
+                    site = site.as_str(),
+                    timeout_ms = ABANDON_RPC_TIMEOUT.as_millis() as u64,
                     "node upgrade abandon RPC timed out"
                 );
                 ("timeout", false)
@@ -1015,7 +1038,8 @@ impl Upgrades {
                 .insert(node.to_string(), op.to_string());
         }
         metrics::counter!(
-            "steve_hub_node_upgrade_cancel_abandon_total",
+            "steve_hub_node_upgrade_abandon_rpc_total",
+            "site" => site.as_str(),
             "outcome" => outcome,
         )
         .increment(1);
@@ -1024,12 +1048,31 @@ impl Upgrades {
 
     async fn reconcile_abandon(&self, node: &str) {
         let (store, node_id) = (self.store.clone(), node.to_string());
-        let Ok(Ok(Some(latest))) = tokio::task::spawn_blocking(move || {
+        let latest = match tokio::task::spawn_blocking(move || {
             store.read(|c| store_nodes::upgrade_latest(c, &node_id))
         })
         .await
-        else {
-            return;
+        {
+            Ok(Ok(Some(row))) => row,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!(node, error = %e, "reconcile node upgrade store read failed");
+                metrics::counter!(
+                    "steve_hub_node_upgrade_abandon_reconcile_total",
+                    "outcome" => "store_error",
+                )
+                .increment(1);
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(node, error = %e, "reconcile node upgrade store read task failed");
+                metrics::counter!(
+                    "steve_hub_node_upgrade_abandon_reconcile_total",
+                    "outcome" => "store_error",
+                )
+                .increment(1);
+                return;
+            }
         };
         if !needs_abandon_reconcile(&latest) {
             return;
@@ -1049,83 +1092,81 @@ impl Upgrades {
             return;
         };
         let d = self.fleet.discovery(&node_id);
-        let outcome = match tokio::time::timeout(
-            CANCEL_ABANDON_RPC_TIMEOUT,
-            d.upgrade_status(operation.clone()),
-        )
-        .await
-        {
-            Ok(Ok(st)) if matches!(st.phase.as_str(), "staging" | "staged") => {
-                match tokio::time::timeout(
-                    CANCEL_ABANDON_RPC_TIMEOUT,
-                    d.upgrade_switch(UpgradeSwitch {
-                        operation,
-                        abandon: true,
-                        force: false,
-                    }),
-                )
+        let outcome =
+            match tokio::time::timeout(ABANDON_RPC_TIMEOUT, d.upgrade_status(operation.clone()))
                 .await
-                {
-                    Ok(Ok(_)) => {
-                        self.reconciled_abandons
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(node.to_string(), latest.operation_id.clone());
-                        "abandoned"
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!(
-                            node,
-                            op = %latest.operation_id,
-                            error = %e,
-                            "reconcile node upgrade abandon RPC failed"
-                        );
-                        "abandon_error"
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            node,
-                            op = %latest.operation_id,
-                            timeout_ms = CANCEL_ABANDON_RPC_TIMEOUT.as_millis() as u64,
-                            "reconcile node upgrade abandon RPC timed out"
-                        );
-                        "timeout"
+            {
+                Ok(Ok(st)) if matches!(st.phase.as_str(), "staging" | "staged") => {
+                    match tokio::time::timeout(
+                        ABANDON_RPC_TIMEOUT,
+                        d.upgrade_switch(UpgradeSwitch {
+                            operation,
+                            abandon: true,
+                            force: false,
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {
+                            self.reconciled_abandons
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(node.to_string(), latest.operation_id.clone());
+                            "abandoned"
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                node,
+                                op = %latest.operation_id,
+                                error = %e,
+                                "reconcile node upgrade abandon RPC failed"
+                            );
+                            "abandon_error"
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                node,
+                                op = %latest.operation_id,
+                                timeout_ms = ABANDON_RPC_TIMEOUT.as_millis() as u64,
+                                "reconcile node upgrade abandon RPC timed out"
+                            );
+                            "abandon_timeout"
+                        }
                     }
                 }
-            }
-            Ok(Ok(_)) => {
-                self.reconciled_abandons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(node.to_string(), latest.operation_id.clone());
-                "already_clear"
-            }
-            Ok(Err(e)) if e.code == Code::Invalid => {
-                self.reconciled_abandons
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(node.to_string(), latest.operation_id.clone());
-                "already_clear"
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    node,
-                    op = %latest.operation_id,
-                    error = %e,
-                    "reconcile node upgrade status RPC failed"
-                );
-                "status_error"
-            }
-            Err(_) => {
-                tracing::warn!(
-                    node,
-                    op = %latest.operation_id,
-                    timeout_ms = CANCEL_ABANDON_RPC_TIMEOUT.as_millis() as u64,
-                    "reconcile node upgrade status RPC timed out"
-                );
-                "timeout"
-            }
-        };
+                Ok(Ok(_)) => {
+                    self.reconciled_abandons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(node.to_string(), latest.operation_id.clone());
+                    "already_clear"
+                }
+                Ok(Err(e)) if e.code == Code::Invalid => {
+                    self.reconciled_abandons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(node.to_string(), latest.operation_id.clone());
+                    "already_clear"
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        node,
+                        op = %latest.operation_id,
+                        error = %e,
+                        "reconcile node upgrade status RPC failed"
+                    );
+                    "status_error"
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        node,
+                        op = %latest.operation_id,
+                        timeout_ms = ABANDON_RPC_TIMEOUT.as_millis() as u64,
+                        "reconcile node upgrade status RPC timed out"
+                    );
+                    "status_timeout"
+                }
+            };
         metrics::counter!(
             "steve_hub_node_upgrade_abandon_reconcile_total",
             "outcome" => outcome,
@@ -1203,7 +1244,7 @@ impl Upgrades {
             && let (Ok(node_id), Ok(operation)) = (NodeId::new(node), OperationId::new(&op))
         {
             let d = self.fleet.discovery(&node_id);
-            self.send_abandon_best_effort(&*d, &operation, &op, node)
+            self.send_abandon_best_effort(&*d, &operation, &op, node, AbandonSite::Cancel)
                 .await;
         }
         self.cleanup_unused_bundles(BundleCleanupTrigger::UpgradeCancelled)
@@ -1536,10 +1577,14 @@ impl Upgrades {
             sha256,
             health_secs: self.timing.health.as_secs() as u32,
         };
+        if *cancel_rx.borrow() {
+            self.transfers.finish_staging(op);
+            return Ok("abandoned".into());
+        }
         let stage_res = tokio::select! {
             biased;
-            _ = wait_for_cancel(cancel_rx), if !*cancel_rx.borrow() => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id).await;
+            _ = wait_for_cancel(cancel_rx) => {
+                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id, AbandonSite::Cancel).await;
                 return Ok("abandoned".into());
             }
             res = d.upgrade_stage(ask) => res,
@@ -1558,7 +1603,7 @@ impl Upgrades {
             }
         }
         if *cancel_rx.borrow() {
-            self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
+            self.send_abandon_best_effort(&*d, &operation, op, &row.node_id, AbandonSite::Cancel)
                 .await;
             return Ok("abandoned".into());
         }
@@ -1597,27 +1642,51 @@ impl Upgrades {
         match self.phase(op, "draining", None, None).await {
             PhaseTransition::Transitioned => {
                 if *cancel_rx.borrow() {
-                    self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                        .await;
+                    self.send_abandon_best_effort(
+                        &*d,
+                        &operation,
+                        op,
+                        &row.node_id,
+                        AbandonSite::Cancel,
+                    )
+                    .await;
                     return Ok("abandoned".into());
                 }
             }
             PhaseTransition::AlreadySettled => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::Cancel,
+                )
+                .await;
                 return Ok("abandoned".into());
             }
             PhaseTransition::Store(e) => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::PhaseWrite,
+                )
+                .await;
                 return Err(phase_write_error(
                     NodeUpgradeStep::Draining,
                     format!("recording draining phase: {e}"),
                 ));
             }
             PhaseTransition::TaskFailed(e) => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::PhaseWrite,
+                )
+                .await;
                 return Err(phase_write_error(
                     NodeUpgradeStep::Draining,
                     format!("recording draining phase: {e}"),
@@ -1648,8 +1717,14 @@ impl Upgrades {
                     force = true;
                     break;
                 }
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::DrainTimeout,
+                )
+                .await;
                 let msg = format!(
                     "{running} turns still ran after {} s; nothing was switched",
                     self.timing.drain.as_secs()
@@ -1676,29 +1751,43 @@ impl Upgrades {
             }
         }
         match self.phase(op, "switching", None, None).await {
-            PhaseTransition::Transitioned => {
-                if *cancel_rx.borrow() {
-                    self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                        .await;
-                    return Ok("abandoned".into());
-                }
-            }
+            // Winning the CAS to `switching` prevents `upgrade_cancel` from settling the row
+            // or broadcasting `true` on `cancels`.
+            PhaseTransition::Transitioned => {}
             PhaseTransition::AlreadySettled => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::Cancel,
+                )
+                .await;
                 return Ok("abandoned".into());
             }
             PhaseTransition::Store(e) => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::PhaseWrite,
+                )
+                .await;
                 return Err(phase_write_error(
                     NodeUpgradeStep::Switching,
                     format!("recording switching phase: {e}"),
                 ));
             }
             PhaseTransition::TaskFailed(e) => {
-                self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    op,
+                    &row.node_id,
+                    AbandonSite::PhaseWrite,
+                )
+                .await;
                 return Err(phase_write_error(
                     NodeUpgradeStep::Switching,
                     format!("recording switching phase: {e}"),
@@ -1723,8 +1812,14 @@ impl Upgrades {
                     break;
                 }
                 Err(e) => {
-                    self.send_abandon_best_effort(&*d, &operation, op, &row.node_id)
-                        .await;
+                    self.send_abandon_best_effort(
+                        &*d,
+                        &operation,
+                        op,
+                        &row.node_id,
+                        AbandonSite::SwitchRefused,
+                    )
+                    .await;
                     let msg = format!("the node refused to switch: {}", e.safe_detail);
                     let mut failure = NodeUpgradeFailure::new(
                         NodeUpgradeStep::Switching,
@@ -2202,8 +2297,14 @@ impl Upgrades {
                 )
             }
             Some(s) if s.phase == "staged" || s.phase == "staging" => {
-                self.send_abandon_best_effort(&*d, &operation, &op, &row.node_id)
-                    .await;
+                self.send_abandon_best_effort(
+                    &*d,
+                    &operation,
+                    &op,
+                    &row.node_id,
+                    AbandonSite::Settle,
+                )
+                .await;
                 let step = if s.phase == "staged" && default_step == NodeUpgradeStep::Staging {
                     NodeUpgradeStep::Draining
                 } else {
@@ -2286,9 +2387,10 @@ impl Upgrades {
         .await;
     }
 
-    /// One pass of the `auto` policy: every linked Node that may be upgraded on its own and runs
-    /// another build than the Hub, unless an upgrade to this very build already failed there (its
-    /// owner can still ask).
+    /// Periodic upgrade sweep across all linked active remote Nodes: probes each Node's build,
+    /// reconciles any stale pre-switch `staging`/`staged` record against the latest Hub-settled
+    /// row regardless of policy (`auto`, `notify`, `off`), and runs one pass of the `auto` policy
+    /// (including bounded automatic retries for retryable staging transfer interruptions).
     pub async fn sweep(self: &Arc<Self>) {
         let Some(hub) = self.hub.clone() else { return };
         let store = self.store.clone();
@@ -6740,12 +6842,11 @@ mod tests {
             staging_fixture(Duration::from_secs(600), Duration::from_secs(20));
         up.look("n_a").await.unwrap();
         let op = up.start("n_a", "u", false).await.unwrap();
-        let _ask = loop {
-            if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
-                break a;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        steve_runtime::testkit::eventually_sync("upgrade_stage request recorded", || {
+            disc.staged_ask.lock().unwrap().is_some()
+        })
+        .await;
+        let _ask = disc.staged_ask.lock().unwrap().clone().unwrap();
         let boards = up.transfers();
         let mut rx = boards.open_http(&op, 0).expect("active staging transfer");
 
@@ -6762,12 +6863,11 @@ mod tests {
         assert_eq!(*disc.phase.lock().unwrap(), "abandoned");
 
         // Waiting for background run() to exit confirms it never overwrites `abandoned`.
-        for _ in 0..100 {
-            if up.row(&op).await.unwrap().phase == "abandoned" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        steve_runtime::testkit::eventually(
+            "cancelled upgrade remains abandoned after run exits",
+            || async { up.row(&op).await.is_some_and(|r| r.phase == "abandoned") },
+        )
+        .await;
         let cancelled_row = up.row(&op).await.unwrap();
         assert_eq!(cancelled_row.phase, "abandoned");
         assert_eq!(cancelled_row.error, None);
@@ -6778,21 +6878,21 @@ mod tests {
         steve_store::testkit::hub::hub_fixtures::seed_node_commands(&drain_f.store).unwrap();
         drain_f.up.look("n_a").await.unwrap();
         let op_drain = drain_f.up.start("n_a", "u", false).await.unwrap();
-        for _ in 0..200 {
-            if drain_f.up.row(&op_drain).await.unwrap().phase == "draining" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        steve_runtime::testkit::eventually("upgrade enters draining phase", || async {
+            drain_f
+                .up
+                .row(&op_drain)
+                .await
+                .is_some_and(|r| r.phase == "draining")
+        })
+        .await;
         assert_eq!(drain_f.up.row(&op_drain).await.unwrap().phase, "draining");
         assert_eq!(drain_f.fleet.holds.lock().unwrap().as_slice(), &[true]);
         assert_eq!(drain_f.up.cancel("n_a", Some("u")).await.unwrap(), op_drain);
-        for _ in 0..200 {
-            if drain_f.fleet.holds.lock().unwrap().as_slice() == [true, false] {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        steve_runtime::testkit::eventually_sync("cancelling drain releases fleet hold", || {
+            drain_f.fleet.holds.lock().unwrap().as_slice() == [true, false]
+        })
+        .await;
         assert_eq!(
             drain_f.fleet.holds.lock().unwrap().as_slice(),
             &[true, false],
@@ -6862,20 +6962,13 @@ mod tests {
         let wait_settled = |op: String| {
             let up = Arc::clone(&up);
             async move {
-                let started = std::time::Instant::now();
-                loop {
-                    let row = up.row(&op).await;
-                    if let Some(ref r) = row
-                        && UPGRADE_DONE.contains(&r.phase.as_str())
-                    {
-                        return row.unwrap();
-                    }
-                    assert!(
-                        started.elapsed() < Duration::from_secs(5),
-                        "timed out waiting for {op} to settle: {row:?}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                steve_runtime::testkit::eventually("auto-retry attempt settles", || async {
+                    up.row(&op)
+                        .await
+                        .is_some_and(|r| UPGRADE_DONE.contains(&r.phase.as_str()))
+                })
+                .await;
+                up.row(&op).await.unwrap()
             }
         };
 
@@ -6923,14 +7016,10 @@ mod tests {
             .unwrap()
             .operation_id;
         assert_ne!(op3, op2);
-        let stage_wait_start = std::time::Instant::now();
-        loop {
-            if up.row(&op3).await.is_some_and(|r| r.phase == "staging") {
-                break;
-            }
-            assert!(stage_wait_start.elapsed() < Duration::from_secs(5));
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        steve_runtime::testkit::eventually("attempt 3 enters staging", || async {
+            up.row(&op3).await.is_some_and(|r| r.phase == "staging")
+        })
+        .await;
         let mut f3 = NodeUpgradeFailure::new(
             NodeUpgradeStep::Staging,
             NodeUpgradeFailureCode::DownloadStall,
@@ -7568,8 +7657,20 @@ mod tests {
 
         // Cancel marks DB abandoned with cancelled_from=draining, while initial abandon fails.
         assert_eq!(
-            up.cancel("n_a", Some("u")).await.unwrap(),
+            WithMetricsRecorder(Box::pin(up.cancel("n_a", Some("u"))), Arc::clone(&recorder))
+                .await
+                .unwrap(),
             "nup_lost_cancel"
+        );
+        let cancel_rendered = handle.render();
+        assert!(
+            cancel_rendered.lines().any(|line| {
+                line.starts_with("steve_hub_node_upgrade_abandon_rpc_total{")
+                    && line.contains("site=\"cancel\"")
+                    && line.contains("outcome=\"error\"")
+                    && line.ends_with(" 1")
+            }),
+            "{cancel_rendered}"
         );
         let after_cancel = up.row("nup_lost_cancel").await.unwrap();
         assert_eq!(after_cancel.phase, "abandoned");
@@ -7597,26 +7698,18 @@ mod tests {
         // Starting a new upgrade now proceeds past stage without hitting a stuck `staged` state.
         up.look("n_a").await.unwrap();
         let next_op = up.start("n_a", "u", false).await.unwrap();
-        let next_wait = std::time::Instant::now();
-        while !up.row(&next_op).await.is_some_and(|r| r.phase == "staging") {
-            assert!(
-                next_wait.elapsed() < Duration::from_secs(5),
-                "timed out waiting for {next_op} to enter staging"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        steve_runtime::testkit::eventually("next upgrade enters staging", || async {
+            up.row(&next_op).await.is_some_and(|r| r.phase == "staging")
+        })
+        .await;
         *disc.node_phase.lock().unwrap() = "staged".into();
-        let next_done = loop {
-            let r = up.row(&next_op).await.unwrap();
-            if UPGRADE_DONE.contains(&r.phase.as_str()) {
-                break r;
-            }
-            assert!(
-                next_wait.elapsed() < Duration::from_secs(10),
-                "timed out waiting for {next_op} to settle: {r:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        steve_runtime::testkit::eventually("next upgrade settles", || async {
+            up.row(&next_op)
+                .await
+                .is_some_and(|r| UPGRADE_DONE.contains(&r.phase.as_str()))
+        })
+        .await;
+        let next_done = up.row(&next_op).await.unwrap();
         assert_eq!(next_done.phase, "succeeded", "{:?}", next_done.error);
 
         // Case 2: Live `drain` timeout loses its initial abandon (`Unavailable`) and reconciles on sweep.
@@ -7629,27 +7722,20 @@ mod tests {
 
         up.look("n_a").await.unwrap();
         let drain_op = up.start("n_a", "u", false).await.unwrap();
-        let stage_wait = std::time::Instant::now();
-        while !up
-            .row(&drain_op)
-            .await
-            .is_some_and(|r| r.phase == "staging")
-        {
-            assert!(stage_wait.elapsed() < Duration::from_secs(5));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        steve_runtime::testkit::eventually("drain case enters staging", || async {
+            up.row(&drain_op)
+                .await
+                .is_some_and(|r| r.phase == "staging")
+        })
+        .await;
         *disc.node_phase.lock().unwrap() = "staged".into();
-        let drain_row = loop {
-            let r = up.row(&drain_op).await.unwrap();
-            if UPGRADE_DONE.contains(&r.phase.as_str()) {
-                break r;
-            }
-            assert!(
-                stage_wait.elapsed() < Duration::from_secs(10),
-                "timed out waiting for {drain_op} to settle: {r:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        steve_runtime::testkit::eventually("drain case settles", || async {
+            up.row(&drain_op)
+                .await
+                .is_some_and(|r| UPGRADE_DONE.contains(&r.phase.as_str()))
+        })
+        .await;
+        let drain_row = up.row(&drain_op).await.unwrap();
         assert_eq!(drain_row.phase, "failed");
         assert_eq!(
             drain_row.failure.as_ref().map(|f| f.code),
@@ -7664,6 +7750,65 @@ mod tests {
         assert_eq!(disc.node_phase.lock().unwrap().as_str(), "abandoned");
         assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);
         assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 2);
+
+        // Case 3: `unknown` row from Hub restart (`HubRestartedUnknown`, step `Draining`) still reconciles
+        // a stranded `staged` Node on sweep and hits cache on the second sweep.
+        let mut row_unknown = seed_row(
+            "nup_unknown_reconcile",
+            "2.0.0",
+            &"b".repeat(40),
+            "1.0.0",
+            "unknown",
+            now() + 10,
+        );
+        row_unknown.failure = Some(NodeUpgradeFailure::new(
+            NodeUpgradeStep::Draining,
+            NodeUpgradeFailureCode::HubRestartedUnknown,
+            false,
+        ));
+        store
+            .write(|tx| store_nodes::upgrade_insert(tx, &row_unknown))
+            .unwrap();
+        *disc.node_phase.lock().unwrap() = "staged".into();
+        disc.fail_next_abandon.store(false, Ordering::SeqCst);
+        disc.status_calls.store(0, Ordering::SeqCst);
+        disc.abandon_calls.store(0, Ordering::SeqCst);
+        WithMetricsRecorder(Box::pin(up.sweep()), Arc::clone(&recorder)).await;
+        assert_eq!(disc.node_phase.lock().unwrap().as_str(), "abandoned");
+        assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 1);
+        WithMetricsRecorder(Box::pin(up.sweep()), Arc::clone(&recorder)).await;
+        assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 1);
+
+        // Case 4: `failed` row from a `switching` phase-write error (`Unknown`) also reconciles
+        // a stranded `staged` Node on sweep and hits cache on the second sweep.
+        let mut row_switch_err = seed_row(
+            "nup_switch_write_err_reconcile",
+            "2.0.0",
+            &"b".repeat(40),
+            "1.0.0",
+            "failed",
+            now() + 20,
+        );
+        row_switch_err.failure = Some(NodeUpgradeFailure::new(
+            NodeUpgradeStep::Switching,
+            NodeUpgradeFailureCode::Unknown,
+            false,
+        ));
+        store
+            .write(|tx| store_nodes::upgrade_insert(tx, &row_switch_err))
+            .unwrap();
+        *disc.node_phase.lock().unwrap() = "staged".into();
+        disc.status_calls.store(0, Ordering::SeqCst);
+        disc.abandon_calls.store(0, Ordering::SeqCst);
+        WithMetricsRecorder(Box::pin(up.sweep()), Arc::clone(&recorder)).await;
+        assert_eq!(disc.node_phase.lock().unwrap().as_str(), "abandoned");
+        assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 1);
+        WithMetricsRecorder(Box::pin(up.sweep()), Arc::clone(&recorder)).await;
+        assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
