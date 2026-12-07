@@ -241,14 +241,24 @@ impl DirBoundary {
         }
     }
 
-    fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
+    pub(crate) fn nearest_existing_canonical_with_tail(path: &Path) -> Option<(PathBuf, PathBuf)> {
         let mut cur = path;
+        let mut tail = Vec::new();
         loop {
             if let Ok(canon) = cur.canonicalize() {
-                return Some(canon);
+                let mut effective = canon.clone();
+                for seg in tail.iter().rev() {
+                    effective.push(seg);
+                }
+                return Some((canon, effective));
             }
+            tail.push(cur.file_name()?.to_os_string());
             cur = cur.parent()?;
         }
+    }
+
+    pub(crate) fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
+        Self::nearest_existing_canonical_with_tail(path).map(|(anc, _)| anc)
     }
 }
 
@@ -1487,6 +1497,10 @@ impl Remote {
         }
         Ok(Self(validated))
     }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 pub struct Branch(String);
@@ -1494,6 +1508,10 @@ pub struct Branch(String);
 impl Branch {
     pub fn new(raw: String) -> Result<Self, SetupError> {
         steve_node_api::validate_git_branch(&raw).map(Self)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -1626,50 +1644,16 @@ impl Staging {
     /// Assemble the trusted clone command while retaining owner authentication context.
     fn clone_command(&self, remote: &Remote, branch: Option<&Branch>) -> Command {
         let mut cmd = Command::new("git");
+        crate::workspace::sanitize_remote_git_command(&mut cmd);
         cmd.current_dir(self.tmp.path())
             // An explicit, nonexistent GIT_DIR prevents discovery of a repository above
             // the staging directory. Clone still creates the new checkout's own .git.
             .env("GIT_DIR", self.tmp.path().join("unused-git-dir"))
-            .env("GIT_CONFIG_PARAMETERS", "")
-            .env("GIT_CONFIG_COUNT", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .env("LC_ALL", "C")
-            .env("GIT_LFS_SKIP_SMUDGE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        for (name, _) in std::env::vars_os() {
-            let key = name.to_string_lossy();
-            if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
-                cmd.env_remove(name);
-            }
-        }
-        for key in ["GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"] {
-            cmd.env(key, "0");
-        }
-        for key in [
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_IMPLICIT_WORK_TREE",
-            "GIT_GRAFT_FILE",
-            "GIT_SHALLOW_FILE",
-            "GIT_REPLACE_REF_BASE",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_NAMESPACE",
-            "GIT_QUARANTINE_PATH",
-            "GIT_CONFIG",
-            "GIT_PREFIX",
-            "GIT_PROTOCOL_FROM_USER",
-            "GIT_TEMPLATE_DIR",
-        ] {
-            cmd.env_remove(key);
-        }
         cmd.args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -1706,47 +1690,26 @@ impl Drop for CloneGroup {
 }
 
 fn line_status(line: &str) -> Option<SetupError> {
-    if !line.starts_with("fatal: ") && !line.starts_with("error: ") && !line.starts_with("ssh: ") {
+    if !line.starts_with("fatal: ")
+        && !line.starts_with("error: ")
+        && !line.starts_with("ssh: ")
+        && !line.starts_with("remote: ")
+    {
         return None;
     }
     let text = line.to_ascii_lowercase();
     if text.contains("remote branch") && text.contains("not found") {
-        Some(SetupError::Branch)
-    } else if [
-        "authentication failed",
-        "could not read username",
-        "could not read password",
-        "permission denied",
-        "error: 401",
-        "error: 403",
-        "error: 404",
-        "repository not found",
-        "host key verification failed",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Some(SetupError::Authentication)
-    } else if [
-        "could not resolve",
-        "failed to connect",
-        "connection refused",
-        "connection timed out",
-        "connection reset",
-        "connection closed",
-        "network is unreachable",
-        "ssl",
-        "tls",
-        "early eof",
-        "remote end hung up",
-        "timed out",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        Some(SetupError::Network)
-    } else {
-        None
+        return Some(SetupError::Branch);
+    }
+    if crate::git::authentication_error(line).is_some() {
+        return Some(SetupError::Authentication);
+    }
+    match crate::workspace::classify_remote_git_stderr_line(line)? {
+        steve_node_api::RepoAccessFailureCode::AuthFailed
+        | steve_node_api::RepoAccessFailureCode::RepoNotFound => Some(SetupError::Authentication),
+        steve_node_api::RepoAccessFailureCode::Timeout
+        | steve_node_api::RepoAccessFailureCode::NetworkError => Some(SetupError::Network),
+        _ => None,
     }
 }
 

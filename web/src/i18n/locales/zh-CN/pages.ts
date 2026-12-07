@@ -474,7 +474,7 @@ export default {
     placeholder: "和 {{name}} 说…",
   },
   chatTodos: {
-    title: "全部待办",
+    paneLabel: "待办列表",
     allProjects: "全部项目",
     unattached: "不属于项目",
     unattachedSub: "日程、邮件、聊天和会议纪要里来的",
@@ -487,7 +487,7 @@ export default {
       decide: "待我决定",
       todo: "我的待办",
       running: "进行中",
-      idle: "待推进",
+      idle: "没人在做",
       done: "今天完成",
     },
     idleNote: "没人在做",
@@ -916,8 +916,8 @@ export default {
   },
   chatRight: {
     panelTitle: "右侧详情",
+    railToggle: "今天 / 打开的那件事",
     hideRail: "收起今天",
-    showRail: "展开今天",
     openDetail: "打开完整事项详情",
     openSessionDetail: "打开完整会话详情",
     clearSelection: "回到今天",

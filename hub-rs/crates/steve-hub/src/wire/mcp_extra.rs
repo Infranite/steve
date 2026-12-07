@@ -28,12 +28,15 @@ pub struct Extra {
     pub library: std::sync::Arc<super::library_mcp::LibraryMcp>,
     /// Live Node and harness facts for Steve's read-only dispatch inspection tools.
     pub dispatch_facts: Option<super::research_mcp::DispatchFacts>,
+    /// Shared project/workspace coordinator (for binding proposal tools).
+    pub workspaces: std::sync::Arc<super::workspaces::Workspaces>,
 }
 
 /// Which module answers a tool name.
 #[derive(Clone, Copy)]
 pub(crate) enum Owner {
     Devices,
+    ProjectBindPropose,
     Diagnostics,
     Items,
     WorkflowRun,
@@ -162,9 +165,81 @@ fn reply_source_tool() -> Value {
     })
 }
 
+/// `steve_project_bind_propose`: let Steve propose binding a project to a Node (`status=proposed`)
+/// for the workspace owner to confirm and verify before activation.
+pub const PROJECT_BIND_PROPOSE: &str = "steve_project_bind_propose";
+
+fn project_bind_propose_tool() -> Value {
+    json!({
+        "name": PROJECT_BIND_PROPOSE,
+        "description": "Propose binding a workspace project to an execution Node (creates a status=proposed binding and an owner confirmation card; never activates directly without owner confirmation and live repository access verification).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string", "minLength": 1, "description": "Target project ID in this workspace." },
+                "node_id": { "type": "string", "minLength": 1, "description": "Target Node ID (`local` or paired remote Node ID)." },
+                "mode": { "type": "string", "enum": ["directory", "remote_git"], "description": "How the Node accesses the project repository." },
+                "path": { "type": "string", "description": "Absolute directory path on the Node (required for mode=directory; omit for mode=remote_git)." },
+                "reason": { "type": "string", "description": "Short rationale shown to the owner on the confirmation card." }
+            },
+            "required": ["project_id", "node_id", "mode"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn parse_project_bind_propose_args(
+    args: &Value,
+) -> Result<
+    (
+        String,
+        String,
+        steve_types::ProposeProjectNodeBindingRequest,
+    ),
+    String,
+> {
+    let mut map = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    let project_id = match map.remove("project_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("project_id is required".to_string()),
+    };
+    let node_id = match map.remove("node_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("node_id is required".to_string()),
+    };
+    let req =
+        serde_json::from_value::<steve_types::ProposeProjectNodeBindingRequest>(Value::Object(map))
+            .map_err(|e| format!("invalid project binding proposal arguments: {e}"))?;
+    Ok((project_id, node_id, req))
+}
+
+async fn project_bind_propose(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
+    let (project_id, node_id, req) = parse_project_bind_propose_args(args)?;
+    let proposed_by = format!("bot:{}", cx.bot_id);
+    let svc = super::project_access::ProjectAccessService::from_workspaces(x.workspaces.clone());
+    let (binding, decision_id) = svc
+        .propose_binding(&cx.ws, &cx.user, &proposed_by, &project_id, &node_id, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&json!({
+        "status": binding.status.as_str(),
+        "project_id": binding.project_id,
+        "node_id": binding.node_id,
+        "mode": binding.mode.as_str(),
+        "path": binding.path,
+        "decision_id": decision_id,
+    }))
+    .unwrap_or_default())
+}
+
 pub(crate) fn owner_of(name: &str) -> Option<Owner> {
     if name == DEVICES {
         Some(Owner::Devices)
+    } else if name == PROJECT_BIND_PROPOSE {
+        Some(Owner::ProjectBindPropose)
     } else if name == super::diagnostics::TOOL {
         Some(Owner::Diagnostics)
     } else if super::item_mcp::handles(name) {
@@ -221,6 +296,7 @@ fn extra_tools() -> Vec<Value> {
     v.extend(steve_flow::mcp::tools().iter().cloned());
     v.push(reply_source_tool());
     v.push(devices_tool());
+    v.push(project_bind_propose_tool());
     v.extend(steve_channels::im_mcp::tools());
     v.push(json!({"name":"steve_upgrade","description":"Check Steve GitHub releases, inspect an upgrade, or request an instance upgrade. A request requires instance owner approval in Settings / Versions before execution. Never grants approval through an agent token.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","status","request"]},"version":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["action"]}}));
     v
@@ -597,6 +673,7 @@ async fn call_owned_inner(
                 .await
                 .map_err(|e| e.to_string())?
         }
+        Owner::ProjectBindPropose => project_bind_propose(x, &cx, &args).await,
         Owner::ReplySource => reply_source(x, &cx, &args).await,
         Owner::Remember => {
             let m = x.modules.clone();
@@ -1421,5 +1498,37 @@ mod upgrade_tests {
         }
 
         wired.domain.shutdown().await;
+    }
+
+    #[test]
+    fn parse_project_bind_propose_args_enforces_typed_request_contract() {
+        let (pid, nid, req) = parse_project_bind_propose_args(&json!({
+            "project_id": " prj_1 ",
+            "node_id": " local ",
+            "mode": "directory",
+            "path": "/srv/work/repo",
+            "reason": "move checkout",
+        }))
+        .unwrap();
+        assert_eq!(pid, "prj_1");
+        assert_eq!(nid, "local");
+        assert_eq!(req.mode, steve_types::ProjectNodeBindingMode::Directory);
+        assert_eq!(req.path.as_deref(), Some("/srv/work/repo"));
+        assert_eq!(req.reason.as_deref(), Some("move checkout"));
+
+        for bad in [
+            json!("not an object"),
+            json!({ "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "   ", "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "invalid" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "path": 123 }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "extra": true }),
+        ] {
+            assert!(
+                parse_project_bind_propose_args(&bad).is_err(),
+                "{bad} must fail typed arg parsing"
+            );
+        }
     }
 }

@@ -212,6 +212,17 @@ pub trait WorkspaceExecutor: Send + Sync {
             "node-hosted stdio MCP unsupported",
         ))
     }
+    /// Deterministically verify whether this Node can access a project directory or Git remote.
+    /// Capability-gated behind [`crate::FEATURE_REPO_ACCESS_CHECK`].
+    async fn check_repo_access(
+        &self,
+        _q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "repository access verification unsupported",
+        ))
+    }
 }
 
 #[async_trait]

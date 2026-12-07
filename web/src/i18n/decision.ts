@@ -1,5 +1,6 @@
 import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
 import type { CiFailureProposalData } from "../gen/CiFailureProposalData.ts"
+import type { ProjectNodeAccessReason } from "../gen/ProjectNodeAccessReason.ts"
 import type { Said } from "../gen/Said.ts"
 import { t } from "./index.ts"
 
@@ -54,6 +55,33 @@ function formatCiFailureHeadline(prompt: CiFailureProposalData): string {
   })
 }
 
+const ACCESS_REASON_KEYS = {
+  auth_failed: "views:decision.projectNodeAccessReason.auth_failed",
+  repo_not_found: "views:decision.projectNodeAccessReason.repo_not_found",
+  dir_missing: "views:decision.projectNodeAccessReason.dir_missing",
+  outside_roots: "views:decision.projectNodeAccessReason.outside_roots",
+  node_exec_disabled: "views:decision.projectNodeAccessReason.node_exec_disabled",
+  node_offline: "views:decision.projectNodeAccessReason.node_offline",
+  node_unauthorized: "views:decision.projectNodeAccessReason.node_unauthorized",
+  git_unavailable: "views:decision.projectNodeAccessReason.git_unavailable",
+  network_error: "views:decision.projectNodeAccessReason.network_error",
+  timeout: "views:decision.projectNodeAccessReason.timeout",
+  remote_missing: "views:decision.projectNodeAccessReason.remote_missing",
+  unsupported_node: "views:decision.projectNodeAccessReason.unsupported_node",
+  invalid_target: "views:decision.projectNodeAccessReason.invalid_target",
+  unknown: "views:decision.projectNodeAccessReason.unknown",
+} as const satisfies Record<ProjectNodeAccessReason, string>
+
+export function formatProjectNodeName(nodeId: string, nodeName: string): string {
+  if (nodeId === "local") return t("views:decision.projectNodeDetail.localHost")
+  return nodeName.trim() || nodeId
+}
+
+export function projectNodeAccessReasonText(reason: ProjectNodeAccessReason): string {
+  const key = ACCESS_REASON_KEYS[reason] ?? "views:decision.projectNodeAccessReason.unknown"
+  return t(key)
+}
+
 export function decisionText(said: Said): string {
   if (said.kind === "raw") return said.text
   const prompt = said.template
@@ -103,6 +131,26 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "project_node_access_alert": {
+      const node = formatProjectNodeName(prompt.node_id, prompt.node_name)
+      const reason = projectNodeAccessReasonText(prompt.reason)
+      switch (prompt.reason) {
+        case "node_unauthorized":
+          return t("views:decision.projectNodeAccessAlertUnauthorized", { project: prompt.project_name, node })
+        case "unsupported_node":
+          return t("views:decision.projectNodeAccessAlertOutdated", { project: prompt.project_name, node })
+        case "timeout":
+        case "network_error":
+        case "node_offline":
+          return t("views:decision.projectNodeAccessAlertTransient", { project: prompt.project_name, node, reason })
+        default:
+          return t("views:decision.projectNodeAccessAlert", { project: prompt.project_name, node, reason })
+      }
+    }
+    case "project_node_binding_proposal": return t("views:decision.projectNodeBindingProposal", {
+      project: prompt.project_name,
+      node: formatProjectNodeName(prompt.node_id, prompt.node_name),
+    })
     case "health_alert": {
       const d = prompt.detail
       switch (d.kind) {

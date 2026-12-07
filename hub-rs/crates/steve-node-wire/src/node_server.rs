@@ -123,6 +123,7 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             WORKSPACE_PREPARE => en(&n.prepare_workspace(de(p)?).await?),
             WORKSPACE_INSPECT => en(&n.workspace(de(p)?).await?),
             WORKSPACE_TIDY => en(&n.tidy_workspace(de(p)?).await?),
+            WORKSPACE_CHECK_REPO_ACCESS => en(&n.check_repo_access(de(p)?).await?),
             GIT_INSPECT => en(&n.git_facts(de(p)?).await?),
             GIT_APPLY => en(&n.git_apply(de(p)?).await?),
             EXEC_START => en(&n.exec(de(p)?).await?),

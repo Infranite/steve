@@ -91,8 +91,12 @@ fn is_decide_kind(d: &DecisionView) -> bool {
                     } if p.tier_decide
                 )
         }
-        // Bot creation / placement decisions
-        "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
+        // Bot creation / placement decisions & Project <-> Node binding gates
+        "no_executor"
+        | "handoff_unavailable"
+        | "agents_proposal"
+        | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+        | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
