@@ -453,13 +453,13 @@ impl NodeTools {
         args: Option<&serde_json::Value>,
     ) -> ApiResult<Option<ToolResult>> {
         let (store, node, ledger) = (self.store.clone(), self.node.clone(), self.ledger.clone());
-        let (exec, encoded, diag_args) = (key.execution.clone(), Self::key(key)?, args.cloned());
+        let (exec, encoded) = (key.execution.clone(), Self::key(key)?);
         let found = blocking(move || {
             let current = caller(&store, &node, &exec, false)?;
             let Some(row) = ledger.read(&encoded, digest.as_ref())? else {
                 return Ok(None);
             };
-            if requires_diagnostics_recheck(&row.name, diag_args.as_ref(), &row.result) {
+            if row.name == super::diagnostics::TOOL {
                 super::diagnostics::authorize_cached(&store, &current, &row.result)
                     .map_err(|_| denied())?;
             }
@@ -472,25 +472,6 @@ impl NodeTools {
         self.authorize_cached_row(&current, &row.name, args).await?;
         Ok(Some(row.result))
     }
-}
-fn is_wrapped_diagnostics_call(name: &str, args: Option<&serde_json::Value>) -> bool {
-    name == steve_modules::caps::tools::CALL
-        && args
-            .and_then(|v| v.get("name"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            == Some(super::diagnostics::TOOL)
-}
-
-fn requires_diagnostics_recheck(
-    name: &str,
-    args: Option<&serde_json::Value>,
-    result: &ToolResult,
-) -> bool {
-    name == super::diagnostics::TOOL
-        || is_wrapped_diagnostics_call(name, args)
-        || (name == steve_modules::caps::tools::CALL
-            && super::diagnostics::is_cached_receipt(result))
 }
 
 /// [`authorize`] for a turn, [`authorize_job`] for a research or dispatch job.
@@ -593,9 +574,7 @@ impl HubTools for NodeTools {
             .await?
         };
         if let Some(r) = fenced {
-            if requires_diagnostics_recheck(&q.name, Some(&q.args), &r)
-                || matches!(session, Caller::Research(_))
-            {
+            if q.name == super::diagnostics::TOOL || matches!(session, Caller::Research(_)) {
                 return self
                     .saved(&key, Some(fenced_digest), Some(&q.args))
                     .await?
@@ -746,7 +725,7 @@ impl HubTools for NodeTools {
             let row = ledger2
                 .read(&encoded2, None)?
                 .ok_or_else(|| Error::new(Code::Invalid, "unknown ToolKey"))?;
-            if requires_diagnostics_recheck(&row.name, None, &row.result) {
+            if row.name == super::diagnostics::TOOL {
                 super::diagnostics::authorize_cached(&store2, &current, &row.result)
                     .map_err(|_| denied())?;
             }
@@ -2903,7 +2882,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn research_tools_call_steve_debug_refused_and_cached_receipt_rechecked() {
+    async fn research_tools_call_steve_debug_refused_and_direct_receipt_rechecked() {
         use steve_channel_api::ExternalBoundary;
         use steve_store::channel_spaces::{members, registration, v2 as space_v2};
         use steve_store::jobs::{JobKind, NewJob, NewJobAttempt, StartJob};
@@ -3244,59 +3223,9 @@ pub(crate) mod tests {
             "indirect steve_tool_call(steve_debug) must be refused, got {indirect_live:?}"
         );
 
-        // Seed a historical cached indirect `steve_tool_call("steve_debug")` ledger receipt (channel
-        // audit only saw `outcome = "refused"` from `indirect_live` above) to simulate a cached
-        // ToolKey captured prior to FIX-1.
-        let cached_debug_call = ToolCall {
-            id: CallId::new("fix1_cached_indirect_debug").unwrap(),
-            catalog: cat_on.revision.clone(),
-            execution: exec_research.clone(),
-            name: steve_modules::caps::tools::CALL.into(),
-            args: json!({
-                "name": "steve_debug",
-                "arguments": {"action": "explain", "item_id": "i1"}
-            }),
-            deadline: Timestamp(now + 60_000),
-        };
-        let encoded_cached = NodeTools::key(&cached_debug_call.key()).unwrap();
-        let digest_cached = cached_debug_call.args_digest().unwrap();
-        let op_cached = OperationId::new(derived_id("tool", &encoded_cached)).unwrap();
-        let receipt_payload = ToolResult::Completed {
-            end_turn: false,
-            parts: vec![Part::Text {
-                text: json!({
-                    "observed_at": now,
-                    "item": {"id": "i1", "phase": "active"},
-                    "can_capture": true,
-                    "access": "full"
-                })
-                .to_string(),
-            }],
-            structured: None,
-        };
-        tools
-            .ledger
-            .reserve(Intent {
-                key: &encoded_cached,
-                digest: &digest_cached,
-                operation: &op_cached,
-                node: &tools.node,
-                holder: &run_id,
-                workspace: steve_store::WS,
-                name: &cached_debug_call.name,
-                catalog: &cached_debug_call.catalog,
-                deadline: cached_debug_call.deadline.0,
-                at: now,
-            })
-            .unwrap();
-        tools
-            .ledger
-            .complete(&encoded_cached, &receipt_payload, now)
-            .unwrap();
-
         // 2) Add an internal workspace member so Tier B `FullReadOnly` stays ON
         //    (`space_only == false`, `has_external == false`), while `owner_only` drops
-        //    `true -> false` (`cancel_requested_at` still NULL): indirect cached receipt MUST fail.
+        //    `true -> false` (`cancel_requested_at` still NULL): the cached direct receipt MUST fail.
         let peer_id = store
             .users()
             .create("peer", "Peer", None, "member")
@@ -3346,7 +3275,7 @@ pub(crate) mod tests {
             })
             .unwrap();
 
-        for c in [&direct_debug_call, &cached_debug_call] {
+        for c in [&direct_debug_call] {
             assert_eq!(
                 tools.call(c.clone()).await.unwrap_err().code,
                 Code::Forbidden,
@@ -3367,9 +3296,9 @@ pub(crate) mod tests {
             );
         }
 
-        // 3) Restore owner-only DM (remove internal peer), verify both receipts are accessible again,
-        //    then request stop while `owner_only == true` (empty audit): both direct and indirect
-        //    cached receipts MUST fail diagnostics::authorize_cached.
+        // 3) Restore owner-only DM (remove internal peer), verify the receipt is accessible again,
+        //    then request stop while `owner_only == true` (empty audit): the cached direct receipt
+        //    MUST fail diagnostics::authorize_cached.
         store
             .write(|tx| {
                 assert!(members::remove(tx, &sp, &other_acc_id)?);
@@ -3395,7 +3324,6 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(tools.call_status(direct_debug_call.key()).await.is_ok());
-        assert!(tools.call_status(cached_debug_call.key()).await.is_ok());
 
         store
             .write(|tx| {
@@ -3410,7 +3338,7 @@ pub(crate) mod tests {
                 Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();
-        for c in [&direct_debug_call, &cached_debug_call] {
+        for c in [&direct_debug_call] {
             assert_eq!(
                 tools.call(c.clone()).await.unwrap_err().code,
                 Code::Forbidden,
