@@ -621,8 +621,50 @@ pub enum DecisionPrompt {
 /// Rolling folding window (24 hours) for repeated structural bot DM notice proposals.
 pub const BOT_NOTICE_FOLD_WINDOW_MS: i64 = 24 * 3_600_000;
 
+/// Wait timeout before an unanswered `BotNoticeProposal` decision expires automatically.
+/// Matches the 24-hour folding window so stale bot-notice prompts do not linger indefinitely in
+/// "待我决定" once their folding window elapses.
+pub const BOT_NOTICE_PROPOSAL_WAIT_MS: i64 = BOT_NOTICE_FOLD_WINDOW_MS;
+
+/// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).
+pub const GH_CI_RERUN: &str = "gh_ci_rerun";
+
 /// Maximum number of recent bot notice samples retained directly on a folded proposal card.
 pub const BOT_NOTICE_RECENT_MAX: usize = 5;
+
+/// What a bot's message in a space becomes on your own account (`space_prefs.bot_notices`).
+/// A bot is never answered there (`collab` aside); this only says whether its notice reaches you
+/// as a proposed item. Decided by the message's structure and this setting, never by its words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum BotNotices {
+    /// In a private chat with the bot, a notice that carries an action link (a card button or a
+    /// clickable block that opens a page) becomes a proposed item; anything else is recorded.
+    #[default]
+    Auto,
+    /// Every message the bot sends here becomes a proposed item (your allowlist of bots whose
+    /// notices are work).
+    Item,
+    /// Recorded only.
+    Record,
+}
+
+impl BotNotices {
+    pub const ALL: [BotNotices; 3] = [Self::Auto, Self::Item, Self::Record];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Item => "item",
+            Self::Record => "record",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.code() == s)
+    }
+}
 
 /// One recent structural bot DM notice folded into a [`BotNoticeProposalPrompt`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,7 +694,7 @@ pub struct BotNoticeProposalPrompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub template: Option<String>,
-    pub bot_notices: String,
+    pub bot_notices: BotNotices,
     pub total_count: u32,
     #[cfg_attr(test, ts(type = "number"))]
     pub first_at: i64,
@@ -665,7 +707,7 @@ pub struct BotNoticeProposalPrompt {
 impl BotNoticeProposalPrompt {
     /// Decision options rendered on this bot DM proposal card.
     pub fn decision_options(&self) -> Vec<String> {
-        if self.bot_notices == "auto" {
+        if self.bot_notices == BotNotices::Auto {
             vec![
                 "yes".into(),
                 "no".into(),
@@ -686,7 +728,7 @@ impl BotNoticeProposalPrompt {
         if !incoming.sender_name.is_empty() {
             out.sender_name = incoming.sender_name.clone();
         }
-        out.bot_notices = incoming.bot_notices.clone();
+        out.bot_notices = incoming.bot_notices;
         if out.link_host.is_none() {
             out.link_host = incoming.link_host.clone();
         }

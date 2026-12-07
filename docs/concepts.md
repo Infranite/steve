@@ -47,9 +47,12 @@ Every human action — reviews, approvals, agent questions, proposals, failures,
 
 - **Six kinds**: `accept` (Review), `approve` (Approval), `ask` (Question), `propose` (Proposal), `fail` (Problem), and `confirm` (Confirm).
 - **Three tiers**:
-  - `decide`: Actionable cards counted in the sidebar badge (delivery reviews, SHA-pinned PR merges, ACP tool permissions, agent questions, `no_executor` coordinator cards, `handoff_unavailable`, vault `secret_use`, design gates, mail send approvals, project `AGENTS.md` proposals, flow approvals).
+  - `decide`: Actionable cards counted in the sidebar badge (delivery reviews, SHA-pinned PR merges, ACP tool permissions, agent questions, `no_executor` coordinator cards, `handoff_unavailable`, vault `secret_use`, design gates, mail send approvals, project `AGENTS.md` proposals, flow approvals, and `bot_notice_proposal` cards for spaces explicitly set to `item`).
   - `draft`: Grouped outbound channel reply drafts (no badge noise).
-  - `folded`: Collapsed one-line entries (already replied, expired, or unsendable) expandable in place.
+  - `folded`: Collapsed one-line entries (already replied, expired, unsendable, or `low_priority` such as `auto`-mode `bot_notice_proposal` cards, which expire after 24 hours) expandable in place.
+- **Fact-driven lifecycle & proposal settlement**:
+  - Open cards follow their live domain facts: outbound `fail/chan_message` cards expire when the message leaves `failed`/`unknown` or relinks to a newer card, and CI rerun/failure cards expire when the PR closes/merges, required checks pass, or the target SHA is verified superseded.
+  - Expiring or dismissing an open `propose` card on an item cancels its proposed item cycle (without undo) when that cycle has not started work yet (`ready`, or `paused` with no session in the current cycle); already-started or closing cycles settle only the card, and starting work supersedes open `propose` cards on that item. Unanswered bot-notice proposals expire after 24 hours; other unanswered proposals expire after 7 days.
 - Decisions support **Snooze** and a **Handled** tab covering the last 7 days with 24-hour undo where reversible.
 
 ## Permissions

@@ -327,7 +327,7 @@ async fn b46_rule1_and_rule3_infra_failure_dedupes_reruns_and_alerts_maintainer(
     );
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     assert_eq!(open[0].revision, 1);
 
     // 2) Second failing run on the SAME (repo, sha1, ["macos-1"]) (e.g. second run/attempt) merges into the SAME card.
@@ -896,7 +896,7 @@ async fn b46_multi_run_rerun_recovers_from_lost_answer_and_partial_failure_witho
 
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     // Lock Blocker 1 end-to-end: gh_ci_rerun must surface in DecisionTier::Decide (not Folded).
     let views = {
         use steve_store::Views;
@@ -1598,7 +1598,7 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
         1,
         "step-running timeout-minutes cancelled job with failing CI gate must open 1 gh_ci_rerun card"
     );
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -1761,7 +1761,7 @@ async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_own
     assert!(h.flow_core.created().is_empty());
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -2069,7 +2069,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
     assert!(h.flow_core.created().is_empty());
     let open = h.env.store().decisions().open(WS).unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed,
         category,
@@ -2148,7 +2148,7 @@ async fn b46_962_966_timeout_manual_cancel_and_job_set_dedup() {
             )
         })
         .expect("workflow_run cancelled timeout card");
-    assert_eq!(card_wc.subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(card_wc.subject_type, steve_types::GH_CI_RERUN);
     let Some(DecisionPrompt::CiFailureProposal {
         failed: failed_wc,
         category: cat_wc,
@@ -2601,7 +2601,7 @@ jobs:
     let open4 = h.env.store().decisions().open(WS).unwrap();
     let open4_reruns: Vec<_> = open4
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open4_items: Vec<_> = open4
         .iter()
@@ -2649,7 +2649,7 @@ jobs:
     let open5 = h.env.store().decisions().open(WS).unwrap();
     let open5_reruns: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
@@ -3214,7 +3214,7 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
         1,
         "assigned PR infra failure must keep gh_ci_rerun decision card intact"
     );
-    assert_eq!(open_decisions[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    assert_eq!(open_decisions[0].subject_type, steve_types::GH_CI_RERUN);
 
     // D) Draft WIP PR opened by workspace owner (`assignees: []`, matching #1010) AND once marked
     //    ready for review both stay quiet in chat, while infra failures still open `gh_ci_rerun`.
@@ -3583,7 +3583,7 @@ jobs:
     let open5 = h.env.store().decisions().open(WS).unwrap();
     let open5_reruns: Vec<_> = open5
         .iter()
-        .filter(|d| d.subject_type == "gh_ci_rerun")
+        .filter(|d| d.subject_type == steve_types::GH_CI_RERUN)
         .collect();
     let open5_items: Vec<_> = open5
         .iter()
@@ -3596,6 +3596,165 @@ jobs:
         "failing gate items on YAML 404 and YAML 500 must open propose item decisions"
     );
     assert_eq!(open5.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_closed_pr_webhook_does_not_expire_live_ci_rerun_card() {
+    let h = setup().await;
+    connect_pat_for_owner(&h).await;
+
+    let branch = "feat/stale-close-guard";
+    let sha = "4000000000000000000000000000000000000001";
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha,
+            "fix: stale close guard",
+            "",
+            defaults::USER,
+        )
+        .expect("open PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (suite_id, _) = push_pr_check_run_batch(&h.fake, sha, &[("macos-build", "failure")], true);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha, suite_id, "failure").await;
+    settle_all(&h).await;
+
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, steve_types::GH_CI_RERUN);
+    let rerun_id = open[0].id.clone();
+
+    let closed_json = h.fake.with(|w| {
+        let mut stale = w
+            .pulls
+            .iter()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake")
+            .clone();
+        // Send a stale "closed" payload whose `updated_at` predates the stored PR row (`fx.late = false`).
+        stale.state = "closed".into();
+        stale.updated -= 120;
+        stale.closed_at = Some(stale.updated);
+        w.pull_json(&stale)
+    });
+    let stale_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": closed_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit stale pull_request");
+    assert_eq!(stale_res.status, 202);
+    settle_all(&h).await;
+
+    let after_stale = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(
+        after_stale.status,
+        DecisionStatus::Open,
+        "stale closed PR payload must not expire a newer PR CI rerun card"
+    );
+
+    // A closed PR payload omitting `updated_at` also fails closed for known PRs.
+    let mut missing_updated_json = closed_json;
+    missing_updated_json
+        .as_object_mut()
+        .expect("pull object")
+        .remove("updated_at");
+    let missing_res = h
+        .fake
+        .emit(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "pull_request": missing_updated_json,
+                "sender": { "login": defaults::USER },
+                "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+                "installation": { "id": defaults::INSTALLATION_ID }
+            }),
+        )
+        .await
+        .expect("emit missing updated_at pull_request");
+    assert_eq!(missing_res.status, 202);
+    settle_all(&h).await;
+
+    let after_missing = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(
+        after_missing.status,
+        DecisionStatus::Open,
+        "closed PR payload omitting updated_at must not expire a known PR CI rerun card"
+    );
+
+    // Advance the fake PR's updated timestamp past Hub `now` (the missing-timestamp webhook wrote
+    // Hub `now` into `gh_prs.updated`), then send a fresh "closed" payload (`updated_at >= prev.updated`).
+    h.fake.with(|w| {
+        let pull = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake");
+        pull.updated = pull.updated.max(steve_store::now() / 1_000 + 5);
+    });
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "closed",
+        PrWebhookPatch {
+            closed: Some(true),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let after_fresh = h
+        .env
+        .store()
+        .decisions()
+        .get(&rerun_id)
+        .unwrap()
+        .expect("rerun decision exists");
+    assert_eq!(after_fresh.status, DecisionStatus::Expired);
+    assert_eq!(
+        after_fresh
+            .result
+            .get("expire_reason")
+            .and_then(Value::as_str),
+        Some("ci_pr_closed")
+    );
 }
 
 async fn emit_two_infra_failures(h: &H, branch: &str, sha_a: &str, sha_b: &str) {

@@ -210,6 +210,37 @@ struct ClosedPlan {
     note: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum ProposeStopAbort {
+    AlreadyHandled,
+    CycleStarted,
+    Core(CoreError),
+}
+
+impl From<CoreError> for ProposeStopAbort {
+    fn from(e: CoreError) -> Self {
+        Self::Core(e)
+    }
+}
+
+impl From<steve_store::StoreError> for ProposeStopAbort {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Core(e.into())
+    }
+}
+
+/// `true` when `item`'s current cycle has not started work yet (`ready`, or `paused` with no
+/// session started/active in the current cycle).
+pub(crate) fn is_unstarted_cycle_in(r: &mut impl steve_store::Read, item: &Item) -> Result<bool> {
+    match item.phase {
+        READY => Ok(true),
+        PAUSED => Ok(!steve_store::item_repo::has_current_cycle_session(
+            r, &item.id, item.cycle,
+        )?),
+        _ => Ok(false),
+    }
+}
+
 impl Tx<'_> {
     /* ── writes ── */
 
@@ -217,37 +248,55 @@ impl Tx<'_> {
     fn change_cycle(
         &self,
         i: &Item,
-        mut w: LifecycleWrite,
+        w: LifecycleWrite,
         change: CycleChange,
         reason: &str,
         extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> Result<()>,
     ) -> Result<Item> {
+        self.change_cycle_with(i, w, change, reason, extra)
+    }
+
+    fn change_cycle_with<E: From<CoreError> + From<steve_store::StoreError>>(
+        &self,
+        i: &Item,
+        mut w: LifecycleWrite,
+        change: CycleChange,
+        reason: &str,
+        extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Item, E> {
         let ws = i.workspace_id.clone();
         let id = i.id.clone();
         let transition = change.apply(i, &mut w)?;
-        self.db().store().write(|tx| -> Result<Item> {
-            steve_store::require_item_revision_in(tx, &id, i.cycle, i.cas_revision, i.phase)?;
-            let item = steve_store::lifecycle_write_in(tx, &id, &w)?
-                .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
-            steve_store::outbox::append(
-                tx,
-                &ws,
-                ITEM_LIFECYCLE,
-                ITEM_LIFECYCLE_V,
-                &serde_json::to_value(ItemLifecycle {
-                    item_id: item.id.clone(),
-                    cycle: item.cycle,
-                    revision: item.delivery_revision,
-                    transition: transition.into(),
-                    phase: item.phase.as_str().into(),
-                    outcome: item.outcome.clone(),
-                    acceptance: item.acceptance.clone(),
-                    reason: reason.into(),
-                })?,
-            )?;
-            extra(tx, &item)?;
-            Ok(item)
-        })
+        self.db()
+            .store()
+            .write(|tx| -> std::result::Result<Item, E> {
+                steve_store::require_item_revision_in(tx, &id, i.cycle, i.cas_revision, i.phase)
+                    .map_err(CoreError::from)?;
+                let item = steve_store::lifecycle_write_in(tx, &id, &w)
+                    .map_err(CoreError::from)?
+                    .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))
+                    .map_err(E::from)?;
+                steve_store::outbox::append(
+                    tx,
+                    &ws,
+                    ITEM_LIFECYCLE,
+                    ITEM_LIFECYCLE_V,
+                    &serde_json::to_value(ItemLifecycle {
+                        item_id: item.id.clone(),
+                        cycle: item.cycle,
+                        revision: item.delivery_revision,
+                        transition: transition.into(),
+                        phase: item.phase.as_str().into(),
+                        outcome: item.outcome.clone(),
+                        acceptance: item.acceptance.clone(),
+                        reason: reason.into(),
+                    })
+                    .map_err(CoreError::from)?,
+                )
+                .map_err(CoreError::from)?;
+                extra(tx, &item)?;
+                Ok(item)
+            })
     }
 
     fn base(i: &Item) -> LifecycleWrite {
@@ -273,13 +322,23 @@ impl Tx<'_> {
     }
 
     /// The first actual work of the cycle was taken up: `ready` → `active` (no-op otherwise).
+    /// Also supersedes any still-open `propose` card on this item so started work is not later
+    /// cancelled if that proposal expires.
     pub(crate) fn start_item_work(&mut self, item_id: &str) -> Result<()> {
         let i = self.item(item_id)?;
         if i.phase != READY {
             return Ok(());
         }
         let w = Self::base(&i);
-        self.change_cycle(&i, w, CycleChange::Start, "work_started", |_, _| Ok(()))?;
+        self.change_cycle(&i, w, CycleChange::Start, "work_started", |_, _| {
+            crate::lifecycle::supersede_where(
+                self.db(),
+                item_id,
+                |d| d.subject_type == "item" && d.kind == "propose",
+                "你直接开始了",
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -633,16 +692,34 @@ impl Tx<'_> {
         rule: Option<&str>,
         extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> Result<()>,
     ) -> Result<Vec<(crate::runtime::Running, String)>> {
+        self.stage_cycle_stop_with(item_id, kind, by, reason, rule, |tx, pre_item, item| {
+            let _ = pre_item;
+            extra(tx, item)
+        })
+    }
+
+    /// Variant of [`Self::stage_cycle_stop_in`] whose `extra` closure receives both the pre-close
+    /// item snapshot (verified against `require_item_revision_in`) and the written `closing` row,
+    /// and may abort with a typed error `E` to roll back the closing transition atomically.
+    pub(crate) fn stage_cycle_stop_with<E: From<CoreError> + From<steve_store::StoreError>>(
+        &mut self,
+        item_id: &str,
+        kind: CloseKind,
+        by: &str,
+        reason: &str,
+        rule: Option<&str>,
+        extra: impl FnOnce(&mut steve_store::W<'_>, &Item, &Item) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vec<(crate::runtime::Running, String)>, E> {
         let i = self.item(item_id)?;
         if i.phase == CLOSED {
-            return Err(conflict(closed_msg()));
+            return Err(conflict(closed_msg()).into());
         }
         if let Some(c) = i.closing.clone().filter(|c| c.kind != CloseKind::Complete) {
             if c.kind == kind {
-                self.db().store().write(|tx| extra(tx, &i))?;
+                self.db().store().write(|tx| extra(tx, &i, &i))?;
                 return Ok(vec![]);
             }
-            return Err(conflict(steve_i18n::t!("core.item.already_ending")));
+            return Err(conflict(steve_i18n::t!("core.item.already_ending")).into());
         }
         let c = CloseRequest {
             kind,
@@ -661,8 +738,9 @@ impl Tx<'_> {
             rule: rule.map(String::from),
         };
         let w = Self::base(&i);
-        self.change_cycle(&i, w, CycleChange::Close(c), reason, |tx, item| {
-            extra(tx, item)?;
+        let pre_item = i.clone();
+        self.change_cycle_with(&i, w, CycleChange::Close(c), reason, |tx, item| {
+            extra(tx, &pre_item, item)?;
             /* the acceptance, question and failure cards of the work being stopped no longer apply, except a card
              * asking you to check an effect nobody knows: the stop waits on that one */
             crate::lifecycle::supersede_where(
@@ -671,7 +749,7 @@ impl Tx<'_> {
                 |d| matches!(d.kind.as_str(), "accept" | "ask" | "fail") && !unknown_effect_card(d),
                 reason,
             )?;
-            Ok(())
+            Ok::<(), E>(())
         })?;
         let mut cancels = vec![];
         for s in self.db().sessions_of_item(item_id)? {
