@@ -176,7 +176,7 @@ function RunTrace({ run }: { run: GhRun }) {
   const requesting = useRef(false), [busy, setBusy] = useState(false)
   const report = run.item_id
   const publish = run.publication
-  const status = run.outcome === "ignored" && run.status === "done" ? "skipped" : run.status
+  const status = run.status
   const draft = async () => {
     if (!report || requesting.current) return
     requesting.current = true

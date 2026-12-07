@@ -538,6 +538,8 @@ export default {
       doc: "记录",
       session: "会话",
       personal: "待办",
+      signal: "信号",
+      integration: "外部调用",
     },
   },
   /* an item's output shown as itself (outputs.tsx) */

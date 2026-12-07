@@ -633,7 +633,7 @@ test("acceptance modes round-trip through their Hub keys in en", async () => {
   await i18n.default.changeLanguage("en")
   try {
     const h = harness(), s = h.store, sent = []
-    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: [], tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
+    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: "manual", tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
     h.api.patchItem = async (id, p) => { sent.push([id, p]); return {} }
     s.start(); await flush()
     const i = s.getItem("ST-1")
@@ -762,7 +762,7 @@ test("defaultHarness, permModes, defaultPermMode and makeBot adapt across hetero
 test("decision patches change the cards and their item without reading /api/shell again", async () => {
   const h = harness(), s = h.store
   let reads = 0; const read = h.api.shell; h.api.shell = async () => { reads++; return read() }
-  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: ["你", "web"], created: 1, updated: 1, goal: "g" }]
+  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: "manual", created: 1, updated: 1, goal: "g" }]
   h.snapshot.decision = [{ id: "d1", ws: "ws", kind: "ask", item_id: "ST-1", session_id: null, subject_type: "item", subject_id: "ST-1", question: { kind: "raw", text: "ok?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" }]
   s.start(); await flush()
   assert.deepEqual(Array.from(s.pendingCards(), (c) => c.w.decision), ["d1"])
@@ -908,7 +908,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "manual",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -917,7 +917,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     updated: 5,
   }
   const detail = {
-    source: ["web", "web"],
+    source: ["web", "manual"],
     goalsList: [{ text: "goal" }],
     plan: [],
     planRounds: [],
@@ -958,7 +958,7 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "sig",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -1131,4 +1131,76 @@ test("isClosedReportItem reads Hub is_analysis_report flag without client-side d
 
   assert.equal(s.getItem("ST-FAILED").isAnalysisReport, true)
   assert.equal(s.isClosedReportItem(s.getItem("ST-FAILED")), false)
+
+  // #1180 follow-up: full-row replacement at higher rev where is_analysis_report changes from true to omitted (false).
+  h.event({
+    type: "patch",
+    ws: "ws",
+    rev: 99,
+    ops: [{
+      type: "item",
+      op: "upsert",
+      id: "ST-RPT-VALID",
+      view: { id: "ST-RPT-VALID", state: finished, cycle: 2, revision: 2, delivery: [], title: "普通已办" },
+    }],
+  })
+  await h.tick(1000)
+  assert.equal(s.getItem("ST-RPT-VALID").isAnalysisReport, false)
+  assert.equal(s.getItem("ST-RPT-VALID").analysisReport, undefined)
+  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-VALID")), false)
+})
+
+test("Item classifications (waits, projNext, release_status, queued, source) read Hub view fields directly", async () => {
+  const h = harness()
+  const s = h.store
+  const active = { kind: "active" }
+  h.snapshot.item = [
+    {
+      id: "ST-WAIT",
+      title: "Waiting item",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "sig",
+      waits: ["decision", "queued"],
+      project_pending_next_session: true,
+      release_status: { decision_id: "dec_rel_old", outcome: "released", target_kind: "hub+web", version: "0.9.1" },
+    },
+    {
+      id: "ST-NOWAIT",
+      title: "Active without waits",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "mcp",
+      waits: [],
+    },
+  ]
+  // Even with an open decision present locally, ST-NOWAIT stays "run" unless Hub waits includes "decision";
+  // and even with empty settled() and no det, ST-WAIT gets projNext=true & rel from ItemView.
+  h.snapshot.decision = [
+    { id: "dec_open", ws: "ws", kind: "ask", item_id: "ST-NOWAIT", session_id: null, subject_type: "item", subject_id: "ST-NOWAIT", question: { kind: "raw", text: "?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" },
+  ]
+  h.snapshot.session = [{ ...session("ses_1"), item_id: "ST-NOWAIT", status: "idle", queued: 0 }]
+  s.start()
+  await flush()
+
+  const waitItem = s.getItem("ST-WAIT")
+  assert.equal(waitItem.st, "wait")
+  assert.equal(waitItem.awaitingDecision, true)
+  assert.equal(waitItem.hasQueued, true)
+  assert.equal(waitItem.projNext, true)
+  assert.equal(waitItem.source, "sig")
+  assert.equal(waitItem.rel?.outcome, "released")
+  assert.equal(waitItem.rel?.key, "dec_rel_old")
+
+  const noWaitItem = s.getItem("ST-NOWAIT")
+  assert.equal(noWaitItem.st, "run")
+  assert.equal(noWaitItem.awaitingDecision, false)
+  assert.equal(noWaitItem.hasQueued, false)
+  assert.equal(noWaitItem.projNext, false, "unloaded det must never falsely imply projNext")
+  assert.equal(noWaitItem.source, "mcp")
+  assert.equal(noWaitItem.rel, undefined)
 })

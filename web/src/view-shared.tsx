@@ -14,7 +14,7 @@ import { go, ItemNo, Meta, Pill, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
-import { analysisReportDotStatus, analysisReportLabelKey, closedAnalysisReport } from "@/analysis-report"
+import { ANALYSIS_REPORT_UNREADABLE_KEY, analysisReportDotStatus, analysisReportLabelKey, closedAnalysisReportDisplay } from "@/analysis-report"
 import { ChevronRightIcon, CornerDownRightIcon, FileTextIcon, GitBranchIcon, StarIcon } from "lucide-react"
 import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
@@ -176,7 +176,9 @@ export const ItemRow = memo(function ItemRow({
 }) {
   const t = useT()
   const on = selected.has(i.id), closed = closedSt(i.st), w = i.wait
-  const closedReport = closed ? closedAnalysisReport(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport) : undefined
+  const reportDisplay = closed ? closedAnalysisReportDisplay(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport) : undefined
+  const closedReport = reportDisplay?.kind === "report" ? reportDisplay.report : undefined
+  const unreadableReport = reportDisplay?.kind === "unreadable"
   const executions = useItemRuntime(i.id)
   const work = useItemState(i.id)
   const displayStatus = itemDisplayStatus(i)
@@ -291,6 +293,8 @@ export const ItemRow = memo(function ItemRow({
           closedReport.state === "done"
             ? <StatusDot s="done" />
             : <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} aria-hidden />
+        ) : unreadableReport ? (
+          <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} aria-hidden />
         ) : (
           <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />
         )}
@@ -317,7 +321,7 @@ export const ItemRow = memo(function ItemRow({
             <span>{t("shell:item.childrenCount", { count: childCount })}</span>
           </button>
         )}
-        {closed && !closedReport && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
+        {closed && !reportDisplay && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
       </div>
       {side}
       {closedReport && (
@@ -329,6 +333,18 @@ export const ItemRow = memo(function ItemRow({
           >
             <StatusDot s={analysisReportDotStatus(closedReport.state)} className="size-1.5" />
             <span className="truncate">{t(analysisReportLabelKey(closedReport))}</span>
+          </span>
+        </Meta>
+      )}
+      {unreadableReport && (
+        <Meta one className="col-span-2 col-start-3 mt-0.5">
+          <span
+            className="inline-flex min-w-0 items-center gap-1.5 truncate rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
+            data-analysis-report-state="unreadable"
+            title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+          >
+            <StatusDot s="idle" className="size-1.5" />
+            <span className="truncate">{t(ANALYSIS_REPORT_UNREADABLE_KEY)}</span>
           </span>
         </Meta>
       )}

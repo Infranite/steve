@@ -1678,7 +1678,9 @@ pub(crate) fn goal_line(source: &(String, String), goal: &str) -> String {
 /// Ordinary user items (`chat`, `manual`, `schedule`) keep literal text verbatim; whole-goal
 /// external sources (`mail`, etc.) are quoted in full by [`goal_line`].
 pub fn supports_inline_untrusted_fences(source_kind: &str) -> bool {
-    matches!(source_kind, CHANNEL_SOURCE | SIGNAL_SOURCE)
+    source_kind
+        .parse::<steve_types::ItemSourceKind>()
+        .is_ok_and(steve_types::ItemSourceKind::supports_inline_untrusted_fences)
 }
 
 /// Separation of a stored item goal into trusted user/flow text and untrusted external blocks.

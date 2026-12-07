@@ -197,7 +197,17 @@ impl Items<'_> {
             let id = if task { format!("{prefix}-{no}") } else { uid("chat") };
             let t = now();
             let source = match &p.source {
-                Some(s) => to_json(s)?,
+                Some((label, code)) => {
+                    let parsed = code.parse::<steve_types::ItemSourceKind>().map_err(|_| {
+                        crate::StoreError::Rejected(format!("unknown item source kind: {code}"))
+                    })?;
+                    if !parsed.is_creatable() {
+                        return Err(crate::StoreError::Rejected(format!(
+                            "retired item source kind: {code}"
+                        )));
+                    }
+                    to_json(&(label, code))?
+                }
                 None => r#"["对话","chat"]"#.to_string(),
             };
             let parent = p.parent.as_ref().map(to_json).transpose()?;

@@ -332,20 +332,20 @@ pub fn set_status(w: &mut crate::W<'_>, session: &str, status: &str, at: i64) ->
 
 pub fn changed_event(w: &mut crate::W<'_>, session: &str) -> Result<()> {
     use super::Q;
-    let ws: String = w
+    let (ws, item_id): (String, Option<String>) = w
         .one(
             Query::select()
-                .column("workspace_id")
+                .columns(["workspace_id", "item_id"])
                 .from("sessions")
                 .and_where(Expr::col("id").eq(session)),
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .ok_or_else(|| crate::StoreError::Rejected(format!("missing session {session}")))?;
     w.emit(steve_types::DomainEvent::from(
         steve_types::WorkEvent::Session {
             ws: ws.into(),
             id: session.to_string().into(),
-            item_id: None,
+            item_id: Some(item_id.map(Into::into)),
         },
     ));
     Ok(())
@@ -403,11 +403,14 @@ pub fn has_current_park_notice(c: &mut impl Read, session: &str) -> Result<bool>
 }
 
 pub fn clear_queue(w: &mut crate::W<'_>, session: &str) -> Result<()> {
-    w.exec(
+    let changed = w.exec(
         Query::delete()
             .from_table("queued")
             .and_where(Expr::col("session_id").eq(session)),
     )?;
+    if changed > 0 {
+        changed_event(w, session)?;
+    }
     Ok(())
 }
 

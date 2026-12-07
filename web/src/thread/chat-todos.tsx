@@ -15,12 +15,15 @@ import {
   ListTodoIcon,
   MessagesSquareIcon,
   MailIcon,
+  PlugIcon,
+  RadioIcon,
   SearchIcon,
   SquarePenIcon,
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react"
 import {
+  ANALYSIS_REPORT_UNREADABLE_KEY,
   analysisReportLabelKey,
   analysisReportShortKey,
   analysisReportTone,
@@ -63,6 +66,8 @@ const SOURCE_ICON: Record<ChatTodoSourceKind, typeof MailIcon> = {
   doc: FileTextIcon,
   session: SquareTerminalIcon,
   personal: ListTodoIcon,
+  signal: RadioIcon,
+  integration: PlugIcon,
 }
 
 function ProjectTag({ tag }: { tag: string }) {
@@ -83,7 +88,7 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
       </span>
     )
   }
-  const Icon = SOURCE_ICON[row.sourceKind] ?? MessagesSquareIcon
+  const Icon = SOURCE_ICON[row.sourceKind]
   const label = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
   return (
     <span className="inline-flex min-w-0 shrink-0 items-center gap-1" data-chat-todo-source={row.sourceKind}>
@@ -401,11 +406,15 @@ export function ChatTodosPane({
 
   const renderRow = (row: ChatTodoRow, variant: "default" | "folded" | "done" = "default") => {
     const selected = activeSelected === row.key
-    const report = row.analysisReport
-    const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport && report)
+    const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport)
+    const report = isDoneReport ? row.analysisReport : undefined
+    const isUnreadableReport = isDoneReport && !report
     const reportTone = report ? analysisReportTone(report.state) : "neutral"
     const timeText = formatTime(row.time, now)
-    const rowLabel = [row.title, isDoneReport ? t(analysisReportShortKey(report!.state)) : (row.projectName ?? row.sourceLabel), timeText]
+    const reportLabel = report
+      ? t(analysisReportShortKey(report.state))
+      : t(ANALYSIS_REPORT_UNREADABLE_KEY)
+    const rowLabel = [row.title, isDoneReport ? reportLabel : (row.projectName ?? row.sourceLabel), timeText]
       .filter(Boolean)
       .join(" · ")
     return (
@@ -419,12 +428,12 @@ export function ChatTodosPane({
         data-chat-todo-group={row.group}
         data-chat-todo-project-id={row.projectId ?? ""}
         data-chat-todo-folded={variant === "folded" ? "true" : undefined}
-        data-analysis-report-state={variant === "done" ? report?.state : undefined}
+        data-analysis-report-state={variant === "done" ? (report?.state ?? (isUnreadableReport ? "unreadable" : undefined)) : undefined}
         data-selected={selected ? "true" : undefined}
       >
         {variant === "done" ? (
           <span className="flex h-5 items-center justify-center" aria-hidden>
-            {report && report.state !== "done" ? (
+            {isUnreadableReport || (report && report.state !== "done") ? (
               <FileTextIcon className={cn("size-3.5", REPORT_TONE_CLASS[reportTone])} strokeWidth={2} />
             ) : (
               <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
@@ -490,13 +499,23 @@ export function ChatTodosPane({
         <span aria-hidden />
         <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
           {isDoneReport ? (
-            <span
-              className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
-              title={t(analysisReportLabelKey(report!))}
-              data-chat-todo-report-status
-            >
-              {t(analysisReportShortKey(report!.state))}
-            </span>
+            report ? (
+              <span
+                className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
+                title={t(analysisReportLabelKey(report))}
+                data-chat-todo-report-status={report.state}
+              >
+                {t(analysisReportShortKey(report.state))}
+              </span>
+            ) : (
+              <span
+                className="inline-flex min-w-0 items-center truncate rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
+                title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+                data-chat-todo-report-status="unreadable"
+              >
+                {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+              </span>
+            )
           ) : (
             <>
               <SourceBadge row={row} />

@@ -638,7 +638,7 @@ fn queued() {
     );
     s.queued().drop(&q[0].id).unwrap();
     s.queued().drop("q_missing").unwrap();
-    let ev = queue_session_changed(&ses.id, None);
+    let ev = queue_session_changed(&ses.id, Some(None));
     assert_eq!(t.events.take(), [ev.clone(), ev.clone(), ev.clone()]);
     assert_eq!(
         serde_json::to_string(&steve_types::BusEvent::Domain(

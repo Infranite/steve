@@ -2807,6 +2807,14 @@ pub fn post_notice_with_causal_key(
         ws: ws.into(),
         space: "notify".into(),
     }));
+    if kind == "release"
+        && let Some(item_id) = item_id
+    {
+        w.emit(DomainEvent::from(WorkEvent::Item {
+            id: item_id.into(),
+            ws: ws.into(),
+        }));
+    }
 
     Ok(ThreadNotice {
         id,
@@ -2869,6 +2877,14 @@ pub fn close_notice(
                 ws: ws.into(),
                 space: "notify".into(),
             }));
+            if row.kind == "release"
+                && let Some(ref item_id) = row.item_id
+            {
+                w.emit(DomainEvent::from(WorkEvent::Item {
+                    id: item_id.as_str().into(),
+                    ws: ws.into(),
+                }));
+            }
             closed_any = true;
         }
         return Ok(closed_any);
@@ -2909,6 +2925,21 @@ pub fn close_notice(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if let Some(item_id) = w.one(
+            Query::select()
+                .column("item_id")
+                .from("decisions")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(id_or_host_msg))
+                .and_where(Expr::col("subject_type").eq("release"))
+                .and_where(Expr::col("item_id").is_not_null()),
+            |r| r.get::<String>(0),
+        )? {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(inserted > 0)
 }
@@ -2922,17 +2953,17 @@ pub fn close_open_notices_by_causal_key(
     closed_by: &str,
     at: i64,
 ) -> Result<u64> {
-    let open: Vec<(String, Option<String>)> = w.all(
+    let open: Vec<(String, Option<String>, String, Option<String>)> = w.all(
         Query::select()
-            .columns(["id", "host_message_id"])
+            .columns(["id", "host_message_id", "kind", "item_id"])
             .from("thread_notices")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("causal_key").eq(causal_key))
             .and_where(Expr::col("closed_at").is_null()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let mut closed = 0u64;
-    for (id, host_mid) in open {
+    for (id, host_mid, kind, item_id) in open {
         let n = w.exec(
             Query::update()
                 .table("thread_notices")
@@ -2957,6 +2988,14 @@ pub fn close_open_notices_by_causal_key(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if kind == "release"
+            && let Some(item_id) = item_id
+        {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(closed)
 }

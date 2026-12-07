@@ -230,6 +230,31 @@ pub struct BlockedSignalGroup {
     pub latest: i64,
 }
 
+/// Effective status of a connector-facing flow run computed from `flow_runs.status` and `outcome`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::AsRefStr,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ConnectorRunStatus {
+    Running,
+    Waiting,
+    Done,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
 reasons! {
     pub enum CalendarReason = "calendar" {
         NotIcs = not_ics [Invalid] (),

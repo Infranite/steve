@@ -34,8 +34,10 @@ export type GhPr = {
   checks_state: "none" | "pending" | "success" | "failure"; checks: GhCheck[]; review_state: string; mergeable: string | null; item: GhItemRef; link_source: string | null; opened_by: string; updated: number
 }
 export type GhIssue = { id: string; repo_id: string; number: number; title: string; state: string; labels: string[]; url: string; item: GhItemRef }
+import type { ConnectorRunStatus } from "../gen"
+
 export type GhRun = {
-  id: string; flow_id: string; flow_name: string; flow_deleted: boolean; status: string
+  id: string; flow_id: string; flow_name: string; flow_deleted: boolean; status: ConnectorRunStatus
   outcome: string | null; label: string; error: string | null; item_id: string | null
   publication: { state: string; error?: string | null; url?: string | null } | null
 }
