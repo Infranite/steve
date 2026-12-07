@@ -50,7 +50,8 @@ fn attempt(tx: &mut steve_store::W<'_>) -> Result<()> {
             operation: "op",
             execution: &json!({"attempt":"a"}),
             spec: &json!({"prompt":"hello"}),
-            digest: "digest"
+            digest: "digest",
+            cancel_mode: None,
         },
         2
     )?);
@@ -488,6 +489,287 @@ fn projection_cas_terminal_and_identity_guards() {
                     .state,
                 "pending"
             );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn cancel_attempt_with_mode_is_monotonic_and_persists_after_prompt() {
+    use steve_node_api::{Cancel, CancelMode, Command, GrantId, OperationId, Timestamp};
+
+    let t = fresh();
+    ready(&t);
+    t.store
+        .write::<_, StoreError>(|tx| {
+            claim_in(tx, "s", "t", 2)?;
+            attempt(tx)?;
+            let read_mode =
+                |tx: &mut steve_store::W<'_>| -> Result<Option<CancelMode>, StoreError> {
+                    Ok(steve_store::node_turns::started_by(tx, "op")?
+                        .unwrap()
+                        .cancel_mode)
+                };
+            assert_eq!(read_mode(tx)?, None);
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx,
+                "a",
+                0,
+                CancelMode::AfterPrompt,
+                3
+            )?);
+            assert_eq!(read_mode(tx)?, Some(CancelMode::AfterPrompt));
+            let r1 = steve_store::node_turns::retry_state(tx, "t")?;
+            assert_eq!(r1.ordinal, 0);
+            assert_eq!(r1.cancel_mode, Some(CancelMode::AfterPrompt));
+
+            // Immediate dominates AfterPrompt.
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx,
+                "a",
+                1,
+                CancelMode::Immediate,
+                4
+            )?);
+            assert_eq!(read_mode(tx)?, Some(CancelMode::Immediate));
+            let r2 = steve_store::node_turns::retry_state(tx, "t")?;
+            assert_eq!(r2.cancel_mode, Some(CancelMode::Immediate));
+
+            // Later AfterPrompt never downgrades Immediate.
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx,
+                "a",
+                2,
+                CancelMode::AfterPrompt,
+                5
+            )?);
+            assert_eq!(read_mode(tx)?, Some(CancelMode::Immediate));
+
+            // `dispatch::cancel_command_summary` deserializes typed `Command<Cancel>` payloads
+            // (covering both omitted default Immediate and explicit Immediate / AfterPrompt).
+            let cancel_cmd = |op: &str, mode: CancelMode| {
+                serde_json::to_value(Command {
+                    id: OperationId::try_from(op.to_owned()).unwrap(),
+                    issued_at: Timestamp(10),
+                    accept_before: Timestamp(20),
+                    grant: GrantId::try_from("g1".to_owned()).unwrap(),
+                    body: Cancel {
+                        target: OperationId::try_from("op".to_owned()).unwrap(),
+                        reason: "test".into(),
+                        mode,
+                    },
+                })
+                .unwrap()
+            };
+            let after_req = cancel_cmd("c_after", CancelMode::AfterPrompt);
+            assert!(
+                after_req["body"].get("mode").is_some(),
+                "AfterPrompt must serialize explicitly"
+            );
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "c_after",
+                    node: "n",
+                    method: "cancel",
+                    request: &after_req,
+                    digest: "d_after",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                6
+            )?);
+            let s1 = steve_store::node_commands::dispatch::cancel_command_summary(tx, "a")?;
+            assert_eq!((s1.total, s1.immediate), (1, false));
+
+            let imm_req = cancel_cmd("c_imm", CancelMode::Immediate);
+            assert!(
+                imm_req["body"].get("mode").is_none(),
+                "Immediate omits wire mode field via serde default"
+            );
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "c_imm",
+                    node: "n",
+                    method: "cancel",
+                    request: &imm_req,
+                    digest: "d_imm",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                7
+            )?);
+            let s2 = steve_store::node_commands::dispatch::cancel_command_summary(tx, "a")?;
+            assert_eq!((s2.total, s2.immediate), (2, true));
+            Ok(())
+        })
+        .unwrap();
+    t.store
+        .fixture_write(|c| {
+            let err_range = c
+                .execute(
+                    "UPDATE runtime_attempts SET cancel_after_prompt=2 WHERE attempt_id='a'",
+                    [],
+                )
+                .unwrap_err();
+            assert!(
+                err_range.to_string().contains("CHECK"),
+                "unexpected check error: {err_range}"
+            );
+            let err_pair = c
+                .execute(
+                    "UPDATE runtime_attempts SET cancel_requested=0, cancel_after_prompt=1 WHERE attempt_id='a'",
+                    [],
+                )
+                .unwrap_err();
+            assert!(
+                err_pair.to_string().contains("CHECK"),
+                "CHECK must reject cancel_after_prompt=1 with cancel_requested=0: {err_pair}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn after_prompt_attempt_inserts_cleanly_stays_stall_visible_and_expedites_retry() {
+    use steve_node_api::CancelMode;
+
+    let t = fresh();
+    ready(&t);
+    t.store
+        .write::<_, StoreError>(|tx| {
+            claim_in(tx, "s", "t", 2)?;
+            assert!(insert_attempt_in(
+                steve_store::testkit::sqlite_writer(tx),
+                &NewAttempt {
+                    id: "a",
+                    turn: "t",
+                    ordinal: 0,
+                    node: "n",
+                    operation: "op",
+                    execution: &json!({"attempt": "a"}),
+                    spec: &json!({"prompt": "hello"}),
+                    digest: "digest",
+                    cancel_mode: Some(CancelMode::AfterPrompt),
+                },
+                2,
+            )?);
+            assert!(turn_cas_in(
+                tx,
+                "t",
+                0,
+                &TurnUpdate {
+                    state: "running",
+                    active_attempt: Some("a"),
+                    retry_ordinal: 0,
+                    applied: false,
+                },
+                2,
+            )?);
+            assert!(session_cas_in(
+                tx,
+                "s",
+                2,
+                &SessionUpdate {
+                    phase: "active",
+                    active_attempt: Some("a"),
+                    release_pending: false,
+                },
+                2,
+            )?);
+            assert!(attempt_cas_in(
+                steve_store::testkit::sqlite_writer(tx),
+                "a",
+                0,
+                "running",
+                None,
+                None,
+                3,
+            )?);
+
+            let mode = steve_store::node_turns::started_by(tx, "op")?
+                .unwrap()
+                .cancel_mode;
+            assert_eq!(mode, Some(CancelMode::AfterPrompt));
+
+            // Stall observation excludes Immediate cancels only; AfterPrompt remains observed.
+            let active = steve_store::node_write::stall::running(tx, "n")?;
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].attempt, "a");
+
+            assert!(steve_store::node_write::cancel_attempt_with_mode_in(
+                tx,
+                "a",
+                1,
+                CancelMode::Immediate,
+                4,
+            )?);
+            assert!(steve_store::node_write::stall::running(tx, "n")?.is_empty());
+
+            // `expedite_start_turn` pulls future `retry_at` back to `now` without delaying past due.
+            assert!(insert_command_in(
+                tx,
+                &NewCommand {
+                    operation: "op",
+                    node: "n",
+                    method: "start_turn",
+                    request: &json!({"op": "op"}),
+                    digest: "d_op",
+                    target_attempt: Some("a"),
+                    dependency: None,
+                },
+                100,
+            )?);
+            steve_store::node_commands::dispatch::postpone(tx, "op", 50_000, 100)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 100)?,
+                Some(50_000)
+            );
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 200)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 200)?,
+                None,
+                "expedite_start_turn must make future retry immediately due"
+            );
+            let updated_after: i64 = steve_store::testkit::sqlite_writer(tx)
+                .query_row(
+                    "SELECT updated FROM node_commands WHERE operation_id='op'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(updated_after, 200);
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 999)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 150)?,
+                Some(200),
+                "expedite_start_turn must not push an already-due retry_at forward"
+            );
+
+            // Send-level backoff after leasing (`lease_generation > 0`) must stay intact.
+            steve_store::testkit::sqlite_writer(tx)
+                .execute(
+                    "UPDATE node_commands SET lease_generation = 1 WHERE operation_id = 'op'",
+                    [],
+                )
+                .unwrap();
+            steve_store::node_commands::dispatch::postpone(tx, "op", 60_000, 250)?;
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 300)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 300)?,
+                Some(60_000),
+                "expedite_start_turn must not override Node-requested send backoff"
+            );
+            let (retry_after, updated_leased): (i64, i64) = steve_store::testkit::sqlite_writer(tx)
+                .query_row(
+                    "SELECT retry_at, updated FROM node_commands WHERE operation_id='op'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((retry_after, updated_leased), (60_000, 250));
             Ok(())
         })
         .unwrap();

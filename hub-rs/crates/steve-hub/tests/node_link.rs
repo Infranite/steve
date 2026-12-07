@@ -56,6 +56,7 @@ async fn scenario(n: &dyn Node, node: &str) -> Vec<String> {
             Cancel {
                 target: OperationId::new("op_t1").unwrap(),
                 reason: "x".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await,

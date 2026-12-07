@@ -197,6 +197,11 @@ scalar!(
 );
 
 scalar!(
+    command_retry_at_by_operation(operation: &str) -> i64,
+    "SELECT retry_at FROM node_commands WHERE operation_id=?1"
+);
+
+scalar!(
     command_state_by_method(method: &str) -> String,
     "SELECT state FROM node_commands WHERE method=?1"
 );

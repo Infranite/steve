@@ -817,3 +817,39 @@ async fn durable_commits_and_compacting_acks_notify_waiters_without_waking_on_re
         }
     }
 }
+
+#[test]
+fn unknown_cancel_encoding_in_ops_fails_with_typed_error() {
+    let (dir, j) = journal();
+    drop(j);
+    let db = rusqlite::Connection::open(dir.path().join("journal.db")).unwrap();
+    let op_id = OperationId::new("op_bad_cancel").unwrap();
+    let receipt = json(&Receipt {
+        operation: op_id.clone(),
+        state: Observed::Finished {
+            outcome: Outcome::Succeeded,
+            result: None,
+            error: None,
+        },
+    });
+    let digest = Digest::sha256(b"bad_cancel").to_string();
+    db.execute(
+        "INSERT INTO ops(id,method,digest,receipt,execution,workspace,session,cancel,accepted,accept_before,state)
+         VALUES (?1,'start_turn',?2,?3,NULL,NULL,NULL,99,1,2,'finished')",
+        params![op_id.as_str(), digest, receipt],
+    )
+    .unwrap();
+    drop(db);
+
+    let (j, _) = Journal::open(&dir.path().join("journal.db")).unwrap();
+    let err = match j.read(|t| t.op(&op_id)) {
+        Ok(_) => panic!("unknown ops.cancel encoding must fail loudly"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, Code::Internal);
+    assert!(
+        err.safe_detail.contains("invalid ops.cancel encoding: 99"),
+        "unexpected error: {}",
+        err.safe_detail
+    );
+}

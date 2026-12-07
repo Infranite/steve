@@ -37,7 +37,9 @@ pub(super) fn next_revision(
                     IntentState::Succeeded | IntentState::Failed,
                     Intent::Configure(_),
                 ) => true,
-                (Advance::RetryTurn, IntentState::Failed, Intent::StartTurn(_)) => revision < 3,
+                (Advance::RetryTurn, IntentState::Failed, Intent::StartTurn(_)) => {
+                    (revision as usize) < super::apply::RETRY_DELAYS_MS.len()
+                }
                 (
                     Advance::NewWorkspace
                     | Advance::ExplicitRetry

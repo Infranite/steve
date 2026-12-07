@@ -544,6 +544,23 @@ impl RoutedRuntime {
         Ok(())
     }
 
+    fn stop_with_mode(
+        &self,
+        turn: &steve_core::Running,
+        mode: steve_node_api::CancelMode,
+    ) -> steve_core::Result<steve_core::Stop> {
+        match self.route(&turn.session) {
+            Backend::Node(n) => Ok(
+                if n.cancel_attempt_with_mode(&turn.session, &turn.attempt, mode)? {
+                    steve_core::Stop::Requested
+                } else {
+                    steve_core::Stop::NotRunning
+                },
+            ),
+            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
+        }
+    }
+
     fn route_to(&self, node: Option<String>) -> Backend {
         let Some(node) = node else {
             return Backend::Unbound;
@@ -936,14 +953,13 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     }
     /// A Node session's stop goes to its coordinator, only for the attempt it names.
     fn stop(&self, turn: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
-        match self.route(&turn.session) {
-            Backend::Node(n) => Ok(if n.cancel_attempt(&turn.session, &turn.attempt)? {
-                steve_core::Stop::Requested
-            } else {
-                steve_core::Stop::NotRunning
-            }),
-            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
-        }
+        self.stop_with_mode(turn, steve_node_api::CancelMode::Immediate)
+    }
+    fn stop_after_prompt(
+        &self,
+        turn: &steve_core::Running,
+    ) -> steve_core::Result<steve_core::Stop> {
+        self.stop_with_mode(turn, steve_node_api::CancelMode::AfterPrompt)
     }
     /// The user's Stop: a Node may also retire a control of the session whose outcome is unknown.
     fn user_stop(&self, session_id: &str) -> steve_core::Result<steve_core::Stop> {
@@ -1175,6 +1191,13 @@ impl CoreDomain {
                 None
             }
             fn stop(&self, _: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
+                Ok(steve_core::Stop::NotRunning)
+            }
+            fn stop_after_prompt(
+                &self,
+                _: &steve_core::Running,
+            ) -> steve_core::Result<steve_core::Stop> {
+                // NoSessions never executes live turns.
                 Ok(steve_core::Stop::NotRunning)
             }
             fn is_busy(&self, _: &str) -> bool {

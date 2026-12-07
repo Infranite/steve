@@ -1787,6 +1787,7 @@ impl LocalNode {
                 body: Cancel {
                     target: id.clone(),
                     reason: reason.into(),
+                    mode: CancelMode::Immediate,
                 },
             };
             match ExecutionControl::cancel(self, c).await {
@@ -2121,7 +2122,7 @@ impl LocalNode {
                     receipt: receipt.clone(),
                     execution: d.execution,
                     workspace: d.workspace,
-                    cancel: false,
+                    cancel: None,
                 },
                 d.session.as_ref(),
                 now(),
@@ -3069,13 +3070,14 @@ impl ExecutionControl for LocalNode {
 
     async fn cancel(&self, c: Command<Cancel>) -> ApiResult<Receipt> {
         let target = c.body.target.clone();
+        let mode = c.body.mode;
         let mut session = None;
         let (r, fresh) = self.accept("cancel", &c, |t| {
             let op = t
                 .op(&target)?
                 .ok_or_else(|| NodeReason::operation_not_found("no such operation"))?;
             if !op.receipt.state.is_finished() {
-                t.set_cancel(&target)?;
+                t.set_cancel_mode(&target, mode)?;
                 if let Some(ExecutionRef::Turn { session: s, .. }) = &op.execution {
                     session = Some(s.clone());
                 }
@@ -3083,7 +3085,7 @@ impl ExecutionControl for LocalNode {
             Ok(Decided::done(OperationResult::Unit))
         })?;
         if fresh && let Some(s) = session {
-            let _ = self.actor(&s).send(Msg::Cancel { target });
+            let _ = self.actor(&s).send(Msg::Cancel { target, mode });
         } else if fresh && let Some(stop) = self.0.job_stops.lock().unwrap().get(&target) {
             stop.notify_one();
         }
@@ -3390,7 +3392,7 @@ impl ExecutionControl for LocalNode {
             let o = t
                 .op(&op)?
                 .ok_or_else(|| Error::new(Code::Internal, "a wait without its attempt"))?;
-            if o.receipt.state.is_finished() || o.cancel {
+            if o.receipt.state.is_finished() || o.cancel.is_some() {
                 return Err(Error::new(Code::Stale, "that attempt is over"));
             }
             if t.answer_pending_for(&res.id)? {
@@ -3430,7 +3432,7 @@ impl ExecutionControl for LocalNode {
                             digest: o.digest,
                             execution: o.execution,
                             workspace: o.workspace,
-                            cancel_requested: o.cancel,
+                            cancel_requested: o.cancel.is_some(),
                         });
                     }
                     Ok((entries, t.heads()?))
@@ -4263,7 +4265,7 @@ impl WorkspaceExecutor for LocalNode {
             }
             let (_, operation) = t.attempt(q.execution.attempt())?.ok_or_else(denied)?;
             let operation = t.op(&operation)?.ok_or_else(denied)?;
-            if operation.cancel || operation.receipt.state.is_finished() {
+            if operation.cancel.is_some() || operation.receipt.state.is_finished() {
                 return Err(denied());
             }
             let grant = t.artifact_grant(q.execution.attempt())?.ok_or_else(|| {

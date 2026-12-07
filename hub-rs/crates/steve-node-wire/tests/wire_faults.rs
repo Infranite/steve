@@ -164,6 +164,7 @@ async fn never_written_is_offline_and_safe_to_resend() {
             Cancel {
                 target: op("op_t1"),
                 reason: "x".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await

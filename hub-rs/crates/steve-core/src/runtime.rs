@@ -331,10 +331,19 @@ pub trait AgentRuntime: Send + Sync {
     /// Interrupt that turn, only while it is still the one running; [`Stop::NotRunning`] otherwise.
     /// Errors when the backend cannot tell (its store failed, its Node is stopped).
     fn stop(&self, turn: &Running) -> Result<Stop>;
+    /// Interrupt `turn` after ensuring its opening/turn prompt is written before sending cancel.
+    fn stop_after_prompt(&self, turn: &Running) -> Result<Stop>;
     /// Interrupt whatever runs now ([`Self::running`] then [`Self::stop`]).
     fn cancel(&self, session_id: &str) -> Result<Stop> {
         match self.running(session_id) {
             Some(r) => self.stop(&r),
+            None => Ok(Stop::NotRunning),
+        }
+    }
+    /// Interrupt whatever runs now via [`Self::stop_after_prompt`].
+    fn cancel_after_prompt(&self, session_id: &str) -> Result<Stop> {
+        match self.running(session_id) {
+            Some(r) => self.stop_after_prompt(&r),
             None => Ok(Stop::NotRunning),
         }
     }
