@@ -90,7 +90,7 @@ export function BotCompare({ f, fkey, live, onBot }: { f: Filter; fkey: string; 
     { k: "first_pass", label: t("stats:v2.bots.firstPass"), def: t("stats:v2.bots.firstPassDef"), v: (r) => (r.s.quality.first_pass_n ? r.s.quality.first_pass : null),
       cell: (r) => (r.s.quality.first_pass_n ? <Two a={fmtPct(r.s.quality.first_pass)} b={t("stats:v2.bots.judged", { count: r.s.quality.first_pass_n })} /> : dash) },
     { k: "fails", label: t("stats:v2.bots.fails"), def: t("stats:v2.bots.failsDef"), v: (r) => failsOf(r.s),
-      cell: (r) => { const n = failsOf(r.s), p = per(n, r.s.throughput.done); return <span title={failTitle(r.s)}><Two a={<span className={n ? "text-destructive" : undefined}>{n}</span>} b={p != null ? t("stats:v2.bots.perDone", { n: fmtRate(p) }) : undefined} /></span> } },
+      cell: (r) => { const n = failsOf(r.s), p = r.s.quality.fails_per_done; return <span title={failTitle(r.s)}><Two a={<span className={n ? "text-destructive" : undefined}>{n}</span>} b={p != null ? t("stats:v2.bots.perDone", { n: fmtRate(p) }) : undefined} /></span> } },
     { k: "reworks", label: t("stats:v2.bots.reworks"), def: t("stats:v2.bots.reworksDef"), v: (r) => r.s.quality.reworks,
       cell: (r) => <Two a={<span className={r.s.quality.reworks ? "text-attention" : undefined}>{r.s.quality.reworks}</span>} b={r.s.quality.reworks_per_done != null ? t("stats:v2.bots.perDone", { n: fmtRate(r.s.quality.reworks_per_done) }) : undefined} /> },
     { k: "turn_err", label: t("stats:v2.bots.turnErr"), def: t("stats:v2.bots.turnErrDef"), v: (r) => r.s.quality.turn_error_rate,
