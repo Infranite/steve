@@ -56,7 +56,7 @@ pub use teams::{Seen, SeenMessage, SeenSpace, SpacePort, TeamSync};
 pub enum MergeOrigin {
     /// Automatic data-plane enrichment (`merge_tx`, e.g. `accounts::enrich`).
     Background,
-    /// Explicit manual merge, approved `party_merge` decision, or OAuth `claim_self` (`merge_tx_confirmed`).
+    /// Explicit manual merge, approved `party_merge` decision, or `reclaim_self_keys` (`merge_tx_confirmed`).
     Confirmed,
 }
 
