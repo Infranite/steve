@@ -41,3 +41,18 @@ export function canUndoDecisionAnswer(
   if (settledView) return (settledView.undo_until ?? 0) > now
   return d.undo != null
 }
+
+export const AMBIGUOUS_NAMESAKE_REASON = "ambiguous_namesake"
+
+/** Returns true when a decision settlement response expired due to another same-name contact appearing. */
+export function isAmbiguousNamesakeExpired(
+  answer: { status?: string; result?: unknown } | null | undefined,
+): boolean {
+  if (!answer || answer.status !== "expired") return false
+  const res = answer.result
+  return (
+    typeof res === "object" &&
+    res !== null &&
+    (res as { reason?: unknown }).reason === AMBIGUOUS_NAMESAKE_REASON
+  )
+}

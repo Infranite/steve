@@ -196,5 +196,10 @@ export function decisionText(said: Said): string {
         ? t("views:decision.botNoticeProposalSingle", { space })
         : t("views:decision.botNoticeProposalFolded", { space, count: prompt.total_count })
     }
+    case "party_merge":
+      return t("views:decision.partyMerge", {
+        handle: prompt.handle,
+        intoName: prompt.into_name,
+      })
   }
 }

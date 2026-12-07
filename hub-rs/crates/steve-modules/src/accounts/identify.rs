@@ -2,24 +2,31 @@
 //! directory sync with whatever handle they saw; always ends with an account and a party:
 //!
 //! 1. an exact handle (`account_handles`, primary or extra) → its owner, following merges;
-//! 2. an email whose local part matches exactly one owner's email under the same organization's domains
-//!    (the `email_prefix` rule) → that owner;
-//! 3. a display name equal to a visible contact's name or alias, in the same organization (by domain or
-//!    by the mail signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
+//! 2. an email whose local part matches one non-"me" owner's email under the same organization's
+//!    domains (the `email_prefix` rule) → that owner (never auto-attaches to `"me"`);
+//! 3. a display name matching the single workspace-wide active human contact's name or alias (across
+//!    all visibility scopes, when visible, `real`, not `"me"`, and sharing an org by domain or
+//!    signature) → a new unconfirmed contact plus a merge proposal, never a silent merge;
 //! 4. otherwise a new unconfirmed contact, working at the domain's organization when there is one.
+
+use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::json;
 use steve_store::base::links::{self, NewLink};
 use steve_store::base::{DecisionKind, ObjRef, Viewer, Visibility};
 use steve_store::{
-    Accounts, Connections, DecisionRows, MatchRules, MergeProposals, NewDecision, NewMergeProposal,
-    Systems, W, uid,
+    Accounts, ActiveHumanNameIndex, Connections, ContactMerges, Contacts, DecisionRows, MatchRules,
+    MergeProposals, NameMatch, NewDecision, NewMergeProposal, Systems, W, normalize_human_name,
+    uid,
+};
+use steve_types::{
+    AvatarRef, DecisionPrompt, MergePartyCard, MergeProposalReason, PartyMergePrompt,
 };
 
 use super::repo::{Account, NewAccount, System};
 use super::service::{self as svc, normalize, own_system};
-use crate::contacts::repo::{self as people, NewParty, PARTY, Party};
+use crate::contacts::repo::{NewParty, PARTY, Party};
 use crate::contacts::service as contacts;
 use crate::{ApiError, ApiResult};
 
@@ -27,6 +34,42 @@ use crate::{ApiError, ApiResult};
 pub const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// Accounts attached by the `email_prefix` rule.
 pub const PREFIX_CONFIDENCE: f64 = 0.9;
+/// Minimum normalized character length required before fuzzy name proposals are considered;
+/// single-character names are far too ambiguous to link by name alone.
+pub const MIN_FUZZY_NAME_CHARS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameProposalOutcome {
+    Proposed,
+    SuppressedAmbiguous,
+    SuppressedTargetIsMe,
+    HiddenOnPending,
+    ExpiredOnNamesake,
+}
+
+impl NameProposalOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::SuppressedAmbiguous => "suppressed_ambiguous",
+            Self::SuppressedTargetIsMe => "suppressed_target_is_me",
+            Self::HiddenOnPending => "hidden_on_pending",
+            Self::ExpiredOnNamesake => "expired_on_namesake",
+        }
+    }
+}
+
+fn record_name_outcome(outcome: NameProposalOutcome) {
+    metrics::counter!(
+        "steve_accounts_name_proposal_total",
+        "outcome" => outcome.as_str()
+    )
+    .increment(1);
+}
+
+pub(crate) fn record_name_proposal_hidden_on_pending() {
+    record_name_outcome(NameProposalOutcome::HiddenOnPending);
+}
 
 /// What the caller saw besides the handle.
 #[derive(Debug, Clone, Default)]
@@ -254,10 +297,18 @@ pub fn identify(
         });
     }
 
-    // 3. a fuzzy clue: same name, same organization → proposal; 4. nothing → a new unconfirmed contact
+    // 3. a fuzzy clue: workspace-wide unique human name + same organization → proposal;
+    //    2+ active human namesakes (including the target contact's primary name) → suppress proposal;
+    // 4. else unconfirmed contact.
     let viewer = Viewer::bare(ws, actor);
-    let clue = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
+    let mut clue = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
     let contact = new_contact(w, ws, actor, &name, org.as_deref(), hints)?;
+    if let Some((into, reason)) = clue.as_ref()
+        && is_name_proposal_ambiguous(w, ws, &contact.id, &into.id, reason)?
+    {
+        record_name_outcome(NameProposalOutcome::SuppressedAmbiguous);
+        clue = None;
+    }
     let (verified, confidence) = if clue.is_some() {
         (false, PROPOSAL_CONFIDENCE)
     } else {
@@ -269,7 +320,13 @@ pub fn identify(
     )?;
     created(w, ws, actor, &a, &system, hints)?;
     let proposal = match clue {
-        Some((into, reason)) => propose(w, ws, &contact, &into, &a, &reason)?,
+        Some((into, reason)) => {
+            let prop = propose(w, ws, &contact, &into, &a, &reason)?;
+            if prop.is_some() {
+                record_name_outcome(NameProposalOutcome::Proposed);
+            }
+            prop
+        }
         None => None,
     };
     Ok(Identified {
@@ -500,7 +557,9 @@ fn created(
     Ok(())
 }
 
-/// Step 2: the one owner of an email with the same local part, if the rule allows it.
+/// Step 2: the one non-`"me"` owner of an email with the same local part, if the rule allows it.
+/// `"me"` is still collected into `owners` so an overlap suppresses attaching to anyone else, and
+/// when `"me"` is the sole owner the rule returns `None` (`"me"` only links via verified unique IDs).
 fn by_prefix(w: &mut W<'_>, ws: &str, email: &str, org: Option<&str>) -> ApiResult<Option<Party>> {
     let Some(rule) = MatchRules(w).prefix(ws)?.filter(|r| r.enabled) else {
         return Ok(None);
@@ -535,81 +594,152 @@ fn by_prefix(w: &mut W<'_>, ws: &str, email: &str, org: Option<&str>) -> ApiResu
             owners.push(p);
         }
     }
-    Ok(if owners.len() == 1 {
-        owners.pop()
-    } else {
-        None
+    Ok(match owners.as_slice() {
+        [only] if !only.is_me() && !only.rels.iter().any(|r| r == "me") => Some(only.clone()),
+        _ => None,
     })
 }
 
-/// Step 3: the one visible, confirmed contact with this name or alias (case-insensitive, ≥2 characters)
-/// who works at the handle's organization or at the organization of the signature. Returns it and the
-/// reason shown on the proposal. Ambiguous clues (two such contacts) propose nothing.
+pub(crate) fn record_name_proposal_expired() {
+    record_name_outcome(NameProposalOutcome::ExpiredOnNamesake);
+}
+
+fn is_me_party(p: &Party) -> bool {
+    p.is_me() || p.rels.iter().any(|r| r == "me")
+}
+
+/// Step 3: the unique active human contact across the workspace whose trimmed name or alias matches
+/// `display_name` (case-insensitive Unicode, ≥2 characters), provided it is visible, confirmed
+/// (`real`), not `"me"`, and works at `org` or `signature_org`. Two or more matching human contacts
+/// (including unconfirmed contacts or `"me"`) suppress all fuzzy name proposals.
 fn same_name(
     w: &mut W<'_>,
     viewer: &Viewer,
     display_name: &str,
     org: Option<&str>,
     hints: &Hints,
-) -> ApiResult<Option<(Party, String)>> {
-    if display_name.chars().count() < 2 {
+) -> ApiResult<Option<(Party, MergeProposalReason)>> {
+    let trimmed = display_name.trim();
+    if normalize_human_name(trimmed).chars().count() < MIN_FUZZY_NAME_CHARS {
         return Ok(None);
     }
-    let key = display_name.to_lowercase();
+    let p = match Contacts::new(w).match_active_human_name(&viewer.ws, trimmed, &[])? {
+        NameMatch::Many => {
+            record_name_outcome(NameProposalOutcome::SuppressedAmbiguous);
+            return Ok(None);
+        }
+        NameMatch::None => return Ok(None),
+        NameMatch::One(p) => *p,
+    };
+    if is_me_party(&p) {
+        record_name_outcome(NameProposalOutcome::SuppressedTargetIsMe);
+        return Ok(None);
+    }
+    if p.contact_kind.as_deref() != Some("real") || !viewer.sees(&p.visibility, &p.created_by) {
+        return Ok(None);
+    }
     let sig = hints
         .signature_org
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let named = w.contacts().contacts(
-        viewer,
-        &people::ContactQuery {
-            q: Some(display_name.to_string()),
-            limit: 500,
-            ..Default::default()
-        },
-    )?;
-    let mut found: Vec<(Party, String)> = Vec::new();
-    for p in named {
-        let same =
-            p.name.to_lowercase() == key || p.aliases.iter().any(|a| a.to_lowercase() == key);
-        if !same {
-            continue;
+    let mut why = None;
+    for j in contacts::jobs_in(w, viewer, &p.id)?
+        .into_iter()
+        .filter(|j| j.to.is_none())
+    {
+        if org == Some(j.org_id.as_str()) {
+            why = Some(MergeProposalReason::SameNameSameOrg {
+                display_name: trimmed.to_owned(),
+                org_name: j.org_name,
+                contact_name: p.name.clone(),
+            });
+            break;
         }
-        let mut why = None;
-        for j in contacts::jobs_in(w, viewer, &p.id)?
-            .into_iter()
-            .filter(|j| j.to.is_none())
-        {
-            if org == Some(j.org_id.as_str()) {
-                why = Some(format!(
-                    "{display_name} 的邮箱域名属于 {}，和 {} 同名同组织",
-                    j.org_name, p.name
-                ));
+        if let Some(s) = sig {
+            let aliases = w
+                .contacts()
+                .party(&j.org_id)?
+                .map(|o| o.aliases)
+                .unwrap_or_default();
+            if j.org_name.to_lowercase() == s.to_lowercase()
+                || aliases.iter().any(|a| a.to_lowercase() == s.to_lowercase())
+            {
+                why = Some(MergeProposalReason::SignatureSameOrg {
+                    display_name: trimmed.to_owned(),
+                    signature_org: s.to_owned(),
+                    contact_name: p.name.clone(),
+                });
                 break;
             }
-            if let Some(s) = sig {
-                let aliases = w
-                    .contacts()
-                    .party(&j.org_id)?
-                    .map(|o| o.aliases)
-                    .unwrap_or_default();
-                if j.org_name.to_lowercase() == s.to_lowercase()
-                    || aliases.iter().any(|a| a.to_lowercase() == s.to_lowercase())
-                {
-                    why = Some(format!(
-                        "邮件签名写着 {display_name} · {s}，和 {} 同名同组织",
-                        p.name
-                    ));
-                    break;
-                }
-            }
-        }
-        if let Some(w) = why {
-            found.push((p, w));
         }
     }
-    Ok(if found.len() == 1 { found.pop() } else { None })
+    Ok(why.map(|reason| (p, reason)))
+}
+
+fn proposal_name_keys(reason: &MergeProposalReason) -> BTreeSet<String> {
+    let names: [&str; 2] = match reason {
+        MergeProposalReason::SameNameSameOrg {
+            display_name,
+            contact_name,
+            ..
+        }
+        | MergeProposalReason::SignatureSameOrg {
+            display_name,
+            contact_name,
+            ..
+        } => [display_name.as_str(), contact_name.as_str()],
+        MergeProposalReason::VerifiedSelfHandle { .. }
+        | MergeProposalReason::ExternalHandleMatch { .. }
+        | MergeProposalReason::MeEmail { .. } => return BTreeSet::new(),
+    };
+    let mut keys = BTreeSet::new();
+    for raw in names {
+        let key = normalize_human_name(raw);
+        if key.chars().count() >= MIN_FUZZY_NAME_CHARS {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
+/// Whether a name-based proposal (`SameNameSameOrg` / `SignatureSameOrg`) has become ambiguous
+/// because at least one active human contact other than `(from_id, into_id)` now matches its
+/// normalized display name or target contact name. Unique-ID proposals always return `false`.
+pub(crate) fn is_name_proposal_ambiguous(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    from_id: &str,
+    into_id: &str,
+    reason: &MergeProposalReason,
+) -> ApiResult<bool> {
+    let keys = proposal_name_keys(reason);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let exclude = [from_id, into_id];
+    for key in keys {
+        if !matches!(
+            Contacts::new(r).match_active_human_name(ws, &key, &exclude)?,
+            NameMatch::None
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Same ambiguity rule evaluated against a preloaded per-request [`ActiveHumanNameIndex`].
+pub(crate) fn is_name_proposal_ambiguous_in_index(
+    index: &ActiveHumanNameIndex,
+    from_id: &str,
+    into_id: &str,
+    reason: &MergeProposalReason,
+) -> bool {
+    let exclude = [from_id, into_id];
+    proposal_name_keys(reason)
+        .iter()
+        .any(|key| index.has_match_excluding(key, &exclude))
 }
 
 /// A new `unconfirmed` contact, with a `works_at` link when the organization is known.
@@ -648,21 +778,18 @@ fn new_contact(
     Ok(p)
 }
 
-/// A contact seen for the first time that looks like you, `me` (a user's “我”): opens a merge
-/// proposal of `party` into `me` (the `party_merge` decision, which folds out of `DecisionTier::Decide`
-/// as low priority), never merges by itself. Merging an unconfirmed inbound contact into “我” without
-/// a proven OAuth self-claim (`claim_self`) would escalate an external handle into owner identity.
-/// It looks like you when one of `handles` is an email that is an alias of `me` or the user's own
-/// email, or when its `name` is your name or one of your aliases and one of its emails is in a
-/// domain one of your email accounts uses. Only an unconfirmed, active contact is proposed; a pair
-/// rejected before is not proposed again. Returns the proposal id.
+/// A contact seen for the first time that carries one of your verified email addresses (`me`):
+/// opens a `party_merge` approval proposal of `party` into `me` (never merges silently, and never
+/// matches by name or email domain). Merging an unconfirmed inbound contact into `"我"` without a
+/// proven OAuth self-claim (`reclaim_self_keys`) or human approval would escalate an external handle
+/// into owner identity. Only an unconfirmed, active contact into a verified `"me"` party is
+/// proposed; a pair rejected before is not proposed again. Returns the proposal id.
 pub fn propose_if_me(
     w: &mut W<'_>,
     ws: &str,
     me: &str,
     party: &str,
     account: &str,
-    name: Option<&str>,
     handles: &[&str],
 ) -> ApiResult<Option<String>> {
     let (Some(me), Some(from)) = (w.contacts().party(me)?, w.contacts().current_party(party)?)
@@ -670,6 +797,7 @@ pub fn propose_if_me(
         return Ok(None);
     };
     if !me.is_me()
+        || !w.contacts().is_verified_me_party(ws, &me)?
         || from.id == me.id
         || from.status != "active"
         || from.contact_kind.as_deref() != Some("unconfirmed")
@@ -700,54 +828,29 @@ pub fn propose_if_me(
         .map(|e| e.trim().to_lowercase())
         .collect();
     let aliases: Vec<String> = me.aliases.iter().map(|x| x.trim().to_lowercase()).collect();
-    let reason = if let Some(e) = emails
+    let reason = emails
         .iter()
         .find(|e| aliases.contains(e) || user_email.as_ref() == Some(*e) || me_emails.contains(e))
-    {
-        Some(format!("邮箱 {e} 是「{}」用过的邮箱", me.name))
-    } else {
-        let key = name.map(|n| n.trim().to_lowercase()).unwrap_or_default();
-        let same_name = key.chars().count() >= 2
-            && (me.name.trim().to_lowercase() == key || aliases.contains(&key));
-        let mut domains: Vec<String> = Vec::new();
-        if same_name {
-            for handle in &me_emails {
-                if let Some((_, domain)) = handle.split_once('@') {
-                    domains.push(domain.to_owned());
-                }
-            }
-            if let Some(d) = user_email.as_ref().and_then(|e| e.split_once('@')) {
-                domains.push(d.1.to_string());
-            }
-        }
-        emails
-            .iter()
-            .filter_map(|e| e.split_once('@'))
-            .find(|(_, d)| domains.iter().any(|x| x == d))
-            .map(|(_, d)| {
-                format!(
-                    "{} 和「{}」同名，邮箱域名 {d} 也是「{}」在用的",
-                    name.unwrap_or("").trim(),
-                    me.name,
-                    me.name
-                )
-            })
-    };
+        .map(|e| MergeProposalReason::MeEmail {
+            email: e.clone(),
+            me_name: me.name.clone(),
+        });
     match reason {
         Some(r) => propose(w, ws, &from, &me, &a, &r),
         None => Ok(None),
     }
 }
 
-/// Opens a `party_merge` approval proposal when an unconfirmed external identity collides with
-/// owner `"me"` via a non-email handle (where automatic merge is strictly forbidden).
+/// Opens a `party_merge` approval proposal when an active non-bot/non-me contact (either
+/// `unconfirmed` or manually edited `real`) collides with a verified owner `"me"` via a verified or
+/// external account handle without automatic merging.
 pub fn propose_merge_into_me(
     w: &mut W<'_>,
     ws: &str,
     from_id: &str,
     me_id: &str,
     account: &str,
-    reason: &str,
+    reason: &MergeProposalReason,
 ) -> ApiResult<Option<String>> {
     let (Some(from), Some(me)) = (
         w.contacts().current_party(from_id)?,
@@ -756,9 +859,12 @@ pub fn propose_merge_into_me(
         return Ok(None);
     };
     if !me.is_me()
+        || !w.contacts().is_verified_me_party(ws, &me)?
         || from.id == me.id
+        || from.is_me()
+        || from.kind != "contact"
         || from.status != "active"
-        || from.contact_kind.as_deref() != Some("unconfirmed")
+        || !matches!(from.contact_kind.as_deref(), Some("unconfirmed" | "real"))
     {
         return Ok(None);
     }
@@ -766,6 +872,97 @@ pub fn propose_merge_into_me(
         return Ok(None);
     };
     propose(w, ws, &from, &me, &a, reason)
+}
+
+/// Builds distinguishing person details for one side of a merge proposal card.
+pub(crate) fn build_merge_party_card(
+    r: &mut impl steve_store::Read,
+    viewer: &Viewer,
+    party: &Party,
+    preferred_account: Option<&Account>,
+    platforms: &svc::PlatformResolver,
+) -> ApiResult<MergePartyCard> {
+    let jobs = contacts::jobs_in(r, viewer, &party.id)?;
+    let job = jobs.iter().find(|j| j.to.is_none());
+
+    let mut active_accounts: Vec<Account> = Accounts(r)
+        .of_party(&viewer.ws, &party.id)?
+        .into_iter()
+        .filter(|a| a.status == "active")
+        .collect();
+    active_accounts.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+
+    let preferred = preferred_account.filter(|a| a.status == "active");
+    let email = preferred
+        .filter(|a| a.family == "email")
+        .map(|a| a.handle_display.clone())
+        .or_else(|| {
+            active_accounts
+                .iter()
+                .find(|a| a.family == "email" && a.verified)
+                .map(|a| a.handle_display.clone())
+        })
+        .or_else(|| {
+            active_accounts
+                .iter()
+                .find(|a| a.family == "email")
+                .map(|a| a.handle_display.clone())
+        });
+
+    let primary = preferred
+        .or_else(|| {
+            active_accounts
+                .iter()
+                .find(|a| !crate::accounts::is_opaque_handle(&a.family, &a.handle_display))
+        })
+        .or_else(|| active_accounts.first());
+
+    let (handle, system_name, handle_opaque) = match primary {
+        Some(acc) => {
+            let sys = platforms.resolve_system(r, acc)?;
+            let opaque = crate::accounts::is_opaque_handle(&acc.family, &acc.handle_display);
+            let display = if opaque {
+                None
+            } else {
+                Some(acc.handle_display.clone())
+            };
+            (display, Some(sys.name), opaque)
+        }
+        None => (None, None, false),
+    };
+
+    let mut all_handles: Vec<(String, bool)> = Vec::new();
+    for acc in &active_accounts {
+        let opaque = crate::accounts::is_opaque_handle(&acc.family, &acc.handle_display);
+        all_handles.push((acc.handle_display.clone(), opaque));
+        all_handles.push((acc.handle.clone(), opaque));
+        for (extra, _) in Accounts(r).handles_of(&acc.id)? {
+            all_handles.push((extra, opaque));
+        }
+    }
+    let trimmed_name = party.name.trim();
+    let opaque_handles = all_handles
+        .iter()
+        .filter(|(_, opaque)| *opaque)
+        .map(|(h, _)| h.as_str());
+    let name = if crate::accounts::matches_raw_handle(trimmed_name, opaque_handles) {
+        String::new()
+    } else {
+        trimmed_name.to_owned()
+    };
+
+    Ok(MergePartyCard {
+        party_id: party.id.clone(),
+        name,
+        org: job.map(|j| j.org_name.clone()),
+        dept: job.and_then(|j| j.dept.clone()),
+        title: job.and_then(|j| j.title.clone()),
+        email,
+        handle,
+        system_name,
+        handle_opaque,
+        avatar: serde_json::from_value::<AvatarRef>(party.avatar.clone()).unwrap_or_default(),
+    })
 }
 
 /// Writes the merge proposal and opens its `party_merge` decision; the `party_merge` handler (P4)
@@ -778,8 +975,11 @@ fn propose(
     from: &Party,
     into: &Party,
     a: &Account,
-    reason: &str,
+    reason: &MergeProposalReason,
 ) -> ApiResult<Option<String>> {
+    if ContactMerges(w).was_split(ws, &from.id, &into.id)? {
+        return Ok(None);
+    }
     let mut proposals = MergeProposals(w);
     if proposals.rejected(ws, &from.id, &into.id)? {
         return Ok(None);
@@ -796,6 +996,11 @@ fn propose(
     })? {
         return Ok(None);
     }
+    let platforms = svc::PlatformResolver::load(w, ws)?;
+    let from_viewer = Viewer::bare(ws, &from.created_by);
+    let into_viewer = Viewer::bare(ws, into.user_id.as_deref().unwrap_or(&into.created_by));
+    let from_card = build_merge_party_card(w, &from_viewer, from, Some(a), &platforms)?;
+    let into_card = build_merge_party_card(w, &into_viewer, into, None, &platforms)?;
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Propose.code().into(),
@@ -803,11 +1008,17 @@ fn propose(
         subject_id: id.clone(),
         item_id: None,
         session_id: None,
-        question: format!("{} 可能是 {}", a.handle_display, into.name),
-        draft: Some(reason.into()),
+        question: String::new(),
+        draft: None,
         options: Some(vec!["merge".into(), "not_same".into()]),
         requested_by: "steve".into(),
-        question_template: None,
+        question_template: Some(DecisionPrompt::PartyMerge(Box::new(PartyMergePrompt {
+            handle: a.handle_display.clone(),
+            into_name: into.name.clone(),
+            reason: reason.clone(),
+            from: from_card,
+            into: into_card,
+        }))),
         source: Some(steve_store::DecisionSource::Record),
         wait: None,
     })?;

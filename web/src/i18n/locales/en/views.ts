@@ -14,6 +14,7 @@ export default {
       native_workflow: "workflow",
     },
     mergePullRequest: "Merge PR #{{number}} ({{repo}})?",
+    partyMerge: "{{handle}} may be {{intoName}}",
     ciFailureProposalPr: "CI failed on {{repo}} PR #{{number}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",
     ciFailureProposalBranch: "CI failed on {{repo}} branch {{branch}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",
     ciFailureProposalPrWithGoal: "CI failed on {{repo}} PR #{{number}} ({{checks}}). Category: {{category}}. Confirm whether to run the configured goal.",
