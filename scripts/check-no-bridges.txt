@@ -2,7 +2,7 @@
 # One-way: new files and higher counts fail; tighten with STEVE_GUARD_BLESS=1 after removing code.
 1 AGENTS.md
 3 CONTRIBUTING.md
-51 docs/deployment.md
+49 docs/deployment.md
 2 hub-rs/crates/steve-acp/src/adapter/claude_code.rs
 1 hub-rs/crates/steve-acp/src/adapter/codex.rs
 1 hub-rs/crates/steve-acp/src/adapter/mod.rs
@@ -42,15 +42,13 @@
 10 hub-rs/crates/steve-hub/src/plugins/mod.rs
 2 hub-rs/crates/steve-hub/src/upgrades/cli.rs
 1 hub-rs/crates/steve-hub/src/upgrades/client.rs
-18 hub-rs/crates/steve-hub/src/upgrades/install.rs
 7 hub-rs/crates/steve-hub/src/upgrades/maintenance.rs
-17 hub-rs/crates/steve-hub/src/upgrades/mod.rs
 1 hub-rs/crates/steve-hub/src/wire/acp_stats.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/apply.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/heads.rs
 5 hub-rs/crates/steve-install/src/release.rs
-38 hub-rs/crates/steve-install/src/service.rs
+34 hub-rs/crates/steve-install/src/service.rs
 6 hub-rs/crates/steve-install/src/service/boot.rs
 3 hub-rs/crates/steve-install/src/signing.rs
 2 hub-rs/crates/steve-knowledge/src/candidates.rs
@@ -86,13 +84,9 @@
 7 hub-rs/crates/steve-store/src/contract/health_watch.rs
 1 hub-rs/crates/steve-store/src/contract/projects.rs
 1 hub-rs/crates/steve-store/src/contract/thread.rs
-2 hub-rs/crates/steve-store/src/contract/tool_journal.rs
 41 hub-rs/crates/steve-store/src/db.rs
 1 hub-rs/crates/steve-store/src/maintenance.rs
 1 hub-rs/crates/steve-store/src/repo/items.rs
-5 hub-rs/crates/steve-store/src/testkit/hub/backup.rs
-1 hub-rs/crates/steve-store/src/testkit/hub/node_fixtures.rs
-2 hub-rs/crates/steve-store/src/testkit/stats.rs
 1 hub-rs/crates/steve-store/src/types.rs
 2 hub-rs/crates/steve-types/src/devices.rs
 1 hub-rs/crates/steve-types/src/effort.rs
@@ -106,15 +100,12 @@
 2 web/src/i18n/locales/en/auto.ts
 7 web/src/i18n/locales/en/devices.ts
 4 web/src/i18n/locales/en/manage.ts
-24 web/src/i18n/locales/en/pages.ts
+15 web/src/i18n/locales/en/pages.ts
 1 web/src/i18n/locales/en/reason.ts
 1 web/src/i18n/locales/en/shell.ts
 3 web/src/i18n/locales/en/views.ts
 3 web/src/i18n/locales/zh-CN/devices.ts
 2 web/src/i18n/locales/zh-CN/manage.ts
-5 web/src/i18n/locales/zh-CN/pages.ts
 1 web/src/plugins-model.ts
 3 web/src/plugins.tsx
 1 web/src/tool-icons.ts
-15 web/src/upgrade-guide.ts
-4 web/src/version.tsx

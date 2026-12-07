@@ -44,6 +44,7 @@ NOT_COMPAT = (
     ("hub-rs/crates/steve-hub/src/check.rs", "    for incompat in &preflight.incompatible_harnesses {}\n"),
     ("hub-rs/crates/steve-store/src/db.rs", '    conn.execute_batch("PRAGMA legacy_alter_table=ON;")?;\n'),
     ("README.md", "Steve is pre-1.0 (`0.x`).\n"),
+    ("hub-rs/crates/steve-store/src/views/items.rs", "            // older released card).\n"),
     ("web/src/keys.ts", "window.addEventListener('keydown', onKeyboard);\n"),
 )
 
@@ -96,9 +97,10 @@ class CompatGuardTests(unittest.TestCase):
                 write(root, path, "fn current() {}\n" + line)
                 code, out = run(root)
                 self.assertEqual(code, 1, out)
-                self.assertIn(f"{path}: 1 occurrences, inventory allows 0", out)
+                self.assertIn(f"{path}: 1 occurrences, inventory allows 0 (1 more than allowed; all occurrences listed)", out)
                 self.assertIn("2: [", out)
                 self.assertIn("No legacy or transition bridges", out)
+                self.assertIn("move their count to the new path in scripts/check-no-bridges.txt", out)
                 self.assertIn("deletes", out)
 
     def test_ordinary_code_is_not_counted(self) -> None:
@@ -114,6 +116,7 @@ class CompatGuardTests(unittest.TestCase):
             write(root, "web/src/thread.test.ts", "it('drops legacy rows', () => {});\n")
             write(root, "hub-rs/crates/steve-hub/tests/migration.rs", "fn legacy_rows_are_deleted() {}\n")
             write(root, "hub-rs/crates/steve-hub/src/upgrades/tests.rs", "fn legacy() {}\n")
+            write(root, "hub-rs/crates/steve-core/src/testkit/mod.rs", "pub fn legacy_fixture() {}\n")
             write(
                 root,
                 "hub-rs/crates/steve-hub/src/lib.rs",
@@ -219,7 +222,11 @@ class CompatGuardTests(unittest.TestCase):
             self.assertEqual(run(root)[0], 0, "a lower count passes without editing the inventory")
 
             write(root, path, "// legacy a\n// legacy b\n// legacy c\n")
-            self.assertEqual(run(root)[0], 1)
+            code, out = run(root)
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"{path}: 3 occurrences, inventory allows 2 (1 more than allowed; all occurrences listed)", out)
+            self.assertIn("1: [legacy]", out)
+            self.assertIn("3: [legacy]", out)
             self.assertEqual(run(root, STEVE_GUARD_BLESS="1")[0], 1, "BLESS cannot loosen")
             self.assertIn(f"2 {path}\n", (root / guard.INVENTORY).read_text())
 

@@ -44,6 +44,7 @@ EXCLUDE = (
     "**/tests.rs",
     "**/*_tests.rs",
     "**/testkit.rs",
+    "**/testkit/**",
     "**/test-*.py",
     "**/test_*.py",
     "scripts/check-no-bridges.py",
@@ -51,24 +52,26 @@ EXCLUDE = (
 )
 TEXT_SUFFIXES = {".rs", ".ts", ".tsx", ".js", ".mjs", ".py", ".sh", ".md", ".rb", ".toml", ".json", ".sql", ".css"}
 
-# Each term is split so this file never matches itself.
 TERMS: dict[str, re.Pattern[str]] = {
     name: re.compile(pattern, re.IGNORECASE)
     for name, pattern in (
-        ("legacy", "leg" + r"acy(?!_alter_table)"),  # SQLite's own PRAGMA name is not ours
-        ("compat", r"(?<!in)com" + r"pat(?!ib)"),  # compat, schema_compat; not "compatible" or "incompat"
-        ("backward-compatible", r"backwards?[\s_-]*" + "com" + "patib"),
-        ("rekey", r"(?<![a-z])re-?" + "key(?!board)"),
-        ("downgrade", r"(?<![:.])down" + "grad"),  # not Rust's Arc::downgrade(&x) or x.downgrade() (Weak pointers)
-        ("rehearsal", "rehe" + "ars"),
+        ("legacy", r"legacy(?!_alter_table)"),  # SQLite's own PRAGMA name is not ours
+        ("compat", r"(?<!in)compat(?!ib)"),  # compat, schema_compat; not "compatible" or "incompat"
+        ("backward-compatible", r"backwards?[\s_-]*compatib"),
+        ("rekey", r"(?<![a-z])re-?key(?!board)"),
+        ("downgrade", r"(?<![:.])downgrad"),  # not Rust's Arc::downgrade(&x) or x.downgrade() (Weak pointers)
+        ("rehearsal", r"rehears"),
         (
             "version rollback",
-            r"roll" + r"back[\s_-]?(?:macos|linux)|auto[\s_-]?roll" + r"back"
-            + r"|roll(?:s|ed|ing)?[\s_-]back\s+(?:the\s+|an?\s+)?(?:upgrade|release|version|install)",
+            r"rollback[\s_-]?(?:macos|linux)|auto[\s_-]?rollback"
+            r"|roll(?:s|ed|ing)?[\s_-]back\s+(?:the\s+|an?\s+)?(?:upgrade|release|version|install)",
         ),
-        ("serde alias", r"#\[serde\([^\]]*\b" + "ali" + r"as\s*="),
-        ("older versions", r"\bpre-(?:v\d+|0)\.\d+|\bolder\s+(?:hub|node|client|release|version|build|install)"),  # not "pre-1.0"
-        ("deprecated", "depre" + "cat"),
+        ("serde alias", r"#\[serde\([^\]]*\balias\s*="),
+        (
+            "older versions",
+            r"\bpre-(?:v\d+|0)\.\d+|\bolder\s+(?:hub|node|client|release|version|build|install(?:ation)?)s?\b",
+        ),  # not "pre-1.0" or "older released ..."
+        ("deprecated", r"deprecat"),
     )
 }
 
@@ -77,9 +80,12 @@ Steve supports only the current data shape and the current version ("No legacy o
 AGENTS.md). Do not add readers, aliases, rewrites or rekeying for old data, keys, protocols or clients, and
 no downgrade, rollback or upgrade-rehearsal paths. When a shape changes, write the migration so it deletes
 what no longer fits (dependent rows cascade, references to independent entities become NULL), and delete the
-old code path in the same change. Remove the new occurrences above rather than renaming them.
-If a word names something that is not Steve compatibility (a third party's own field, a security
-"downgrade"), keep it and put `bridge-guard-exception: <reason>` on that line."""
+old code path in the same change. Remove the added compatibility occurrences rather than renaming them (all
+occurrences in each flagged file are listed above). When only moving existing inventoried lines (renaming or
+splitting a file), move their count to the new path in scripts/check-no-bridges.txt in the same change so
+reviewers see the move in the diff. If a word names something that is not Steve compatibility (a third party's
+own field, a security "downgrade", intentional plugin version rollback), keep it and put
+`bridge-guard-exception: <reason>` on that line."""
 
 
 def tracked_files(repo: Path) -> list[str]:
@@ -95,153 +101,65 @@ def tracked_files(repo: Path) -> list[str]:
 
 # `mod tests {`, `pub mod tests {`, `pub(crate) mod tests;`, `mod r#gen;`.
 TEST_MODULE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\b")
-RAW_STRING_START = re.compile(r'(?:[bc])?r(#*)"')
-CHAR_LITERAL = re.compile(r"'(?:\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\})|[^'\\])'")
+CLOSING_BRACE = re.compile(r"\}(?:\s*//.*)?$")
 
 
-class _RustLexState:
-    def __init__(self) -> None:
-        self.block_comment_depth = 0
-        self.in_string = False
-        self.raw_hashes: int | None = None
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
 
 
-def _scan_rust_line(line: str, state: _RustLexState) -> tuple[str, list[str]]:
-    """Strip comments and literals while maintaining lexer state across lines."""
-    code: list[str] = []
-    delims: list[str] = []
-    i = 0
-    n = len(line)
-    while i < n:
-        if state.raw_hashes is not None:
-            if line[i] == '"':
-                end = i + 1 + state.raw_hashes
-                if end <= n and line[i + 1 : end] == "#" * state.raw_hashes:
-                    state.raw_hashes = None
-                    i = end
-                    continue
-            i += 1
-            continue
-        if state.in_string:
-            if line[i] == "\\":
-                i += 2
-                continue
-            if line[i] == '"':
-                state.in_string = False
-            i += 1
-            continue
-        if state.block_comment_depth > 0:
-            if line.startswith("/*", i):
-                state.block_comment_depth += 1
-                i += 2
-            elif line.startswith("*/", i):
-                state.block_comment_depth -= 1
-                i += 2
-            else:
-                i += 1
-            continue
-
-        ch = line[i]
-        if line.startswith("//", i):
-            break
-        if line.startswith("/*", i):
-            state.block_comment_depth += 1
-            i += 2
-            continue
-
-        prev = line[i - 1] if i > 0 else ""
-        at_token_start = i == 0 or not (prev.isalnum() or prev == "_")
-        if at_token_start:
-            raw_m = RAW_STRING_START.match(line, i)
-            if raw_m:
-                state.raw_hashes = len(raw_m.group(1))
-                code.append(" ")
-                i = raw_m.end()
-                continue
-            if ch in ("b", "c") and i + 1 < n and line[i + 1] == '"':
-                state.in_string = True
-                code.append(" ")
-                i += 2
-                continue
-            if ch == "b" and i + 1 < n and line[i + 1] == "'":
-                char_m = CHAR_LITERAL.match(line, i + 1)
-                if char_m:
-                    code.append(" ")
-                    i = char_m.end()
-                    continue
-        if ch == '"':
-            state.in_string = True
-            code.append(" ")
-            i += 1
-            continue
-        if ch == "'" and (at_token_start or prev != "'"):
-            char_m = CHAR_LITERAL.match(line, i)
-            if char_m:
-                code.append(" ")
-                i = char_m.end()
-                continue
-
-        code.append(ch)
-        if ch in "{};[]":
-            delims.append(ch)
-        i += 1
-    return "".join(code), delims
-
-
-def _step_mod_body(delims: list[str], mode: str, brace_depth: int) -> tuple[str, int]:
-    """Advance past a `#[cfg(test)] mod` declaration (`;`) or balanced inline block (`{ ... }`)."""
-    for ch in delims:
-        if mode == "await_mod_body":
-            if ch == ";":
-                return "scan", 0
-            if ch == "{":
-                mode = "skip_inline"
-                brace_depth = 1
-        elif mode == "skip_inline":
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth -= 1
-                if brace_depth == 0:
-                    return "scan", 0
-    return mode, brace_depth
+def _start_mod(line: str, after_mod: str) -> tuple[str, str]:
+    """Skip an external `#[cfg(test)] mod x;` or locate the closing `}` by `cargo fmt` indentation."""
+    code = after_mod.split("//", 1)[0].strip()
+    if code.endswith(";") or ("{" in code and code.endswith("}")):
+        return "scan", ""
+    if "{" in code:
+        return "skip_inline", _indent(line)
+    return "await_brace", _indent(line)
 
 
 def production_lines(path: str, text: str) -> list[tuple[int, str]]:
-    """Numbered lines to scan, skipping `#[cfg(test)] mod` declarations and inline blocks."""
+    """Numbered lines to scan, skipping `#[cfg(test)] mod` declarations and `cargo fmt` inline blocks."""
     lines = text.splitlines()
     if not path.endswith(".rs"):
         return list(enumerate(lines, 1))
 
-    state = _RustLexState()
     out: list[tuple[int, str]] = []
     pending: list[tuple[int, str]] = []
     attr_brackets = 0
-    mode = "scan"  # "scan" | "pending_attr" | "await_mod_body" | "skip_inline"
-    brace_depth = 0
+    mode = "scan"  # "scan" | "pending_attr" | "await_brace" | "skip_inline"
+    skip_indent = ""
 
-    for idx, line in enumerate(lines):
-        number = idx + 1
-        code, delims = _scan_rust_line(line, state)
-        stripped = code.strip()
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
 
-        if mode in ("await_mod_body", "skip_inline"):
-            mode, brace_depth = _step_mod_body(delims, mode, brace_depth)
+        if mode == "skip_inline":
+            if _indent(line) == skip_indent and CLOSING_BRACE.fullmatch(line[len(skip_indent) :].rstrip()):
+                mode, skip_indent = "scan", ""
+            continue
+
+        if mode == "await_brace":
+            code = line.split("//", 1)[0].strip()
+            if code.endswith(";") or ("{" in code and code.endswith("}")):
+                mode, skip_indent = "scan", ""
+            elif "{" in code:
+                mode, skip_indent = "skip_inline", _indent(line)
             continue
 
         if mode == "pending_attr":
+            code = line.split("//", 1)[0].strip()
             if attr_brackets > 0:
                 pending.append((number, line))
-                attr_brackets += delims.count("[") - delims.count("]")
+                attr_brackets += code.count("[") - code.count("]")
                 continue
-            if not stripped or stripped.startswith("#["):
+            if not code or stripped.startswith("#["):
                 pending.append((number, line))
                 if stripped.startswith("#["):
-                    attr_brackets += delims.count("[") - delims.count("]")
+                    attr_brackets += code.count("[") - code.count("]")
                 continue
             if TEST_MODULE.match(stripped):
                 pending.clear()
-                mode, brace_depth = _step_mod_body(delims, "await_mod_body", 0)
+                mode, skip_indent = _start_mod(line, stripped)
                 continue
             out.extend(pending)
             pending.clear()
@@ -249,13 +167,14 @@ def production_lines(path: str, text: str) -> list[tuple[int, str]]:
 
         if stripped.startswith("#[cfg(test)]"):
             after = stripped[len("#[cfg(test)]") :].strip()
-            if not after:
+            after_code = after.split("//", 1)[0].strip()
+            if not after_code:
                 pending.append((number, line))
                 mode = "pending_attr"
                 attr_brackets = 0
                 continue
-            if TEST_MODULE.match(after):
-                mode, brace_depth = _step_mod_body(delims, "await_mod_body", 0)
+            if TEST_MODULE.match(after_code):
+                mode, skip_indent = _start_mod(line, after)
                 continue
 
         out.append((number, line))
@@ -326,7 +245,13 @@ def main(argv: list[str] | None = None) -> int:
     if grown:
         print("check-no-bridges: new compatibility code", file=sys.stderr)
         for path, n in sorted(grown.items()):
-            print(f"  {path}: {n} occurrences, inventory allows {baseline.get(path, 0)}", file=sys.stderr)
+            allowed = baseline.get(path, 0)
+            extra = n - allowed
+            print(
+                f"  {path}: {n} occurrences, inventory allows {allowed}"
+                f" ({extra} more than allowed; all occurrences listed)",
+                file=sys.stderr,
+            )
             for number, term, line in found[path]:
                 print(f"    {number}: [{term}] {line[:160]}", file=sys.stderr)
         print(FIX, file=sys.stderr)
