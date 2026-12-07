@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use steve_node_api::*;
 use steve_node_wire::identity;
+use steve_runtime::policy::{Limiter as RateLimiter, RateLimit};
 use steve_store::Store;
 use steve_store::nodes::{self as store_nodes, UPGRADE_DONE, UpgradeRow};
 use steve_types::devices::{
@@ -84,6 +85,75 @@ pub struct UpgradeRequester {
 /// 256 KiB amortizes read syscalls across ~100 MB archives, aligns with streaming chunk scale,
 /// and keeps per-blocking-task heap allocation small.
 const SHA_VERIFY_BUF_BYTES: usize = 256 * 1024;
+
+/// Per-verified `(endpoint, node_id, operation)` GCRA quota enforced only after Ed25519
+/// signature verification. Reuses `identity::UPGRADE_HTTP_RATE_LIMIT_PER` (10 s) and
+/// `UPGRADE_HTTP_RATE_LIMIT_BURST` (5), which accommodates a Node's 15 s `POST /progress`
+/// interval and 2–60 s `GET` reconnect backoff.
+///
+/// There is intentionally no per-source-IP pre-verification bucket: `/node/` only admits loopback
+/// peers (`127.0.0.1` / `::1`) and explicitly configured `STEVE_NODE_PROXY_PEERS`, so a local TLS
+/// reverse proxy, tailcat (`127.0.0.1`), and colocated local Node all share the same peer IP. A
+/// per-IP bucket would collapse into a single shared quota that any unauthenticated flood could
+/// exhaust for every legitimate Node. Instead, unauthenticated requests are rejected in memory
+/// against active `staging` operations (`TransferBoard::is_active`, `nup_` + 96 random bits)
+/// before body reads, store queries, or signature checks.
+const UPGRADE_VERIFIED_QUOTA: RateLimit = RateLimit::Gcra {
+    units: std::num::NonZeroU32::MIN,
+    per: identity::UPGRADE_HTTP_RATE_LIMIT_PER,
+    burst: identity::UPGRADE_HTTP_RATE_LIMIT_BURST,
+};
+
+/// Rejection stage on Node upgrade HTTP endpoints recorded under
+/// `steve_hub_node_upgrade_http_rate_limited_total{endpoint, stage}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpgradeRateLimitStage {
+    /// Pre-verification in-memory filter for unknown or non-staging operations (`409 Conflict`).
+    InactiveOperation,
+    /// Post-verification per-`(endpoint, node_id, operation)` GCRA rate limit (`429`).
+    VerifiedNode,
+}
+
+impl UpgradeRateLimitStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InactiveOperation => "inactive_operation",
+            Self::VerifiedNode => "verified_node",
+        }
+    }
+}
+
+/// Post-verification GCRA rate limiter for Node upgrade HTTP endpoints, keyed cleanly by
+/// `(UpgradeHttpEndpoint, node_id, operation)` only after Ed25519 signature verification passes.
+pub(crate) struct UpgradeHttpLimiter {
+    verified: RateLimiter<(UpgradeHttpEndpoint, String, String)>,
+}
+
+impl Default for UpgradeHttpLimiter {
+    fn default() -> Self {
+        Self {
+            verified: RateLimiter::new(UPGRADE_VERIFIED_QUOTA),
+        }
+    }
+}
+
+impl UpgradeHttpLimiter {
+    pub(crate) fn with_clock(clock: Arc<dyn steve_runtime::Clock>) -> Self {
+        Self {
+            verified: RateLimiter::with_clock(UPGRADE_VERIFIED_QUOTA, clock),
+        }
+    }
+
+    pub(crate) fn check_verified(
+        &self,
+        endpoint: UpgradeHttpEndpoint,
+        node_id: &str,
+        operation: &str,
+    ) -> Result<(), Duration> {
+        let key = (endpoint, node_id.to_string(), operation.to_string());
+        self.verified.check(&key).map_err(|wait| wait.0)
+    }
+}
 
 struct UpgradeEndError {
     phase: String,
@@ -1837,17 +1907,17 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     values.next().is_none().then_some(first)
 }
 
-#[derive(Clone, Copy)]
-enum UpgradeHttpEndpoint {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum UpgradeHttpEndpoint {
     Archive,
     Progress,
 }
 
 impl UpgradeHttpEndpoint {
-    fn limiter_prefix(self) -> &'static str {
+    fn metric_label(self) -> &'static str {
         match self {
-            Self::Archive => "upgrade",
-            Self::Progress => "upgrade-progress",
+            Self::Archive => "archive",
+            Self::Progress => "progress",
         }
     }
 
@@ -1871,6 +1941,36 @@ impl UpgradeHttpEndpoint {
     fn denied(self, reason: &'static str) -> Response {
         self.count("403", reason);
         StatusCode::FORBIDDEN.into_response()
+    }
+
+    fn not_staging(self) -> Response {
+        self.count("409", "not_staging");
+        err(409, "upgrade is no longer staging")
+    }
+
+    fn inactive_operation(self) -> Response {
+        metrics::counter!(
+            "steve_hub_node_upgrade_http_rate_limited_total",
+            "endpoint" => self.metric_label(),
+            "stage" => UpgradeRateLimitStage::InactiveOperation.as_str(),
+        )
+        .increment(1);
+        self.not_staging()
+    }
+
+    fn rate_limited(self, wait: Duration) -> Response {
+        self.count("429", "rate_limit");
+        metrics::counter!(
+            "steve_hub_node_upgrade_http_rate_limited_total",
+            "endpoint" => self.metric_label(),
+            "stage" => UpgradeRateLimitStage::VerifiedNode.as_str(),
+        )
+        .increment(1);
+        let mut resp = err(429, "slow down");
+        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, v);
+        }
+        resp
     }
 }
 
@@ -1907,6 +2007,14 @@ async fn authenticate_upgrade_peer(
     if headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE) {
         return Err(Box::new(endpoint.denied("owner_credential")));
     }
+    // Reject unknown or non-staging operations via a single in-memory lookup before reading
+    // request bodies, querying SQLite, or verifying Ed25519 signatures. Operation IDs carry 96
+    // random bits (`nup_` + 12 random bytes). Returning the exact same 409 Conflict body as a
+    // verified non-staging check preserves terminal `stage_conflict` handling (and partial file
+    // retention) when staging finishes or after a Hub restart, without touching any Node's quota.
+    if !svc.fleet.upgrade_transfers().is_active(operation) {
+        return Err(Box::new(endpoint.inactive_operation()));
+    }
     let (Some(node_id), Some(at_raw), Some(sig_hex)) = (
         single_header(headers, identity::UPGRADE_FETCH_NODE_HEADER).filter(|s| !s.is_empty()),
         single_header(headers, identity::UPGRADE_FETCH_AT_HEADER),
@@ -1917,17 +2025,6 @@ async fn authenticate_upgrade_peer(
     let (Ok(at_ms), Ok(sig)) = (at_raw.trim().parse::<i64>(), hex::decode(sig_hex.trim())) else {
         return Err(Box::new(endpoint.denied("malformed_headers")));
     };
-    if let Err(wait) = svc.limiter.check_wait(&super::pairing::code_hash(&format!(
-        "{}:{node_id}:{operation}",
-        endpoint.limiter_prefix()
-    ))) {
-        endpoint.count("429", "rate_limit");
-        let mut resp = err(429, "slow down");
-        if let Ok(v) = HeaderValue::from_str(&retry_after_secs(wait).to_string()) {
-            resp.headers_mut().insert(RETRY_AFTER, v);
-        }
-        return Err(Box::new(resp));
-    }
     let hub_ms = now();
     if hub_ms.abs_diff(at_ms) > identity::UPGRADE_FETCH_MAX_SKEW_MS as u64 {
         endpoint.count("403", "clock_skew");
@@ -1965,6 +2062,25 @@ async fn authenticate_upgrade_peer(
     })
 }
 
+fn verify_and_limit_upgrade_request(
+    svc: &NodeService,
+    auth: &AuthenticatedUpgradePeer,
+    msg: &[u8],
+    operation: &str,
+    endpoint: UpgradeHttpEndpoint,
+) -> Result<(), Box<Response>> {
+    if !identity::verify(&auth.pubkey, msg, &auth.sig) {
+        return Err(Box::new(endpoint.denied("bad_signature")));
+    }
+    if let Err(wait) = svc
+        .upgrade_limiter
+        .check_verified(endpoint, &auth.node_id, operation)
+    {
+        return Err(Box::new(endpoint.rate_limited(wait)));
+    }
+    Ok(())
+}
+
 async fn load_staging_upgrade_row(
     store: &Store,
     node_id: &str,
@@ -1992,8 +2108,7 @@ async fn load_staging_upgrade_row(
         return Err(Box::new(endpoint.denied("wrong_node")));
     }
     if row.phase != "staging" || row.size <= 0 || row.sha256.is_empty() {
-        endpoint.count("409", "not_staging");
-        return Err(Box::new(err(409, "upgrade is no longer staging")));
+        return Err(Box::new(endpoint.not_staging()));
     }
     Ok(row)
 }
@@ -2204,8 +2319,8 @@ pub async fn serve_archive(
         Err(resp) => return *resp,
     };
     let msg = identity::upgrade_fetch_message(&svc.hub_id, &auth.node_id, &operation, auth.at_ms);
-    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
-        return endpoint.denied("bad_signature");
+    if let Err(resp) = verify_and_limit_upgrade_request(&svc, &auth, &msg, &operation, endpoint) {
+        return *resp;
     }
     let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
     {
@@ -2274,14 +2389,12 @@ pub async fn serve_archive(
     let transfers = svc.fleet.upgrade_transfers();
     let body = if method == axum::http::Method::HEAD {
         if !transfers.is_active(&operation) {
-            endpoint.count("409", "not_staging");
-            return err(409, "upgrade is no longer staging");
+            return endpoint.not_staging();
         }
         axum::body::Body::empty()
     } else {
         let Some(cancel_rx) = transfers.open_http(&operation, start) else {
-            endpoint.count("409", "not_staging");
-            return err(409, "upgrade is no longer staging");
+            return endpoint.not_staging();
         };
         if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
             return err(500, "internal");
@@ -2366,8 +2479,8 @@ pub async fn report_progress(
         auth.at_ms,
         parsed.received,
     );
-    if !identity::verify(&auth.pubkey, &msg, &auth.sig) {
-        return endpoint.denied("bad_signature");
+    if let Err(resp) = verify_and_limit_upgrade_request(&svc, &auth, &msg, &operation, endpoint) {
+        return *resp;
     }
     let row = match load_staging_upgrade_row(&svc.store, &auth.node_id, &operation, endpoint).await
     {
@@ -2380,8 +2493,7 @@ pub async fn report_progress(
     }
     let transfers = svc.fleet.upgrade_transfers();
     if !transfers.is_active(&operation) {
-        endpoint.count("409", "not_staging");
-        return err(409, "upgrade is no longer staging");
+        return endpoint.not_staging();
     }
     transfers.record_node_received(&operation, parsed.received);
     endpoint.count("204", "ok");
@@ -5069,5 +5181,149 @@ mod tests {
         for (raw, total, expected) in cases {
             assert_eq!(parse_byte_range(raw, total), expected, "raw={raw}");
         }
+    }
+
+    #[test]
+    fn upgrade_http_limiter_scopes_verified_quota_by_endpoint_node_and_operation() {
+        let clock = Arc::new(steve_runtime::FakeClock::new(0));
+        let limiter = UpgradeHttpLimiter::with_clock(clock.clone());
+
+        for _ in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
+            assert_eq!(
+                limiter.check_verified(UpgradeHttpEndpoint::Archive, "n_a", "op_1"),
+                Ok(())
+            );
+        }
+        assert!(
+            limiter
+                .check_verified(UpgradeHttpEndpoint::Archive, "n_a", "op_1")
+                .is_err()
+        );
+        assert_eq!(
+            limiter.check_verified(UpgradeHttpEndpoint::Archive, "n_a", "op_2"),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_verified(UpgradeHttpEndpoint::Archive, "n_b", "op_1"),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_verified(UpgradeHttpEndpoint::Progress, "n_a", "op_1"),
+            Ok(())
+        );
+
+        clock.advance(identity::UPGRADE_HTTP_RATE_LIMIT_PER.as_millis() as i64 - 1);
+        assert!(
+            limiter
+                .check_verified(UpgradeHttpEndpoint::Archive, "n_a", "op_1")
+                .is_err()
+        );
+        clock.advance(1);
+        assert_eq!(
+            limiter.check_verified(UpgradeHttpEndpoint::Archive, "n_a", "op_1"),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_http_gate_and_rate_limit_emit_closed_stage_metrics_and_headers() {
+        let recorder =
+            Arc::new(metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder());
+        let handle = recorder.handle();
+
+        for ep in [UpgradeHttpEndpoint::Archive, UpgradeHttpEndpoint::Progress] {
+            let inactive = metrics::with_local_recorder(&*recorder, || ep.inactive_operation());
+            let verified_409 = metrics::with_local_recorder(&*recorder, || ep.not_staging());
+            assert_eq!(inactive.status(), StatusCode::CONFLICT);
+            assert_eq!(verified_409.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                inactive.headers().get(axum::http::header::CONTENT_TYPE),
+                verified_409.headers().get(axum::http::header::CONTENT_TYPE),
+            );
+            let inactive_body = axum::body::to_bytes(inactive.into_body(), 1024)
+                .await
+                .unwrap();
+            let verified_body = axum::body::to_bytes(verified_409.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(inactive_body, verified_body);
+
+            metrics::with_local_recorder(&*recorder, || {
+                let small_wait = ep.rate_limited(Duration::from_millis(20));
+                assert_eq!(small_wait.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(small_wait.headers().get(RETRY_AFTER).unwrap(), "1");
+
+                let multi_wait = ep.rate_limited(Duration::from_millis(9_100));
+                assert_eq!(multi_wait.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(multi_wait.headers().get(RETRY_AFTER).unwrap(), "10");
+            });
+        }
+
+        let text = handle.render();
+        let count_metric = |prefix: &str, l1: &str, l2: &str| -> u64 {
+            text.lines()
+                .find_map(|l| {
+                    (l.starts_with(prefix) && l.contains(l1) && l.contains(l2))
+                        .then(|| l.split_whitespace().last()?.parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0)
+        };
+        for endpoint in ["archive", "progress"] {
+            assert_eq!(
+                count_metric(
+                    "steve_hub_node_upgrade_http_rate_limited_total{",
+                    &format!("endpoint=\"{endpoint}\""),
+                    "stage=\"inactive_operation\"",
+                ),
+                1,
+                "missing endpoint={endpoint} stage=inactive_operation:\n{text}"
+            );
+            assert_eq!(
+                count_metric(
+                    "steve_hub_node_upgrade_http_rate_limited_total{",
+                    &format!("endpoint=\"{endpoint}\""),
+                    "stage=\"verified_node\"",
+                ),
+                2,
+                "missing endpoint={endpoint} stage=verified_node:\n{text}"
+            );
+        }
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_http_requests_total{",
+                "status=\"409\"",
+                "reason=\"not_staging\"",
+            ),
+            2,
+            "\n{text}"
+        );
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_progress_reports_total{",
+                "status=\"409\"",
+                "reason=\"not_staging\"",
+            ),
+            2,
+            "\n{text}"
+        );
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_http_requests_total{",
+                "status=\"429\"",
+                "reason=\"rate_limit\"",
+            ),
+            2,
+            "\n{text}"
+        );
+        assert_eq!(
+            count_metric(
+                "steve_hub_node_upgrade_progress_reports_total{",
+                "status=\"429\"",
+                "reason=\"rate_limit\"",
+            ),
+            2,
+            "\n{text}"
+        );
     }
 }

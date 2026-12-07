@@ -18,6 +18,7 @@ export type { BotAccessory } from "./BotAccessory";
 export type { BotId } from "./BotId";
 export type { BotNoticeProposalPrompt } from "./BotNoticeProposalPrompt";
 export type { BotNoticeSample } from "./BotNoticeSample";
+export type { BotNotices } from "./BotNotices";
 export type { BotProposal } from "./BotProposal";
 export type { BusEvent } from "./BusEvent";
 export type { ById } from "./ById";

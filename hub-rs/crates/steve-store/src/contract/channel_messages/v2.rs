@@ -429,6 +429,7 @@ pub fn apply_delete(
         &id,
         old_scope.as_ref(),
     )?;
+    super::outbound::expire_stale_fail_decisions(w, &id, None, "chan_message_left_fail_state")?;
     super::emit(w, ws, space_id, &id);
     Ok(Some(V2DeleteOutcome {
         id,
