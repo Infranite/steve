@@ -913,13 +913,20 @@ impl GitHub {
         let p = RepoPatch::parse(body)?;
         let ws = who.ws.clone();
         let now = self.now();
-        self.store().write(|w| {
-            let (repo, changed) = patch_repo_tx(w, &ws, &who.me, id, &p, now)?;
+        let (out, closed_notices) = self.store().write(|w| {
+            let (repo, changed, closed_notices) = patch_repo_tx(w, &ws, &who.me, id, &p, now)?;
             if changed {
                 crate::events::emit_config(w, &ws, id);
             }
-            Ok(repo_out(w, &repo).map_err(ApiError::from)?)
-        })
+            let out = repo_out(w, &repo).map_err(ApiError::from)?;
+            Ok::<_, ApiError>((out, closed_notices))
+        })?;
+        crate::ci_triage::NoticeMetric::closed_infra(
+            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+            closed_notices,
+        )
+        .record();
+        Ok(out)
     }
 
     /// `DELETE /github/repos/:id`: the PAT hook and its secret go too; PR and issue rows are
@@ -929,7 +936,15 @@ impl GitHub {
         let item = r.poll_state["hook_item"].as_str().map(String::from);
         self.remove_hook(&who.ws, &who.me, &r, item.as_deref())
             .await;
-        self.store().write(|tx| {
+        let closed_notices = self.store().write(|tx| {
+            let closed = crate::ci_triage::close_repo_infra_streak_notices(
+                tx,
+                &r.workspace_id,
+                &r.id,
+                crate::ci_triage::InfraNoticeCloseReason::RepoUnlinked,
+                self.now(),
+            )
+            .map_err(ApiError::from)?;
             steve_store::github::delete_repo(tx, &r.id).map_err(ApiError::from)?;
             tx.audit(
                 &who.ws,
@@ -940,8 +955,13 @@ impl GitHub {
             )
             .map_err(ApiError::from)?;
             crate::events::emit_config(tx, &who.ws, id);
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>(closed)
         })?;
+        crate::ci_triage::NoticeMetric::closed_infra(
+            crate::ci_triage::InfraNoticeCloseReason::RepoUnlinked,
+            closed_notices,
+        )
+        .record();
         Ok(json!({"ok": true}))
     }
 
@@ -1164,7 +1184,7 @@ pub fn patch_repo_tx(
     id: &str,
     p: &RepoPatch,
     now: i64,
-) -> Result<(RepoRow, bool), ApiError> {
+) -> Result<(RepoRow, bool, u64), ApiError> {
     let mut r = steve_store::github::repo_get(tx, id)?
         .filter(|r| r.workspace_id == ws)
         .ok_or_else(|| ApiError::not_found("仓库"))?;
@@ -1184,6 +1204,7 @@ pub fn patch_repo_tx(
     if let Some(m) = &p.settings {
         r.settings = Settings::patched(&r.settings, m)?;
     }
+    let was_enabled = r.enabled;
     if let Some(e) = p.enabled {
         if e && conn.status == "revoked" {
             return Err(ApiError::conflict(steve_i18n::t!(
@@ -1197,10 +1218,26 @@ pub fn patch_repo_tx(
     }
     let after = repo_snapshot(&r);
     let changed = after != before;
+    let mut closed_notices = 0u64;
     if changed {
         r.revision += 1;
         r.updated = now;
+        if was_enabled && !r.enabled {
+            crate::ci_triage::clear_default_branch_infra_streak(
+                &mut r.poll_state,
+                &r.default_branch,
+            );
+        }
         steve_store::github::update_repo(tx, &r)?;
+        if was_enabled && !r.enabled {
+            closed_notices = crate::ci_triage::close_repo_infra_streak_notices(
+                tx,
+                ws,
+                &r.id,
+                crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                now,
+            )?;
+        }
         steve_store::audit_repo::revise(
             tx, ws, "gh_repo", &r.id, r.revision, &before, &after, actor,
         )?;
@@ -1212,7 +1249,7 @@ pub fn patch_repo_tx(
             &json!({"keys": p.keys()}),
         )?;
     }
-    Ok((r, changed))
+    Ok((r, changed, closed_notices))
 }
 
 /// Query of the list endpoints.
