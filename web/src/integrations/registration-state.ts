@@ -23,7 +23,6 @@ const VERIFY_KINDS = [
   "verify_upsert_rejected",
   "verify_missing_credentials",
   "verify_vault_unavailable",
-  "verify_failed",
 ] as const
 
 type VerifyKind = (typeof VERIFY_KINDS)[number]

@@ -167,16 +167,6 @@ pub fn set_brand(store: &Store, id: &str, brand: &str) -> Result<()> {
     })
 }
 
-pub fn set_legacy_verify_failed(store: &Store, id: &str, text: &str) -> Result<()> {
-    store.write_locked(|c| {
-        c.execute(
-            "UPDATE chan_app_registrations SET state = 'credentials_saved', error = ?, error_kind = 'verify_failed' WHERE id = ?",
-            params![text, id],
-        )?;
-        Ok(())
-    })
-}
-
 pub fn set_error_kind_only(store: &Store, id: &str, kind: &str) -> Result<()> {
     store.write_locked(|c| {
         c.execute(
