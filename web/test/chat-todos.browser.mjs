@@ -528,17 +528,21 @@ try {
     }
   }
 
-  // 4. MF-2 idle group ("待推进" / "Needs pickup"): English + zh-CN checks, icon rail badge parity, and 1512-idle-light shot
+  // 4. Idle group ("没人在做" / "No one on it") & header without "全部待办": English + zh-CN checks, icon rail badge parity
   {
     const idleItemEn = { id: "ST-209", ws: "ws_1", no: 209, title: "Idle background audit", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "low", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 90 * 60_000, updated: NOW - 45 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false }
     const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItemEn] })
     try {
       const pane = page.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      const headerTxt = await pane.locator("[data-chat-todos-header]").innerText()
+      assert.equal(headerTxt.includes("All todos"), false, "header must omit redundant All todos title")
+      assert.ok(headerTxt.includes("All projects"), `header must keep All projects filter, got: ${headerTxt}`)
       const txt = await pane.innerText()
-      for (const word of ["All todos", "All projects", "Decisions", "My todos", "In progress", "Needs pickup", "Done today", "All items"]) {
+      for (const word of ["All projects", "Decisions", "My todos", "In progress", "No one on it", "Done today", "All items"]) {
         assert.ok(txt.includes(word), `missing English label ${word}`)
       }
+      assert.ok(!txt.includes("Needs pickup"), "legacy Needs pickup label must be removed")
       assert.ok(!txt.includes("Nothing running"), "idle items must not show Nothing running in In progress")
       assert.equal(await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').count(), 1)
       assert.ok((await pane.locator('[data-chat-todo-row="item:ST-209"]').innerText()).includes("No one working on it"))
@@ -557,12 +561,24 @@ try {
     try {
       const pane = zhPage.locator("[data-chat-todos]")
       await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
+      const zhHeaderTxt = await pane.locator("[data-chat-todos-header]").innerText()
+      assert.equal(zhHeaderTxt.includes("全部待办"), false, "zh-CN header must omit 全部待办")
+      assert.ok(zhHeaderTxt.includes("全部项目"), `zh-CN header must keep 全部项目, got: ${zhHeaderTxt}`)
+      const idleToggleTxt = await pane.locator('[data-chat-todos-group-toggle="idle"]').innerText()
+      assert.ok(idleToggleTxt.includes("没人在做") && !idleToggleTxt.includes("待推进"), `idle group header must say 没人在做, got: ${idleToggleTxt}`)
       const idleRow = pane.locator('[data-chat-todo-row="item:ST-209"]')
       const idleTxt = await idleRow.innerText()
       assert.ok(idleTxt.includes("没人在做"), "zh-CN idle subtitle renders")
       assert.ok(idleTxt.includes("45 分钟") && !idleTxt.includes("刚刚"), "idle time shows stalled duration, never 刚刚")
       assert.equal(await pane.locator('[data-chat-todos-group="idle"] .bg-tertiary\\/70').count(), 1, "idle row renders gray dot")
       assert.equal((await zhPage.locator('[data-nav-count="items"]').innerText()).trim(), "5", "sidebar items badge equals running + idle (4 + 1)")
+      // Project filter pill shows project + clear × without 全部待办
+      await pane.locator("[data-chat-todos-filter-trigger]").click()
+      await zhPage.locator('[data-filter-option="project:proj_ba"]').click()
+      await pane.locator("[data-chat-todos-filter-pill]").waitFor()
+      assert.ok((await pane.locator("[data-chat-todos-filter-pill]").innerText()).includes("billing-api"))
+      await pane.locator("[data-chat-todos-filter-clear]").click()
+      await pane.locator('[data-chat-todos-filter-trigger][data-filter-kind="all"]').waitFor()
       await zhPage.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
       await zhPage.evaluate(() => document.fonts.ready)
       if (shots) await zhPage.screenshot({ path: `${shots}/1512-idle-light.png`, animations: "disabled" })
@@ -571,53 +587,69 @@ try {
     }
   }
 
-  // 5. Chat sidebar cookie independence: ⌘B expand survives reload on Chat, other pages stay expanded until
-  // toggled separately, and Settings locks expanded without overwriting sidebar_state_chat
+  // 5. Chat sidebar session-only expansion: never persists via sidebar_state_chat, resets on reload and route re-entry;
+  // other pages remember via sidebar_state, and Settings locks expanded without overwriting sidebar_state
   {
     const { context, page } = await openChat({ width: 1512, height: 982 })
     try {
       const state = () => page.locator("[data-slot=sidebar]").getAttribute("data-state")
       assert.equal(await state(), "collapsed")
 
-      // Expand on Chat via ⌘B -> writes sidebar_state_chat=true, keeps sidebar_state unset, survives reload
+      // Expand on Chat via ⌘B -> expands in memory without writing sidebar_state_chat or sidebar_state, resets on reload
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
-      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /sidebar_state_chat/)
       assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
       await page.reload()
       await page.locator("[data-chat-todos]").waitFor()
-      assert.equal(await state(), "expanded", "Chat expansion survives reload")
+      assert.equal(await state(), "collapsed", "reloading Chat resets temporary sidebar expansion to icon rail")
 
-      // Switch to #/items -> independent cookie (defaults expanded), collapsing it leaves Chat expanded
+      // Expand on Chat again, leave to #/items (persists collapsed separately), return to Chat -> back to icon rail
+      await page.keyboard.press("ControlOrMeta+b")
+      await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
       await page.locator('[data-nav="items"]').click()
       await page.locator('[data-nav="items"][aria-current="page"]').waitFor()
       assert.equal(await state(), "expanded")
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "collapsed")
       assert.match(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=false/)
-      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /sidebar_state_chat/)
       await page.locator('[data-nav="chat"]').click()
       await page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
       await page.locator("[data-chat-page]").waitFor()
-      assert.equal(await state(), "expanded", "collapsing Items does not overwrite Chat sidebar memory")
+      assert.equal(await state(), "collapsed", "re-entering Chat defaults back to icon rail")
+
+      // Returning to #/items preserves sidebar_state=false across reload
+      await page.locator('[data-nav="items"]').click()
+      await page.locator('[data-nav="items"][aria-current="page"]').waitFor()
+      assert.equal(await state(), "collapsed", "Items keeps remembered collapsed state")
+      await page.reload()
+      await page.locator('[data-nav="items"][aria-current="page"]').waitFor()
+      assert.equal(await state(), "collapsed", "Items collapsed state survives reload")
     } finally {
       await context.close()
     }
 
-    // Starting on Items (expanded) -> Chat (collapsed) -> Settings (locked expanded) -> Esc back to Chat (still collapsed)
+    // Pre-existing stale sidebar_state_chat cookie is ignored; Settings locks expanded without touching sidebar_state, Esc returns to collapsed Chat
     const s2 = await openChat({ width: 1512, height: 982, hash: "/#/items" })
     try {
       const state = () => s2.page.locator("[data-slot=sidebar]").getAttribute("data-state")
+      await s2.page.evaluate(() => { document.cookie = "sidebar_state_chat=true; path=/" })
       assert.equal(await state(), "expanded", "Items starts expanded")
       await s2.page.locator('[data-nav="chat"]').click()
       await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
       await s2.page.locator("[data-chat-page]").waitFor()
-      assert.equal(await state(), "collapsed", "navigating from Items to Chat defaults Chat collapsed")
+      assert.equal(await state(), "collapsed", "stale sidebar_state_chat cookie is ignored on Chat")
+      await s2.page.reload()
+      await s2.page.locator("[data-chat-todos]").waitFor()
+      assert.equal(await state(), "collapsed", "stale sidebar_state_chat cookie is ignored after reload")
+      await s2.page.keyboard.press("ControlOrMeta+b")
+      await s2.page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
       await s2.page.keyboard.press("g")
       await s2.page.keyboard.press("s")
       await s2.page.locator("[data-settings-sidebar]").waitFor()
       assert.equal(await state(), "expanded", "Settings forces sidebar expanded")
-      assert.doesNotMatch(await s2.page.evaluate(() => document.cookie), /sidebar_state_chat/)
+      assert.doesNotMatch(await s2.page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
       await s2.page.keyboard.press("Escape")
       await s2.page.locator('[data-nav="chat"][aria-current="page"]').waitFor()
       await s2.page.locator("[data-chat-page]").waitFor()

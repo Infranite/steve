@@ -509,7 +509,7 @@ export default {
     placeholder: "Message {{name}}…",
   },
   chatTodos: {
-    title: "All todos",
+    paneLabel: "Todo list",
     allProjects: "All projects",
     unattached: "No project",
     unattachedSub: "From calendar, mail, chats, and notes",
@@ -522,7 +522,7 @@ export default {
       decide: "Decisions",
       todo: "My todos",
       running: "In progress",
-      idle: "Needs pickup",
+      idle: "No one on it",
       done: "Done today",
     },
     idleNote: "No one working on it",
@@ -976,8 +976,8 @@ export default {
   },
   chatRight: {
     panelTitle: "Details panel",
+    railToggle: "Today / Open item",
     hideRail: "Hide Today",
-    showRail: "Show Today",
     openDetail: "Open item details",
     clearSelection: "Back to Today",
     tabListLabel: "Item detail view",

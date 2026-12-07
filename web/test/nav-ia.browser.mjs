@@ -416,15 +416,15 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await state(), "collapsed", "⌘B ignored inside contentEditable")
 
-      // Outside editable controls, ⌘B expands Chat cleanly, persists across reload via sidebar_state_chat, and opens Settings
+      // Outside editable controls, ⌘B expands Chat cleanly in memory without persisting cookies, and reload returns to icon rail
       await page.evaluate(() => { (document.activeElement)?.blur?.() })
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
-      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /sidebar_state_chat/)
       assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
       await page.reload()
       await page.locator('[data-composer="chat"]').waitFor()
-      assert.equal(await state(), "expanded", "expanded Chat sidebar survives reload")
+      assert.equal(await state(), "collapsed", "reloading Chat resets temporary sidebar expansion to icon rail")
       await page.keyboard.press("ControlOrMeta+,")
       await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
       await page.evaluate(() => { location.hash = "#/" })
