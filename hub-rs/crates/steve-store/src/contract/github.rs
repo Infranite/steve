@@ -6,9 +6,7 @@ use crate::contract::Json;
 use crate::{Read, Result, W};
 use serde_json::Value;
 
-mod analysis;
 mod repo;
-pub use analysis::*;
 pub use repo::*;
 
 pub struct Repositories<'a, C>(&'a mut C);

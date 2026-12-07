@@ -2,8 +2,7 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItem, getItems, isClosedReportItem } from "@/store"
-import { partitionDoneAndReports } from "@/analysis-report"
+import { getItem, getItems } from "@/store"
 import type { RFile } from "@/api"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
@@ -258,30 +257,20 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
 function Away({ from }: { from: number }) {
   const t = useT()
   const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
-  const { done, reports } = partitionDoneAndReports(
-    getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch),
-    isClosedReportItem,
-  )
+  const done = getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch)
   const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
   const name = (i: Item) => `${i.id} ${i.t}`
   const items: AwayItem[] = [
     ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),
     ...done.map((i) => ({ id: i.id, title: name(i), kind: "done" as const, detail: i.progress || undefined })),
   ]
-  if (!items.length && !reports.length) return null
+  if (!items.length) return null
   return (
     <div className="mt-6 w-full max-w-[560px] self-start" data-digest>
-      {items.length > 0 && (
-        <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
-          labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
-            action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
-            collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
-      )}
-      {reports.length > 0 && (
-        <div className="mt-1.5 px-1 type-footnote text-muted-foreground" data-digest-reports={reports.length}>
-          {t("pages:chatTodos.autoReports", { count: reports.length })}
-        </div>
-      )}
+      <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
+        labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
+          action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
+          collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
     </div>
   )
 }

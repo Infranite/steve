@@ -380,6 +380,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/182.sql"),
     // 183: drop open merge proposals, expire open party_merge decisions, and detach rule:email_prefix accounts (verified=1) and their records from me.
     include_str!("../migrations/183.sql"),
+    // 184: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, and gh_deliveries.automation (#1204).
+    include_str!("../migrations/184.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

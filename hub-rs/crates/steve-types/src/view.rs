@@ -125,16 +125,6 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub title_fallback: bool,
-    /// True when this item carries a structured GitHub analysis report link (same predicate as
-    /// statistics exclusion), independent of lifecycle state and whether `analysis_report`
-    /// metadata could be decoded.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
-    pub is_analysis_report: bool,
-    /// Structured metadata when this item carries an internal GitHub analysis report.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub analysis_report: Option<ItemAnalysisReport>,
     /// True when the item's working directory was cleared (for example after changing project)
     /// while at least one non-ended session still runs in the previous directory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -283,43 +273,6 @@ pub struct ItemReleaseStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub hub_only: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub enum AnalysisReportKind {
-    PrReview,
-    IssueTriage,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub enum AnalysisPublishState {
-    Available,
-    Approval,
-    Pending,
-    Running,
-    Done,
-    Failed,
-    Unknown,
-    Declined,
-    Closed,
-    Stale,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct ItemAnalysisReport {
-    pub kind: AnalysisReportKind,
-    pub state: AnalysisPublishState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

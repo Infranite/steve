@@ -66,7 +66,7 @@ export function fixtureItem(overrides: Partial<Item> & Pick<Item, "id" | "t">): 
     b: "dev", st: "run", source, src: overrides.src ?? ["", source], ws: "default", project: null, up: "", acc: "inherit",
     awaitingDecision: false, hasQueued: false,
     goals: [], progress: "", rounds: [], waits: [], ss: [], tl: [], outs: [], anns: [], q: [], qs: null,
-    branch: null, cwd: null, projNext: false, detail: false, isAnalysisReport: false, dependents: [], created: 0, updated: 0,
+    branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: 0, updated: 0,
     ...overrides,
   }
 }
@@ -178,8 +178,6 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
           hub_only: false,
         },
       } : {}),
-      is_analysis_report: !!i.isAnalysisReport,
-      ...(i.analysisReport ? { analysis_report: i.analysisReport } : {}),
     })
     ops.push({ type: "item", op: "upsert", id: i.id, view })
     for (const [n, w] of (i.waits ?? []).entries()) {

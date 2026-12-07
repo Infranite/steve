@@ -699,13 +699,7 @@ impl GitHub {
         }
         let source_kind = job.source.kind();
         let out = self
-            .apply_as(
-                &job.source,
-                &job.event,
-                &job.payload,
-                job.late,
-                Some(&job.delivery_id),
-            )
+            .apply_as(&job.source, &job.event, &job.payload, job.late)
             .await;
         self.delivered(source_kind, &job.delivery_id, &job.event, &out);
     }

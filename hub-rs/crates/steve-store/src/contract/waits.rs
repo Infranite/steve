@@ -673,9 +673,6 @@ pub fn expire_gh_effects(w: &mut W<'_>, now: i64, limit: u64) -> Result<usize> {
             .parse::<WaitTimeoutAction>()
             .unwrap_or(WaitTimeoutAction::EscalateToOwner);
         let decision = super::decisions::get(w, &decision_id)?;
-        if let Some(ref d) = decision {
-            super::github::emit_analysis_item_if_comment_decision(w, d);
-        }
         let item_id = decision.and_then(|d| d.item_id);
         if action == WaitTimeoutAction::EscalateToOwner {
             DecisionRows(w).open(&NewDecision {
