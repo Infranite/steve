@@ -7,4 +7,8 @@ import type { HarnessUpgradeReceipt } from "./HarnessUpgradeReceipt";
 /**
  * Response body of `GET /api/node-harness-updates/{node}`.
  */
-export type HarnessUpdatesResponse = { report: HarnessUpdateReportView | null, at: number, runs: { [key in string]: HarnessUpgradeReceipt }, retryable_unknown: Array<string>, auto_upgrade: HarnessAutoUpgradePolicy, error: string | null, code: string | null, };
+export type HarnessUpdatesResponse = { report: HarnessUpdateReportView | null, at: number, runs: { [key in string]: HarnessUpgradeReceipt }, retryable_unknown: Array<string>, auto_upgrade: HarnessAutoUpgradePolicy, 
+/**
+ * Harness id -> component id -> error message from failed background auto-upgrade.
+ */
+auto_failed: { [key in string]: { [key in string]: string } }, error: string | null, code: string | null, };

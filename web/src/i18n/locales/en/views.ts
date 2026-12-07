@@ -941,6 +941,8 @@ export default {
     effortDefault: "Model decides",
     effortModelDecides: "model decides",
     runsOn: "Runs on {{device}}",
+    runsOnTip: "Dispatched to this machine by Bot bindings and tool readiness.",
+    openDevice: "Open machine page",
     readOnly: "Read-only",
     ctxLabel: "Context",
     nativeId: "Conversation ID",

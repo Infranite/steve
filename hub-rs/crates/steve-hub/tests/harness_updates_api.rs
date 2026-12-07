@@ -506,16 +506,64 @@ async fn authorization_policy_old_nodes_and_failed_installers_are_explicit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_stops_on_failure() {
-    let local = Fixture::new("local", "1.0.0", "1.0.0", "2.0.0");
+    let local = Fixture::new("local", "1.1.0", "1.1.0", "2.0.0");
+    executable(
+        &local.cfg.acp.node,
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if not args or args[0] in ("-v", "--version"):
+    print("v26.0.0")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": {"name": "pi", "version": "1.1.0"}}
+    elif method == "session/new":
+        result = {"sessionId": "s1", "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}
+    else:
+        result = {}
+    if mid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+"#,
+    );
     let n = Arc::new(local.node());
     checked(n.as_ref()).await;
     let e = start(n.clone()).await;
 
-    // Default auto-upgrade is OFF; running an auto pass does nothing.
+    // Default auto-upgrade policy is ON, but unmanaged harnesses (standby/unused) are never auto-upgraded.
     let initial = e.report("local").await;
-    assert_eq!(initial["auto_upgrade"]["enabled"], false);
+    assert_eq!(initial["auto_upgrade"]["enabled"], true);
     assert_eq!(initial["auto_upgrade"]["harnesses"], json!({}));
     let node_dyn: Arc<dyn Node> = n.clone();
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
+        .await;
+    assert_eq!(local.installs(), 0);
+
+    // Explicitly manage `pi`, then turn Node-level auto-upgrade OFF -> running an auto pass does nothing.
+    let (s, state_res) = e
+        .call(
+            "PUT",
+            "/api/node-harnesses/local/pi/state",
+            Some(json!({ "state": "enabled" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{state_res}");
+    let (s, off_policy) = e
+        .call(
+            "PUT",
+            "/api/node-harness-updates/local/auto-upgrade",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "{off_policy}");
+    assert_eq!(off_policy["enabled"], false);
     steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
         .await;
     assert_eq!(local.installs(), 0);
@@ -532,7 +580,7 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
     assert_eq!(policy["enabled"], false);
     assert_eq!(policy["harnesses"]["pi"], true);
 
-    // Auto-upgrade pass sees pi available & idle -> upgrades and writes notification.
+    // Auto-upgrade pass sees pi available, managed & idle -> upgrades and writes notification.
     steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
         .await;
     let latest_ok = std::sync::Mutex::new(None::<Value>);

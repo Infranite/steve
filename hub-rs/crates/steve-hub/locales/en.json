@@ -304,6 +304,7 @@
   "hub.nodes.install_step_setup": "Installing, pairing and starting the Node on the target",
   "hub.nodes.install_unpack_failed": "Could not unpack the installer on the target",
   "hub.nodes.install_unsupported": "No release for the target's platform: %{platform} (Apple silicon macOS and x86_64 Linux are supported)",
+  "hub.nodes.maintenance_owner_only": "Only the instance owner may inspect the Node maintenance log",
   "hub.nodes.tailcat_owner_only": "Only the instance owner can turn Nodes over tailcat on or off",
   "hub.not_found.bot": "No such bot",
   "hub.not_found.decision": "No such decision",

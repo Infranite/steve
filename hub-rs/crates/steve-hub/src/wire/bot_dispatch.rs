@@ -12,6 +12,10 @@ use steve_store::{
 use super::{core::RoutedRuntime, node_binding};
 use crate::wire::core::{BotNodeCandidate, BotNodeCandidates, BotNodeState, DispatchNodesResponse};
 
+use steve_types::devices::{
+    NodeBotEligibility, NodeBotEligibilityAction, NodeBotEligibilityReason,
+    NodeDispatchEligibilityView,
+};
 use steve_types::{
     BotPlacement, Millis, PlacementBlocked, PlacementBlocker, PlacementExplanation,
     PlacementReason, PlacementRejection as Reason,
@@ -324,6 +328,161 @@ impl RoutedRuntime {
         Ok(DispatchNodesResponse {
             nodes,
             tags: all_tags.into_iter().collect(),
+        })
+    }
+
+    /// Evaluates every enabled specialist Bot in `ws` against `node_id` for dispatch visibility.
+    pub(crate) fn node_dispatch(
+        &self,
+        ws: &str,
+        node_id: &str,
+    ) -> Result<NodeDispatchEligibilityView> {
+        let (node_row, exists_for_ws, paused) = self.store.read(|r| {
+            let row = steve_store::nodes::get(r, node_id)?;
+            let exists = node_id == "local"
+                || node_directory::owner_if_connectable(r, node_id)?.is_some()
+                || row.as_ref().is_some_and(|n| n.state == "paused");
+            let paused = if node_id == "local" {
+                !steve_store::node_sessions::planning::local_admits_work(r)?
+            } else {
+                row.as_ref().is_some_and(|n| n.state == "paused")
+            };
+            Ok::<_, StoreError>((row, exists, paused))
+        })?;
+        let _ = node_row;
+        if !exists_for_ws {
+            return Err(StoreError::NotFound("Node not found").into());
+        }
+        let bots = self.store.bots().list(Some(ws))?;
+        let default_projects = self.store.bots().default_projects_in(ws)?;
+        let mut out = Vec::new();
+        for bot in bots.into_iter().filter(|b| b.enabled && !b.main) {
+            let bound = self
+                .store
+                .read(|r| bot_dispatch::bindings(r, ws, &bot.id))?
+                .iter()
+                .any(|n| n == node_id);
+            let choice = self.bot_choice(ws, &bot);
+            let follows_default = bot.model.as_deref().is_none_or(|m| m.trim().is_empty());
+            let model_display = bot
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| choice.model.clone());
+            let project = default_projects
+                .get(&bot.id)
+                .map(|id| self.store.projects().get(id))
+                .transpose()?
+                .flatten();
+            let assess = if paused {
+                Some(Reason::Offline)
+            } else {
+                self.assess_node(ws, project.as_ref(), node_id, &choice, &bot.perm_mode)?
+            };
+            let (eligible, reason_code, reason_detail, can_toggle_bind, action_kind, action_target) =
+                if paused {
+                    (
+                        false,
+                        NodeBotEligibilityReason::Paused,
+                        None,
+                        bound,
+                        NodeBotEligibilityAction::ResumeNode,
+                        Some(node_id.to_owned()),
+                    )
+                } else {
+                    match assess {
+                        None => (
+                            true,
+                            NodeBotEligibilityReason::Ok,
+                            None,
+                            true,
+                            NodeBotEligibilityAction::None,
+                            None,
+                        ),
+                        Some(Reason::Project) => (
+                            false,
+                            NodeBotEligibilityReason::NeedsRepo,
+                            project.map(|p| p.name),
+                            bound,
+                            NodeBotEligibilityAction::LinkRepo,
+                            Some(bot.id.clone()),
+                        ),
+                        Some(Reason::Tag) => (
+                            false,
+                            NodeBotEligibilityReason::TagMismatch,
+                            None,
+                            bound,
+                            NodeBotEligibilityAction::EditTags,
+                            Some(node_id.to_owned()),
+                        ),
+                        Some(Reason::SignIn) => (
+                            false,
+                            NodeBotEligibilityReason::SignIn,
+                            Some(bot.harness.clone()),
+                            bound,
+                            NodeBotEligibilityAction::FixHarness,
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Model) => (
+                            false,
+                            NodeBotEligibilityReason::ModelUnavailable,
+                            model_display.clone(),
+                            bound,
+                            NodeBotEligibilityAction::FixHarness,
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Harness | Reason::SessionProbe) => (
+                            false,
+                            NodeBotEligibilityReason::HarnessUnavailable,
+                            Some(bot.harness.clone()),
+                            bound,
+                            NodeBotEligibilityAction::FixHarness,
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Offline) => (
+                            false,
+                            NodeBotEligibilityReason::NodeOffline,
+                            None,
+                            bound,
+                            NodeBotEligibilityAction::None,
+                            None,
+                        ),
+                        Some(Reason::Unauthorized | Reason::Permission) => (
+                            false,
+                            NodeBotEligibilityReason::Permission,
+                            None,
+                            bound,
+                            NodeBotEligibilityAction::None,
+                            None,
+                        ),
+                        Some(_) => (
+                            false,
+                            NodeBotEligibilityReason::Unavailable,
+                            None,
+                            bound,
+                            NodeBotEligibilityAction::None,
+                            None,
+                        ),
+                    }
+                };
+            out.push(NodeBotEligibility {
+                bot_id: bot.id,
+                name: bot.name,
+                harness: bot.harness,
+                model: model_display,
+                follows_default,
+                eligible,
+                reason_code,
+                reason_detail,
+                bound,
+                can_toggle_bind,
+                action_kind,
+                action_target,
+            });
+        }
+        Ok(NodeDispatchEligibilityView {
+            node_id: node_id.to_owned(),
+            bots: out,
         })
     }
 

@@ -1,9 +1,10 @@
 //! Owner-only component maintenance, routed to the named Node. Persist intent before sending;
 //! receipt polling never resubmits work, including after a link or Hub restart.
-//! Automatic upgrades follow Hub-owned, owner-only per-Node / per-harness settings (default off)
-//! and write finished outcomes into workspace notifications/timeline.
+//! Automatic upgrades follow Hub-owned, owner-only per-Node / per-harness settings
+//! (default on for managed available harnesses) and write finished outcomes into workspace
+//! notifications/timeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,8 +18,9 @@ use steve_store::{Read, Store, StoreError, UserRows, W, WS, WorkspaceSettings, n
 use steve_types::devices::{
     ComponentUpdateState, DevicesEvent, HarnessAutoUpgradePolicy, HarnessComponentUpdateView,
     HarnessUpdateReportView, HarnessUpdateView, HarnessUpdatesResponse, HarnessUpgradeError,
-    HarnessUpgradeReceipt, HarnessUpgradeReceiptState, HarnessUpgradeTrigger, NodeReason,
-    SetHarnessAutoUpgrade, UpgradeHarnessResponse,
+    HarnessUpgradeReceipt, HarnessUpgradeReceiptState, HarnessUpgradeTrigger,
+    MaintenanceLogCategory, MaintenanceLogOutcome, NodeReason, SetHarnessAutoUpgrade,
+    UpgradeHarnessResponse,
 };
 
 use super::{AppState, Ctx};
@@ -547,6 +549,29 @@ fn record_finished_notice_in(
     {
         tracing::warn!("harness upgrade notice failed: {e}");
     }
+    let _ = steve_store::nodes::append_maintenance_log(
+        tx,
+        steve_store::nodes::NewMaintenanceLog {
+            at: crate::nodes::now(),
+            node_id,
+            actor: match info.trigger {
+                HarnessUpgradeTrigger::Auto => "system",
+                HarnessUpgradeTrigger::Manual => "owner",
+            },
+            category: MaintenanceLogCategory::Upgrade.as_str(),
+            action: match info.trigger {
+                HarnessUpgradeTrigger::Auto => "auto_upgrade",
+                HarnessUpgradeTrigger::Manual => "manual_upgrade",
+            },
+            target: Some(harness_id),
+            outcome: match info.outcome {
+                na::Outcome::Succeeded => MaintenanceLogOutcome::Succeeded.as_str(),
+                _ => MaintenanceLogOutcome::Failed.as_str(),
+            },
+            summary: &text,
+            detail: (info.outcome != na::Outcome::Succeeded).then_some(info.error.as_str()),
+        },
+    );
 }
 
 /// Automatically re-probe the Node's harness version & availability after a successful upgrade.
@@ -695,6 +720,7 @@ pub async fn get(
         runs,
         retryable_unknown,
         auto_upgrade: saved.auto_upgrade,
+        auto_failed: saved.auto_failed,
         error,
         code,
     }))
@@ -1029,18 +1055,22 @@ pub async fn set_auto_upgrade(
     Ok(Json(policy))
 }
 
-/// Pure, deterministic auto-upgrade decision over one Node's report, policy, and run history.
+/// Pure, deterministic auto-upgrade decision over one Node's report, policy, managed status, and run history.
 pub fn select_auto_upgrades(
     report: &na::HarnessUpdateReport,
     policy: &HarnessAutoUpgradePolicy,
     runs: &BTreeMap<String, na::Receipt>,
     auto_failed: &BTreeMap<String, BTreeMap<String, String>>,
+    managed_available: &BTreeSet<String>,
 ) -> Vec<AutoUpgradeCandidate> {
     if report.checking {
         return Vec::new();
     }
     let mut out = Vec::new();
     for h in &report.harnesses {
+        if !managed_available.contains(&h.harness) {
+            continue;
+        }
         if !policy.effective(&h.harness) {
             continue;
         }
@@ -1160,6 +1190,15 @@ async fn auto_upgrade_one_node(
     if !any_auto_enabled {
         return;
     }
+    let caps = tokio::time::timeout(NODE_RPC_TIMEOUT, node.probe(false))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let model_role_harnesses = if node_id == "local" {
+        BTreeSet::from([steve_harness_spec::DEFAULT_ADAPTER.0.to_owned()])
+    } else {
+        BTreeSet::new()
+    };
     let Ok(Ok(report)) = tokio::time::timeout(NODE_RPC_TIMEOUT, node.harness_updates(false)).await
     else {
         return;
@@ -1189,13 +1228,34 @@ async fn auto_upgrade_one_node(
             publish_node_changed(bus, store, node_id).await;
         }
     }
+    let managed_available = {
+        let s = store.clone();
+        let nid = node_id.to_string();
+        let roles = model_role_harnesses;
+        let probe_harnesses = caps.map(|c| c.harnesses);
+        tokio::task::spawn_blocking(move || {
+            super::node_harnesses::managed_available_harnesses(
+                &s,
+                &nid,
+                &roles,
+                probe_harnesses.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
     let receipts: BTreeMap<String, na::Receipt> = saved
         .runs
         .iter()
         .map(|(h, r)| (h.clone(), r.receipt.clone()))
         .collect();
-    let candidates =
-        select_auto_upgrades(&report, &saved.auto_upgrade, &receipts, &saved.auto_failed);
+    let candidates = select_auto_upgrades(
+        &report,
+        &saved.auto_upgrade,
+        &receipts,
+        &saved.auto_failed,
+        &managed_available,
+    );
     for cand in candidates {
         let now = crate::nodes::now();
         let Ok(op_id) = na::OperationId::new(format!("hup_auto_{}", uuid::Uuid::new_v4().simple()))
@@ -1301,25 +1361,25 @@ mod tests {
     }
 
     #[test]
-    fn auto_upgrade_policy_defaults_off_and_per_harness_overrides_node_level() {
+    fn auto_upgrade_policy_defaults_on_and_per_harness_overrides_node_level() {
         let mut p = HarnessAutoUpgradePolicy::default();
-        assert!(!p.enabled);
-        assert!(!p.effective("alpha"));
-
-        // Per-harness ON overrides Node OFF.
-        p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::On);
+        assert!(p.enabled);
         assert!(p.effective("alpha"));
-        assert!(!p.effective("beta"));
 
-        // Node ON applies to beta; explicit OFF on alpha overrides Node ON.
-        p.enabled = true;
+        // Per-harness OFF overrides Node ON.
         p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::Off);
         assert!(!p.effective("alpha"));
         assert!(p.effective("beta"));
 
+        // Node OFF with explicit ON overrides Node OFF.
+        p.enabled = false;
+        p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::On);
+        assert!(p.effective("alpha"));
+        assert!(!p.effective("beta"));
+
         // Inherit clears the per-harness override.
         p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::Inherit);
-        assert!(p.effective("alpha"));
+        assert!(!p.effective("alpha"));
         assert!(p.harnesses.is_empty());
     }
 
@@ -1394,9 +1454,28 @@ mod tests {
             false,
         );
 
-        // Default policy OFF selects nothing.
-        let off = HarnessAutoUpgradePolicy::default();
-        assert!(select_auto_upgrades(&rep, &off, &BTreeMap::new(), &BTreeMap::new()).is_empty());
+        let mut managed_avail = BTreeSet::from([
+            "idle_ready".into(),
+            "busy_sessions".into(),
+            "self_check_only".into(),
+            "explicit_off".into(),
+        ]);
+
+        // Policy OFF selects nothing.
+        let off = HarnessAutoUpgradePolicy {
+            enabled: false,
+            harnesses: BTreeMap::new(),
+        };
+        assert!(
+            select_auto_upgrades(
+                &rep,
+                &off,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
+        );
 
         // Node ON, explicit_off overridden OFF -> only idle_ready qualifies.
         let mut on = HarnessAutoUpgradePolicy {
@@ -1404,7 +1483,13 @@ mod tests {
             harnesses: BTreeMap::new(),
         };
         on.set_harness_mode("explicit_off".into(), HarnessAutoUpgradeMode::Off);
-        let picked = select_auto_upgrades(&rep, &on, &BTreeMap::new(), &BTreeMap::new());
+        let picked = select_auto_upgrades(
+            &rep,
+            &on,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &managed_avail,
+        );
         assert_eq!(
             picked,
             vec![AutoUpgradeCandidate {
@@ -1413,17 +1498,40 @@ mod tests {
             }]
         );
 
+        // Unmanaged/unavailable tools never auto-upgrade even with policy ON.
+        managed_avail.remove("idle_ready");
+        assert!(
+            select_auto_upgrades(
+                &rep,
+                &on,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
+        );
+        managed_avail.insert("idle_ready".into());
+
         // Failed auto-upgrade for exact same version set does not retry in a loop.
         let failed = BTreeMap::from([(
             "idle_ready".into(),
             BTreeMap::from([("cli".into(), "2.0.0".into())]),
         )]);
-        assert!(select_auto_upgrades(&rep, &on, &BTreeMap::new(), &failed).is_empty());
+        assert!(
+            select_auto_upgrades(&rep, &on, &BTreeMap::new(), &failed, &managed_avail).is_empty()
+        );
 
         // Checking in progress suppresses auto-upgrades.
         let checking = report(rep.harnesses.clone(), true);
         assert!(
-            select_auto_upgrades(&checking, &on, &BTreeMap::new(), &BTreeMap::new()).is_empty()
+            select_auto_upgrades(
+                &checking,
+                &on,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
         );
 
         // In-flight or unknown receipt suppresses auto-upgrades.
@@ -1436,7 +1544,9 @@ mod tests {
                 },
             },
         )]);
-        assert!(select_auto_upgrades(&rep, &on, &runs, &BTreeMap::new()).is_empty());
+        assert!(
+            select_auto_upgrades(&rep, &on, &runs, &BTreeMap::new(), &managed_avail).is_empty()
+        );
     }
 
     /// Frozen on-disk schema of `Saved` in `settings` (`harness.updates.<node>`).

@@ -31,7 +31,7 @@ const clientOnline = (c: AccessClient) => c.online
 /** One client as a person sees it: same name, kind, platform, route, user, and token. */
 const clientKey = (c: AccessClient) => [c.user_id, c.name, c.kind, c.platform, c.last_route, c.token_id].join("\u0000")
 
-/** The sign-ins of one client: the same name, kind, platform, route and person (a browser signed in again and again);
+/** the sign-ins of one client: the same name, kind, platform, route and person (a browser signed in again and again);
  *  this client always alone. Signing a group out signs out every sign-in in it. */
 type Group = { key: string; clients: AccessClient[]; head: AccessClient }
 function groups(v: AccessView, live: boolean): Group[] {
