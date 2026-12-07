@@ -78,6 +78,25 @@ fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_clo
             params![created, created + 86_400_000],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO decisions
+             (id,workspace_id,kind,subject_type,subject_id,item_id,question,draft,options,status,requested_by,created,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
+             VALUES('dec_eff_pend','default','approve','gh_comment','ghp_4','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close'),
+                   ('dec_eff_unk','default','approve','gh_comment','ghp_5','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close'),
+                   ('dec_eff_done','default','approve','gh_comment','ghp_6','ST-10','Post comment?','draft','[\"yes\",\"no\"]','resolved','github_analysis',?1,'owner',?1,?2,'close')",
+            params![created, created + 86_400_000],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO gh_effects
+             (id,workspace_id,decision_id,kind,state,attempts,next_at,last_error,result,created,updated)
+             VALUES('ghe_ana_pend','default','dec_eff_pend','comment','pending',0,?1,NULL,'{}',?1,?1),
+                   ('ghe_ana_unk','default','dec_eff_unk','comment','unknown',1,?1,'network_timeout','{\"tried\":true}',?1,?1),
+                   ('ghe_ana_done','default','dec_eff_done','comment','done',1,NULL,NULL,'{\"comment\":123}',?1,?1),
+                   ('ghe_bot_pend','default','dec_open_bot','comment','pending',0,?1,NULL,'{}',?1,?1)",
+            params![created],
+        )
+        .unwrap();
         c.execute_batch(
             "INSERT INTO gh_deliveries(delivery_id,workspace_id,repo_id,event,action,status,received,automation)
                VALUES('del_1','default','ghr_legacy','pull_request','opened','ok',100,'{\"state\":\"matched\",\"event_id\":\"ev_1\",\"key\":\"k1\"}'),
@@ -199,23 +218,37 @@ fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_clo
         json!({"github.check_failed": {"on": true}})
     );
 
-    // 5. Open github_analysis decision dismissed; settled history & bot gh_comment decisions intact.
-    let open_ana: (String, Option<i64>) = c
+    // 5. Open github_analysis decision dismissed with {"dismissed":true}; settled history & bot gh_comment decisions intact.
+    let open_ana: (String, Option<String>, Option<i64>) = c
         .query_row(
-            "SELECT status, resolved FROM decisions WHERE id = 'dec_open_ana'",
+            "SELECT status, result, resolved FROM decisions WHERE id = 'dec_open_ana'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(open_ana, ("dismissed".to_string(), Some(created)));
-    let res_ana: (String, Option<i64>) = c
+    assert_eq!(
+        open_ana,
+        (
+            "dismissed".to_string(),
+            Some("{\"dismissed\":true}".to_string()),
+            Some(created)
+        )
+    );
+    let res_ana: (String, Option<String>, Option<i64>) = c
         .query_row(
-            "SELECT status, resolved FROM decisions WHERE id = 'dec_res_ana'",
+            "SELECT status, result, resolved FROM decisions WHERE id = 'dec_res_ana'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(res_ana, ("resolved".to_string(), Some(resolved)));
+    assert_eq!(
+        res_ana,
+        (
+            "resolved".to_string(),
+            Some("{\"choice\":\"no\"}".to_string()),
+            Some(resolved)
+        )
+    );
     let open_bot: String = c
         .query_row(
             "SELECT status FROM decisions WHERE id = 'dec_open_bot'",
@@ -225,7 +258,38 @@ fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_clo
         .unwrap();
     assert_eq!(open_bot, "open");
 
-    // 6. gh_deliveries loses its automation column and expression indexes while preserving receipts.
+    // 6. Pending github_analysis comment effects fail; unknown keeps state with cleared schedule & retired error.
+    let effect_row = |id: &str| -> (String, Option<i64>, Option<String>) {
+        c.query_row(
+            "SELECT state, next_at, last_error FROM gh_effects WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        effect_row("ghe_ana_pend"),
+        (
+            "failed".to_string(),
+            None,
+            Some("github_analysis_retired".to_string())
+        )
+    );
+    assert_eq!(
+        effect_row("ghe_ana_unk"),
+        (
+            "unknown".to_string(),
+            None,
+            Some("github_analysis_retired".to_string())
+        )
+    );
+    assert_eq!(effect_row("ghe_ana_done"), ("done".to_string(), None, None));
+    assert_eq!(
+        effect_row("ghe_bot_pend"),
+        ("pending".to_string(), Some(created), None)
+    );
+
+    // 7. gh_deliveries loses its automation column and expression indexes while preserving receipts.
     let cols: Vec<String> = c
         .prepare("PRAGMA table_info(gh_deliveries)")
         .unwrap()
@@ -253,4 +317,92 @@ fn migration_184_removes_github_analysis_state_and_preserves_report_items_as_clo
         .query_row("SELECT COUNT(*) FROM gh_deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(delivery_count, 2);
+}
+
+#[test]
+fn migration_184_handles_empty_tables_and_json_edge_cases() {
+    let idx = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("DROP COLUMN automation"))
+        .expect("184.sql migration registered");
+
+    // Empty database upgrades cleanly through migration 184 and stays idempotent.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_path = empty_dir.path().join("steve_184_empty.sqlite3");
+    db::testkit::migrate_to(&empty_path, idx).unwrap();
+    let store = Store::open(&empty_path, NoPublisher).unwrap();
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
+    let c = Connection::open(&empty_path).unwrap();
+    db::migrate(&c).unwrap();
+    let integrity: String = c
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+
+    // JSON edge cases: empty object, explicit null retired keys, and non-object/invalid source_settings.types.
+    let edge_dir = tempfile::tempdir().unwrap();
+    let edge_path = edge_dir.path().join("steve_184_edges.sqlite3");
+    db::testkit::migrate_to(&edge_path, idx).unwrap();
+    {
+        let c = Connection::open(&edge_path).unwrap();
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
+             INSERT INTO parties(id,workspace_id,type,name,aliases,rels,visibility,created_by,created,updated,status)
+               VALUES('p_bot','default','contact','Bot','[]','[]','workspace','steve',1,1,'active');
+             INSERT INTO accounts(id,workspace_id,system_id,family,party_id,kind,handle,handle_display,display_name,source,created,updated)
+               VALUES('acc_1','default','github','github_user','p_bot','personal','octocat1','octocat1','Octocat 1','connect',1,1),
+                     ('acc_2','default','github','github_user','p_bot','personal','octocat2','octocat2','Octocat 2','connect',1,1),
+                     ('acc_3','default','github','github_user','p_bot','personal','octocat3','octocat3','Octocat 3','connect',1,1);
+             INSERT INTO connections(id,workspace_id,account_id,adapter,auth,created_by,created,updated)
+               VALUES('con_1','default','acc_1','github','oauth','usr_1',1,1),
+                     ('con_2','default','acc_2','github','oauth','usr_1',1,1),
+                     ('con_3','default','acc_3','github','oauth','usr_1',1,1);
+             INSERT INTO gh_repos(id,workspace_id,connection_id,gh_id,owner,name,full_name,default_branch,private,settings,created,updated)
+               VALUES('ghr_empty','default','con_1',201,'acme','empty','acme/empty','main',0,'{}',1,1),
+                     ('ghr_nulls','default','con_1',202,'acme','nulls','acme/nulls','main',0,'{\"pr_review\":null,\"issue_triage\":null,\"pr_review_scope\":null,\"ci_fail\":\"signal\"}',1,1);
+             INSERT INTO source_settings(connection_id,workspace_id,types,updated)
+               VALUES('con_1','default','not-json',1),
+                     ('con_2','default','[]',1),
+                     ('con_3','default','{}',1);",
+        )
+        .unwrap();
+    }
+
+    let edge_store = Store::open(&edge_path, NoPublisher).unwrap();
+    assert_eq!(
+        edge_store.schema_compat().unwrap().schema,
+        db::SCHEMA_VERSION
+    );
+    let c = Connection::open(&edge_path).unwrap();
+    let empty_settings: String = c
+        .query_row(
+            "SELECT settings FROM gh_repos WHERE id = 'ghr_empty'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(empty_settings, "{}");
+
+    let nulls_settings: String = c
+        .query_row(
+            "SELECT settings FROM gh_repos WHERE id = 'ghr_nulls'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&nulls_settings).unwrap(),
+        json!({"ci_fail": "signal"})
+    );
+
+    for (conn_id, expected) in [("con_1", "not-json"), ("con_2", "[]"), ("con_3", "{}")] {
+        let actual: String = c
+            .query_row(
+                "SELECT types FROM source_settings WHERE connection_id = ?1",
+                [conn_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actual, expected, "{conn_id}");
+    }
 }

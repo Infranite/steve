@@ -1416,10 +1416,16 @@ async fn new_prs_and_issues_sync_without_creating_items_or_calling_models() {
         "unexpected repo settings keys: {repo}"
     );
 
-    // 2. PATCH /github/repos/:id rejects unknown settings with 400.
-    let body = json!({"settings": {"unknown_setting": true}});
-    let (s, res) = call(&h.api, Some(&me), "PATCH", &gh_repo, Some(&body)).await;
-    assert_eq!(s, 400, "PATCH {body} should return 400, got {res}");
+    // 2. PATCH /github/repos/:id rejects retired analysis and unknown settings with 400.
+    for body in [
+        json!({"settings": {"pr_review": true}}),
+        json!({"settings": {"pr_review_scope": "all"}}),
+        json!({"settings": {"issue_triage": true}}),
+        json!({"settings": {"unknown_setting": true}}),
+    ] {
+        let (s, res) = call(&h.api, Some(&me), "PATCH", &gh_repo, Some(&body)).await;
+        assert_eq!(s, 400, "PATCH {body} should return 400, got {res}");
+    }
 
     // 3. Retired POST /github/analysis/:id/comment-draft route is gone (404).
     let (s, res) = call(

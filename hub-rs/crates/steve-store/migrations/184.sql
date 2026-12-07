@@ -1,5 +1,6 @@
 -- 184: remove automatic GitHub PR review and issue triage analysis settings, links,
--- template flows, source type entries, open approvals, and gh_deliveries.automation (#1204).
+-- template flows, source type entries, open approvals, pending comment effects, and
+-- gh_deliveries.automation (#1204).
 
 -- 1. Strip retired repository analysis settings while preserving merge_method, delete_branch, ci_fail, and required_checks.
 UPDATE gh_repos
@@ -48,11 +49,23 @@ UPDATE source_settings
 -- 5. Dismiss any still-open github_analysis approval decisions while keeping settled history.
 UPDATE decisions
    SET status = 'dismissed',
+       result = COALESCE(result, '{"dismissed":true}'),
        resolved = COALESCE(resolved, created)
  WHERE requested_by = 'github_analysis'
    AND status = 'open';
 
--- 6. Drop the gh_deliveries.automation expression indexes from migration 107 and the column itself.
+-- 6. Retire pending github_analysis comment effects and clear scheduling while preserving unknown state.
+UPDATE gh_effects
+   SET state = CASE WHEN state = 'pending' THEN 'failed' ELSE state END,
+       next_at = NULL,
+       last_error = 'github_analysis_retired'
+ WHERE state IN ('pending', 'unknown')
+   AND kind = 'comment'
+   AND decision_id IN (
+     SELECT id FROM decisions WHERE requested_by = 'github_analysis'
+   );
+
+-- 7. Drop the gh_deliveries.automation expression indexes from migration 107 and the column itself.
 DROP INDEX IF EXISTS gh_deliveries_automation_event;
 DROP INDEX IF EXISTS gh_deliveries_automation_key;
 ALTER TABLE gh_deliveries DROP COLUMN automation;

@@ -168,7 +168,7 @@ export default {
     open: "Open issue #{{number}} on GitHub",
   },
   delivery: {
-    hint: "The latest 50 receipts in this view. Delivery status is not the outcome of analysis or publication.",
+    hint: "The latest 50 receipts in this view.",
     received: "Processing",
     ok: "Processed",
     ignored: "Ignored",

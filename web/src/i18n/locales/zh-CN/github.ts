@@ -124,7 +124,7 @@ export default {
     disabledSub: "已停用：不再同步，也不产生信号",
     tabPrs: "PR · {{n}}",
     tabIssues: "Issue · {{n}}",
-    tabDeliveries: "投递与运行",
+    tabDeliveries: "投递记录",
     unlink: "取消关联",
     unlinkTitle: "取消关联 {{name}}？",
     unlinkDesc: "Steve 不再跟踪这个仓库，这里的 PR 和 Issue 记录会删除；事项上的产出和链接保留。",
@@ -168,7 +168,7 @@ export default {
     open: "在 GitHub 打开 Issue #{{number}}",
   },
   delivery: {
-    hint: "当前视图最近 50 条投递。投递被处理不代表分析完成或评论已发出。",
+    hint: "当前视图最近 50 条投递。",
     received: "处理中",
     ok: "已处理",
     ignored: "忽略",

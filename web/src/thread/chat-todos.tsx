@@ -880,7 +880,7 @@ export function ChatTodosPane({
         )}
       </div>
 
-      {/* Expandable Today's Done drawer (shows completed work, with analysis reports folded at the end) */}
+      {/* Expandable Today's Done drawer */}
       {doneOpen && (
         <div
           className="max-h-72 shrink-0 overflow-y-auto border-t border-sidebar-border/70 px-1.5 py-2"
