@@ -404,7 +404,7 @@ async function mountMockProfile(page, state, calls) {
         section: body.section,
         text: body.text,
         status: "confirmed",
-        origin_class: "owner_edited",
+        origin_class: "owner_explicit",
         pinned: true,
         evidence_count: 0,
         last_evidence_at: null,
@@ -523,6 +523,13 @@ try {
     // Delete a line -> removed from DOM
     await page.locator('[data-profile-line-delete="line_rule_1"]').click()
     await page.locator('[data-profile-line="line_rule_1"]').waitFor({ state: "detached" })
+
+    // Add a new rule line -> classified as owner_written (OriginClass::OwnerExplicit)
+    await page.locator('[data-profile-line-add="rule"]').click()
+    await page.locator('[data-profile-line-add-input="rule"]').fill("长任务先给步骤清单再执行。")
+    await page.locator('[data-profile-line-add-save="rule"]').click()
+    await page.locator('[data-profile-section="rule"] [data-profile-line-class="owner_written"]').waitFor()
+    assert.match(await page.locator('[data-profile-section="rule"] [data-profile-line-class="owner_written"]').innerText(), /自己写的/)
 
     // Override online hours and reset back to automatic
     await page.locator('[data-profile-fact-edit="online_hours"]').click()

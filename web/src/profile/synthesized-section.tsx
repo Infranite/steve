@@ -142,10 +142,12 @@ export function SynthesizedProfileSection({
                     </p>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge size="sm" tone={cls.visualClass === "owner_edited" ? "success" : "purple"}>
+                        <Badge size="sm" tone={cls.isOwnerControlled ? "success" : "purple"}>
                           {cls.visualClass === "owner_edited"
                             ? t("manage:profile.classOwnerEdited")
-                            : t("manage:profile.classSynthesized")}
+                            : cls.visualClass === "owner_written"
+                              ? t("manage:profile.classOwnerWritten")
+                              : t("manage:profile.classSynthesized")}
                         </Badge>
                         {cls.pinned && (
                           <Badge size="sm" tone="neutral" icon={<PinIcon className="size-3" />}>

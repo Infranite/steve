@@ -76,10 +76,18 @@ test("language share parsing accepts explicit percentages or codes and rejects m
   assert.equal(parseLanguageSharesInput("   "), null)
 })
 
-test("synthesized line visual classification separates owner_edited, provisional and pending proposals", () => {
+test("synthesized line visual classification separates owner_edited, owner_written, provisional and pending proposals", () => {
   assert.deepEqual(
-    classifyLineVisual({ origin_class: "llm_inferred", status: "provisional", pinned: false, pending_proposals: [] }),
-    { visualClass: "synthesized", provisional: true, pinned: false, hasPendingProposals: false },
+    classifyLineVisual({ origin_class: "implicit_pattern", status: "provisional", pinned: false, pending_proposals: [] }),
+    { visualClass: "synthesized", isOwnerControlled: false, provisional: true, pinned: false, hasPendingProposals: false },
+  )
+  assert.deepEqual(
+    classifyLineVisual({ origin_class: "owner_explicit", status: "confirmed", pinned: true, pending_proposals: [] }),
+    { visualClass: "owner_written", isOwnerControlled: true, provisional: false, pinned: true, hasPendingProposals: false },
+  )
+  assert.deepEqual(
+    classifyLineVisual({ origin_class: "owner_file", status: "confirmed", pinned: false, pending_proposals: [] }),
+    { visualClass: "owner_written", isOwnerControlled: true, provisional: false, pinned: false, hasPendingProposals: false },
   )
   assert.deepEqual(
     classifyLineVisual({
@@ -88,7 +96,7 @@ test("synthesized line visual classification separates owner_edited, provisional
       pinned: true,
       pending_proposals: [{ id: "rev1", entry_id: "e1", op: "propose", status: "proposed", actor: "synthesis", before_block: "a", after_block: "b", reason: "update", created_at: 1 }],
     }),
-    { visualClass: "owner_edited", provisional: false, pinned: true, hasPendingProposals: true },
+    { visualClass: "owner_edited", isOwnerControlled: true, provisional: false, pinned: true, hasPendingProposals: true },
   )
 })
 

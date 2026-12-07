@@ -437,7 +437,7 @@ export default {
     goGeneral: "Back to General",
     goAll: "View all settings",
     catProfile: "Profile",
-    catProfileSub: "Avatar, how Steve addresses you, spoken language, time zone",
+    catProfileSub: "Work identity, online hours, grounded context, how Steve addresses you, and time zone",
     catGeneral: "General",
     catGeneralSub: "Away summary, onboarding, keyboard shortcuts",
     catGeneralSubPhone: "Away summary, onboarding",

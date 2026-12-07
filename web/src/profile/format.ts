@@ -144,14 +144,28 @@ export function formatLanguageSharesInput(shares: readonly LangShare[]): string 
   return shares.map((s) => `${s.code} ${s.share_pct}%`).join(", ")
 }
 
-export function classifyLineVisual(line: Pick<ProfileSynthesizedLine, "origin_class" | "status" | "pinned" | "pending_proposals">): {
-  visualClass: "owner_edited" | "synthesized"
+const OWNER_EDITED_ORIGINS = new Set(["owner_edited", "owner_rework", "owner_draft_diff"])
+const OWNER_WRITTEN_ORIGINS = new Set(["owner_explicit", "owner_file"])
+
+export type LineVisualClass = "owner_edited" | "owner_written" | "synthesized"
+
+export function classifyLineVisual(
+  line: Pick<ProfileSynthesizedLine, "origin_class" | "status" | "pinned" | "pending_proposals">,
+): {
+  visualClass: LineVisualClass
+  isOwnerControlled: boolean
   provisional: boolean
   pinned: boolean
   hasPendingProposals: boolean
 } {
+  const visualClass: LineVisualClass = OWNER_EDITED_ORIGINS.has(line.origin_class)
+    ? "owner_edited"
+    : OWNER_WRITTEN_ORIGINS.has(line.origin_class)
+      ? "owner_written"
+      : "synthesized"
   return {
-    visualClass: line.origin_class === "owner_edited" ? "owner_edited" : "synthesized",
+    visualClass,
+    isOwnerControlled: visualClass !== "synthesized",
     provisional: line.status === "provisional",
     pinned: line.pinned,
     hasPendingProposals: line.pending_proposals.length > 0,

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { useT } from "@/i18n"
 import { monthDayShort, monthDayTime } from "@/i18n/format"
 import type { ProfileFactOrigin, ProfileRevisionItem, ProfileSynthesizedLine } from "@/api/profile"
-import { PROFILE_ONLINE_HOURS_MIN_DAYS_FALLBACK, truncateExcerpt } from "@/profile/format"
+import { classifyLineVisual, PROFILE_ONLINE_HOURS_MIN_DAYS_FALLBACK, truncateExcerpt } from "@/profile/format"
 import { cn } from "cn"
 
 export type EvidenceSource =
@@ -219,97 +219,102 @@ export function ProfileEvidencePopover({
             </div>
           )}
 
-          {source.kind === "synthesized" && (
-            <>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge size="sm" tone={source.line.origin_class === "owner_edited" ? "success" : "purple"}>
-                  {source.line.origin_class === "owner_edited"
-                    ? t("manage:profile.classOwnerEdited")
-                    : t("manage:profile.classSynthesized")}
-                </Badge>
-                {source.line.pinned && (
-                  <Badge size="sm" tone="neutral">
-                    {t("manage:profile.statusPinned")}
+          {source.kind === "synthesized" && (() => {
+            const cls = classifyLineVisual(source.line)
+            return (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" tone={cls.isOwnerControlled ? "success" : "purple"}>
+                    {cls.visualClass === "owner_edited"
+                      ? t("manage:profile.classOwnerEdited")
+                      : cls.visualClass === "owner_written"
+                        ? t("manage:profile.classOwnerWritten")
+                        : t("manage:profile.classSynthesized")}
                   </Badge>
-                )}
-                {source.line.status === "provisional" && (
-                  <Badge size="sm" tone="warning">
-                    {t("manage:profile.statusToConfirm")}
-                  </Badge>
-                )}
-              </div>
+                  {cls.pinned && (
+                    <Badge size="sm" tone="neutral">
+                      {t("manage:profile.statusPinned")}
+                    </Badge>
+                  )}
+                  {cls.provisional && (
+                    <Badge size="sm" tone="warning">
+                      {t("manage:profile.statusToConfirm")}
+                    </Badge>
+                  )}
+                </div>
 
-              <div className="flex flex-col gap-1.5">
-                <div className="type-label text-muted-foreground">{t("manage:profile.evidenceSourcesHeading")}</div>
-                {source.line.evidence.length === 0 ? (
-                  <p className="text-tertiary">{t("manage:profile.evidenceNoItems")}</p>
-                ) : (
-                  <ul className="flex flex-col gap-2">
-                    {source.line.evidence.map((ev) => (
-                      <li key={ev.id} className="rounded-md bg-muted/60 px-2.5 py-2">
-                        <div className="flex flex-wrap items-center justify-between gap-1 text-muted-foreground">
-                          <span className="font-medium text-foreground">{ev.source_kind}</span>
-                          <span>{monthDayShort(ev.observed_at)}</span>
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-tertiary">{ev.source_ref}</div>
-                        {ev.excerpt && (
-                          <p className="mt-1 break-words text-foreground/90">{truncateExcerpt(ev.excerpt)}</p>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              {source.line.recent_revisions.length > 0 && (
-                <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
-                  <div className="flex items-center gap-1 type-label text-muted-foreground">
-                    <HistoryIcon className="size-3" aria-hidden />
-                    <span>{t("manage:profile.evidenceRevisionsHeading")}</span>
-                  </div>
-                  <ul className="flex flex-col gap-2">
-                    {source.line.recent_revisions.map((rev) => {
-                      const st = revisionStatusLabel(t, rev.status)
-                      return (
-                        <li key={rev.id} className="rounded-md bg-muted/40 px-2.5 py-2">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="flex items-center gap-1.5">
-                              <Badge size="sm" tone={st.tone}>
-                                {st.label}
-                              </Badge>
-                              <span className="text-muted-foreground">
-                                {rev.op} · {rev.actor}
-                              </span>
-                            </span>
-                            <span className="text-tertiary">{monthDayTime(rev.created_at)}</span>
+                <div className="flex flex-col gap-1.5">
+                  <div className="type-label text-muted-foreground">{t("manage:profile.evidenceSourcesHeading")}</div>
+                  {source.line.evidence.length === 0 ? (
+                    <p className="text-tertiary">{t("manage:profile.evidenceNoItems")}</p>
+                  ) : (
+                    <ul className="flex flex-col gap-2">
+                      {source.line.evidence.map((ev) => (
+                        <li key={ev.id} className="rounded-md bg-muted/60 px-2.5 py-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-muted-foreground">
+                            <span className="font-medium text-foreground">{ev.source_kind}</span>
+                            <span>{monthDayShort(ev.observed_at)}</span>
                           </div>
-                          {rev.reason && <p className="mt-1 text-muted-foreground">{rev.reason}</p>}
-                          {rev.after_block && (
-                            <p className="mt-1 break-words text-foreground/90">{truncateExcerpt(rev.after_block, 100)}</p>
-                          )}
-                          {source.canEditMemory && rev.status === "applied" && (
-                            <div className="mt-1.5">
-                              <Button
-                                type="button"
-                                size="xs"
-                                variant="ghost"
-                                disabled={busy || revertingId !== null}
-                                onClick={() => void handleRevert(rev)}
-                                data-profile-revert={rev.id}
-                              >
-                                <RotateCcwIcon className="size-3" aria-hidden />
-                                <span>{t("manage:profile.evidenceRevert")}</span>
-                              </Button>
-                            </div>
+                          <div className="truncate font-mono text-[11px] text-tertiary">{ev.source_ref}</div>
+                          {ev.excerpt && (
+                            <p className="mt-1 break-words text-foreground/90">{truncateExcerpt(ev.excerpt)}</p>
                           )}
                         </li>
-                      )
-                    })}
-                  </ul>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-              )}
-            </>
-          )}
+
+                {source.line.recent_revisions.length > 0 && (
+                  <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
+                    <div className="flex items-center gap-1 type-label text-muted-foreground">
+                      <HistoryIcon className="size-3" aria-hidden />
+                      <span>{t("manage:profile.evidenceRevisionsHeading")}</span>
+                    </div>
+                    <ul className="flex flex-col gap-2">
+                      {source.line.recent_revisions.map((rev) => {
+                        const st = revisionStatusLabel(t, rev.status)
+                        return (
+                          <li key={rev.id} className="rounded-md bg-muted/40 px-2.5 py-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="flex items-center gap-1.5">
+                                <Badge size="sm" tone={st.tone}>
+                                  {st.label}
+                                </Badge>
+                                <span className="text-muted-foreground">
+                                  {rev.op} · {rev.actor}
+                                </span>
+                              </span>
+                              <span className="text-tertiary">{monthDayTime(rev.created_at)}</span>
+                            </div>
+                            {rev.reason && <p className="mt-1 text-muted-foreground">{rev.reason}</p>}
+                            {rev.after_block && (
+                              <p className="mt-1 break-words text-foreground/90">{truncateExcerpt(rev.after_block, 100)}</p>
+                            )}
+                            {source.canEditMemory && rev.status === "applied" && (
+                              <div className="mt-1.5">
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={busy || revertingId !== null}
+                                  onClick={() => void handleRevert(rev)}
+                                  data-profile-revert={rev.id}
+                                >
+                                  <RotateCcwIcon className="size-3" aria-hidden />
+                                  <span>{t("manage:profile.evidenceRevert")}</span>
+                                </Button>
+                              </div>
+                            )}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </>
+            )
+          })()}
         </div>
       </Popover>
     </span>

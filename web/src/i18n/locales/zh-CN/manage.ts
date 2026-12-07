@@ -432,7 +432,7 @@ export default {
     goGeneral: "回到通用设置",
     goAll: "查看全部设置",
     catProfile: "个人资料",
-    catProfileSub: "头像、称呼、对外的名字、Steve 跟你说话用的语言、时区",
+    catProfileSub: "工作身份、在线时段、依据记忆、称呼、语言与时区",
     catGeneral: "通用",
     catGeneralSub: "离开期间汇报、首次引导、键盘快捷键",
     catGeneralSubPhone: "离开期间汇报、首次引导",
