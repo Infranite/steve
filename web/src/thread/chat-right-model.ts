@@ -1,34 +1,28 @@
-/* Pure data and layout logic for the Chat page right rail (UX v2 Phase 1 C2).
+/* Pure data and layout logic for the Chat page right rail (UX v2 Phase 1 C2 / #1205).
  * Kept free of React, DOM, and i18n runtime imports so Node unit tests exercise the exact production logic. */
 import {
-  dayIn,
   hmIn,
   isBannerEvent,
-  isMeeting,
-  isoWeekday,
-  layoutDay,
-  onDay,
   plusDays,
   resolveTodayTz,
   safeUrl,
   todayKeyIn,
+  zoned,
   type CalEvent,
 } from "../calendar/model.ts"
-import { isSnoozed, type Todo } from "../todos/model.ts"
+import { dueDay, type Todo } from "../todos/model.ts"
 import type { Ev } from "../data/transcript-model.ts"
 import type { Out, Rel } from "../store.ts"
+import {
+  TODAY_UPCOMING_COMPACT,
+  TODAY_UPCOMING_MAX,
+  countTomorrowItems,
+  placement,
+} from "./attention-placement.ts"
 import type { ChatTodoRow } from "./chat-todos-model.ts"
 
 export const CHAT_RIGHT_SELECTION_TTL_MS = 4 * 60 * 60 * 1000
 export const CHAT_RIGHT_SELECTION_PREFIX = "steve-chat-right-selection:"
-export const TIMELINE_DEFAULT_START_HOUR = 9
-export const TIMELINE_DEFAULT_END_HOUR = 19
-export const TIMELINE_HOUR_HEIGHT_PX = 40
-export const TIMELINE_PX_PER_MIN = TIMELINE_HOUR_HEIGHT_PX / 60
-/** Minimum visual height (px) of a timed calendar event block (~33 min on a 40 px/hr grid). */
-export const TIMELINE_EVENT_MIN_HEIGHT_PX = 22
-/** Threshold height (px) below which timed calendar events switch to compact inline layout. */
-export const TIMELINE_EVENT_COMPACT_HEIGHT_PX = 36
 
 export const ACTION_ROW_HEIGHT_PX = 24
 export const ACTION_ROW_GAP_PX = 4
@@ -37,8 +31,6 @@ export const MIN_VISIBLE_ACTIONS = 2
 export const MAX_VISIBLE_ACTIONS = 28
 /** Eagerly fetch diffs for only the first N changed files; the rest load lazily on scroll or click. */
 export const INITIAL_EAGER_DIFF_FILES = 3
-/** Hide static hour labels within this many minutes of the red now indicator to avoid label collision. */
-export const NOW_LABEL_COLLISION_MIN = 22
 
 /** Tuple layout of `Item["tl"]` produced in `store.ts` (`mapItem`). */
 const TL_TAG = 0
@@ -505,165 +497,161 @@ export function summarizeFoldedHunks(foldedHunks: readonly DiffHunk[]): {
   return { count: foldedHunks.length, added, removed }
 }
 
-/* ───────── Today view model ───────── */
+/* ───────── Today checklist model (`#1205`) ───────── */
 
-export type TodayTimedBlock = {
-  id: string
-  title: string
-  location?: string
-  startHm: string
-  endHm: string
-  topPx: number
-  heightPx: number
-  col: number
-  cols: number
-  span: number
-  status: "past" | "current" | "upcoming"
-}
+export type TodayActor = "you" | "steve"
 
-export type TomorrowAgendaEntry = {
+export type TodayChecklistTime =
+  | { kind: "overdue"; dueDay: string | null }
+  | { kind: "all_day" }
+  | { kind: "range"; startHm: string; endHm: string }
+  | { kind: "by_time"; hm: string }
+  | { kind: "today" }
+
+export type TodayChecklistRow = {
   key: string
   kind: "meeting" | "todo"
+  entityId: string
+  actor: TodayActor
   title: string
-  timeLabel: string
-  note?: string
-  href?: string
-  urgent: boolean
+  late: boolean
+  time: TodayChecklistTime
+  location?: string
+  isInferred: boolean
+  sourceLabel?: string
+  sourceHref?: string | null
+  sourceAccount?: { id: string; label: string; adapter: string } | null
+  goalTitle?: string | null
   todo?: Todo
+  sortMinute: number
 }
 
-export type TodayTimelineModel = {
+export type TodayChecklistModel = {
   tz: string
   todayDay: string
   tomorrowDay: string
-  tomorrowWeekdayIdx: number
-  startHour: number
-  endHour: number
-  hours: number[]
-  nowMinutes: number
-  showNowLine: boolean
-  allDayEvents: CalEvent[]
-  timedEvents: TodayTimedBlock[]
-  tomorrowEntries: TomorrowAgendaEntry[]
+  overdue: TodayChecklistRow[]
+  upcoming: TodayChecklistRow[]
+  visibleUpcoming: TodayChecklistRow[]
+  upcomingOverflow: number
+  compactRows: TodayChecklistRow[]
+  tomorrowCount: number
 }
 
-function hmToMinutes(hm: string): number {
-  const [h, m] = hm.split(":").map(Number)
-  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0)
+function minuteOf(ms: number, tz: string): number {
+  const z = zoned(ms, tz)
+  return z.hour * 60 + z.minute
 }
 
-export function buildTodayTimelineModel(input: {
+export function buildTodayChecklistModel(input: {
   events: readonly CalEvent[]
   todos: readonly Todo[]
   nowMs: number
   tz?: string | null
-}): TodayTimelineModel {
+  expandedUpcoming?: boolean
+}): TodayChecklistModel {
   const tz = resolveTodayTz(input.tz)
   const nowMs = input.nowMs
   const todayDay = todayKeyIn(nowMs, tz)
   const tomorrowDay = plusDays(todayDay, 1)
-  const tomorrowWeekdayIdx = isoWeekday(tomorrowDay) % 7
-  const nowMinutes = hmToMinutes(hmIn(nowMs, tz))
 
-  const todayVisible = input.events.filter(
-    (e) =>
-      e.calendar.scope !== "subscribed" &&
-      e.status !== "cancelled" &&
-      e.my_rsvp !== "declined" &&
-      onDay(e, todayDay, tz),
-  )
+  const overdue: TodayChecklistRow[] = []
+  const upcoming: TodayChecklistRow[] = []
 
-  const allDayEvents = todayVisible.filter((e) => isBannerEvent(e))
-  const placed = layoutDay(todayVisible, todayDay, tz)
-
-  let minStartHour = TIMELINE_DEFAULT_START_HOUR
-  let maxEndHour = TIMELINE_DEFAULT_END_HOUR
-  for (const p of placed) {
-    minStartHour = Math.min(minStartHour, Math.floor(p.top / 60))
-    maxEndHour = Math.max(maxEndHour, Math.min(24, Math.ceil(p.bottom / 60)))
+  for (const event of input.events) {
+    if (placement({ kind: "meeting", event }, nowMs, tz) !== "Right.Upcoming") continue
+    const allDay = isBannerEvent(event)
+    upcoming.push({
+      key: `ev:${event.id}`,
+      kind: "meeting",
+      entityId: event.id,
+      actor: "you",
+      title: event.title || "",
+      late: false,
+      time: allDay
+        ? { kind: "all_day" }
+        : { kind: "range", startHm: hmIn(event.start_ms, tz), endHm: hmIn(event.end_ms, tz) },
+      location: event.location || undefined,
+      isInferred: false,
+      sortMinute: allDay ? -1 : minuteOf(event.start_ms, tz),
+    })
   }
 
-  const startMin = minStartHour * 60
-  const endMin = maxEndHour * 60
-  const showNowLine = nowMinutes >= startMin && nowMinutes <= endMin
-
-  const hours = Array.from(
-    { length: Math.max(1, maxEndHour - minStartHour) },
-    (_, i) => minStartHour + i,
-  )
-
-  const timedEvents: TodayTimedBlock[] = placed.map((p) => {
-    const status: TodayTimedBlock["status"] =
-      p.e.end_ms <= nowMs ? "past" : p.e.start_ms <= nowMs ? "current" : "upcoming"
-    const topMin = Math.max(startMin, p.top)
-    const bottomMin = Math.min(endMin, Math.max(p.bottom, p.top + 1))
-    const topPx = (topMin - startMin) * TIMELINE_PX_PER_MIN
-    const heightPx = Math.max(TIMELINE_EVENT_MIN_HEIGHT_PX, (bottomMin - topMin) * TIMELINE_PX_PER_MIN)
-    return {
-      id: p.e.id,
-      title: p.e.title || "",
-      location: p.e.location,
-      startHm: hmIn(p.e.start_ms, tz),
-      endHm: hmIn(p.e.end_ms, tz),
-      topPx,
-      heightPx,
-      col: p.col,
-      cols: p.cols,
-      span: p.span,
-      status,
+  for (const todo of input.todos) {
+    const slot = placement({ kind: "todo", todo }, nowMs, tz)
+    if (slot !== "Right.Overdue" && slot !== "Right.Upcoming") continue
+    const firstSource = todo.sources?.[0]
+    const common = {
+      key: `td:${todo.id}`,
+      kind: "todo" as const,
+      entityId: todo.id,
+      actor: "you" as const,
+      title: todo.text,
+      isInferred: todo.source === "steve",
+      sourceLabel: firstSource?.name ?? todo.matter?.title ?? undefined,
+      sourceHref: firstSource?.href ?? null,
+      sourceAccount: firstSource?.account ?? null,
+      goalTitle: todo.parent?.text ?? null,
+      todo,
     }
+    if (slot === "Right.Overdue") {
+      overdue.push({
+        ...common,
+        late: true,
+        time: { kind: "overdue", dueDay: dueDay(todo, tz) },
+        sortMinute: todo.due != null ? todo.due : -1,
+      })
+      continue
+    }
+    const hasDueTodayTime = todo.due != null && todayKeyIn(todo.due, tz) === todayDay
+    const hasRemindToday = todo.remind_at != null && todayKeyIn(todo.remind_at, tz) === todayDay
+    const timedMs = hasDueTodayTime ? todo.due : hasRemindToday ? todo.remind_at : null
+    upcoming.push({
+      ...common,
+      late: false,
+      time: timedMs != null ? { kind: "by_time", hm: hmIn(timedMs, tz) } : { kind: "today" },
+      sortMinute: timedMs != null ? minuteOf(timedMs, tz) : 24 * 60,
+    })
+  }
+
+  overdue.sort((a, b) => {
+    const da = a.time.kind === "overdue" ? (a.time.dueDay ?? "") : ""
+    const db = b.time.kind === "overdue" ? (b.time.dueDay ?? "") : ""
+    return (
+      da.localeCompare(db) ||
+      (a.todo?.due ?? Number.POSITIVE_INFINITY) - (b.todo?.due ?? Number.POSITIVE_INFINITY) ||
+      a.entityId.localeCompare(b.entityId)
+    )
   })
 
-  const tomorrowEvents = input.events
-    .filter(
-      (e) =>
-        e.calendar.scope !== "subscribed" &&
-        e.status !== "cancelled" &&
-        e.my_rsvp !== "declined" &&
-        onDay(e, tomorrowDay, tz) &&
-        (isBannerEvent(e) || isMeeting(e)),
-    )
-    .sort((a, b) => Number(isBannerEvent(b)) - Number(isBannerEvent(a)) || a.start_ms - b.start_ms || a.id.localeCompare(b.id))
+  upcoming.sort(
+    (a, b) =>
+      a.sortMinute - b.sortMinute ||
+      (a.kind === b.kind ? 0 : a.kind === "meeting" ? -1 : 1) ||
+      a.key.localeCompare(b.key),
+  )
 
-  const tomorrowMeetings: TomorrowAgendaEntry[] = tomorrowEvents.map((e) => ({
-    key: `ev:${e.id}`,
-    kind: "meeting",
-    title: e.title || "",
-    timeLabel: isBannerEvent(e) ? "" : `${hmIn(e.start_ms, tz)}`,
-    note: e.location || undefined,
-    urgent: e.my_rsvp === "needs_action",
-  }))
-
-  const tomorrowTodos: TomorrowAgendaEntry[] = input.todos
-    .filter((td) => {
-      if (td.kind !== "todo" || td.state !== "open" || isSnoozed(td, nowMs)) return false
-      const d = td.due_date ?? (td.due != null ? dayIn(td.due, tz) : null)
-      return d === tomorrowDay
-    })
-    .sort((a, b) => (a.due ?? Infinity) - (b.due ?? Infinity) || a.id.localeCompare(b.id))
-    .map((td) => ({
-      key: `td:${td.id}`,
-      kind: "todo",
-      title: td.text,
-      timeLabel: td.due != null ? hmIn(td.due, tz) : "",
-      note: td.matter?.title ?? undefined,
-      href: `#/todos/${td.id}`,
-      urgent: Boolean(td.star),
-      todo: td,
-    }))
+  const visibleUpcoming = input.expandedUpcoming
+    ? upcoming
+    : upcoming.slice(0, TODAY_UPCOMING_MAX)
+  const upcomingOverflow = Math.max(0, upcoming.length - visibleUpcoming.length)
+  const compactRows = [...overdue, ...upcoming].slice(0, TODAY_UPCOMING_COMPACT)
+  const tomorrowCount = countTomorrowItems({
+    events: input.events,
+    todos: input.todos,
+    nowMs,
+    tz,
+  })
 
   return {
     tz,
     todayDay,
     tomorrowDay,
-    tomorrowWeekdayIdx,
-    startHour: minStartHour,
-    endHour: maxEndHour,
-    hours,
-    nowMinutes,
-    showNowLine,
-    allDayEvents,
-    timedEvents,
-    tomorrowEntries: [...tomorrowMeetings, ...tomorrowTodos],
+    overdue,
+    upcoming,
+    visibleUpcoming,
+    upcomingOverflow,
+    compactRows,
+    tomorrowCount,
   }
 }

@@ -1,5 +1,8 @@
-/* Chat page left-hand global todos column (UX v2 Phase 1 C1): groups decisions, personal todos, running work,
- * and today's completed items across projects and channels with stateful project filtering and per-group collapse. */
+/* Chat page left-hand global todos & attention column (`#1205` two-column first screen).
+ * Renders exclusively from `placement()` via `chat-todos-model.ts` and `chat-right-model.ts`:
+ * away summary line, Decide, compact "Today · next" (when right panel is closed),
+ * Mine (always visible with truthful empty states), Running (collapsed), Idle (collapsed),
+ * and Done today (at the bottom, collapsed by default). Also exports `<MobileAttentionStack>` for <1024px. */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import {
@@ -9,8 +12,6 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CircleCheckIcon,
-  CircleIcon,
-  ClockIcon,
   FileTextIcon,
   ListTodoIcon,
   MessagesSquareIcon,
@@ -29,24 +30,40 @@ import {
   analysisReportTone,
   type AnalysisReportTone,
 } from "@/analysis-report"
-import { hmIn, resolveTodayTz } from "@/calendar/model"
+import { dateForName, hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { openDecisions, sessionViews } from "@/data/sync"
+import { useRail } from "@/chat2"
+import type { AttentionSinceResponse, DigestState } from "@/gen"
 import { useT } from "@/i18n"
 import { decisionText } from "@/i18n/decision"
 import { monthDayShort, span } from "@/i18n/format"
 import { permissionQuestion } from "@/permission-question"
 import { useWorkSummary } from "@/running-pill"
 import { getItems, itemRunning, st, useShellSelector, useUserTimezone } from "@/store"
-import { loadTodos, useMinute, useTodos } from "@/todos/data"
+import { loadTodos, useMinute } from "@/todos/data"
 import { dueWhen, type Todo } from "@/todos/model"
-import { QuickAdd, complete, useDueText } from "@/todos/parts"
+import { QuickAdd, complete, dropNotMine, useDueText } from "@/todos/parts"
 import { openSheet, useScrollMore } from "@/ui"
+import {
+  DECIDE_VISIBLE_MAX,
+  DONE_VISIBLE_MAX,
+} from "./attention-placement"
+import {
+  AccountIndicator,
+  ActorTag,
+  NotMineButton,
+  SectionRuleHeader,
+  TodoCheckButton,
+  WorkspaceTodosReader,
+} from "./attention-parts"
+import type { TodayChecklistModel, TodayChecklistTime } from "./chat-right-model"
 import {
   applyProjectFilterAndCap,
   buildChatTodoRows,
+  DEFAULT_COLLAPSED_GROUPS,
   GROUP_VISIBLE_LIMIT,
   isProjectFilterExpired,
   readStoredProjectFilterEntry,
@@ -54,6 +71,7 @@ import {
   writeStoredProjectFilter,
   type ChatTodoGroupId,
   type ChatTodoRow,
+  type ChatTodosSnapshot,
   type ChatTodoSourceKind,
   type ChatTodoTime,
   type ProjectFilter,
@@ -96,15 +114,6 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
       <span className="max-w-[7.5rem] truncate">{label}</span>
     </span>
   )
-}
-
-/** Mounted only when a workspace is active so standalone test fixtures without a workspace make no network calls. */
-function WorkspaceTodosReader({ onTodos }: { onTodos: (todos: Todo[] | null) => void }) {
-  const shared = useTodos()
-  useEffect(() => {
-    onTodos(shared.todos)
-  }, [shared.todos, shared.ver, onTodos])
-  return null
 }
 
 const REPORT_TONE_CLASS: Record<AnalysisReportTone, string> = {
@@ -152,6 +161,744 @@ export function safeSessionStorage(): Storage | null {
 export type ChatTodosSummary = {
   todoIds: string[]
   todosReady: boolean
+  counts: {
+    decide: number
+    mine: number
+    running: number
+    idle: number
+    done_today: number
+  }
+}
+
+function compactTimeLabel(time: TodayChecklistTime, t: ReturnType<typeof useT>): string {
+  switch (time.kind) {
+    case "overdue":
+      return time.dueDay ? monthDayShort(dateForName(time.dueDay), "UTC") : t("pages:chatRight.today.overdue")
+    case "all_day":
+      return t("pages:chatRight.today.allDay")
+    case "range":
+      return `${time.startHm}–${time.endHm}`
+    case "by_time":
+      return t("pages:chatRight.today.dueBy", { time: time.hm })
+    case "today":
+      return t("pages:chatRight.today.dueToday")
+  }
+}
+
+/** Single dismissible line at the top of the attention area when absent >= AWAY_SUMMARY_MIN_GAP_MS. */
+export function AwayBanner({
+  awaySince,
+  dismissed,
+  onDismiss,
+}: {
+  awaySince?: AttentionSinceResponse | null
+  dismissed?: boolean
+  onDismiss?: () => void
+}) {
+  const t = useT()
+  if (!awaySince?.show || dismissed) return null
+  const parts = [
+    awaySince.done_count > 0 ? t("pages:chatTodos.awayDone", { count: awaySince.done_count }) : null,
+    awaySince.new_todos_count > 0
+      ? awaySince.inferred_todos_count > 0
+        ? t("pages:chatTodos.awayNewTodosInferred", {
+            count: awaySince.new_todos_count,
+            inferred: awaySince.inferred_todos_count,
+          })
+        : t("pages:chatTodos.awayNewTodos", { count: awaySince.new_todos_count })
+      : null,
+    awaySince.new_decisions_count > 0
+      ? t("pages:chatTodos.awayDecisions", { count: awaySince.new_decisions_count })
+      : null,
+  ].filter(Boolean)
+  if (parts.length === 0) return null
+
+  const prefix = t("pages:chatTodos.awayPrefix", { duration: span(awaySince.away_ms) })
+
+  return (
+    <div
+      data-attention-away
+      className="mx-2 mb-1.5 flex shrink-0 items-center gap-1.5 rounded-lg border border-sidebar-border/70 bg-background px-2.5 py-1.5 type-footnote text-muted-foreground shadow-[var(--sh-xs)]"
+    >
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium text-foreground">{prefix}</span>
+        {prefix.endsWith(":") ? " " : null}
+        <span>{parts.join(" · ")}</span>
+      </span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label={t("pages:chatTodos.awayDismiss")}
+        data-attention-away-dismiss
+        className="-mr-1 flex size-5 shrink-0 items-center justify-center rounded text-tertiary transition-colors hover:bg-foreground/8 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <XIcon className="size-3" />
+      </button>
+    </div>
+  )
+}
+
+/** Compact "Today · next" pointer rendered only when the right Today panel is closed (1066 / 390 / collapsed). */
+export function TodayCompactPointer({
+  todayModel,
+  calendarConnected,
+  onOpenToday,
+  className,
+}: {
+  todayModel: TodayChecklistModel
+  calendarConnected: boolean
+  onOpenToday?: () => void
+  className?: string
+}) {
+  const t = useT()
+  const totalCount = todayModel.overdue.length + todayModel.upcoming.length
+  return (
+    <section className={cn("mt-2", className)} data-chat-todos-today-next>
+      <button
+        type="button"
+        onClick={onOpenToday}
+        aria-label={t("pages:chatTodos.todayNextOpen")}
+        data-chat-todos-today-next-trigger
+        className="sticky top-0 z-10 flex h-8 w-full items-center gap-2 bg-sidebar px-2.5 text-left type-label font-semibold text-foreground/85 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="shrink-0">{t("pages:chatTodos.todayNext")}</span>
+        {totalCount > 0 && (
+          <span className="shrink-0 font-normal tabular-nums text-tertiary" data-chat-todos-today-next-count>
+            ({totalCount})
+          </span>
+        )}
+        <span className="h-px min-w-3 flex-1 bg-sidebar-border/80" aria-hidden />
+        <ChevronRightIcon className="size-3.5 shrink-0 text-tertiary" aria-hidden />
+      </button>
+
+      <div className="flex flex-col">
+        {todayModel.compactRows.length > 0 ? (
+          todayModel.compactRows.map((row) => (
+            <button
+              key={row.key}
+              type="button"
+              onClick={onOpenToday}
+              data-chat-todos-today-next-row={row.key}
+              className="grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-2 py-[5px] text-left transition-colors hover:bg-sidebar-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="flex h-5 items-center justify-center" aria-hidden>
+                {row.kind === "meeting" ? (
+                  <span className="h-3.5 w-[3px] rounded-full bg-foreground/45" />
+                ) : (
+                  <span
+                    className={cn(
+                      "size-3 rounded-full border-[1.5px]",
+                      row.isInferred ? "border-dashed border-tertiary" : "border-tertiary",
+                    )}
+                  />
+                )}
+              </span>
+              <span className="flex min-w-0 items-baseline gap-2">
+                <span
+                  className={cn(
+                    "shrink-0 font-mono type-footnote tabular-nums",
+                    row.late ? "font-medium text-attention" : "text-muted-foreground",
+                  )}
+                >
+                  {compactTimeLabel(row.time, t)}
+                </span>
+                <span className="min-w-0 truncate type-callout font-medium text-foreground">
+                  {row.title}
+                </span>
+              </span>
+              <ActorTag actor={row.actor} />
+            </button>
+          ))
+        ) : (
+          <div className="px-2.5 py-1 type-footnote text-tertiary" data-chat-todos-today-next-empty>
+            {!calendarConnected
+              ? t("pages:chatRight.today.calendarUnavailable")
+              : todayModel.tomorrowCount > 0
+                ? `${t("pages:chatRight.today.empty")} · ${t("pages:chatRight.today.tomorrowCount", { count: todayModel.tomorrowCount })}`
+                : t("pages:chatRight.today.empty")}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function MineEmptyState({
+  filterKind,
+  digestState,
+  onAddTodo,
+}: {
+  filterKind: ProjectFilter["kind"]
+  digestState?: DigestState | null
+  onAddTodo?: () => void
+}) {
+  const t = useT()
+  if (filterKind !== "all") {
+    return (
+      <div className="px-2.5 py-1.5 type-footnote text-tertiary" data-chat-todos-empty>
+        {t("pages:chatTodos.emptyFiltered")}
+      </div>
+    )
+  }
+  if (digestState?.state === "unbound") {
+    return (
+      <div
+        className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 type-footnote text-muted-foreground"
+        data-chat-todos-digest-unbound
+      >
+        <span>{t("pages:chatTodos.emptyUnbound")}</span>
+        <a
+          href="#/auto/schedules"
+          data-chat-todos-digest-setup
+          className="font-medium text-foreground hover:underline"
+        >
+          {t("pages:chatTodos.emptyUnboundLink")} →
+        </a>
+      </div>
+    )
+  }
+  if (digestState?.state === "paused") {
+    return (
+      <div
+        className="px-2.5 py-1.5 type-footnote text-muted-foreground"
+        data-chat-todos-digest-paused
+      >
+        {t("pages:chatTodos.emptyPaused", { reason: digestState.reason })}
+      </div>
+    )
+  }
+  return (
+    <div
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 type-footnote text-tertiary"
+      data-chat-todos-empty-mine
+    >
+      <span>{t("pages:chatTodos.emptyMine")}</span>
+      {onAddTodo && (
+        <button
+          type="button"
+          onClick={onAddTodo}
+          data-chat-todos-empty-add
+          className="font-medium text-muted-foreground hover:text-foreground hover:underline"
+        >
+          {t("pages:chatTodos.emptyMineAdd")}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function AttentionRowItem({
+  row,
+  variant = "default",
+  activeSelected,
+  now,
+  formatTime,
+  onSelect,
+  onFirstAction,
+}: {
+  row: ChatTodoRow
+  variant?: "default" | "folded" | "done"
+  activeSelected: string | null
+  now: number
+  formatTime: (time: ChatTodoTime, now: number) => string
+  onSelect: (row: ChatTodoRow) => void
+  onFirstAction?: () => void
+}) {
+  const t = useT()
+  const selected = activeSelected === row.key
+  const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport)
+  const report = isDoneReport ? row.analysisReport : undefined
+  const isUnreadableReport = isDoneReport && !report
+  const reportTone = report ? analysisReportTone(report.state) : "neutral"
+  const timeText = row.goalProgress
+    ? `${row.goalProgress.done}/${row.goalProgress.total}`
+    : formatTime(row.time, now)
+  const reportLabel = report
+    ? t(analysisReportShortKey(report.state))
+    : t(ANALYSIS_REPORT_UNREADABLE_KEY)
+  const rowLabel = [row.title, isDoneReport ? reportLabel : (row.projectName ?? row.sourceLabel), timeText]
+    .filter(Boolean)
+    .join(" · ")
+  const hasSourceLink = Boolean(row.sourceHref) && row.group === "todo"
+  const sourceLabelText = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
+
+  return (
+    <div
+      className={cn(
+        "group/row relative grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-2 py-[5px] transition-colors hover:bg-sidebar-accent/70",
+        selected && "bg-sidebar-accent",
+      )}
+      data-chat-todo-row={row.key}
+      data-chat-todo-group={row.group}
+      data-chat-todo-project-id={row.projectId ?? ""}
+      data-chat-todo-folded={variant === "folded" ? "true" : undefined}
+      data-analysis-report-state={variant === "done" ? (report?.state ?? (isUnreadableReport ? "unreadable" : undefined)) : undefined}
+      data-selected={selected ? "true" : undefined}
+    >
+      {variant === "done" ? (
+        <span className="flex h-5 items-center justify-center" aria-hidden>
+          {isUnreadableReport || (report && report.state !== "done") ? (
+            <FileTextIcon className={cn("size-3.5", REPORT_TONE_CLASS[reportTone])} strokeWidth={2} />
+          ) : (
+            <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
+          )}
+        </span>
+      ) : row.group === "todo" && row.todo ? (
+        <TodoCheckButton
+          inferred={row.isInferred}
+          ariaLabel={t("pages:chatTodos.markDone")}
+          onClick={() => {
+            onFirstAction?.()
+            void complete(row.todo!, true)
+          }}
+          testAttr={{ "data-chat-todo-complete": row.entityId }}
+        />
+      ) : (
+        <span className="flex h-5 items-center justify-center" aria-hidden>
+          <span
+            className={cn(
+              "size-2 rounded-full",
+              row.group === "decide" ? "bg-attention" : row.group === "idle" ? "bg-tertiary/70" : "bg-blue",
+            )}
+          />
+        </span>
+      )}
+
+      <a
+        href={row.href}
+        aria-label={rowLabel}
+        onClick={(e) => {
+          onFirstAction?.()
+          onSelect(row)
+          e.preventDefault()
+        }}
+        className="group/link min-w-0 text-left focus-visible:outline-none"
+      >
+        <span
+          className="absolute inset-0 rounded-[inherit] group-focus-visible/link:ring-2 group-focus-visible/link:ring-ring group-focus-visible/link:ring-inset"
+          aria-hidden
+        />
+        <span
+          className={cn(
+            "block truncate type-callout",
+            variant === "done" ? "text-foreground/80" : "font-medium text-foreground",
+          )}
+        >
+          {row.title}
+        </span>
+      </a>
+
+      <span
+        className={cn(
+          "pl-1 type-footnote tabular-nums",
+          row.dueUrgent ? "font-medium text-attention" : "text-tertiary",
+        )}
+        data-chat-todo-time
+        data-todo-goal-progress={row.goalProgress ? "" : undefined}
+      >
+        {timeText}
+      </span>
+
+      <span aria-hidden />
+      <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
+        {variant === "done" ? (
+          isDoneReport ? (
+            report ? (
+              <span
+                className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
+                title={t(analysisReportLabelKey(report))}
+                data-chat-todo-report-status={report.state}
+              >
+                {t(analysisReportShortKey(report.state))}
+              </span>
+            ) : (
+              <span
+                className="inline-flex min-w-0 items-center truncate rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
+                title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+                data-chat-todo-report-status="unreadable"
+              >
+                {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
+              </span>
+            )
+          ) : (
+            <span className="min-w-0 truncate" data-chat-todo-done-by={row.doneBy ?? "item"}>
+              ✓ {row.doneBy === "you" ? t("pages:chatTodos.doneByYou") : t("pages:chatTodos.doneByItem")}
+              {row.projectName && ` · ${row.projectName}`}
+            </span>
+          )
+        ) : (
+          <>
+            {row.isInferred && (
+              <>
+                <span className="shrink-0 font-medium text-muted-foreground" data-chat-todo-inferred>
+                  {t("pages:chatTodos.inferred")}
+                </span>
+                <span className="shrink-0 text-tertiary/70">·</span>
+              </>
+            )}
+            {hasSourceLink && row.sourceHref ? (
+              <a
+                href={row.sourceHref}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onFirstAction?.()
+                }}
+                data-chat-todo-source-link
+                className="relative z-10 inline-flex min-w-0 shrink items-center gap-1 truncate hover:text-foreground hover:underline"
+              >
+                <SourceBadge row={row} />
+              </a>
+            ) : (
+              <SourceBadge row={row} />
+            )}
+            <AccountIndicator account={row.sourceAccount} />
+            {row.note && row.note !== sourceLabelText && (
+              <>
+                <span className="shrink-0 text-tertiary/70">·</span>
+                <span className="min-w-0 truncate">{row.note}</span>
+              </>
+            )}
+          </>
+        )}
+      </span>
+      <span className="flex justify-end pl-1">
+        {variant === "done" ? (
+          row.doneBy === "you" && row.todo ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                onFirstAction?.()
+                void complete(row.todo!, false)
+              }}
+              data-chat-todo-undo={row.entityId}
+              className="relative z-10 shrink-0 rounded px-1 py-0.5 type-label text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {t("pages:chatTodos.undoDone")}
+            </button>
+          ) : (
+            row.harness && <HarnessMark harness={row.harness} className="size-3.5" aria-hidden />
+          )
+        ) : row.isInferred && row.todo ? (
+          <NotMineButton
+            todoId={row.entityId}
+            onClick={() => {
+              onFirstAction?.()
+              void dropNotMine(row.todo!)
+            }}
+          />
+        ) : (
+          row.harness && <HarnessMark harness={row.harness} className="size-3.5" aria-hidden />
+        )}
+      </span>
+    </div>
+  )
+}
+
+function AttentionSectionsList({
+  snapshot,
+  filterKind,
+  digestState,
+  todayModel,
+  calendarConnected,
+  showTodayCompact,
+  collapsedGroups,
+  expandedGroups,
+  expandedUrgent,
+  reportsOpen,
+  activeSelected,
+  now,
+  formatTime,
+  onToggleCollapseGroup,
+  onToggleExpandGroup,
+  onToggleUrgentFold,
+  onToggleReports,
+  onSelectRow,
+  onOpenToday,
+  onAddTodo,
+  onFirstAction,
+}: {
+  snapshot: ChatTodosSnapshot
+  filterKind: ProjectFilter["kind"]
+  digestState?: DigestState | null
+  todayModel?: TodayChecklistModel
+  calendarConnected: boolean
+  showTodayCompact: boolean
+  collapsedGroups: ReadonlySet<ChatTodoGroupId>
+  expandedGroups: ReadonlySet<ChatTodoGroupId>
+  expandedUrgent: ReadonlySet<ChatTodoGroupId>
+  reportsOpen: boolean
+  activeSelected: string | null
+  now: number
+  formatTime: (time: ChatTodoTime, now: number) => string
+  onToggleCollapseGroup: (id: ChatTodoGroupId) => void
+  onToggleExpandGroup: (id: ChatTodoGroupId) => void
+  onToggleUrgentFold: (id: ChatTodoGroupId) => void
+  onToggleReports: () => void
+  onSelectRow: (row: ChatTodoRow) => void
+  onOpenToday?: () => void
+  onAddTodo?: () => void
+  onFirstAction?: () => void
+}) {
+  const t = useT()
+  const hasDone = snapshot.doneTodayCount > 0 || snapshot.reportsTodayCount > 0
+  const doneCollapsed = collapsedGroups.has("done")
+  const doneExpanded = expandedGroups.has("done")
+  const showDoneOverflowToggle =
+    snapshot.doneOverflowCount > 0 || (doneExpanded && snapshot.doneTodayCount > DONE_VISIBLE_MAX)
+
+  return (
+    <>
+      {snapshot.groups.map((g) => {
+        const isMine = g.id === "todo"
+        if (!isMine && !g.visibleRows.length && !g.foldedUrgent.length) {
+          return (
+            <div key={g.id} className="contents">
+              {g.id === "decide" && showTodayCompact && todayModel && (
+                <TodayCompactPointer
+                  todayModel={todayModel}
+                  calendarConnected={calendarConnected}
+                  onOpenToday={onOpenToday}
+                />
+              )}
+            </div>
+          )
+        }
+        const collapsed = collapsedGroups.has(g.id)
+        const urgentExpanded = expandedUrgent.has(g.id)
+        const groupExpanded = expandedGroups.has(g.id)
+        const capLimit = g.id === "decide" ? DECIDE_VISIBLE_MAX : GROUP_VISIBLE_LIMIT
+        const hasOverflowToggle = g.overflowCount > 0 || (groupExpanded && g.totalMatching > capLimit)
+        const foldNames = g.foldedUrgent
+          .map((r) => (g.id === "decide" && r.urgentDetail ? `${r.title} · ${r.urgentDetail}` : r.title))
+          .join(t("pages:listSep"))
+        const foldText =
+          g.id === "decide"
+            ? t("pages:chatTodos.urgentDecide", { count: g.foldedUrgent.length, names: foldNames })
+            : t("pages:chatTodos.urgentTodo", { count: g.foldedUrgent.length, names: foldNames })
+
+        const countNode =
+          g.totalMatching > 0 || g.foldedUrgent.length > 0 ? (
+            <span data-chat-todos-group-count={g.id}>
+              {g.totalMatching > 0 && g.totalMatching}
+              {g.foldedUrgent.length > 0 && (
+                <>
+                  {g.totalMatching > 0 && " "}· {t("pages:chatTodos.groupCountOther", { count: g.foldedUrgent.length })}
+                </>
+              )}
+            </span>
+          ) : null
+
+        return (
+          <div key={g.id} className="contents">
+            <section className="mt-2 first:mt-0" data-chat-todos-group={g.id}>
+              <SectionRuleHeader
+                label={t(`pages:chatTodos.group.${g.id}`)}
+                count={countNode}
+                open={!collapsed}
+                onToggle={() => onToggleCollapseGroup(g.id)}
+                toggleAttr={{ "data-chat-todos-group-toggle": g.id }}
+              />
+
+              {!collapsed && (
+                <div>
+                  {g.foldedUrgent.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleUrgentFold(g.id)}
+                      aria-expanded={urgentExpanded}
+                      data-chat-todos-urgent-fold={g.id}
+                      className="mx-0.5 mb-0.5 flex w-[calc(100%-4px)] items-center gap-2 rounded-lg px-2 py-[5px] text-left type-footnote text-attention transition-colors hover:bg-attention/10"
+                    >
+                      <span className="flex w-4 shrink-0 justify-center" aria-hidden>
+                        <span className="size-1.5 rounded-full bg-attention" />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{foldText}</span>
+                      <ChevronRightIcon
+                        className={cn("ml-auto size-3 shrink-0 transition-transform duration-150", urgentExpanded && "rotate-90")}
+                      />
+                    </button>
+                  )}
+
+                  {urgentExpanded && g.foldedUrgent.length > 0 && (
+                    <div
+                      className="mb-1 rounded-lg bg-attention/[0.04] py-0.5"
+                      data-chat-todos-urgent-expanded={g.id}
+                    >
+                      {g.foldedUrgent.map((row) => (
+                        <AttentionRowItem
+                          key={row.key}
+                          row={row}
+                          variant="folded"
+                          activeSelected={activeSelected}
+                          now={now}
+                          formatTime={formatTime}
+                          onSelect={onSelectRow}
+                          onFirstAction={onFirstAction}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {g.visibleRows.length > 0 ? (
+                    g.visibleRows.map((row) => (
+                      <AttentionRowItem
+                        key={row.key}
+                        row={row}
+                        activeSelected={activeSelected}
+                        now={now}
+                        formatTime={formatTime}
+                        onSelect={onSelectRow}
+                        onFirstAction={onFirstAction}
+                      />
+                    ))
+                  ) : isMine && g.foldedUrgent.length === 0 ? (
+                    <MineEmptyState
+                      filterKind={filterKind}
+                      digestState={digestState}
+                      onAddTodo={onAddTodo}
+                    />
+                  ) : null}
+
+                  {hasOverflowToggle && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleExpandGroup(g.id)}
+                      aria-expanded={groupExpanded}
+                      data-chat-todos-overflow={g.id}
+                      className="mt-0.5 flex w-full items-center gap-2 rounded-lg px-2 py-[5px] text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                    >
+                      <span className="w-4 shrink-0" aria-hidden />
+                      <span className="min-w-0 truncate">
+                        {groupExpanded
+                          ? t("pages:chatTodos.overflowLess")
+                          : t("pages:chatTodos.overflowMore", { count: g.overflowCount })}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {g.id === "decide" && showTodayCompact && todayModel && (
+              <TodayCompactPointer
+                todayModel={todayModel}
+                calendarConnected={calendarConnected}
+                onOpenToday={onOpenToday}
+              />
+            )}
+          </div>
+        )
+      })}
+
+      {hasDone && (
+        <section className="mt-2" data-chat-todos-group="done">
+          <SectionRuleHeader
+            label={t("pages:chatTodos.group.done")}
+            count={
+              <span data-chat-todos-group-count="done">
+                <span data-chat-todos-done-count>{snapshot.doneTodayCount}</span>
+              </span>
+            }
+            open={!doneCollapsed}
+            onToggle={() => onToggleCollapseGroup("done")}
+            toggleAttr={{
+              "data-chat-todos-group-toggle": "done",
+              "data-chat-todos-done-toggle": "",
+            }}
+          />
+
+          {!doneCollapsed && (
+            <div data-chat-todos-done-list>
+              {snapshot.visibleDoneToday.map((row) => (
+                <AttentionRowItem
+                  key={row.key}
+                  row={row}
+                  variant="done"
+                  activeSelected={activeSelected}
+                  now={now}
+                  formatTime={formatTime}
+                  onSelect={onSelectRow}
+                  onFirstAction={onFirstAction}
+                />
+              ))}
+
+              {showDoneOverflowToggle && (
+                <button
+                  type="button"
+                  onClick={() => onToggleExpandGroup("done")}
+                  aria-expanded={doneExpanded}
+                  data-chat-todos-overflow="done"
+                  className="mt-0.5 flex w-full items-center gap-2 rounded-lg px-2 py-[5px] text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                >
+                  <span className="w-4 shrink-0" aria-hidden />
+                  <span className="min-w-0 truncate">
+                    {doneExpanded
+                      ? t("pages:chatTodos.overflowLess")
+                      : t("pages:chatTodos.overflowMore", { count: snapshot.doneOverflowCount })}
+                  </span>
+                </button>
+              )}
+
+              {snapshot.reportsToday.length > 0 && (
+                <div className="mt-1 border-t border-sidebar-border/60 pt-1">
+                  <button
+                    type="button"
+                    onClick={onToggleReports}
+                    aria-expanded={reportsOpen}
+                    data-chat-todos-reports-toggle
+                    data-chat-todos-report-count={snapshot.reportsTodayCount}
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
+                  >
+                    <FileTextIcon className="size-3.5 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("pages:chatTodos.autoReports", { count: snapshot.reportsTodayCount })}
+                    </span>
+                    <ChevronRightIcon
+                      className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", reportsOpen && "rotate-90")}
+                    />
+                  </button>
+                  {reportsOpen && (
+                    <div className="mt-0.5 flex flex-col" data-chat-todos-reports-list>
+                      {snapshot.reportsToday.map((row) => (
+                        <AttentionRowItem
+                          key={row.key}
+                          row={row}
+                          variant="done"
+                          activeSelected={activeSelected}
+                          now={now}
+                          formatTime={formatTime}
+                          onSelect={onSelectRow}
+                          onFirstAction={onFirstAction}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+    </>
+  )
+}
+
+export type ChatTodosPaneProps = {
+  selectedKey?: string | null
+  onSelectRow?: (row: ChatTodoRow) => void
+  onSummary?: (summary: ChatTodosSummary) => void
+  tz?: string
+  todos?: Todo[] | null
+  todayModel?: TodayChecklistModel
+  calendarConnected?: boolean
+  digestState?: DigestState | null
+  awaySince?: AttentionSinceResponse | null
+  awayDismissed?: boolean
+  onDismissAway?: () => void
+  onOpenToday?: () => void
+  onFirstAction?: () => void
 }
 
 export function ChatTodosPane({
@@ -159,12 +906,16 @@ export function ChatTodosPane({
   onSelectRow,
   onSummary,
   tz,
-}: {
-  selectedKey?: string | null
-  onSelectRow?: (row: ChatTodoRow) => void
-  onSummary?: (summary: ChatTodosSummary) => void
-  tz?: string
-} = {}) {
+  todos: controlledTodos,
+  todayModel,
+  calendarConnected = true,
+  digestState,
+  awaySince,
+  awayDismissed = false,
+  onDismissAway,
+  onOpenToday,
+  onFirstAction,
+}: ChatTodosPaneProps = {}) {
   const t = useT()
   const now = useMinute()
   const userTz = useUserTimezone()?.effective || ""
@@ -176,9 +927,12 @@ export function ChatTodosPane({
   const ready = useShellSelector(() => st.ready)
   const projects = useShellSelector(() => st.projects)
   const bots = useShellSelector(() => st.bots)
+  const { railOpen } = useRail()
+  const showTodayCompact = Boolean(todayModel) && !railOpen
 
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
-  const todos = wsId ? wsTodos : null
+  const hasControlledTodos = controlledTodos !== undefined
+  const todos = wsId ? (hasControlledTodos ? controlledTodos : wsTodos) : null
 
   const storage = safeSessionStorage()
   const [initialFilterEntry] = useState(() => readStoredProjectFilterEntry(storage, wsId, Date.now()))
@@ -196,10 +950,11 @@ export function ChatTodosPane({
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
-  const [doneOpen, setDoneOpen] = useState(false)
   const [reportsOpen, setReportsOpen] = useState(false)
   const [internalSelected, setInternalSelected] = useState<string | null>(null)
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
+    () => new Set(DEFAULT_COLLAPSED_GROUPS),
+  )
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
   const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
 
@@ -231,8 +986,8 @@ export function ChatTodosPane({
   }, [now, filter.kind, storage, wsId])
 
   useEffect(() => {
-    if (!doneOpen) setReportsOpen(false)
-  }, [doneOpen, wsId])
+    if (collapsedGroups.has("done")) setReportsOpen(false)
+  }, [collapsedGroups, wsId])
 
   const activeSelected = controlledSelected !== undefined ? controlledSelected : internalSelected
 
@@ -349,9 +1104,16 @@ export function ChatTodosPane({
     if (!onSummary) return
     onSummary({
       todoIds: (todos ?? []).map((td) => td.id),
-      todosReady: !wsId || wsTodos !== null,
+      todosReady: !wsId || todos !== null,
+      counts: {
+        decide: built.decide.length,
+        mine: built.todo.length,
+        running: built.running.length,
+        idle: built.idle.length,
+        done_today: built.doneToday.length,
+      },
     })
-  }, [onSummary, todos, wsId, wsTodos])
+  }, [onSummary, todos, wsId, built.decide.length, built.todo.length, built.running.length, built.idle.length, built.doneToday.length])
 
   const toggleCollapseGroup = (id: ChatTodoGroupId) => {
     setCollapsedGroups((prev) => {
@@ -381,12 +1143,17 @@ export function ChatTodosPane({
   }
 
   const moveMenuFocus = (delta: number) => {
-    const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
-    if (!items?.length) return
-    const arr = Array.from(items)
+    const menuItems = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+    if (!menuItems?.length) return
+    const arr = Array.from(menuItems)
     const idx = arr.findIndex((el) => el === document.activeElement)
     const nextIdx = idx === -1 ? (delta > 0 ? 0 : arr.length - 1) : (idx + delta + arr.length) % arr.length
     arr[nextIdx]?.focus()
+  }
+
+  const openQuickAdd = () => {
+    if (wsId && !todos) void loadTodos()
+    setAddingTodo(true)
   }
 
   const hiddenTotal = snapshot.hiddenOtherProjects + snapshot.hiddenUnattached
@@ -402,137 +1169,9 @@ export function ChatTodosPane({
         ? t("pages:chatTodos.hiddenOther", { count: hiddenTotal, total: hiddenTotal, other: snapshot.hiddenOtherProjects })
         : t("pages:chatTodos.hiddenNone", { count: hiddenTotal, total: hiddenTotal, none: snapshot.hiddenUnattached })
 
-  const hasVisibleOpen = snapshot.groups.some((g) => g.visibleRows.length > 0 || g.foldedUrgent.length > 0)
-
-  const renderRow = (row: ChatTodoRow, variant: "default" | "folded" | "done" = "default") => {
-    const selected = activeSelected === row.key
-    const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport)
-    const report = isDoneReport ? row.analysisReport : undefined
-    const isUnreadableReport = isDoneReport && !report
-    const reportTone = report ? analysisReportTone(report.state) : "neutral"
-    const timeText = formatTime(row.time, now)
-    const reportLabel = report
-      ? t(analysisReportShortKey(report.state))
-      : t(ANALYSIS_REPORT_UNREADABLE_KEY)
-    const rowLabel = [row.title, isDoneReport ? reportLabel : (row.projectName ?? row.sourceLabel), timeText]
-      .filter(Boolean)
-      .join(" · ")
-    return (
-      <div
-        key={row.key}
-        className={cn(
-          "group/row relative grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-2 py-[5px] transition-colors hover:bg-sidebar-accent/70",
-          selected && "bg-sidebar-accent",
-        )}
-        data-chat-todo-row={row.key}
-        data-chat-todo-group={row.group}
-        data-chat-todo-project-id={row.projectId ?? ""}
-        data-chat-todo-folded={variant === "folded" ? "true" : undefined}
-        data-analysis-report-state={variant === "done" ? (report?.state ?? (isUnreadableReport ? "unreadable" : undefined)) : undefined}
-        data-selected={selected ? "true" : undefined}
-      >
-        {variant === "done" ? (
-          <span className="flex h-5 items-center justify-center" aria-hidden>
-            {isUnreadableReport || (report && report.state !== "done") ? (
-              <FileTextIcon className={cn("size-3.5", REPORT_TONE_CLASS[reportTone])} strokeWidth={2} />
-            ) : (
-              <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
-            )}
-          </span>
-        ) : row.group === "todo" && row.todo ? (
-          <button
-            type="button"
-            onClick={() => void complete(row.todo!, true)}
-            aria-label={t("pages:chatTodos.markDone")}
-            data-chat-todo-complete={row.entityId}
-            className="relative z-10 -ml-0.5 flex size-5 items-center justify-center rounded text-tertiary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <CircleIcon className="size-3.5" strokeWidth={1.75} />
-          </button>
-        ) : (
-          <span className="flex h-5 items-center justify-center" aria-hidden>
-            <span
-              className={cn(
-                "size-2 rounded-full",
-                row.group === "decide" ? "bg-attention" : row.group === "idle" ? "bg-tertiary/70" : "bg-blue",
-              )}
-            />
-          </span>
-        )}
-
-        <a
-          href={row.href}
-          aria-label={rowLabel}
-          onClick={(e) => {
-            setInternalSelected(row.key)
-            if (onSelectRow) {
-              e.preventDefault()
-              onSelectRow(row)
-            }
-          }}
-          className="group/link min-w-0 text-left focus-visible:outline-none"
-        >
-          <span
-            className="absolute inset-0 rounded-[inherit] group-focus-visible/link:ring-2 group-focus-visible/link:ring-ring group-focus-visible/link:ring-inset"
-            aria-hidden
-          />
-          <span
-            className={cn(
-              "block truncate type-callout",
-              variant === "done" ? "text-foreground/80" : "font-medium text-foreground",
-            )}
-          >
-            {row.title}
-          </span>
-        </a>
-
-        <span
-          className={cn(
-            "pl-1 type-footnote tabular-nums",
-            row.dueUrgent ? "font-medium text-attention" : "text-tertiary",
-          )}
-          data-chat-todo-time
-        >
-          {timeText}
-        </span>
-
-        <span aria-hidden />
-        <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
-          {isDoneReport ? (
-            report ? (
-              <span
-                className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
-                title={t(analysisReportLabelKey(report))}
-                data-chat-todo-report-status={report.state}
-              >
-                {t(analysisReportShortKey(report.state))}
-              </span>
-            ) : (
-              <span
-                className="inline-flex min-w-0 items-center truncate rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
-                title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-                data-chat-todo-report-status="unreadable"
-              >
-                {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-              </span>
-            )
-          ) : (
-            <>
-              <SourceBadge row={row} />
-              {row.note && (
-                <>
-                  <span className="shrink-0 text-tertiary/70">·</span>
-                  <span className="min-w-0 truncate">{row.note}</span>
-                </>
-              )}
-            </>
-          )}
-        </span>
-        <span className="flex justify-end pl-1" aria-hidden>
-          {row.harness && <HarnessMark harness={row.harness} className="size-3.5" />}
-        </span>
-      </div>
-    )
+  const handleSelectRow = (row: ChatTodoRow) => {
+    setInternalSelected(row.key)
+    onSelectRow?.(row)
   }
 
   return (
@@ -541,7 +1180,7 @@ export function ChatTodosPane({
       className="relative hidden h-full min-h-0 w-[280px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar lg:flex xl:w-[300px]"
       data-chat-todos
     >
-      {wsId && <WorkspaceTodosReader onTodos={setWsTodos} />}
+      {!hasControlledTodos && wsId && <WorkspaceTodosReader onTodos={setWsTodos} />}
 
       {/* Header: single "All projects" filter + New todo button */}
       <div className="flex h-13 shrink-0 items-center gap-1 px-3.5" data-chat-todos-header>
@@ -653,7 +1292,7 @@ export function ChatTodosPane({
         </Button>
       </div>
 
-      {/* Filter dropdown bounded strictly within the left column (G14) */}
+      {/* Filter dropdown bounded strictly within the left column */}
       {menuOpen && (
         <div
           ref={menuRef}
@@ -668,12 +1307,12 @@ export function ChatTodosPane({
               moveMenuFocus(-1)
             } else if (e.key === "Home") {
               e.preventDefault()
-              const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
-              items?.[0]?.focus()
+              const menuItems = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+              menuItems?.[0]?.focus()
             } else if (e.key === "End") {
               e.preventDefault()
-              const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
-              if (items?.length) items[items.length - 1]?.focus()
+              const menuItems = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
+              if (menuItems?.length) menuItems[menuItems.length - 1]?.focus()
             } else if (e.key === "Escape") {
               e.preventDefault()
               e.stopPropagation()
@@ -804,117 +1443,55 @@ export function ChatTodosPane({
         type="button"
         onClick={() => openSheet("command")}
         data-chat-todos-search
-        className="mx-3 mb-1 flex h-8 shrink-0 items-center gap-2 rounded-lg bg-card px-2.5 text-left text-tertiary shadow-[var(--lift)] transition-[box-shadow,color] duration-120 hover:text-foreground hover:shadow-[var(--lift-hover)]"
+        className="mx-3 mb-1.5 flex h-8 shrink-0 items-center gap-2 rounded-lg bg-card px-2.5 text-left text-tertiary shadow-[var(--lift)] transition-[box-shadow,color] duration-120 hover:text-foreground hover:shadow-[var(--lift-hover)]"
       >
         <SearchIcon className="size-3.5 shrink-0" />
         <span className="min-w-0 flex-1 truncate type-callout">{t("pages:chatTodos.search")}</span>
         <Kbd className="ml-auto shrink-0">⌘K</Kbd>
       </button>
 
-      {/* Scrollable status-grouped list with top/bottom scroll masks (G13) */}
+      {/* Scrollable attention column: Away line, Decide, Today · next (when folded), Mine, Running, Idle, Done today */}
       <div
         ref={scrollRef}
         data-more={scrollMore}
         data-chat-todos-scroll
         className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2 data-[more~=end]:mask-b-from-[calc(100%-2rem)] data-[more~=start]:mask-t-from-[calc(100%-1rem)] [scrollbar-width:none]"
       >
-        {!hasVisibleOpen && (
-          <div className="px-3 py-8 text-center type-footnote text-tertiary" data-chat-todos-empty>
-            {filter.kind === "all" ? t("pages:chatTodos.empty") : t("pages:chatTodos.emptyFiltered")}
-          </div>
-        )}
+        <AwayBanner
+          awaySince={awaySince}
+          dismissed={awayDismissed}
+          onDismiss={() => {
+            onFirstAction?.()
+            onDismissAway?.()
+          }}
+        />
 
-        {snapshot.groups.map((g) => {
-          if (!g.visibleRows.length && !g.foldedUrgent.length) return null
-          const collapsed = collapsedGroups.has(g.id)
-          const urgentExpanded = expandedUrgent.has(g.id)
-          const groupExpanded = expandedGroups.has(g.id)
-          const hasOverflowToggle = g.overflowCount > 0 || (groupExpanded && g.totalMatching > GROUP_VISIBLE_LIMIT)
-          const foldNames = g.foldedUrgent
-            .map((r) => (g.id === "decide" && r.urgentDetail ? `${r.title} · ${r.urgentDetail}` : r.title))
-            .join(t("pages:listSep"))
-          const foldText =
-            g.id === "decide"
-              ? t("pages:chatTodos.urgentDecide", { count: g.foldedUrgent.length, names: foldNames })
-              : t("pages:chatTodos.urgentTodo", { count: g.foldedUrgent.length, names: foldNames })
-
-          return (
-            <section key={g.id} className="mt-3" data-chat-todos-group={g.id}>
-              <button
-                type="button"
-                onClick={() => toggleCollapseGroup(g.id)}
-                aria-expanded={!collapsed}
-                data-chat-todos-group-toggle={g.id}
-                className="flex w-full items-center gap-1.5 rounded-md px-2.5 pb-1 text-left type-label text-muted-foreground transition-colors hover:text-foreground"
-              >
-                <ChevronDownIcon
-                  className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", collapsed && "-rotate-90")}
-                />
-                <span>{t(`pages:chatTodos.group.${g.id}`)}</span>
-                <span className="font-normal tabular-nums text-tertiary" data-chat-todos-group-count={g.id}>
-                  {g.totalMatching > 0 && g.totalMatching}
-                  {g.foldedUrgent.length > 0 && (
-                    <>
-                      {g.totalMatching > 0 && " "}· {t("pages:chatTodos.groupCountOther", { count: g.foldedUrgent.length })}
-                    </>
-                  )}
-                </span>
-              </button>
-
-              {!collapsed && (
-                <div>
-                  {g.foldedUrgent.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => toggleUrgentFold(g.id)}
-                      aria-expanded={urgentExpanded}
-                      data-chat-todos-urgent-fold={g.id}
-                      className="mx-0.5 mb-0.5 flex w-[calc(100%-4px)] items-center gap-2 rounded-lg px-2 py-[5px] text-left type-footnote text-attention transition-colors hover:bg-attention/10"
-                    >
-                      <span className="flex w-4 shrink-0 justify-center" aria-hidden>
-                        <span className="size-1.5 rounded-full bg-attention" />
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{foldText}</span>
-                      <ChevronRightIcon
-                        className={cn("ml-auto size-3 shrink-0 transition-transform duration-150", urgentExpanded && "rotate-90")}
-                      />
-                    </button>
-                  )}
-
-                  {urgentExpanded && g.foldedUrgent.length > 0 && (
-                    <div
-                      className="mb-1 rounded-lg bg-attention/[0.04] py-0.5"
-                      data-chat-todos-urgent-expanded={g.id}
-                    >
-                      {g.foldedUrgent.map((row) => renderRow(row, "folded"))}
-                    </div>
-                  )}
-
-                  {g.visibleRows.map((row) => renderRow(row))}
-
-                  {hasOverflowToggle && (
-                    <button
-                      type="button"
-                      onClick={() => toggleExpandGroup(g.id)}
-                      aria-expanded={groupExpanded}
-                      data-chat-todos-overflow={g.id}
-                      className="mt-0.5 flex w-full items-center gap-2 rounded-lg px-2 py-[5px] text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-                    >
-                      <span className="flex w-4 shrink-0 justify-center" aria-hidden>
-                        <ClockIcon className="size-3 opacity-0" />
-                      </span>
-                      <span className="min-w-0 truncate">
-                        {groupExpanded
-                          ? t("pages:chatTodos.overflowLess")
-                          : t("pages:chatTodos.overflowMore", { count: g.overflowCount })}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-          )
-        })}
+        <AttentionSectionsList
+          snapshot={snapshot}
+          filterKind={filter.kind}
+          digestState={digestState}
+          todayModel={todayModel}
+          calendarConnected={calendarConnected}
+          showTodayCompact={showTodayCompact}
+          collapsedGroups={collapsedGroups}
+          expandedGroups={expandedGroups}
+          expandedUrgent={expandedUrgent}
+          reportsOpen={reportsOpen}
+          activeSelected={activeSelected}
+          now={now}
+          formatTime={formatTime}
+          onToggleCollapseGroup={toggleCollapseGroup}
+          onToggleExpandGroup={toggleExpandGroup}
+          onToggleUrgentFold={toggleUrgentFold}
+          onToggleReports={() => setReportsOpen((o) => !o)}
+          onSelectRow={handleSelectRow}
+          onOpenToday={() => {
+            onFirstAction?.()
+            onOpenToday?.()
+          }}
+          onAddTodo={openQuickAdd}
+          onFirstAction={onFirstAction}
+        />
 
         {filter.kind !== "all" && hiddenTotal > 0 && (
           <div className="mx-2.5 mt-4 mb-3 type-footnote text-tertiary" data-chat-todos-hidden>
@@ -934,65 +1511,11 @@ export function ChatTodosPane({
         )}
       </div>
 
-      {/* Expandable Today's Done drawer (shows completed work, with analysis reports folded at the end) */}
-      {doneOpen && (
-        <div
-          className="max-h-72 shrink-0 overflow-y-auto border-t border-sidebar-border/70 px-1.5 py-2"
-          data-chat-todos-done-list
-        >
-          {snapshot.doneToday.length ? (
-            snapshot.doneToday.map((row) => renderRow(row, "done"))
-          ) : (
-            <div className="px-2.5 py-2 type-footnote text-tertiary">{t("pages:chatTodos.doneEmpty")}</div>
-          )}
-
-          {snapshot.reportsToday.length > 0 && (
-            <div className="mt-1 border-t border-sidebar-border/60 pt-1">
-              <button
-                type="button"
-                onClick={() => setReportsOpen((o) => !o)}
-                aria-expanded={reportsOpen}
-                data-chat-todos-reports-toggle
-                data-chat-todos-report-count={snapshot.reportsTodayCount}
-                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
-              >
-                <FileTextIcon className="size-3.5 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
-                <span className="min-w-0 flex-1 truncate">
-                  {t("pages:chatTodos.autoReports", { count: snapshot.reportsTodayCount })}
-                </span>
-                <ChevronRightIcon
-                  className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", reportsOpen && "rotate-90")}
-                />
-              </button>
-              {reportsOpen && (
-                <div className="mt-0.5 flex flex-col" data-chat-todos-reports-list>
-                  {snapshot.reportsToday.map((row) => renderRow(row, "done"))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Footer: 今天完成 N ›  /  全部事项 ↗ */}
-      <div className="flex h-10 shrink-0 items-center gap-1.5 border-t border-sidebar-border px-3.5 type-footnote text-muted-foreground" data-chat-todos-footer>
-        <button
-          type="button"
-          onClick={() => setDoneOpen((o) => !o)}
-          aria-expanded={doneOpen}
-          data-chat-todos-done-toggle
-          className="flex min-w-0 items-center gap-1.5 rounded-md py-1 pr-1 text-left transition-colors hover:text-foreground"
-        >
-          <CircleCheckIcon className="size-3.5 shrink-0 text-success" strokeWidth={2} aria-hidden />
-          <span className="shrink-0 whitespace-nowrap">{t("pages:chatTodos.group.done")}</span>
-          <span className="shrink-0 tabular-nums text-tertiary" data-chat-todos-done-count>
-            {snapshot.doneTodayCount}
-          </span>
-          <ChevronRightIcon
-            className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", doneOpen && "-rotate-90")}
-          />
-        </button>
-
+      {/* Footer: 全部事项 ↗ */}
+      <div
+        className="flex h-10 shrink-0 items-center gap-1.5 border-t border-sidebar-border px-3.5 type-footnote text-muted-foreground"
+        data-chat-todos-footer
+      >
         <a
           href="#/items"
           data-chat-todos-all-items
@@ -1003,5 +1526,188 @@ export function ChatTodosPane({
         </a>
       </div>
     </aside>
+  )
+}
+
+/** Narrow (<1024px / 390px) top-to-bottom attention stack placed above the conversation stream. */
+export function MobileAttentionStack({
+  selectedKey,
+  onSelectRow,
+  onSummary,
+  tz,
+  todos,
+  todayModel,
+  calendarConnected = true,
+  digestState,
+  awaySince,
+  awayDismissed = false,
+  onDismissAway,
+  onOpenToday,
+  onFirstAction,
+}: ChatTodosPaneProps) {
+  const t = useT()
+  const now = useMinute()
+  const userTz = useUserTimezone()?.effective || ""
+  const resolvedTz = resolveTodayTz(tz || userTz)
+  const formatTime = useRowTimeFormatter(resolvedTz)
+  const workVer = useWorkSummary()
+
+  const wsId = useShellSelector(() => st.workspace?.id ?? null)
+  const ready = useShellSelector(() => st.ready)
+  const projects = useShellSelector(() => st.projects)
+  const bots = useShellSelector(() => st.bots)
+  const items = getItems()
+  const decisions = openDecisions()
+  const sessions = sessionViews()
+
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
+    () => new Set(DEFAULT_COLLAPSED_GROUPS),
+  )
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+  const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+  const [reportsOpen, setReportsOpen] = useState(false)
+  const [addingTodo, setAddingTodo] = useState(false)
+
+  const built = useMemo(
+    () =>
+      buildChatTodoRows({
+        decisions,
+        items,
+        sessions,
+        todos: wsId ? (todos ?? null) : null,
+        projects,
+        bots,
+        now,
+        tz: resolvedTz,
+        isItemRunning: itemRunning,
+        labels: {
+          formatDecisionQuestion: (d) => decisionText(d.question),
+          cleanPermissionQuestion: permissionQuestion,
+          draftReady: t("pages:chatTodos.draftReady"),
+          sendFailed: t("thread:chanOut.failed"),
+          sendUnknown: t("thread:chanOut.unknown"),
+          stepText: (done, total) => t("pages:chatTodos.planStep", { done, total }),
+          itemStateText: (kind) => t(`views:itemState.${kind}`),
+          runningStateText: t("views:itemState.working"),
+          idleNote: t("pages:chatTodos.idleNote"),
+          orphanTitle: t("core:orphan.title"),
+          noProject: t("common:state.none"),
+        },
+      }),
+    [workVer, decisions, items, sessions, todos, wsId, projects, bots, now, resolvedTz, t],
+  )
+
+  const snapshot = useMemo(
+    () => applyProjectFilterAndCap(built, { kind: "all" }, expandedGroups, GROUP_VISIBLE_LIMIT),
+    [built, expandedGroups],
+  )
+
+  const summary = useMemo<ChatTodosSummary>(
+    () => ({
+      todoIds: (wsId ? todos ?? [] : []).map((x) => x.id),
+      todosReady: !wsId || todos !== null,
+      counts: {
+        decide: built.decide.length,
+        mine: built.todo.length,
+        running: built.running.length,
+        idle: built.idle.length,
+        done_today: built.doneToday.length,
+      },
+    }),
+    [wsId, todos, built],
+  )
+  useEffect(() => {
+    if (!ready) return
+    onSummary?.(summary)
+  }, [ready, onSummary, summary])
+
+  if (!wsId) {
+    return null
+  }
+
+  return (
+    <div
+      data-mobile-attention-stack
+      className="lg:hidden relative z-10 shrink-0 max-h-[42dvh] overflow-y-auto border-b border-sidebar-border bg-sidebar px-1.5 py-1.5 [scrollbar-width:none]"
+    >
+      <AwayBanner
+        awaySince={awaySince}
+        dismissed={awayDismissed}
+        onDismiss={() => {
+          onFirstAction?.()
+          onDismissAway?.()
+        }}
+      />
+
+      {addingTodo && (
+        <div
+          className="mx-1.5 mb-2"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation()
+              setAddingTodo(false)
+            }
+          }}
+          data-chat-todos-quickadd
+        >
+          <QuickAdd
+            goals={todos ?? []}
+            autoFocus
+            placeholder={t("pages:chatTodos.quickAddPlaceholder")}
+          />
+        </div>
+      )}
+
+      <AttentionSectionsList
+        snapshot={snapshot}
+        filterKind="all"
+        digestState={digestState}
+        todayModel={todayModel}
+        calendarConnected={calendarConnected}
+        showTodayCompact={Boolean(todayModel)}
+        collapsedGroups={collapsedGroups}
+        expandedGroups={expandedGroups}
+        expandedUrgent={expandedUrgent}
+        reportsOpen={reportsOpen}
+        activeSelected={selectedKey ?? null}
+        now={now}
+        formatTime={formatTime}
+        onToggleCollapseGroup={(id) =>
+          setCollapsedGroups((prev) => {
+            const next = new Set(prev)
+            if (next.has(id)) next.delete(id)
+            else next.add(id)
+            return next
+          })
+        }
+        onToggleExpandGroup={(id) =>
+          setExpandedGroups((prev) => {
+            const next = new Set(prev)
+            if (next.has(id)) next.delete(id)
+            else next.add(id)
+            return next
+          })
+        }
+        onToggleUrgentFold={(id) =>
+          setExpandedUrgent((prev) => {
+            const next = new Set(prev)
+            if (next.has(id)) next.delete(id)
+            else next.add(id)
+            return next
+          })
+        }
+        onToggleReports={() => setReportsOpen((o) => !o)}
+        onSelectRow={(row) => {
+          onFirstAction?.()
+          onSelectRow?.(row)
+        }}
+        onOpenToday={() => {
+          onFirstAction?.()
+          onOpenToday?.()
+        }}
+        onAddTodo={() => setAddingTodo(true)}
+        onFirstAction={onFirstAction}
+      />
+    </div>
   )
 }

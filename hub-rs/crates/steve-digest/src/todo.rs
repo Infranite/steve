@@ -17,6 +17,8 @@
 //! A digest writes todos straight in (`source = steve`, marked “Steve 记的”), without asking; every change can
 //! be undone ([`crate::changes`]).
 
+use std::collections::HashMap;
+
 use chrono::{Days, Months, NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -747,14 +749,68 @@ pub fn parent_of_any(c: &mut impl Read, id: &str) -> Result<bool> {
     has_children(c, id)
 }
 
+fn source_account(
+    c: &mut impl Read,
+    ws: &str,
+    cv: &ConvRef,
+    connections_by_id: &HashMap<&str, (&str, &str)>,
+    adapter_counts: &HashMap<&str, usize>,
+) -> Result<Option<Value>> {
+    let conn_id = match cv.kind.as_str() {
+        "space" => ChannelSources(c)
+            .space(ws, &cv.id)?
+            .and_then(|s| s.connection),
+        "mail_thread" => MailSources(c)
+            .thread(ws, &cv.id)?
+            .and_then(|m| m.connection),
+        _ => None,
+    };
+    let Some(conn_id) = conn_id else {
+        return Ok(None);
+    };
+    let Some(&(adapter, account_id)) = connections_by_id.get(conn_id.as_str()) else {
+        return Ok(None);
+    };
+    if adapter_counts.get(adapter).copied().unwrap_or(0) <= 1 {
+        return Ok(None);
+    }
+    let label = steve_store::account_rows::Accounts(c)
+        .display(ws, account_id)?
+        .map(|(_, name)| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| adapter.to_string());
+    Ok(Some(json!({
+        "id": conn_id,
+        "label": label,
+        "adapter": adapter,
+    })))
+}
+
 fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
     let id = row.id.as_str();
     let full = digest_owner(c, ws, &row.owner)?;
     let refs = Todos(c).sources(id)?;
+    let ws_conns = if full && !refs.is_empty() {
+        steve_store::connections::workspace_sources(c, ws)?
+    } else {
+        Vec::new()
+    };
+    let mut connections_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut adapter_counts: HashMap<&str, usize> = HashMap::new();
+    for conn in &ws_conns {
+        if conn.status == "revoked" {
+            continue;
+        }
+        connections_by_id.insert(
+            conn.id.as_str(),
+            (conn.adapter.as_str(), conn.account_id.as_str()),
+        );
+        *adapter_counts.entry(conn.adapter.as_str()).or_insert(0) += 1;
+    }
     let mut sources = Vec::new();
     for (key, message) in refs {
         let conv = ConvRef::parse(&key);
-        let (name, excerpt) = match conv.as_ref().filter(|_| full) {
+        let (name, excerpt, account) = match conv.as_ref().filter(|_| full) {
             Some(cv) => {
                 let name = crate::matter::name_of(c, ws, &cv.kind, &cv.id)?;
                 let excerpt = match cv.kind.as_str() {
@@ -763,14 +819,19 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
                     _ => None,
                 }
                 .map(|text| crate::cut(&text, 80));
-                (name, excerpt)
+                let account = source_account(c, ws, cv, &connections_by_id, &adapter_counts)?;
+                (name, excerpt, account)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        sources.push(json!({
+        let mut entry = json!({
             "conv": key, "message": message, "name": name,
             "href": conv.map(|cv| cv.href()), "excerpt": excerpt,
-        }));
+        });
+        if let Some(account) = account {
+            entry["account"] = account;
+        }
+        sources.push(entry);
     }
     let parties = Todos(c).parties(id)?;
     let names = if full {

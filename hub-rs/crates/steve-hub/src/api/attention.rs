@@ -2,20 +2,25 @@
 //! `cursor` is snapshot pagination, NOT an incremental event cursor. Complete every page before
 //! establishing/replacing a baseline; changed source membership returns 409 and requires restart.
 //! `if_snapshot` (single category) returns `unchanged=true` without retransmitting its entries.
+use std::time::Instant;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
 use steve_store::{StoreError, attention};
+use steve_types::{AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse};
 
 pub fn routes() -> Router<Modules> {
     Router::new()
         .route("/me/attention", get(list))
         .route("/me/attention/read", post(read))
+        .route("/me/attention/seen", put(mark_seen))
+        .route("/me/attention/since", get(since))
         .route("/me/attention/replies/{id}", get(reply))
 }
 fn error(e: StoreError) -> ApiError {
@@ -156,6 +161,71 @@ async fn read(
         Ok(Json(json!({"updated":updated})))
     })
     .await
+}
+
+/// `PUT /api/me/attention/seen`: record the current time as this member's last-seen moment so
+/// away summaries agree across devices without resetting other notification state.
+async fn mark_seen(
+    State(m): State<Modules>,
+    who: Caller,
+) -> ApiResult<Json<AttentionSeenResponse>> {
+    m.blocking(move |m| {
+        let now = m.clock.now().max(0);
+        let seen_at = m.store.write(|tx| -> ApiResult<i64> {
+            steve_store::feed::member(tx, &who.ws, &who.me).map_err(error)?;
+            Ok(tx
+                .member_settings()
+                .mark_attention_seen(&who.ws, &who.me, now, now)?)
+        })?;
+        Ok(Json(AttentionSeenResponse { seen_at }))
+    })
+    .await
+}
+
+/// `GET /api/me/attention/since`: typed away summary counts since this member's stored last-seen moment.
+async fn since(State(m): State<Modules>, who: Caller) -> ApiResult<Json<AttentionSinceResponse>> {
+    let started = Instant::now();
+    let res = m
+        .blocking(move |m| {
+            let now = m.clock.now().max(0);
+            m.store.read(|r| -> ApiResult<AttentionSinceResponse> {
+                steve_store::feed::member(r, &who.ws, &who.me).map_err(error)?;
+                let seen_at = r.member_settings().attention_seen_at(&who.ws, &who.me)?;
+                let Some(seen) = seen_at else {
+                    return Ok(AttentionSinceResponse {
+                        seen_at: None,
+                        now,
+                        away_ms: 0,
+                        show: false,
+                        done_count: 0,
+                        new_todos_count: 0,
+                        inferred_todos_count: 0,
+                        new_decisions_count: 0,
+                    });
+                };
+                let away_ms = now.saturating_sub(seen).max(0);
+                let counts = if away_ms >= AWAY_SUMMARY_MIN_GAP_MS {
+                    attention::since_counts(r, &who.ws, &who.me, seen, now)?
+                } else {
+                    attention::AttentionSinceCounts::default()
+                };
+                let has_changes =
+                    counts.done_count + counts.new_todos_count + counts.new_decisions_count > 0;
+                Ok(AttentionSinceResponse {
+                    seen_at: Some(seen),
+                    now,
+                    away_ms,
+                    show: away_ms >= AWAY_SUMMARY_MIN_GAP_MS && has_changes,
+                    done_count: counts.done_count,
+                    new_todos_count: counts.new_todos_count,
+                    inferred_todos_count: counts.inferred_todos_count,
+                    new_decisions_count: counts.new_decisions_count,
+                })
+            })
+        })
+        .await;
+    metrics::histogram!("steve_attention_since_seconds").record(started.elapsed().as_secs_f64());
+    res.map(Json)
 }
 
 #[cfg(test)]
@@ -554,5 +624,89 @@ mod tests {
             call(&router, None, "GET", "/me/attention", None).await.0,
             401
         );
+    }
+
+    #[tokio::test]
+    async fn attention_seen_and_since_enforce_30_min_threshold_and_cross_device_parity() {
+        use steve_store::digest::{TodoFields, TodoInput, Todos};
+
+        let e = TestEnv::new(|_| {});
+        let router = routes().with_state(e.modules.clone());
+        let me = caller(WS, ME);
+        let t0 = 1_760_000_000_000_i64;
+        e.clock.set(t0);
+
+        // First visit has no prior last-seen -> show=false.
+        let (st, first) = call(&router, Some(&me), "GET", "/me/attention/since", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(first["seen_at"], json!(null));
+        assert_eq!(first["show"], false);
+
+        // Record initial seen on device A.
+        let (st, marked) = call(&router, Some(&me), "PUT", "/me/attention/seen", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(marked["seen_at"], t0);
+
+        // Create activity after t0.
+        e.store()
+            .write(|w| {
+                let td_done = Todos(w).insert(TodoInput {
+                    ws: WS,
+                    owner: ME,
+                    fields: &TodoFields {
+                        text: "Done item".into(),
+                        kind: "todo".into(),
+                        ..Default::default()
+                    },
+                    source: "you",
+                    writer: ME,
+                    packet: None,
+                    now: t0 + 1_000,
+                })?;
+                Todos(w).set_state(WS, &td_done, "done", None, t0 + 2_000)?;
+                Todos(w).insert(TodoInput {
+                    ws: WS,
+                    owner: ME,
+                    fields: &TodoFields {
+                        text: "From steve".into(),
+                        kind: "todo".into(),
+                        ..Default::default()
+                    },
+                    source: "steve",
+                    writer: "bot_digest",
+                    packet: None,
+                    now: t0 + 3_000,
+                })?;
+                Ok::<(), steve_store::StoreError>(())
+            })
+            .unwrap();
+
+        // After 10 minutes: under AWAY_SUMMARY_MIN_GAP_MS -> show=false.
+        e.clock.set(t0 + 10 * 60 * 1000);
+        let (st, ten_min) = call(&router, Some(&me), "GET", "/me/attention/since", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(ten_min["show"], false);
+        assert_eq!(ten_min["away_ms"], 10 * 60 * 1000);
+
+        // After 30 minutes: show=true, and reading on a second caller/device returns the same counts.
+        e.clock.set(t0 + AWAY_SUMMARY_MIN_GAP_MS);
+        let (st, dev_a) = call(&router, Some(&me), "GET", "/me/attention/since", None).await;
+        let (st2, dev_b) = call(&router, Some(&me), "GET", "/me/attention/since", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(st2, 200);
+        assert_eq!(dev_a, dev_b);
+        assert_eq!(dev_a["show"], true);
+        assert_eq!(dev_a["done_count"], 1);
+        assert_eq!(dev_a["new_todos_count"], 1);
+        assert_eq!(dev_a["inferred_todos_count"], 1);
+        assert_eq!(dev_a["new_decisions_count"], 0);
+
+        // Dismissing on device A updates hub state for device B too.
+        let (st, _) = call(&router, Some(&me), "PUT", "/me/attention/seen", None).await;
+        assert_eq!(st, 200);
+        let (st, after_dismiss) =
+            call(&router, Some(&me), "GET", "/me/attention/since", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(after_dismiss["show"], false);
     }
 }

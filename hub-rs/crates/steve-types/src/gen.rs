@@ -332,6 +332,10 @@ fn bindings_match() {
         ItemGitDiffFile,
         ItemGitResponse,
         ItemGitFileDiffResponse,
+        DigestState,
+        AttentionSeenResponse,
+        AttentionSinceResponse,
+        TodoDropReason,
     );
     let index = files
         .keys()

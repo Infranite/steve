@@ -78,6 +78,22 @@ export async function routeChatPanelHub(page: PageLike, state: ChatPanelFixtureS
     if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
     if (p === "/api/calendar/sources") return route.fulfill({ json: [] })
     if (p === "/api/calendar/events") return route.fulfill({ json: { range: { from: "2026-01-01", to: "2026-01-02", tz: "UTC", from_ms: 0, to_ms: 0 }, events: [], calendars: [] } })
+    if (p === "/api/digest/bot") return route.fulfill({ json: { schedule_id: "sched_digest", digest_state: { state: "running" } } })
+    if (p === "/api/me/attention/since") {
+      return route.fulfill({
+        json: {
+          seen_at: 0,
+          now: 0,
+          away_ms: 0,
+          show: false,
+          done_count: 0,
+          new_todos_count: 0,
+          inferred_todos_count: 0,
+          new_decisions_count: 0,
+        },
+      })
+    }
+    if (p === "/api/me/attention/seen") return route.fulfill({ json: { seen_at: 0 } })
     if (p === "/api/digest/todos") return route.fulfill({ json: { todos: [] } })
     if (p === "/api/thread/search") return route.fulfill({ json: { messages: state.messages.filter((m) => m.text.includes(u.searchParams.get("q") || "")).reverse() } })
     if (/^\/api\/items\/[^/]+\/git$/.test(p)) {

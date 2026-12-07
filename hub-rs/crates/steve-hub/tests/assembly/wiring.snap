@@ -118,6 +118,7 @@ api GET /mail/threads/x
 api GET /match-rules
 api GET /me/attention
 api GET /me/attention/replies/x
+api GET /me/attention/since
 api GET /me/contact
 api GET /me/feed
 api GET /me/feed/x
@@ -336,6 +337,7 @@ api PUT /github/items/x/delivery
 api PUT /kb/notes/x
 api PUT /kb/steward
 api PUT /mail/drafts/x
+api PUT /me/attention/seen
 api PUT /me/notification-policy
 api PUT /permission-policy
 api PUT /permission-policy/delegated

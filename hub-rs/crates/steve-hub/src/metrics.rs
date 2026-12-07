@@ -874,6 +874,16 @@ pub(crate) const WEB_PAGES: [&str; 21] = [
 pub(crate) const WEB_ERROR_KINDS: [&str; 2] = ["error", "unhandledrejection"];
 /// Bounded SSE reconnect reasons accepted for `steve_web_sse_reconnects_total`.
 pub(crate) const WEB_SSE_RECONNECT_REASONS: [&str; 3] = ["error", "stale", "wake"];
+/// Bounded attention slots accepted for `steve_attention_rows`.
+pub(crate) const WEB_ATTENTION_SLOTS: [&str; 7] = [
+    "decide",
+    "mine",
+    "running",
+    "idle",
+    "done_today",
+    "overdue",
+    "upcoming",
+];
 
 /// Bounded menu item keys accepted for `steve_web_nav_opens_total` (`POST /api/system/web-perf`).
 pub(crate) const WEB_NAV_ITEMS: &[&str] = &[
@@ -910,7 +920,9 @@ pub(crate) fn web_report(
     patches: &[f64],
     snapshots: &[f64],
     transcripts: &[f64],
+    first_actions: &[f64],
     dom_nodes: Option<u64>,
+    attention_rows: &BTreeMap<String, u32>,
     nav_opens: &BTreeMap<String, u32>,
     errors: &BTreeMap<String, u32>,
     sse_reconnects: &BTreeMap<String, u32>,
@@ -929,12 +941,18 @@ pub(crate) fn web_report(
         ("steve_web_patch_apply_seconds", patches),
         ("steve_web_snapshot_seconds", snapshots),
         ("steve_web_transcript_open_seconds", transcripts),
+        ("steve_web_first_action_seconds", first_actions),
     ] {
         if xs.is_empty() {
             continue;
         }
         let h = metrics::histogram!(name, "page" => page);
         xs.iter().for_each(|s| h.record(*s));
+    }
+    for (slot, &count) in attention_rows {
+        if let Some(&known) = WEB_ATTENTION_SLOTS.iter().find(|k| **k == slot.as_str()) {
+            metrics::gauge!("steve_attention_rows", "slot" => known).set(f64::from(count));
+        }
     }
     let mut accepted = Vec::new();
     for (item, &count) in nav_opens {
@@ -2131,7 +2149,7 @@ mod tests {
             |b: &str| crate::api::misc::record_web_perf(&axum::body::Bytes::from(b.to_string()));
         metrics::with_local_recorder(&recorder, || {
             let first = post(
-                r#"{"page":"calendar","long_tasks":[120,60000],"interactions":[250],"patch_apply":[3],"transcript_open":[50],"nav_opens":{"inbox":2,"chat":5,"unknown_page":9},"errors":{"error":2,"unhandledrejection":1,"custom":4},"sse_reconnects":{"stale":3,"wake":1,"bogus":9}}"#,
+                r#"{"page":"calendar","long_tasks":[120,60000],"interactions":[250],"patch_apply":[3],"transcript_open":[50],"first_action_ms":[1800],"attention_rows":{"decide":2,"overdue":1,"bogus_slot":7},"nav_opens":{"inbox":2,"chat":5,"unknown_page":9},"errors":{"error":2,"unhandledrejection":1,"custom":4},"sse_reconnects":{"stale":3,"wake":1,"bogus":9}}"#,
             )
             .expect("first report");
             assert_eq!(first, vec![("chat", 5), ("inbox", 2)]);
@@ -2148,6 +2166,9 @@ mod tests {
             for bad in [
                 r#"{"long_tasks":[-1]}"#,
                 r#"{"interactions":[60001]}"#,
+                r#"{"first_action_ms":[-1]}"#,
+                r#"{"first_action_ms":[300001]}"#,
+                r#"{"attention_rows":{"decide":10001}}"#,
                 r#"{"long_tasks":"x"}"#,
                 r#"{"nav_opens":{"chat":10001}}"#,
                 r#"{"errors":{"error":10001}}"#,
@@ -2165,6 +2186,10 @@ mod tests {
             "steve_web_interaction_seconds_sum{page=\"calendar\"} 0.25",
             "steve_web_patch_apply_seconds_count{page=\"calendar\"} 1",
             "steve_web_transcript_open_seconds_count{page=\"calendar\"} 1",
+            "steve_web_first_action_seconds_count{page=\"calendar\"} 1",
+            "steve_web_first_action_seconds_sum{page=\"calendar\"} 1.8",
+            "steve_attention_rows{slot=\"decide\"} 2",
+            "steve_attention_rows{slot=\"overdue\"} 1",
             "steve_web_nav_opens_total{item=\"chat\"} 5",
             "steve_web_nav_opens_total{item=\"inbox\"} 3",
             "steve_web_nav_opens_total{item=\"todos\"} 3",
@@ -2175,7 +2200,7 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
-        for unknown in ["unknown_page", "custom", "bogus"] {
+        for unknown in ["unknown_page", "custom", "bogus", "bogus_slot"] {
             assert!(
                 !text.contains(unknown),
                 "unknown keys are never exported as labels ({unknown}): {text}"

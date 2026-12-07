@@ -2,16 +2,18 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItem, getItems, isClosedReportItem } from "@/store"
-import { partitionDoneAndReports } from "@/analysis-report"
+import { getItem, getItems } from "@/store"
 import type { RFile } from "@/api"
+import { attentionApi } from "@/api/attention"
+import { digestBotApi } from "@/api/digest"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
 import { cue, onCue, type HeroCue } from "@/bus"
-import { LiveSteps, NoticeLine, clearNoticesRequest, openRail, RailToggle, showNotices, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
-import { resolveTodayTz } from "@/calendar/model"
+import { LiveSteps, NoticeLine, clearNoticesRequest, openRail, RailToggle, showNotices, StepsBlock, TurnInterruption, useWide, type ProcessMemory } from "@/chat2"
+import { resolveTodayTz, type Agenda } from "@/calendar/model"
 import { ChatRightRail } from "@/thread/chat-right-rail"
 import {
+  buildTodayChecklistModel,
   isChatTargetExpired,
   readStoredChatTargetEntry,
   reconcileSelectedChatTarget,
@@ -21,7 +23,8 @@ import {
   type ChatRightTab,
   type SelectedChatTarget,
 } from "@/thread/chat-right-model"
-import { ChatTodosPane, safeSessionStorage, type ChatTodosSummary } from "@/thread/chat-todos"
+import { CalendarRangeReader, WorkspaceTodosReader } from "@/thread/attention-parts"
+import { ChatTodosPane, MobileAttentionStack, safeSessionStorage, type ChatTodosSummary } from "@/thread/chat-todos"
 import { isMemDecision, type ChatTodoRow } from "@/thread/chat-todos-model"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
@@ -32,14 +35,16 @@ import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { draftKey } from "@/composer-draft"
-import { WORKSPACE_SETTING_DEFAULTS } from "@/gen"
+import type { AttentionSinceResponse, DigestState } from "@/gen"
+import { recordAttentionRows, recordFirstActionMs } from "@/perf"
 import { ProposalCard } from "@/config-ui"
 import { Cites, linkCites } from "@/knowledge/parts"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { SteveModelControl } from "@/steve-model"
-import { chatBusy, chatSend, endMeeting, focusItem, meeting, isPromoting, makeItem, decideCards, pendingCards, quoteMsg, reroute, st, stopReply, useShellSelector, useUserTimezone, tm, toast, type Item, type Msg } from "@/store"
+import { chatBusy, chatSend, endMeeting, focusItem, meeting, isPromoting, makeItem, decideCards, quoteMsg, reroute, st, stopReply, useHubEvents, useShellSelector, useUserTimezone, tm, toast, type Msg } from "@/store"
+import { useMinute } from "@/todos/data"
+import type { Todo } from "@/todos/model"
 import { ChatQueue } from "@/queue"
-import { AwaySummary, type AwayItem } from "@/components/affect/away-summary"
 import { MessageActions, type MessageMoreAction } from "@/components/affect/message-actions"
 import { ComposerDecisions } from "@/thread/decide"
 import { Spinner } from "@/components/ui/spinner"
@@ -55,7 +60,7 @@ import { go, ItemRef, openSheet } from "@/ui"
 import { cn } from "cn"
 import { ArrowDownIcon, ListChecksIcon, MessageCircleIcon, MessageSquareReplyIcon, RouteIcon, Undo2Icon } from "lucide-react"
 import { Component, lazy, memo, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
-import { lang, t as tr, useT } from "@/i18n"
+import { t as tr, useT } from "@/i18n"
 import { reducedMotion } from "@/lib/motion"
 import { hubBase } from "@/hub"
 
@@ -252,48 +257,68 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
   )
 }
 
-/* while you were away (affectUI Away Summary): what failed and what got done since you last looked. What waits on you is
- * not repeated here: it is answered right on this page, in the thread or in the card above the composer. Items still
- * running have no row either: the rail shows what runs */
-function Away({ from }: { from: number }) {
-  const t = useT()
-  const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
-  const { done, reports } = partitionDoneAndReports(
-    getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch),
-    isClosedReportItem,
-  )
-  const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
-  const name = (i: Item) => `${i.id} ${i.t}`
-  const items: AwayItem[] = [
-    ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),
-    ...done.map((i) => ({ id: i.id, title: name(i), kind: "done" as const, detail: i.progress || undefined })),
-  ]
-  if (!items.length && !reports.length) return null
-  return (
-    <div className="mt-6 w-full max-w-[560px] self-start" data-digest>
-      {items.length > 0 && (
-        <AwaySummary since={from} items={items} timeStyle="clock" locale={lang()} onAction={(id) => go("#/items/" + id)}
-          labels={{ title: t("pages:chat.away.title"), since: () => t("pages:chat.away.since", { time: tm(from) }), done: (n) => t("pages:chat.away.done", { count: n }), needsYou: (n) => t("pages:chat.away.needsYou", { count: n }), failed: (n) => t("pages:chat.away.failed", { count: n }),
-            action: { "needs-you": t("pages:chat.away.decide"), done: t("pages:chat.away.open"), failed: t("pages:chat.away.look") }, showMore: (n) => t("pages:chat.away.showMore", { count: n }), showLess: t("pages:chat.away.showLess"), gotIt: t("pages:chat.away.gotIt"),
-            collapsed: (away, n) => t("pages:chat.away.collapsed", { away, count: n }), empty: t("pages:chat.away.empty") }} />
-      )}
-      {reports.length > 0 && (
-        <div className="mt-1.5 px-1 type-footnote text-muted-foreground" data-digest-reports={reports.length}>
-          {t("pages:chatTodos.autoReports", { count: reports.length })}
-        </div>
-      )}
-    </div>
-  )
+function DigestBotStateReader({
+  wsId,
+  onState,
+}: {
+  wsId: string
+  onState: (state: DigestState | null) => void
+}) {
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const fetchState = useCallback(() => {
+    digestBotApi.get().then(
+      (res) => {
+        if (!mountedRef.current) return
+        onState(res.digest_state ?? (res.schedule_id ? { state: "running" } : { state: "unbound" }))
+      },
+      () => {
+        if (mountedRef.current) onState(null)
+      },
+    )
+  }, [onState])
+
+  useEffect(() => {
+    fetchState()
+  }, [wsId, fetchState])
+
+  useHubEvents(["digest", "schedule", "settings"], fetchState, 400)
+  return null
 }
 
-const SEEN = "steve-seen"
-
-/** last time this browser looked at Steve; the digest shows when you were away longer than the setting */
-function useAway() {
-  const [from] = useState(() => Number(localStorage.getItem(SEEN) ?? 0))
-  useEffect(() => { const mark = () => localStorage.setItem(SEEN, String(Date.now())); mark(); const t = setInterval(mark, 60_000); window.addEventListener("beforeunload", mark); return () => { clearInterval(t); window.removeEventListener("beforeunload", mark) } }, [])
-  const hours = Number(st.settings.awayH ?? WORKSPACE_SETTING_DEFAULTS.awayH)
-  return hours > 0 && from > 0 && Date.now() - from > hours * 3600_000 ? from : 0
+function AttentionSinceReader({
+  wsId,
+  onSince,
+}: {
+  wsId: string
+  onSince: (since: AttentionSinceResponse | null) => void
+}) {
+  useEffect(() => {
+    let cancelled = false
+    const client = attentionApi.forWorkspace(wsId)
+    client.since().then(
+      (res) => {
+        if (cancelled) return
+        onSince(res)
+        if (res.seen_at == null) {
+          void client.seen().catch(() => {})
+        }
+      },
+      () => {
+        if (!cancelled) onSince(null)
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [wsId, onSince])
+  return null
 }
 
 type Anchor = { id: string; created: number; offset: number }
@@ -385,7 +410,7 @@ export const ChatView = memo(function ChatView() {
   const focusId = useShellSelector(() => st.focus?.item)
   useItemView(focusId)
   useShellSelector(() => `${st.ready}|${st.onboard}|${st.quote ?? ""}|${focusId ?? ""}|${st.hold?.item ?? ""}|${hubBase()}|${st.workspace?.id ?? ""}`)
-  const S = st.bots.steve, away = useAway()
+  const S = st.bots.steve
   const t = useT()
   const { more, ended, loading } = useHistory()
   const ids = useThreadIds(true)
@@ -410,9 +435,102 @@ export const ChatView = memo(function ChatView() {
   const [todoSummary, setTodoSummary] = useState<ChatTodosSummary>({
     todoIds: [],
     todosReady: false,
+    counts: { decide: 0, mine: 0, running: 0, idle: 0, done_today: 0 },
   })
   const userTz = useUserTimezone()?.effective || ""
   const todayTz = resolveTodayTz(userTz)
+  const now = useMinute()
+  const isWide = useWide()
+
+  const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
+  const [agenda, setAgenda] = useState<Agenda | null>(null)
+  const [calError, setCalError] = useState<string | null>(null)
+  const [calLoaded, setCalLoaded] = useState(false)
+  const [digestState, setDigestState] = useState<DigestState | null>(null)
+  const [awaySince, setAwaySince] = useState<AttentionSinceResponse | null>(null)
+  const [awayDismissed, setAwayDismissed] = useState(false)
+  const [expandedUpcoming, setExpandedUpcoming] = useState(false)
+
+  useEffect(() => {
+    setAgenda(null)
+    setCalError(null)
+    setCalLoaded(false)
+    setDigestState(null)
+    setAwaySince(null)
+    setAwayDismissed(false)
+    setExpandedUpcoming(false)
+  }, [wsId])
+
+  const todayModel = useMemo(
+    () =>
+      buildTodayChecklistModel({
+        events: agenda?.events ?? [],
+        todos: wsId ? (wsTodos ?? []) : [],
+        nowMs: now,
+        tz: todayTz,
+        expandedUpcoming,
+      }),
+    [agenda, wsTodos, wsId, now, todayTz, expandedUpcoming],
+  )
+  const calendarConnected = !(
+    wsId &&
+    (Boolean(calError) || (calLoaded && (agenda?.calendars?.length ?? 0) === 0))
+  )
+
+  const openedAtRef = useRef(performance.now())
+  const firstActionRecordedRef = useRef(false)
+  const recordFirstAction = useCallback(() => {
+    if (firstActionRecordedRef.current) return
+    firstActionRecordedRef.current = true
+    recordFirstActionMs(performance.now() - openedAtRef.current)
+  }, [])
+
+  const lastAttentionTelemetryRef = useRef("")
+  useEffect(() => {
+    if (!st.ready || !todoSummary.todosReady) return
+    const rows = {
+      decide: todoSummary.counts.decide,
+      mine: todoSummary.counts.mine,
+      running: todoSummary.counts.running,
+      idle: todoSummary.counts.idle,
+      done_today: todoSummary.counts.done_today,
+      overdue: todayModel.overdue.length,
+      upcoming: todayModel.upcoming.length,
+    }
+    const key = `${wsId ?? ""}:${rows.decide},${rows.mine},${rows.running},${rows.idle},${rows.done_today},${rows.overdue},${rows.upcoming}`
+    if (lastAttentionTelemetryRef.current === key) return
+    lastAttentionTelemetryRef.current = key
+    recordAttentionRows(rows)
+  }, [st.ready, wsId, todoSummary, todayModel.overdue.length, todayModel.upcoming.length])
+
+  const awayUnreadRef = useRef(false)
+  awayUnreadRef.current = Boolean(awaySince?.show && !awayDismissed)
+  useEffect(() => {
+    if (!wsId) return
+    const client = attentionApi.forWorkspace(wsId)
+    const markOnLeave = () => {
+      if (!awayUnreadRef.current) {
+        void client.seen().catch(() => {})
+      }
+    }
+    const onVis = () => {
+      if (document.visibilityState === "hidden") markOnLeave()
+    }
+    document.addEventListener("visibilitychange", onVis)
+    window.addEventListener("pagehide", markOnLeave)
+    return () => {
+      document.removeEventListener("visibilitychange", onVis)
+      window.removeEventListener("pagehide", markOnLeave)
+    }
+  }, [wsId])
+
+  const handleDismissAway = useCallback(() => {
+    setAwayDismissed(true)
+    recordFirstAction()
+    if (wsId) {
+      void attentionApi.forWorkspace(wsId).seen().catch(() => {})
+    }
+  }, [wsId, recordFirstAction])
 
   useEffect(() => {
     clearNoticesRequest()
@@ -453,6 +571,12 @@ export const ChatView = memo(function ChatView() {
     showNotices(noticeRef)
   }, [clearSelectedTarget])
 
+  const handleOpenToday = useCallback(() => {
+    recordFirstAction()
+    clearSelectedTarget()
+    openRail()
+  }, [recordFirstAction, clearSelectedTarget])
+
   const handleOpenNoticeItem = useCallback((itemId: string) => {
     const existing = getItem(itemId)
     if (!existing) {
@@ -488,6 +612,7 @@ export const ChatView = memo(function ChatView() {
 
   const handleSelectRow = useCallback(
     (row: ChatTodoRow) => {
+      recordFirstAction()
       const at = Date.now()
       selectedTargetSetAtRef.current = at
       clearNoticesRequest()
@@ -498,11 +623,12 @@ export const ChatView = memo(function ChatView() {
       })
       openRail()
     },
-    [storage, wsId],
+    [recordFirstAction, storage, wsId],
   )
 
   const handleSelectTab = useCallback(
     (tab: ChatRightTab) => {
+      recordFirstAction()
       const at = Date.now()
       setSelectedTarget((prev) => {
         if (!prev || prev.tab === tab) return prev
@@ -512,7 +638,7 @@ export const ChatView = memo(function ChatView() {
         return next
       })
     },
-    [storage, wsId],
+    [recordFirstAction, storage, wsId],
   )
 
   const processMemory = useMemo<ProcessMemory>(() => new Map(), [posKey])
@@ -783,12 +909,64 @@ export const ChatView = memo(function ChatView() {
   const lastMe = list.findLast((m) => m.k === "me")?.id, lastSteve = list.findLast((m) => m.k === "steve" && !m.notice)?.id
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
-    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><ChatTodosPane selectedKey={selectedTarget?.key ?? null} onSelectRow={handleSelectRow} onSummary={setTodoSummary} tz={todayTz} />{selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}<div className="relative flex min-w-0 flex-1 flex-col">
+    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page>
+      {wsId && (
+        <>
+          <WorkspaceTodosReader onTodos={setWsTodos} />
+          <CalendarRangeReader
+            key={`cal:${wsId}`}
+            from={todayModel.todayDay}
+            to={todayModel.tomorrowDay}
+            userTz={userTz}
+            onAgenda={setAgenda}
+            onError={setCalError}
+            onLoaded={setCalLoaded}
+          />
+          <DigestBotStateReader key={`bot:${wsId}`} wsId={wsId} onState={setDigestState} />
+          <AttentionSinceReader key={`since:${wsId}`} wsId={wsId} onSince={setAwaySince} />
+        </>
+      )}
+      {isWide && (
+        <ChatTodosPane
+          selectedKey={selectedTarget?.key ?? null}
+          onSelectRow={handleSelectRow}
+          onSummary={setTodoSummary}
+          tz={todayTz}
+          todos={wsTodos}
+          todayModel={todayModel}
+          calendarConnected={calendarConnected}
+          digestState={digestState}
+          awaySince={awaySince}
+          awayDismissed={awayDismissed}
+          onDismissAway={handleDismissAway}
+          onOpenToday={handleOpenToday}
+          onFirstAction={recordFirstAction}
+        />
+      )}
+      {selectedTarget && loadedTargetWs === wsId && <ChatTargetReconciler ready={st.ready} target={selectedTarget} todosReady={todoSummary.todosReady} todoIds={todoSummary.todoIds} onClear={clearSelectedTarget} />}
+      <div className="relative flex min-w-0 flex-1 flex-col">
       <ChatHeaderBar
         tabs={channels?.length ? <ChannelTabs channels={channels} current="steve" /> : undefined}
         actions={<><HistoryToggle /><RailToggle /></>}
       />
       {channelsError && <div role="alert" className={cn("mx-auto flex w-full items-center gap-2 px-4 type-footnote text-destructive sm:px-6", CHAT_COLUMN_MAX_W)}>{channelsError}<Button size="xs" variant="ghost" onClick={retryChannels}>{t("common:action.retry")}</Button></div>}
+      {!isWide && (
+        <MobileAttentionStack
+          selectedKey={selectedTarget?.key ?? null}
+          onSelectRow={handleSelectRow}
+          onSummary={setTodoSummary}
+          tz={todayTz}
+          todos={wsTodos}
+          todayModel={todayModel}
+          calendarConnected={calendarConnected}
+          digestState={digestState}
+          awaySince={awaySince}
+          awayDismissed={awayDismissed}
+          onDismissAway={handleDismissAway}
+          onOpenToday={handleOpenToday}
+          onFirstAction={recordFirstAction}
+        />
+      )}
       {/* the conversation never scrolls sideways: wide code and tables scroll in their own box, and a pixel too wide here
        * put a horizontal scrollbar line under the messages on every swipe */}
       <div className="relative flex min-h-0 flex-1 flex-col"><div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-none [overflow-anchor:none] outline-none" data-chat-scroll>
@@ -807,12 +985,11 @@ export const ChatView = memo(function ChatView() {
             return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} onOpenNotices={handleOpenNotices} onOpenNoticeItem={handleOpenNoticeItem} />
           }} /></ReadingPosition>}
           <LiveTail memory={processMemory} />
-          {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
+          {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-4 text-center lg:pt-[18vh] anim-in" data-chat-empty>
             <ActorAvatar actorId="steve" size={48} tooltip={false} />
             <div className="type-title">{t("pages:chat.emptyHead", { name: S?.n ?? "Steve" })}</div>
             <p className="max-w-[460px] text-balance type-callout text-muted-foreground">{t("pages:chat.emptyBody", { name: S?.n ?? "Steve" })}</p>
           </div>}
-          {away > 0 && <Away from={away} />}
           {st.onboard >= 0 && <Suspense fallback={null}><Onboarding /></Suspense>}
         </div>
       </div>
@@ -826,10 +1003,10 @@ export const ChatView = memo(function ChatView() {
         <ComposerDecisions skip={inThread} focus={focusItem()} threadItems={threadCardItems()} />
         <ComposerBars />
         <div className="flex min-w-0 justify-start px-1" data-chat-model><SteveModelControl /></div>
-        <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
-          onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
+        <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { recordFirstAction(); bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
+          onCommand={(c) => { recordFirstAction(); if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
       </div>
-    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} onOpenItem={handleOpenNoticeItem} tz={todayTz} /></div>
+    </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} onOpenItem={handleOpenNoticeItem} tz={todayTz} todayModel={todayModel} calendarConnected={calendarConnected} expandedUpcoming={expandedUpcoming} onToggleExpandUpcoming={() => setExpandedUpcoming((v) => !v)} onFirstAction={recordFirstAction} /></div>
   )
 })
 

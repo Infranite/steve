@@ -5,13 +5,22 @@ import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
 import { inboxDecisionHref } from "../inbox-link.ts"
-import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
+import {
+  DECIDE_VISIBLE_MAX,
+  DEFAULT_COLLAPSED_SLOT_KEYS,
+  DONE_VISIBLE_MAX,
+  MY_TODO_VISIBLE_MAX,
+  isMemDecision,
+  isStandaloneSessionActive,
+  placement,
+} from "./attention-placement.ts"
+import { byUrgency, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
 import type { ItemSourceKind } from "../gen/ItemSourceKind.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
-export const GROUP_VISIBLE_LIMIT = 5
+export const GROUP_VISIBLE_LIMIT = MY_TODO_VISIBLE_MAX
 export const FILTER_TTL_MS = 4 * 60 * 60 * 1000
 export const FILTER_STORAGE_PREFIX = "steve-chat-todo-filter:"
 export const ONE_MINUTE_MS = 60_000
@@ -23,6 +32,9 @@ const CHAN_UNKNOWN_SEND_OPTION = "sent"
 const MAIL_UNKNOWN_SEND_OPTION = "confirmed_not_sent"
 
 export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
+export const DEFAULT_COLLAPSED_GROUPS: ReadonlySet<ChatTodoGroupId> = new Set<ChatTodoGroupId>(
+  DEFAULT_COLLAPSED_SLOT_KEYS,
+)
 export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal" | "signal" | "integration"
 export type ProjectFilter =
   | { kind: "all" }
@@ -90,6 +102,11 @@ export type ChatTodoRow = {
   projectTag: string | null
   sourceKind: ChatTodoSourceKind
   sourceLabel?: string
+  sourceHref?: string | null
+  sourceAccount?: { id: string; label: string; adapter: string } | null
+  isInferred?: boolean
+  goalProgress?: { done: number; total: number } | null
+  doneBy?: "you" | "item"
   href: string
   harness: string | null
   time: ChatTodoTime
@@ -133,6 +150,8 @@ export type FilteredGroup = {
 export type ChatTodosSnapshot = {
   groups: FilteredGroup[]
   doneToday: ChatTodoRow[]
+  visibleDoneToday: ChatTodoRow[]
+  doneOverflowCount: number
   reportsToday: ChatTodoRow[]
   doneTodayCount: number
   reportsTodayCount: number
@@ -325,9 +344,7 @@ function visibleHarness(
   return bot.harness?.trim() || null
 }
 
-export function isMemDecision(d: DecisionView): boolean {
-  return d.kind === "confirm" && d.subject_type === "mem"
-}
+export { isMemDecision, isStandaloneSessionActive }
 
 function defaultDecisionQuestion(d: DecisionView): string {
   return d.question.kind === "raw" ? d.question.text : d.question.template.code
@@ -337,12 +354,6 @@ function isDecideEscalated(d: DecisionView): boolean {
   if (d.subject_type !== "chan_message" || d.kind !== "approve") return false
   const res = d.result
   return typeof res === "object" && res !== null && (res as Record<string, unknown>).escalated === true
-}
-
-export function isStandaloneSessionActive(
-  s: Pick<SessionView, "item_id" | "status" | "busy">,
-): boolean {
-  return !s.item_id && (s.status === "running" || s.status === "starting" || !!s.busy)
 }
 
 function indexSessionsByItem(sessions: readonly SessionView[]): {
@@ -431,7 +442,6 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     labels = {},
   } = input
   const resolvedTz = resolveTodayTz(input.tz)
-  const today = todayKeyIn(now, resolvedTz)
   const itemById = new Map<string, ChatTodoItemInput>()
   for (const it of items) itemById.set(it.id, it)
   const sessionById = new Map<string, SessionView>()
@@ -454,9 +464,10 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   const decideItemIds = new Set<string>()
   const decideSessionIds = new Set<string>()
   for (const d of decisions) {
-    if (d.status !== "open" || d.tier !== "decide" || isMemDecision(d)) continue
     const linked = d.item_id ? itemById.get(d.item_id) : undefined
-    if (linked?.arch || (linked?.snoozeUntil ?? 0) > now) continue
+    if (placement({ kind: "decision", decision: d, linkedItem: linked }, now, resolvedTz) !== "Left.Decide") {
+      continue
+    }
     if (linked) decideItemIds.add(linked.id)
     if (d.session_id) decideSessionIds.add(d.session_id)
 
@@ -515,70 +526,59 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       },
     })
   }
-  decideCandidates.sort(
-    (a, b) =>
-      Number(b.escalated) - Number(a.escalated) ||
-      b.row.sortAt - a.row.sortAt ||
-      a.row.entityId.localeCompare(b.row.entityId),
-  )
-  const decide = decideCandidates.map((x) => x.row)
 
-  /* 2. 我的待办 & 4a. 今日完成个人待办 */
-  const openTodos: Todo[] = []
+  /* 2. 我的待办 & 4a. 今日完成个人待办 (solely via placement()) */
+  const openMineTodos: Todo[] = []
   const closedToday: ChatTodoRow[] = []
   const closedReportKeys = new Set<string>()
   for (const td of todos ?? []) {
-    if (td.kind !== "todo") continue
-    if (td.state === "done") {
+    const slot = placement({ kind: "todo", todo: td }, now, resolvedTz)
+    if (slot === "Left.DoneToday") {
       const closedAt = td.closed ?? td.updated
-      if (closedAt && todayKeyIn(closedAt, resolvedTz) === today) {
-        const linked = td.item_id ? itemById.get(td.item_id) : undefined
-        const proj = projectInfo(linked?.project ?? null)
-        const src = sourceKindForTodo(td)
-        closedToday.push({
-          key: `done:todo:${td.id}`,
-          group: "done",
-          entityKind: "todo",
-          entityId: td.id,
-          itemId: linked?.id ?? null,
-          sessionId: null,
-          title: td.text,
-          note: linked ? `${linked.id}` : "",
-          ...proj,
-          sourceKind: src.kind,
-          sourceLabel: src.label,
-          href: `#/todos/${td.id}`,
-          harness: null,
-          time: { kind: "hm", at: closedAt },
-          dueUrgent: false,
-          urgent: false,
-          todo: td,
-          sortAt: closedAt,
-          priorityRank: 0,
-        })
-      }
+      const linked = td.item_id ? itemById.get(td.item_id) : undefined
+      const proj = projectInfo(linked?.project ?? null)
+      const src = sourceKindForTodo(td)
+      const firstSource = td.sources?.[0]
+      closedToday.push({
+        key: `done:todo:${td.id}`,
+        group: "done",
+        entityKind: "todo",
+        entityId: td.id,
+        itemId: linked?.id ?? null,
+        sessionId: null,
+        title: td.text,
+        note: linked ? `${linked.id}` : "",
+        ...proj,
+        sourceKind: src.kind,
+        sourceLabel: src.label,
+        sourceHref: firstSource?.href ?? null,
+        sourceAccount: firstSource?.account ?? null,
+        isInferred: td.source === "steve",
+        doneBy: "you",
+        href: `#/todos/${td.id}`,
+        harness: null,
+        time: { kind: "hm", at: closedAt },
+        dueUrgent: false,
+        urgent: false,
+        todo: td,
+        sortAt: closedAt,
+        priorityRank: 0,
+      })
       continue
     }
-    if (td.state === "open" && !isSnoozed(td, now)) {
-      openTodos.push(td)
+    if (slot === "Left.Mine") {
+      openMineTodos.push(td)
     }
   }
-  const todoUrgencyBucket = (td: Todo): number => {
-    if (isOverdue(td, now, resolvedTz)) return 0
-    const dd = dueDay(td, resolvedTz)
-    if (dd != null && dd <= today) return 1
-    return 2
-  }
-  openTodos.sort((a, b) => todoUrgencyBucket(a) - todoUrgencyBucket(b) || byUrgency(a, b))
-  const todo: ChatTodoRow[] = openTodos.map((td) => {
+  openMineTodos.sort(byUrgency)
+  const todo: ChatTodoRow[] = openMineTodos.map((td) => {
     const linked = td.item_id ? itemById.get(td.item_id) : undefined
     const proj = projectInfo(linked?.project ?? null)
     const src = sourceKindForTodo(td)
-    const dd = dueDay(td, resolvedTz)
-    const dueUrgent = dd != null && (isOverdue(td, now, resolvedTz) || dd <= today)
+    const firstSource = td.sources?.[0]
     const note = linked
       ? (linked.t ? `${linked.id} · ${linked.t}` : linked.id)
-      : (td.matter?.title && td.matter.title !== src.label ? td.matter.title : "")
+      : (td.matter?.title && td.matter.title !== src.label ? td.matter.title : (td.parent?.text ?? ""))
     return {
       key: `todo:${td.id}`,
       group: "todo",
@@ -591,30 +591,38 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       ...proj,
       sourceKind: src.kind,
       sourceLabel: src.label,
+      sourceHref: firstSource?.href ?? null,
+      sourceAccount: firstSource?.account ?? null,
+      isInferred: td.source === "steve",
+      goalProgress: td.kind === "goal" && td.progress ? { done: td.progress.done, total: td.progress.total } : null,
       href: `#/todos/${td.id}`,
       harness: null,
-      time: { kind: "due", due: td.due, dueDate: td.due_date },
-      dueUrgent,
-      urgent: dueUrgent,
-      urgentDetail: note || undefined,
+      time: td.kind === "goal" ? { kind: "none" } : { kind: "due", due: td.due, dueDate: td.due_date },
+      dueUrgent: false,
+      urgent: false,
       todo: td,
       sortAt: td.due ?? td.updated,
-      priorityRank: todoUrgencyBucket(td),
+      priorityRank: 0,
     }
   })
 
-  /* 3. 进行中（运行中事项 + 独立运行中会话） & 4. 没人在做（active 但 idle） & 5b. 今日已完成事项 */
+  /* 3. 进行中（运行中事项 + 独立运行中会话）、没人在做（active 但 idle）、异常回流待我决定 & 今日已完成事项 */
   const running: ChatTodoRow[] = []
   const idle: ChatTodoRow[] = []
 
   for (const item of items) {
-    if (item.arch) continue
     const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
+    const slot = placement(
+      { kind: "item", item, live, hasOpenDecision: decideItemIds.has(item.id) },
+      now,
+      resolvedTz,
+    )
+    if (slot === "None") continue
     const state = itemState(item, live)
-    if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
+    const proj = projectInfo(item.project)
+    if (slot === "Left.DoneToday") {
       const key = `done:item:${item.id}`
       if (isClosedAnalysisReport(state.kind, item.isAnalysisReport)) closedReportKeys.add(key)
-      const proj = projectInfo(item.project)
       closedToday.push({
         key,
         group: "done",
@@ -626,6 +634,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         note: item.id,
         ...proj,
         sourceKind: sourceKindForItem(item.source),
+        doneBy: "item",
         href: `#/items/${item.id}`,
         harness: visibleHarness(null, item.b, bots),
         time: { kind: "hm", at: item.updated },
@@ -638,13 +647,43 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       })
       continue
     }
-    if ((item.snoozeUntil ?? 0) > now) continue
-    if (decideItemIds.has(item.id)) continue
-    if (laneOf(state) !== "running") continue
 
-    const proj = projectInfo(item.project)
+    const active = bestActiveByItem.get(item.id)
     const step = item.planTotal ? (labels.stepText?.(item.planDone ?? 0, item.planTotal) ?? `${item.planDone ?? 0}/${item.planTotal}`) : ""
-    if (state.kind === "idle") {
+    const rawProgress = item.progress.trim()
+
+    if (slot === "Left.Decide") {
+      const waitQ = item.waits?.[0]?.q ? cleanQ(item.waits[0].q) : ""
+      const fallbackState = labels.itemStateText?.(state.kind) ?? state.kind
+      const note = waitQ || rawProgress || fallbackState
+      const updatedAt = item.updated || item.created
+      decideCandidates.push({
+        escalated: false,
+        row: {
+          key: `item:${item.id}`,
+          group: "decide",
+          entityKind: "item",
+          entityId: item.id,
+          itemId: item.id,
+          sessionId: active?.id ?? item.ss?.[0] ?? null,
+          title: item.t,
+          note,
+          ...proj,
+          sourceKind: sourceKindForItem(item.source),
+          href: `#/items/${item.id}`,
+          harness: visibleHarness(active?.harness, active?.bot_id ?? item.b, bots),
+          time: decisionTime(updatedAt, now, resolvedTz),
+          dueUrgent: false,
+          urgent: true,
+          urgentDetail: note || undefined,
+          sortAt: updatedAt,
+          priorityRank: 2,
+        },
+      })
+      continue
+    }
+
+    if (slot === "Left.Idle") {
       const idleLabel = labels.idleNote ?? "No one working on it"
       const stalledAt = item.updated || item.created
       idle.push({
@@ -669,9 +708,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       continue
     }
 
-    const active = bestActiveByItem.get(item.id)
     const fallbackState = labels.itemStateText?.(state.kind) ?? state.kind
-    const rawProgress = item.progress.trim()
     const note = rawProgress
       ? (step && !rawProgress.includes(step) ? `${rawProgress} · ${step}` : rawProgress)
       : (step || fallbackState)
@@ -698,8 +735,12 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
   }
 
   for (const s of sessions) {
-    if (decideSessionIds.has(s.id)) continue
-    if (!isStandaloneSessionActive(s)) continue
+    if (
+      placement({ kind: "session", session: s, hasOpenDecision: decideSessionIds.has(s.id) }, now, resolvedTz) !==
+      "Left.Running"
+    ) {
+      continue
+    }
     const proj = projectInfo(matchSessionProject(s.cwd, projects))
     const note = [visibleHarness(s.harness, s.bot_id, bots), s.model].filter(Boolean).join(" · ") || labels.runningStateText || ""
     const startedAt = s.created || s.updated
@@ -723,6 +764,14 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       priorityRank: 0,
     })
   }
+  decideCandidates.sort(
+    (a, b) =>
+      Number(b.escalated) - Number(a.escalated) ||
+      a.row.priorityRank - b.row.priorityRank ||
+      b.row.sortAt - a.row.sortAt ||
+      a.row.entityId.localeCompare(b.row.entityId),
+  )
+  const decide = decideCandidates.map((x) => x.row)
   const byRecent = (a: ChatTodoRow, b: ChatTodoRow) =>
     a.priorityRank - b.priorityRank || b.sortAt - a.sortAt || a.key.localeCompare(b.key)
   running.sort(byRecent)
@@ -804,7 +853,8 @@ export function applyProjectFilterAndCap(
       }
     }
     const expanded = expandedGroups.has(id)
-    const visibleRows = expanded ? matching : matching.slice(0, limit)
+    const groupCap = id === "decide" ? Math.min(limit, DECIDE_VISIBLE_MAX) : limit
+    const visibleRows = expanded ? matching : matching.slice(0, groupCap)
     const overflowCount = Math.max(0, matching.length - visibleRows.length)
     return {
       id,
@@ -817,10 +867,16 @@ export function applyProjectFilterAndCap(
 
   const doneTodayCount = built.doneToday.length
   const reportsTodayCount = built.reportsToday.length
+  const visibleDoneToday = expandedGroups.has("done")
+    ? built.doneToday
+    : built.doneToday.slice(0, DONE_VISIBLE_MAX)
+  const doneOverflowCount = Math.max(0, built.doneToday.length - visibleDoneToday.length)
 
   return {
     groups,
     doneToday: built.doneToday,
+    visibleDoneToday,
+    doneOverflowCount,
     reportsToday: built.reportsToday,
     doneTodayCount,
     reportsTodayCount,

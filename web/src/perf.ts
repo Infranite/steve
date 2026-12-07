@@ -11,6 +11,9 @@ import type { ReconnectReason } from "./stream-cursor.ts"
 export const MAX_SAMPLES = 500
 const MAX_MS = 60_000
 
+/** Maximum tracked first-action latency (5 minutes), matching Hub `WEB_FIRST_ACTION_MAX_MS`. */
+export const MAX_FIRST_ACTION_MS = 300_000
+
 export type WebErrorKind = "error" | "unhandledrejection"
 
 export type PerfReport = {
@@ -20,7 +23,9 @@ export type PerfReport = {
   patch_apply?: number[]
   snapshots?: number[]
   transcript_open?: number[]
+  first_action_ms?: number[]
   dom_nodes?: number
+  attention_rows?: Record<string, number>
   nav_opens?: Record<string, number>
   errors?: Record<string, number>
   sse_reconnects?: Record<string, number>
@@ -73,6 +78,19 @@ export function recordTranscriptOpen(ms: number) {
   if (transcriptOpens.length < MAX_SAMPLES) transcriptOpens.push(Math.min(ms, MAX_MS))
 }
 
+const firstActionSamples: number[] = []
+export function recordFirstActionMs(ms: number) {
+  if (!Number.isFinite(ms) || ms < 0) return
+  if (firstActionSamples.length < MAX_SAMPLES) {
+    firstActionSamples.push(Math.min(Math.round(ms), MAX_FIRST_ACTION_MS))
+  }
+}
+
+let pendingAttentionRows: Record<string, number> | null = null
+export function recordAttentionRows(rows: Record<string, number>) {
+  pendingAttentionRows = { ...rows }
+}
+
 let navSender: ((r: PerfReport) => Promise<unknown>) | null = null
 let lastNav: NavItemKey | null = null
 const pendingNav = new Map<NavItemKey, number>()
@@ -105,17 +123,31 @@ export function recordSseReconnect(reason: ReconnectReason) {
 
 /** Flushes queued navigation open, JS error, and SSE reconnect counts through the registered web telemetry sender. */
 export function flushNavOpens(): Promise<void> {
-  if (!navSender || (!pendingNav.size && !pendingErrors.size && !pendingReconnects.size)) return inflightNav
+  if (
+    !navSender ||
+    (!pendingNav.size &&
+      !pendingErrors.size &&
+      !pendingReconnects.size &&
+      !firstActionSamples.length &&
+      !pendingAttentionRows)
+  ) {
+    return inflightNav
+  }
   const nav_opens = takeNavOpens()
   const errors = takeMap(pendingErrors)
   const sse_reconnects = takeMap(pendingReconnects)
-  if (!nav_opens && !errors && !sse_reconnects) return inflightNav
+  const first_action_ms = firstActionSamples.length ? firstActionSamples.splice(0) : undefined
+  const attention_rows = pendingAttentionRows ?? undefined
+  pendingAttentionRows = null
+  if (!nav_opens && !errors && !sse_reconnects && !first_action_ms && !attention_rows) return inflightNav
   const page = typeof location === "undefined" ? "other" : pageOf(location.hash)
   const send = navSender
   inflightNav = inflightNav.then(() => send({
     page,
     long_tasks: [],
     interactions: [],
+    ...(first_action_ms ? { first_action_ms } : {}),
+    ...(attention_rows ? { attention_rows } : {}),
     ...(nav_opens ? { nav_opens } : {}),
     ...(errors ? { errors } : {}),
     ...(sse_reconnects ? { sse_reconnects } : {}),
@@ -141,6 +173,8 @@ export function resetNavTracker(sender: ((r: PerfReport) => Promise<unknown>) | 
   pendingNav.clear()
   pendingErrors.clear()
   pendingReconnects.clear()
+  firstActionSamples.length = 0
+  pendingAttentionRows = null
   inflightNav = Promise.resolve()
 }
 
@@ -164,11 +198,25 @@ export function startPerf(send: (r: PerfReport) => Promise<unknown>, every = 60_
   const flush = (sampleDom = false) => {
     const r = c.take(), p = samples(patches()), s = samples(snapshots())
     const opens = transcriptOpens.splice(0)
+    const first_action_ms = firstActionSamples.length ? firstActionSamples.splice(0) : undefined
+    const attention_rows = pendingAttentionRows ?? undefined
+    pendingAttentionRows = null
     const nav_opens = takeNavOpens()
     const errors = takeMap(pendingErrors)
     const sse_reconnects = takeMap(pendingReconnects)
     const dom = sampleDom ? document.getElementsByTagName("*").length : undefined
-    if (r || p.length || s.length || opens.length || nav_opens || errors || sse_reconnects || dom != null) {
+    if (
+      r ||
+      p.length ||
+      s.length ||
+      opens.length ||
+      first_action_ms ||
+      attention_rows ||
+      nav_opens ||
+      errors ||
+      sse_reconnects ||
+      dom != null
+    ) {
       void send({
         ...(r ?? { long_tasks: [], interactions: [] }),
         page,
@@ -176,6 +224,8 @@ export function startPerf(send: (r: PerfReport) => Promise<unknown>, every = 60_
         snapshots: s,
         transcript_open: opens,
         dom_nodes: dom,
+        ...(first_action_ms ? { first_action_ms } : {}),
+        ...(attention_rows ? { attention_rows } : {}),
         ...(nav_opens ? { nav_opens } : {}),
         ...(errors ? { errors } : {}),
         ...(sse_reconnects ? { sse_reconnects } : {}),

@@ -75,6 +75,7 @@ export default {
     doneNext: "Done: {{text}}; the next one is set",
     reopened: "Reopened",
     dropped: "Dropped: {{text}}",
+    notMine: "Removed “{{text}}” (not mine)",
     snoozed: "Snoozed",
     unsnoozed: "No longer snoozed",
     linked: "Linked {{id}}",

@@ -117,6 +117,7 @@ const baseTodos = [
   { id: "td_1", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(15, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 0), updated: at(8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "1", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
   { id: "td_2", text: "回复李娜的架构评审邀请", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-06", source: "steve", writer: "steve", created: at(8, 10), updated: at(8, 10), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "mail_thread:m_arch", message: "2", name: "邮件", href: "#/mail/t/m_arch", excerpt: null }], people: [] },
   { id: "td_3", text: "交 Q1 招聘计划", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", source: "you", writer: "u1", created: at(8, 20), updated: at(8, 20), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [{ conv: "doc:weekly", message: "3", name: "周会纪要", href: null, excerpt: null }], people: [] },
+  { id: "td_4", text: "确认值班排班表", state: "open", item_id: null, matter: null, due: Date.UTC(2026, 11, 7, 8 - 8, 30, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 25), updated: at(8, 25), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "4", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
   { id: "td_done1", text: "确认预发环境配额", state: "done", item_id: "ST-190", matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-12-06", source: "you", writer: "u1", created: at(7, 30), updated: at(9, 15), closed: at(9, 15), kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
 ]
 
@@ -141,9 +142,23 @@ async function openChat({
   theme = "light",
   width = 1512,
   height = 982,
+  railPref = "0",
   todosSeed = baseTodos,
   extraItems = [],
   sessionsSeed = baseSessions,
+  digestBot = { schedule_id: "sched_digest", digest_state: { state: "running" } },
+  attentionSince = {
+    seen_at: NOW,
+    now: NOW,
+    away_ms: 0,
+    show: false,
+    done_count: 0,
+    new_todos_count: 0,
+    inferred_todos_count: 0,
+    new_decisions_count: 0,
+  },
+  calendarEvents = [],
+  calendarConnected = true,
   enableSse = false,
   initScript = null,
   initArg = null,
@@ -152,6 +167,8 @@ async function openChat({
   const todos = todosSeed.map((x) => ({ ...x }))
   const itemsPayload = [...baseItems, ...extraItems]
   const addedTodos = []
+  const todoStateRequests = []
+  const seenRequests = []
   const context = await browser.newContext({
     viewport: { width, height },
     colorScheme: theme,
@@ -164,12 +181,13 @@ async function openChat({
   await page.clock.setFixedTime(NOW)
   page.on("pageerror", (e) => errors.push(e.message))
 
-  await page.addInitScript(({ lang, theme }) => {
+  await page.addInitScript(({ lang, theme, railPref }) => {
     localStorage.setItem("steve-lang", lang)
     localStorage.setItem("steve-onboarded", "1")
     localStorage.setItem("steve-theme", theme)
-    localStorage.setItem("steve-chat-rail", "0")
-  }, { lang, theme })
+    if (railPref === "unset") localStorage.removeItem("steve-chat-rail")
+    else localStorage.setItem("steve-chat-rail", railPref)
+  }, { lang, theme, railPref })
   if (initScript) await page.addInitScript(initScript, initArg)
 
   await page.route((u) => u.pathname === "/auth/hello" || u.pathname.startsWith("/api/"), async (route) => {
@@ -222,7 +240,19 @@ async function openChat({
     if (path === "/api/conversations/channels") return json({ channels: [] })
     if (path === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
     if (path === "/api/calendar/sources") return json([])
-    if (path === "/api/calendar/events") return json({ range: { from: "2026-12-06 00:00", to: "2026-12-06 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: [], calendars: [] })
+    if (path === "/api/calendar/events") {
+      return json({
+        range: { from: "2026-12-06 00:00", to: "2026-12-07 24:00", tz: TZ, from_ms: 0, to_ms: 0 },
+        events: calendarEvents,
+        calendars: calendarConnected ? [{ id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] : [],
+      })
+    }
+    if (path === "/api/digest/bot") return json({ template: "", diagnostics: [], ...digestBot })
+    if (path === "/api/me/attention/since") return json(attentionSince)
+    if (path === "/api/me/attention/seen" && req.method() === "PUT") {
+      seenRequests.push({ method: req.method() })
+      return json({ seen_at: NOW })
+    }
     if (path === "/api/settings/models") {
       return json({
         steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null },
@@ -270,10 +300,12 @@ async function openChat({
     if (path.startsWith("/api/digest/todos/") && req.method() === "POST") {
       const id = path.split("/").pop()
       const body = req.postDataJSON()
+      todoStateRequests.push({ id, ...body })
       const found = todos.find((x) => x.id === id)
       if (found) {
         found.state = body.state
         found.closed = body.state === "done" ? NOW : null
+        found.updated = NOW
       }
       return json({ ok: true, change: `chg_${id}`, next: null })
     }
@@ -284,7 +316,7 @@ async function openChat({
   await page.goto(base + hash)
   if (hash === "/#/") await page.locator("[data-chat-page]").waitFor()
   else await page.locator("[data-slot=sidebar]").waitFor()
-  return { context, page, addedTodos }
+  return { context, page, addedTodos, todoStateRequests, seenRequests }
 }
 
 try {
@@ -301,21 +333,29 @@ try {
       assert.equal(await page.evaluate(() => document.cookie), "", "initial Chat load must not set cookies")
       const pane = page.locator("[data-chat-todos]")
       await pane.waitFor()
-      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      // `#1205` single-placement: today's td_1 & td_2 appear in Today · next (since rail=0), never in Left.Mine; td_3 & td_4 appear in Left.Mine
+      await pane.locator('[data-chat-todo-row="todo:td_3"]').waitFor()
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row="todo:td_1"]').count(), 0, "td_1 due today belongs in Today, not Mine")
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-todo-row="todo:td_2"]').count(), 0, "td_2 due today belongs in Today, not Mine")
+      await pane.locator('[data-chat-todos-today-next-row="td:td_1"]').waitFor()
+      await pane.locator('[data-chat-todos-today-next-row="td:td_2"]').waitFor()
       // Wait for lazy markdown chunk so "**47 分钟**" renders bold deterministically.
       await page.locator('[data-chat-page] [data-streamdown="strong"]').first().waitFor()
       await page.evaluate(() => document.fonts.ready)
 
-      // 4 groups and expected counts + icon rail items badge parity
+      // 4 groups and expected counts + icon rail items badge parity; Running starts collapsed
       assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "3")
-      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "2")
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
+      assert.equal(await pane.locator('[data-chat-todos-group="running"] [data-chat-todo-row]').count(), 0, "Running starts collapsed by default")
       assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "4")
       assert.equal((await pane.locator('[data-chat-todos-done-count]').innerText()).trim(), "4")
 
-      // Project tags BA, OH, WE and active subtitles (zero "没有在运行")
+      // Expand Running to inspect project tags BA, OH, WE and active subtitles (zero "没有在运行")
+      await pane.locator('[data-chat-todos-group-toggle="running"]').click()
+      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
       const paneText = await pane.innerText()
-      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "邮件", "周会纪要", "正在做", "等子任务完成"]) {
+      for (const expected of ["BA", "OH", "WE", "billing-api", "ops-handbook", "website", "日程", "周会纪要", "正在做", "等子任务完成"]) {
         assert.ok(paneText.includes(expected), `missing ${expected} in pane`)
       }
       assert.ok(!paneText.includes("没有在运行"), "running group must never show 没有在运行")
@@ -347,23 +387,23 @@ try {
 
       if (shots) await page.screenshot({ path: `${shots}/1512-filtermenu-light.png`, animations: "disabled" })
 
-      // Select billing-api: urgent folds, zero-match omits 0, hidden summary appears, badge and Done Today stay invariant
+      // Select billing-api: decide urgent folds, zero-match todo omits count & shows emptyFiltered, hidden summary appears, badge and Done Today stay invariant
       await menu.locator('[data-filter-option="project:proj_ba"]').click()
       await menu.waitFor({ state: "detached" })
       assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
       assert.equal((await pane.locator('[data-chat-todos-group-count="decide"]').innerText()).trim(), "2 · 另 1")
-      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "· 另 2")
+      assert.equal(await pane.locator('[data-chat-todos-group-count="todo"]').count(), 0, "zero-match todo group must omit 0 count")
+      await pane.locator("[data-chat-todos-empty]").waitFor()
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "1")
       assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3", "icon rail badge must ignore project filter")
       assert.equal((await pane.locator("[data-chat-todos-done-count]").innerText()).trim(), "4", "done today count stays global")
 
       const decideFold = pane.locator('[data-chat-todos-urgent-fold="decide"]')
       assert.ok((await decideFold.innerText()).includes("另有 1 件：下周三变更窗口"))
-      const todoFold = pane.locator('[data-chat-todos-urgent-fold="todo"]')
-      assert.ok((await todoFold.innerText()).includes("另有 2 条到期：看 OnCall 交接文档、回复李娜的架构评审邀请"))
+      assert.equal(await pane.locator('[data-chat-todos-urgent-fold="todo"]').count(), 0, "Left.Mine carries no urgent fold")
 
       const hiddenFooter = pane.locator("[data-chat-todos-hidden]")
-      assert.ok((await hiddenFooter.innerText()).includes("另 4 条没显示：其他项目\u00A02 · 不属于项目\u00A02"))
+      assert.ok((await hiddenFooter.innerText()).includes("另 5 条没显示：其他项目\u00A02 · 不属于项目\u00A03"))
 
       if (shots) await page.screenshot({ path: `${shots}/1512-filter-light.png`, animations: "disabled" })
 
@@ -373,7 +413,7 @@ try {
 
       // Reload persists selected project filter in active session!
       await page.reload()
-      await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
+      await pane.locator('[data-chat-todo-row="decision:dec_rate"]').waitFor()
       assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "project")
       assert.ok((await pane.locator("[data-chat-todos-filter-trigger]").innerText()).includes("billing-api"))
       assert.equal((await page.locator("[data-inbox-badge]").innerText()).trim(), "3")
@@ -382,7 +422,7 @@ try {
       await pane.locator("[data-chat-todos-filter-trigger]").click()
       await pane.locator('[data-filter-option="none"]').click()
       assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "none")
-      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "3")
+      assert.equal((await pane.locator('[data-chat-todos-group-count="todo"]').innerText()).trim(), "2")
       await pane.locator("[data-chat-todos-filter-clear]").click()
       assert.equal(await pane.locator("[data-chat-todos-filter-trigger]").getAttribute("data-filter-kind"), "all")
       assert.equal((await pane.locator('[data-chat-todos-group-count="running"]').innerText()).trim(), "4")
@@ -436,10 +476,13 @@ try {
       })
       assert.equal(focusedRowRing, true, "Tab onto todo row link reveals visible focus ring")
 
-      // Done Today drawer toggles cleanly
+      // Done Today drawer toggles cleanly (capped at DONE_VISIBLE_MAX=3 until expanded)
+      assert.equal(await pane.locator("[data-chat-todos-done-list]").count(), 0, "Done today starts collapsed")
       await pane.locator("[data-chat-todos-done-toggle]").click()
       const doneList = pane.locator("[data-chat-todos-done-list]")
       await doneList.waitFor()
+      assert.equal(await doneList.locator("[data-chat-todo-row]").count(), 3)
+      await pane.locator('[data-chat-todos-overflow="done"]').click()
       assert.equal(await doneList.locator("[data-chat-todo-row]").count(), 4)
       await pane.locator("[data-chat-todos-done-toggle]").click()
       await doneList.waitFor({ state: "detached" })
@@ -449,7 +492,7 @@ try {
       const quickInput = pane.locator("[data-chat-todos-quickadd] [data-quick-input]")
       await quickInput.fill("明天 14:00 核对灰度指标")
       await quickInput.press("Enter")
-      await pane.locator('[data-chat-todo-row="todo:td_new_5"]').waitFor()
+      await pane.locator('[data-chat-todo-row="todo:td_new_6"]').waitFor()
       assert.equal(addedTodos.length, 1)
     } finally {
       await context.close()
@@ -464,7 +507,7 @@ try {
       state: "open",
       item_id: "ST-205",
       matter: null,
-      due: at(10 + i, 0),
+      due: at(10 + i, 0) + 2 * 24 * 60 * 60_000,
       due_quote: null,
       due_kind: "time",
       due_date: null,
@@ -516,7 +559,13 @@ try {
         assert.equal(await page.locator("[data-chat-todos]").isVisible(), true)
         assert.equal(await page.locator("[data-slot=sidebar]").getAttribute("data-state"), "collapsed")
       } else {
-        assert.equal(await page.locator("[data-chat-todos]").isVisible(), false, "mobile keeps existing mobile chat layout")
+        assert.equal(await page.locator("[data-chat-todos]").isVisible(), false, "desktop left aside stays hidden on mobile")
+        const mobileStack = page.locator("[data-mobile-attention-stack]")
+        await mobileStack.waitFor()
+        assert.equal(await mobileStack.isVisible(), true, "mobile renders single-column attention stack above chat")
+        const stackTop = await mobileStack.evaluate((el) => el.getBoundingClientRect().top)
+        const chatTop = await page.locator("[data-chat-scroll]").evaluate((el) => el.getBoundingClientRect().top)
+        assert.ok(stackTop <= chatTop + 1, "mobile attention stack sits above conversation")
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
         assert.equal(overflow, 0, "no mobile horizontal overflow")
       }
@@ -534,10 +583,14 @@ try {
     const { context, page } = await openChat({ lang: "en", width: 1512, height: 982, extraItems: [idleItemEn] })
     try {
       const pane = page.locator("[data-chat-todos]")
-      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      await pane.locator('[data-chat-todo-row="todo:td_3"]').waitFor()
       const headerTxt = await pane.locator("[data-chat-todos-header]").innerText()
       assert.equal(headerTxt.includes("All todos"), false, "header must omit redundant All todos title")
       assert.ok(headerTxt.includes("All projects"), `header must keep All projects filter, got: ${headerTxt}`)
+      assert.equal(await pane.locator('[data-chat-todo-row="item:ST-209"]').count(), 0, "idle group starts collapsed by default")
+      await pane.locator('[data-chat-todos-group-toggle="running"]').click()
+      await pane.locator('[data-chat-todos-group-toggle="idle"]').click()
+      await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
       const txt = await pane.innerText()
       for (const word of ["All projects", "Decisions", "My todos", "In progress", "No one on it", "Done today", "All items"]) {
         assert.ok(txt.includes(word), `missing English label ${word}`)
@@ -560,6 +613,9 @@ try {
     const { context: zhCtx, page: zhPage } = await openChat({ lang: "zh-CN", width: 1512, height: 982, extraItems: [idleItemZh] })
     try {
       const pane = zhPage.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todo-row="todo:td_3"]').waitFor()
+      assert.equal(await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').count(), 0, "zh-CN idle group starts collapsed")
+      await pane.locator('[data-chat-todos-group-toggle="idle"]').click()
       await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
       const zhHeaderTxt = await pane.locator("[data-chat-todos-header]").innerText()
       assert.equal(zhHeaderTxt.includes("全部待办"), false, "zh-CN header must omit 全部待办")
@@ -685,6 +741,7 @@ try {
     })
     try {
       const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-todos-group-toggle="running"]').click()
       await pane.locator('[data-chat-todo-row="item:ST-205"]').waitFor()
       await pane.locator('[data-chat-todo-row="item:ST-206"]').waitFor()
       await pane.locator('[data-chat-todo-row="session:sess_stand_run"]').waitFor()
@@ -792,7 +849,7 @@ try {
     const { context, page } = await openChat({ width: 1512, height: 982, initScript })
     try {
       const pane = page.locator("[data-chat-todos]")
-      await pane.locator('[data-chat-todo-row="todo:td_1"]').waitFor()
+      await pane.locator('[data-chat-todo-row="todo:td_3"]').waitFor()
 
       const trigger = pane.locator("[data-chat-todos-filter-trigger]")
       await trigger.click()
@@ -841,8 +898,184 @@ try {
     }
   }
 
+  // 8. #1205 P1 Acceptance: Mine unbound/paused states, inferred + multi-account + goal n/m + Not mine, Away banner (>=30m vs <30m), 1066px Today · next
+  {
+    const { context, page } = await openChat({
+      width: 1512,
+      height: 982,
+      todosSeed: [],
+      digestBot: { schedule_id: null, digest_state: { state: "unbound" } },
+    })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator("[data-chat-todos-digest-unbound]").waitFor()
+      assert.equal(await pane.locator("[data-chat-todos-digest-setup]").getAttribute("href"), "#/auto/schedules")
+    } finally {
+      await context.close()
+    }
+
+    const pausedCtx = await openChat({
+      width: 1512,
+      height: 982,
+      todosSeed: [],
+      digestBot: { schedule_id: "sched_digest", digest_state: { state: "paused", reason: "Schedule disabled" } },
+    })
+    try {
+      const pausedEl = pausedCtx.page.locator("[data-chat-todos-digest-paused]")
+      await pausedEl.waitFor()
+      assert.ok((await pausedEl.innerText()).includes("Schedule disabled"), "paused Mine state must show pause reason")
+    } finally {
+      await pausedCtx.context.close()
+    }
+
+    const inferredTodo = {
+      id: "td_inf_acc",
+      text: "补充商户限流压测报告",
+      state: "open",
+      item_id: null,
+      matter: null,
+      due: null,
+      due_quote: null,
+      due_kind: "date",
+      due_date: "2026-12-08",
+      source: "steve",
+      writer: "bot_digest",
+      created: NOW - 20 * 60_000,
+      updated: NOW - 20 * 60_000,
+      closed: null,
+      kind: "todo",
+      parent: null,
+      target_date: null,
+      remind_at: null,
+      snooze_until: null,
+      block_event: null,
+      pri: 1,
+      star: false,
+      recur: null,
+      progress: null,
+      sources: [{ conv: "mail_thread:m_ext", message: "1", name: "邮件", href: "#/mail/t/m_ext", excerpt: null, account: { id: "conn_work", label: "Work", adapter: "mail" } }],
+      people: [],
+    }
+    const goalTodo = {
+      id: "td_goal_p1",
+      text: "Q4 稳定性收口",
+      state: "open",
+      item_id: null,
+      matter: null,
+      due: null,
+      due_quote: null,
+      due_kind: null,
+      due_date: null,
+      source: "you",
+      writer: "u1",
+      created: NOW - 30 * 60_000,
+      updated: NOW - 30 * 60_000,
+      closed: null,
+      kind: "goal",
+      parent: null,
+      target_date: "2026-12-20",
+      remind_at: null,
+      snooze_until: null,
+      block_event: null,
+      pri: 2,
+      star: false,
+      recur: null,
+      progress: { done: 2, total: 5 },
+      sources: [],
+      people: [],
+    }
+    const infCtx = await openChat({
+      width: 1512,
+      height: 982,
+      todosSeed: [inferredTodo, goalTodo],
+      attentionSince: {
+        seen_at: NOW - 2 * 60 * 60_000,
+        now: NOW,
+        away_ms: 2 * 60 * 60_000,
+        show: true,
+        done_count: 3,
+        new_todos_count: 2,
+        inferred_todos_count: 1,
+        new_decisions_count: 1,
+      },
+    })
+    try {
+      const { page, todoStateRequests, seenRequests } = infCtx
+      const pane = page.locator("[data-chat-todos]")
+      const infRow = pane.locator('[data-chat-todo-row="todo:td_inf_acc"]')
+      await infRow.waitFor()
+      await infRow.locator("[data-chat-todo-inferred]").waitFor()
+      assert.equal(await infRow.locator("[data-chat-todo-source-link]").getAttribute("href"), "#/mail/t/m_ext")
+      assert.equal((await infRow.locator('[data-source-account="conn_work"]').innerText()).trim(), "Work")
+      const checkRingClass = await infRow.locator('[data-chat-todo-complete="td_inf_acc"] span').getAttribute("class")
+      assert.ok(checkRingClass?.includes("border-dashed"), `expected dashed check border, got: ${checkRingClass}`)
+
+      const goalRow = pane.locator('[data-chat-todo-row="todo:td_goal_p1"]')
+      await goalRow.waitFor()
+      assert.equal((await goalRow.locator("[data-todo-goal-progress]").innerText()).trim(), "2/5")
+
+      const awayBanner = pane.locator("[data-attention-away]")
+      await awayBanner.waitFor()
+      const awayText = await awayBanner.innerText()
+      assert.ok(awayText.includes("3 件完成") && awayText.includes("2 条新待办（1 条推断）") && awayText.includes("1 件待决定"), `unexpected away text: ${awayText}`)
+      await awayBanner.locator("[data-attention-away-dismiss]").click()
+      await awayBanner.waitFor({ state: "detached" })
+      assert.equal(seenRequests.length, 1, "dismissing away banner must call PUT /api/me/attention/seen")
+
+      await infRow.locator('[data-todo-not-mine="td_inf_acc"]').click()
+      await infRow.waitFor({ state: "detached" })
+      assert.deepEqual(
+        todoStateRequests.map((r) => ({ id: r.id, state: r.state, reason: r.reason })),
+        [{ id: "td_inf_acc", state: "dropped", reason: "not_mine" }],
+      )
+    } finally {
+      await infCtx.context.close()
+    }
+
+    const shortAwayCtx = await openChat({
+      width: 1512,
+      height: 982,
+      todosSeed: [goalTodo],
+      attentionSince: {
+        seen_at: NOW - 10 * 60_000,
+        now: NOW,
+        away_ms: 10 * 60_000,
+        show: false,
+        done_count: 1,
+        new_todos_count: 0,
+        inferred_todos_count: 0,
+        new_decisions_count: 0,
+      },
+    })
+    try {
+      await shortAwayCtx.page.locator('[data-chat-todo-row="todo:td_goal_p1"]').waitFor()
+      assert.equal(await shortAwayCtx.page.locator("[data-attention-away]").count(), 0, "away < 30m must stay hidden")
+    } finally {
+      await shortAwayCtx.context.close()
+    }
+
+    const calEvents1066 = [
+      { id: "ev_11", meeting_id: "m_11", calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" }, title: "架构对齐", all_day: false, start_ms: at(11, 0), end_ms: at(11, 45), start: "2026-12-06 11:00", end: "2026-12-06 11:45", status: "confirmed", busy_only: false, location: "Room A", version: 1 },
+      { id: "ev_13", meeting_id: "m_13", calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" }, title: "容灾演练", all_day: false, start_ms: at(13, 30), end_ms: at(14, 15), start: "2026-12-06 13:30", end: "2026-12-06 14:15", status: "confirmed", busy_only: false, location: "Room B", version: 1 },
+      { id: "ev_15", meeting_id: "m_15", calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" }, title: "结算评审", all_day: false, start_ms: at(15, 30), end_ms: at(16, 15), start: "2026-12-06 15:30", end: "2026-12-06 16:15", status: "confirmed", busy_only: false, location: "Zoom", version: 1 },
+    ]
+    const ctx1066 = await openChat({ width: 1066, height: 800, railPref: "unset", calendarEvents: calEvents1066 })
+    try {
+      const { page } = ctx1066
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator("[data-chat-todos-today-next]").waitFor()
+      assert.equal(await page.locator('[data-rail="aside"]').count(), 0, "1066px right rail starts closed")
+      const compactCount = await pane.locator("[data-chat-todos-today-next-row]").count()
+      assert.equal(compactCount, 2, "1066px Today · next caps compact pointer rows at TODAY_UPCOMING_COMPACT=2")
+      await pane.locator("[data-chat-todos-today-next-trigger]").click()
+      await page.locator('[data-rail-overlay="true"] [data-chat-right-panel="today"]').waitFor()
+    } finally {
+      await ctx1066.context.close()
+    }
+  }
+
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus", "p1-1205-states-away-1066"] }))
 } finally {
   for (const res of sseClients) res.destroy()
   sseServer.close()

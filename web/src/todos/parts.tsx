@@ -12,7 +12,7 @@ import { t as t_, useT } from "@/i18n"
 import { monthDayShort, weekday } from "@/i18n/format"
 import { emit, newItem, st, toast } from "@/store"
 import { Card, go, Status } from "@/ui"
-import { change, loadTodos, todosApi } from "./data"
+import { applyOptimisticTodoState, change, loadTodos, todosApi } from "./data"
 import { dateOf, dayOf, dueWhen, handClientId, isSnoozed, parseQuick, snoozeChoices, type Goal, type Todo, type Token } from "./model"
 
 /* ───────── a deadline in words ───────── */
@@ -112,9 +112,18 @@ export async function handToBot(x: Todo) {
     await loadTodos()
   } finally { st.pendingActions.delete(key); emit() }
 }
-export const complete = (x: Todo, done: boolean) =>
-  change(todosApi.state(x.id, done ? "done" : "open"), done ? t_(x.recur ? "todos:toast.doneNext" : "todos:toast.done", { text: x.text }) : t_("todos:toast.reopened"))
+export const complete = (x: Todo, done: boolean) => {
+  applyOptimisticTodoState(x.id, done ? "done" : "open", Date.now())
+  return change(todosApi.state(x.id, done ? "done" : "open"), done ? t_(x.recur ? "todos:toast.doneNext" : "todos:toast.done", { text: x.text }) : t_("todos:toast.reopened"))
+}
 export const drop = (x: Todo) => change(todosApi.state(x.id, "dropped"), t_("todos:toast.dropped", { text: x.text }))
+export const dropNotMine = (x: Todo) => {
+  applyOptimisticTodoState(x.id, "dropped", Date.now())
+  return change(
+    todosApi.state(x.id, "dropped", { reason: "not_mine" }),
+    t_("todos:toast.notMine", { text: x.text }),
+  )
+}
 export const snooze = (x: Todo, until: number | null) => change(todosApi.patch(x.id, { snooze_until: until }), until ? t_("todos:toast.snoozed") : t_("todos:toast.unsnoozed"))
 export const setStar = (x: Todo, star: boolean) => change(todosApi.patch(x.id, { star }))
 
