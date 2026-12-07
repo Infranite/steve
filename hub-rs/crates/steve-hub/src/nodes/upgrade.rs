@@ -120,6 +120,34 @@ impl std::fmt::Display for UpgradeStartError {
 
 impl std::error::Error for UpgradeStartError {}
 
+/// Typed upgrade eligibility returned by [`Upgrades::assess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeAssessment {
+    Outdated,
+    Current,
+    Manual,
+    Unknown,
+    HubDevBuild,
+}
+
+impl UpgradeAssessment {
+    /// Whether the Hub can initiate an upgrade from this assessment.
+    pub const fn can_upgrade(self) -> bool {
+        matches!(self, Self::Outdated)
+    }
+
+    /// Closed wire reason code for `GET /api/nodes` upgrade views.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Outdated => "outdated",
+            Self::Current => "current",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+            Self::HubDevBuild => "hub_dev_build",
+        }
+    }
+}
+
 /// Read buffer size when re-hashing an existing cached upgrade archive inside `spawn_blocking`:
 /// 256 KiB amortizes read syscalls across ~100 MB archives, aligns with streaming chunk scale,
 /// and keeps per-blocking-task heap allocation small.
@@ -660,23 +688,25 @@ impl Upgrades {
     }
 
     /// Whether the Hub could upgrade `node` now, and why not.
-    pub fn assess(&self, seen: Option<&Seen>) -> (bool, &'static str) {
+    pub fn assess(&self, seen: Option<&Seen>) -> UpgradeAssessment {
         let Some(hub) = &self.hub else {
-            return (false, "hub_dev_build");
+            return UpgradeAssessment::HubDevBuild;
         };
         let Some(seen) = seen else {
-            return (false, "unknown");
+            return UpgradeAssessment::Unknown;
         };
         if !seen.upgradable {
-            return (false, "manual");
+            return UpgradeAssessment::Manual;
         }
         match &seen.build {
-            None => (false, "unknown"),
+            None => UpgradeAssessment::Unknown,
             Some(b) if upgrade_bridge::refuse_downgrade(&b.version, &hub.version).is_err() => {
-                (false, "manual")
+                UpgradeAssessment::Manual
             }
-            Some(b) if b.version == hub.version && b.commit == hub.commit => (false, "current"),
-            Some(_) => (true, "outdated"),
+            Some(b) if b.version == hub.version && b.commit == hub.commit => {
+                UpgradeAssessment::Current
+            }
+            Some(_) => UpgradeAssessment::Outdated,
         }
     }
 
@@ -703,14 +733,12 @@ impl Upgrades {
         if seen.generation != expected_gen {
             return Err(UpgradeStartError::Offline);
         }
-        let (ok, why) = self.assess(Some(&seen));
-        if !ok {
-            return Err(match why {
-                "hub_dev_build" => UpgradeStartError::HubDevBuild,
-                "manual" => UpgradeStartError::Manual,
-                "current" => UpgradeStartError::Current,
-                _ => UpgradeStartError::Unknown,
-            });
+        match self.assess(Some(&seen)) {
+            UpgradeAssessment::Outdated => {}
+            UpgradeAssessment::HubDevBuild => return Err(UpgradeStartError::HubDevBuild),
+            UpgradeAssessment::Manual => return Err(UpgradeStartError::Manual),
+            UpgradeAssessment::Current => return Err(UpgradeStartError::Current),
+            UpgradeAssessment::Unknown => return Err(UpgradeStartError::Unknown),
         }
         let build = seen.build.ok_or(UpgradeStartError::Unknown)?;
         let op = format!(
@@ -1501,7 +1529,7 @@ impl Upgrades {
                 let hub = hub.clone();
                 async move {
                     let seen = me.look(&n.node_id).await;
-                    if policy != "auto" || !me.assess(seen.as_ref()).0 {
+                    if policy != "auto" || !me.assess(seen.as_ref()).can_upgrade() {
                         return;
                     }
                     let (store, node_id) = (me.store.clone(), n.node_id.clone());
@@ -1594,7 +1622,7 @@ impl Upgrades {
                 || probe_failed
                 || now().saturating_sub(s.at) > BUILD_PROBE_FRESH_MS
         });
-        let (can, why) = self.assess(seen.as_ref().filter(|s| generation_matches(s)));
+        let assessment = self.assess(seen.as_ref().filter(|s| generation_matches(s)));
         let link_mode = link.link_mode;
         let protocol_older = link.protocol_older;
         let transfer = latest
@@ -1620,8 +1648,8 @@ impl Upgrades {
             "stale": stale,
             "policy": node.upgrade_policy.clone().unwrap_or_else(|| default.to_string()),
             "own_policy": node.upgrade_policy,
-            "can": can,
-            "reason": why,
+            "can": assessment.can_upgrade(),
+            "reason": assessment.as_code(),
             "link_mode": link_mode,
             "protocol_older": protocol_older,
             "latest": latest_view,
@@ -4292,7 +4320,7 @@ mod tests {
         let seen_none = dev_none.up.look("n_a").await;
         assert_eq!(
             dev_none.up.assess(seen_none.as_ref()),
-            (false, "hub_dev_build")
+            UpgradeAssessment::HubDevBuild
         );
         dev_none.up.sweep().await;
         assert!(dev_none.node.staged_upgrades().is_empty());
@@ -5873,5 +5901,65 @@ mod tests {
         };
         assert_eq!(count_for("stale_generation"), 2, "\n{rendered}");
         assert_eq!(count_for("ok"), 0, "\n{rendered}");
+    }
+
+    #[test]
+    fn assess_returns_typed_variants_and_codes() {
+        let dev = fixture(true, None, 1000);
+        assert_eq!(dev.up.assess(None), UpgradeAssessment::HubDevBuild);
+        assert!(!UpgradeAssessment::HubDevBuild.can_upgrade());
+        assert_eq!(UpgradeAssessment::HubDevBuild.as_code(), "hub_dev_build");
+
+        let rel = fixture(true, Some(build("2.0.0", 'b')), 1000);
+        assert_eq!(rel.up.assess(None), UpgradeAssessment::Unknown);
+        let no_build = Seen {
+            generation: 1,
+            upgradable: true,
+            build: None,
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&no_build)), UpgradeAssessment::Unknown);
+        assert!(!UpgradeAssessment::Unknown.can_upgrade());
+        assert_eq!(UpgradeAssessment::Unknown.as_code(), "unknown");
+
+        let not_upgradable = Seen {
+            generation: 1,
+            upgradable: false,
+            build: Some(build("1.0.0", 'a')),
+            at: 1,
+        };
+        assert_eq!(
+            rel.up.assess(Some(&not_upgradable)),
+            UpgradeAssessment::Manual
+        );
+        let newer_node = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("3.0.0", 'c')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&newer_node)), UpgradeAssessment::Manual);
+        assert!(!UpgradeAssessment::Manual.can_upgrade());
+        assert_eq!(UpgradeAssessment::Manual.as_code(), "manual");
+
+        let current = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("2.0.0", 'b')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&current)), UpgradeAssessment::Current);
+        assert!(!UpgradeAssessment::Current.can_upgrade());
+        assert_eq!(UpgradeAssessment::Current.as_code(), "current");
+
+        let outdated = Seen {
+            generation: 1,
+            upgradable: true,
+            build: Some(build("1.0.0", 'a')),
+            at: 1,
+        };
+        assert_eq!(rel.up.assess(Some(&outdated)), UpgradeAssessment::Outdated);
+        assert!(UpgradeAssessment::Outdated.can_upgrade());
+        assert_eq!(UpgradeAssessment::Outdated.as_code(), "outdated");
     }
 }

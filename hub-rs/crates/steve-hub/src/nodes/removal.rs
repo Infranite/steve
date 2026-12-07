@@ -144,6 +144,31 @@ struct RemovalSeen {
     can: bool,
 }
 
+/// Typed self-removal eligibility returned by [`Removals::assess`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalAssessment {
+    Ok,
+    Offline,
+    Manual,
+    Unknown,
+    Local,
+    Unpaired,
+}
+
+impl RemovalAssessment {
+    /// Closed wire reason code for `GET /api/nodes` removal views.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Offline => "offline",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+            Self::Local => "local",
+            Self::Unpaired => "unpaired",
+        }
+    }
+}
+
 pub struct Removals {
     store: Store,
     fleet: Arc<dyn Fleet>,
@@ -296,23 +321,21 @@ impl Removals {
         Some(can)
     }
 
-    /// Whether the Hub could ask `node` to remove itself now, and why not: `ok`, `offline`,
-    /// `manual` (it cannot: run [`MANUAL_COMMAND`] there), `unknown` (not asked yet on this link
-    /// generation), `local` (the Hub's own) or `unpaired`.
-    pub fn assess(&self, node: &NodeRow, link: &super::LinkSnapshot) -> &'static str {
+    /// Whether the Hub could ask `node` to remove itself now, and why not.
+    pub fn assess(&self, node: &NodeRow, link: &super::LinkSnapshot) -> RemovalAssessment {
         if node.local {
-            return "local";
+            return RemovalAssessment::Local;
         }
         if !matches!(node.state.as_str(), "active" | "paused") {
-            return "unpaired";
+            return RemovalAssessment::Unpaired;
         }
         let Some(generation) = link.generation else {
-            return "offline";
+            return RemovalAssessment::Offline;
         };
         match self.seen_for_generation(&node.node_id, generation) {
-            None => "unknown",
-            Some(false) => "manual",
-            Some(true) => "ok",
+            None => RemovalAssessment::Unknown,
+            Some(false) => RemovalAssessment::Manual,
+            Some(true) => RemovalAssessment::Ok,
         }
     }
 
@@ -609,7 +632,7 @@ impl Removals {
         latest: Option<&RemovalRow>,
     ) -> Value {
         json!({
-            "reason": self.assess(node, link),
+            "reason": self.assess(node, link).as_code(),
             "latest": latest,
             "command": MANUAL_COMMAND,
             "grace_secs": self.timing.grace.as_secs(),
@@ -1124,5 +1147,55 @@ mod tests {
             0,
             "discarded probes must never increment outcome=\"ok\":\n{rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn assess_returns_typed_variants_and_codes() {
+        let f = fixture(true);
+        let mut node = f
+            .store
+            .read(|c| store_nodes::get(c, "n_a"))
+            .unwrap()
+            .unwrap();
+        let live_snap = f.fleet.link_snapshot("n_a");
+
+        node.local = true;
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Local);
+        assert_eq!(RemovalAssessment::Local.as_code(), "local");
+
+        node.local = false;
+        node.state = "revoked".into();
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Unpaired);
+        assert_eq!(RemovalAssessment::Unpaired.as_code(), "unpaired");
+
+        node.state = "active".into();
+        assert_eq!(
+            f.rm.assess(&node, &super::super::LinkSnapshot::offline()),
+            RemovalAssessment::Offline
+        );
+        assert_eq!(RemovalAssessment::Offline.as_code(), "offline");
+
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Unknown);
+        assert_eq!(RemovalAssessment::Unknown.as_code(), "unknown");
+
+        f.rm.seen.lock().unwrap().insert(
+            "n_a".into(),
+            RemovalSeen {
+                generation: 1,
+                can: false,
+            },
+        );
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Manual);
+        assert_eq!(RemovalAssessment::Manual.as_code(), "manual");
+
+        f.rm.seen.lock().unwrap().insert(
+            "n_a".into(),
+            RemovalSeen {
+                generation: 1,
+                can: true,
+            },
+        );
+        assert_eq!(f.rm.assess(&node, &live_snap), RemovalAssessment::Ok);
+        assert_eq!(RemovalAssessment::Ok.as_code(), "ok");
     }
 }
