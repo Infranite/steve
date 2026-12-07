@@ -161,6 +161,7 @@ CREATE TABLE connections (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     account_id TEXT,
     status TEXT NOT NULL DEFAULT 'ok',
+    adapter TEXT,
     account_mode TEXT CHECK (account_mode IS NULL OR account_mode IN ('bot', 'delegated_user')),
     tenant_kind TEXT CHECK (tenant_kind IS NULL OR tenant_kind IN ('enterprise', 'personal', 'community', 'unknown')),
     tenant_name TEXT,

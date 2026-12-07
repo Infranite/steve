@@ -753,9 +753,11 @@ fn stat_rebuilds_and_foreign_bot_round_trip(f: &mut Fixture) -> Result<()> {
                  ('a-ext-kind', 'w', 'p-ext-kind', 'app_bot'),
                  ('a-ext-contact', 'w', 'p-ext-contact', 'other'),
                  ('a-ext-type', 'w', 'p-ext-type', 'other');
-             INSERT INTO connections (id, workspace_id, account_id, status) VALUES
-                 ('conn-ok', 'w', 'a-own-ok-bot', 'ok'),
-                 ('conn-err', 'w', 'a-own-err-bot', 'error');
+             INSERT INTO connections (id, workspace_id, account_id, status, adapter) VALUES
+                 ('conn-ok', 'w', 'a-own-ok-bot', 'ok', NULL),
+                 ('conn-err', 'w', 'a-own-err-bot', 'error', NULL),
+                 ('conn-gh-ok', 'w', NULL, 'ok', 'github'),
+                 ('conn-mail-revoked', 'w', NULL, 'revoked', 'gmail');
              INSERT INTO space_members (workspace_id, space_id, account_id, role, joined) VALUES
                  ('w', 'sp-clean', 'a-human', 'member', 1),
                  ('w', 'sp-clean', 'a-sender-bot', 'bot', 2),
@@ -805,6 +807,12 @@ fn stat_rebuilds_and_foreign_bot_round_trip(f: &mut Fixture) -> Result<()> {
             "sp-ext-type",
             "a-sender-bot"
         )?);
+        let mut conns = super::super::connections::Connections::new(r);
+        assert!(!conns.has_active_adapter("w", &[])?);
+        assert!(conns.has_active_adapter("w", &["github"])?);
+        assert!(!conns.has_active_adapter("w", &["gmail"])?);
+        assert!(conns.has_active_adapter("w", &["gmail", "github"])?);
+        assert!(!conns.has_active_adapter("w-other", &["github"])?);
         Ok(())
     })
 }
@@ -844,6 +852,23 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
     assert_eq!(bot_values.0.len(), 9);
     assert_eq!(bot_values.0[8], sea_query::Value::BigInt(Some(1)));
     for value in &bot_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (adapter_sql, adapter_values) = Dialect::Postgres.render(
+        &super::super::connections::has_active_adapter_query("w", &["github", "gmail"]),
+    )?;
+    assert!(
+        adapter_sql.contains(r#"SELECT 1 FROM "connections""#),
+        "expected literal 1 in Connections::has_active_adapter SQL: {adapter_sql}"
+    );
+    assert!(
+        !adapter_sql.contains("SELECT $"),
+        "Connections::has_active_adapter must not bind SELECT parameter on PG: {adapter_sql}"
+    );
+    assert_eq!(adapter_values.0.len(), 5);
+    assert_eq!(adapter_values.0[4], sea_query::Value::BigInt(Some(1)));
+    for value in &adapter_values.0 {
         super::Param::try_from(value)?;
     }
 
