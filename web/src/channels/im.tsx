@@ -14,7 +14,9 @@ import { partyActor } from "@/actor"
 import { ChannelMessageBody, isStandaloneCardMessage } from "@/channels/message-body"
 import { activeFocusFallback, isOwnedDraftAnchor, isOwnedDraftRecord } from "@/channels/conversation-link"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
-import { ChatRail, IM_RAIL_TRIGGER, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
+import { RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
+import { resolveTodayTz } from "@/calendar/model"
+import { ChatRightRail } from "@/thread/chat-right-rail"
 import { useSpaceLive } from "@/data/live"
 import { CHAT_COLUMN_MAX_W, ChatHeaderBar } from "@/chat-view"
 import { ActorAvatar } from "@/components/actor-avatar"
@@ -28,7 +30,7 @@ import { hm as clock } from "@/i18n/format"
 import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { useMe } from "@/mine"
-import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
+import { discardOut, st, tm, useHubEvents, useShellSelector, useUserTimezone, type Msg } from "@/store"
 import { answersOf, canStopHandling, conversationPreview, handlingWorthSaying, imTimeline, outStatusText, pendingStatusLabel, shouldAutoLoadOlder, shouldStayPinnedBottom, type ImItem } from "@/thread/channel-record"
 import { ConversationDraft, HandlingLine, ImReadOnly, NewerRecords, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation, useUndoCountdown } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
@@ -198,6 +200,9 @@ type ListScope = { kind: "pending" } | { kind: "all" } | { kind: "conn"; id: str
 
 const scopeHref = (s: ListScope) => (s.kind === "conn" ? "#/im/" + encodeURIComponent(s.id) : "#/im")
 
+const NOOP_SELECT_TAB = () => {}
+const NOOP_CLEAR_TARGET = () => {}
+
 /** `#/im` (all chats), `#/im/<connection>` (its chats), or `#/c/<space>[?m=<id>]` (one chat, optionally anchored to a message) */
 export default function ImPage({ connection, space, focusMessage }: { connection?: string; space?: string; focusMessage?: string }) {
   const t = useT()
@@ -234,17 +239,19 @@ export default function ImPage({ connection, space, focusMessage }: { connection
   }, [connection, space, conversation.data, conversation.error])
   /* an account no longer seen: back to Steve rather than an empty page */
   useEffect(() => { if (connection && channels && !channels.some((c) => c.connection === connection)) go("#/") }, [connection, channels])
+  const userTz = useUserTimezone()?.effective || ""
+  const todayTz = resolveTodayTz(userTz)
   const tabCurrent = listScope.kind === "conn" ? listScope.id : listScope.kind === "all" ? "all" : ""
   const listConn = listScope.kind === "conn" ? listScope.id : listScope.kind === "all" ? "" : undefined
   const backHref = scopeHref(listScope)
   const cameFromList = !!space && openedFromList.current?.space === space && openedFromList.current.fromList
   return (
-    <div className="flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page data-im-page data-chat-conversation={space?.replace(/^chan:/, "")}
+    <div className="relative flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page data-im-page data-chat-conversation={space?.replace(/^chan:/, "")}
       data-chat-conversation-ready={space ? !!conversation.data && !conversation.loading && !conversation.error : undefined}>
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <ChatHeaderBar
           tabs={channels?.length ? <ChannelTabs channels={channels} current={tabCurrent} /> : undefined}
-          actions={<RailToggle spec={IM_RAIL_TRIGGER} />}
+          actions={<RailToggle />}
         />
         {channelsError && <div role="alert" className="flex items-center gap-2 px-4 type-footnote text-destructive sm:px-6">{channelsError}<Button size="xs" variant="ghost" onClick={retry}>{t("common:action.retry")}</Button></div>}
         <div className="flex min-h-0 min-w-0 flex-1">
@@ -259,7 +266,12 @@ export default function ImPage({ connection, space, focusMessage }: { connection
             : <div className="flex min-w-0 flex-1 items-center justify-center" data-im-empty><Empty icon={<MessagesSquareIcon />} title={t("thread:conv.pickOne")} /></div>)}
         </div>
       </div>
-      <ChatRail />
+      <ChatRightRail
+        selectedTarget={null}
+        onSelectTab={NOOP_SELECT_TAB}
+        onClearTarget={NOOP_CLEAR_TARGET}
+        tz={todayTz}
+      />
     </div>
   )
 }

@@ -3,7 +3,7 @@ import { lazyView } from "@/lazy"
 import { useEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
-import { CHAT_SIDEBAR_COOKIE_NAME, SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Input } from "@/components/ui/input"
@@ -428,10 +428,10 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      {/* Chat defaults collapsed via sidebar_state_chat so the todos pane + chat stay roomy; other pages default
-       * expanded via sidebar_state; Settings locks expanded without overwriting either cookie. */}
+      {/* Chat defaults collapsed in memory only (reset on reload/re-entry); other pages persist via
+       * sidebar_state; Settings locks expanded without overwriting sidebar_state. */}
       <SidebarProvider
-        cookieName={inChat ? CHAT_SIDEBAR_COOKIE_NAME : SIDEBAR_COOKIE_NAME}
+        cookieName={inChat ? null : SIDEBAR_COOKIE_NAME}
         defaultOpen={!inChat}
         open={inSettings ? true : undefined}
         className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]"
