@@ -591,7 +591,7 @@ Legacy non-Node sessions have no such collector; when their persisted lifecycle 
 
 `GET /api/stats/summary` carries a `delivery` object. It counts, for the range and the project and Bot filters:
 
-- `sessions_per_item` (sessions opened by items done in the range);
+- `sessions_per_item` (sessions opened by items done in the range, excluding auto-generated GitHub analysis reports);
 - `invalidations` (closings invalidated, by reason), `merged` and `accept_to_merge`, `rejected`, `rejects` (by reason), `delivered` and `reject_rate`;
 - `reply_latency` (a channel message stored → its first reply sent; workspace only) and `first_tool` (a session's start → its first tool call; `no_tool` made none).
 

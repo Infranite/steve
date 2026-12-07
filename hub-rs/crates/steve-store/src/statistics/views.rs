@@ -5,7 +5,7 @@ use sea_query::{
 use serde::Serialize;
 
 use super::items::decision_row;
-use super::reports::{dimensions, join_items, range};
+use super::reports::{dimensions, exclude_analysis_reports, join_items, range};
 use super::{
     DecisionReads, DecisionRow, Entity, ItemHistory, ItemStats, MarkReads, ReportScope,
     SessionReads, TurnReads, UsageReads,
@@ -136,23 +136,29 @@ impl<C: Read> ItemHistory<'_, C> {
     }
 }
 
+pub(super) fn completed_at_query(scope: ReportScope<'_>) -> SelectStatement {
+    let mut q = Query::select();
+    q.distinct()
+        .columns([
+            ("m", "item_id"),
+            ("m", "ts"),
+            ("i", "bot_id"),
+            ("i", "project_id"),
+        ])
+        .from_as("item_marks", "m")
+        .and_where(Expr::col(("m", "workspace_id")).eq(scope.ws))
+        .and_where(Expr::col(("m", "kind")).eq("status"))
+        .and_where(Expr::col(("m", "to_v")).eq("completed"))
+        .and_where(range(Expr::col(("m", "ts")), scope))
+        .order_by(("m", "ts"), Order::Asc);
+    join_items(&mut q, "m", scope);
+    exclude_analysis_reports(&mut q, "i");
+    q
+}
+
 impl<C: Read> MarkReads<'_, C> {
     pub fn completed_at(&mut self, scope: ReportScope<'_>) -> Result<Vec<WorkAt>> {
-        let mut q = Query::select();
-        q.distinct()
-            .columns([
-                ("m", "item_id"),
-                ("m", "ts"),
-                ("i", "bot_id"),
-                ("i", "project_id"),
-            ])
-            .from_as("item_marks", "m")
-            .and_where(Expr::col(("m", "workspace_id")).eq(scope.ws))
-            .and_where(Expr::col(("m", "kind")).eq("status"))
-            .and_where(Expr::col(("m", "to_v")).eq("completed"))
-            .and_where(range(Expr::col(("m", "ts")), scope))
-            .order_by(("m", "ts"), Order::Asc);
-        join_items(&mut q, "m", scope);
+        let q = completed_at_query(scope);
         self.0.all(&q, work_at)
     }
 
@@ -334,6 +340,7 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(range(Expr::col(("s", "done_at")), scope))
             .and_where(Expr::col(("s", "lead_ms")).is_not_null());
         join_items(&mut q, "s", scope);
+        exclude_analysis_reports(&mut q, "i");
         self.0.all(&q, |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
@@ -380,6 +387,9 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(Expr::col(("i", "kind")).eq("task"))
             .and_where(predicate);
         join_items(&mut q, "s", scope);
+        if only == Some("done") {
+            exclude_analysis_reports(&mut q, "i");
+        }
         self.0.all(&q, |r| {
             Ok(ItemView {
                 id: r.get(0)?,

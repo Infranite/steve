@@ -465,7 +465,7 @@ export default {
     kpi: {
       exact: "{{dur}}（{{what}}）。{{def}}",
       done: "完成事项",
-      doneDef: "这段时间里状态变成“完成”的事项数；同一件事项只算一次。",
+      doneDef: "这段时间里状态变成“完成”的事项数；同一件事项只算一次，不含自动生成的 GitHub 分析报告。",
       cost: "估算费用",
       agent: "Agent 工作时长",
       agentDef: "这段时间里所有 Agent 回合的运行时间之和，包括还没完成的事项和不挂事项的对话。",
@@ -547,7 +547,7 @@ export default {
       rowTitle: "只看这个 Bot",
       empty: "这段时间没有 Bot 有用量。",
       done: "完成",
-      doneDef: "这段时间完成的事项数。",
+      doneDef: "这段时间完成的事项数，不含自动生成的 GitHub 分析报告。",
       firstPass: "一次通过",
       firstPassDef: "首次交付、已有验收结论的事项里，第一次验收就通过的比例；下面是有结论的件数。",
       judged_other: "{{count}} 件有结论",
