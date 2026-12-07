@@ -25,6 +25,7 @@ import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey,
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
 import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
+import { ProjectNodeAccessAlertDetail, ProjectNodeBindingProposalDetail } from "@/thread/project-node-decision"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, isWorkspaceOwnerRole, optionLabel, decideCards, GITHUB_CI_RERUN, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
 import { permissionCommand, Pill } from "@/ui"
@@ -131,7 +132,11 @@ function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait;
       ? <CiFailureProposalDetail prompt={w.prompt} rawPayload={w.draft} />
       : w.prompt?.code === "bot_notice_proposal"
         ? <BotNoticeProposalDetail prompt={w.prompt} />
-        : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
+        : w.prompt?.code === "project_node_binding_proposal"
+          ? <ProjectNodeBindingProposalDetail prompt={w.prompt} />
+          : w.prompt?.code === "project_node_access_alert"
+            ? <ProjectNodeAccessAlertDetail prompt={w.prompt} />
+            : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
     {extra}
     {w.busy && <div role="status" className="flex items-center gap-1.5 type-footnote text-muted-foreground" data-agent-busy><span className="size-1.5 rounded-full bg-blue dot-running" aria-hidden />{t("core:card.agentBusy")}</div>}
     {st.pendingActions.has("decision:" + w.decision) && !channelAnswer(w) && <div role="status" className="type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}

@@ -188,38 +188,40 @@ fn project_bind_propose_tool() -> Value {
     })
 }
 
+fn parse_project_bind_propose_args(
+    args: &Value,
+) -> Result<
+    (
+        String,
+        String,
+        steve_types::ProposeProjectNodeBindingRequest,
+    ),
+    String,
+> {
+    let mut map = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    let project_id = match map.remove("project_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("project_id is required".to_string()),
+    };
+    let node_id = match map.remove("node_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("node_id is required".to_string()),
+    };
+    let req =
+        serde_json::from_value::<steve_types::ProposeProjectNodeBindingRequest>(Value::Object(map))
+            .map_err(|e| format!("invalid project binding proposal arguments: {e}"))?;
+    Ok((project_id, node_id, req))
+}
+
 async fn project_bind_propose(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
-    let project_id = args["project_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "project_id is required".to_string())?;
-    let node_id = args["node_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "node_id is required".to_string())?;
-    let mode = args["mode"]
-        .as_str()
-        .and_then(steve_types::ProjectNodeBindingMode::parse)
-        .ok_or_else(|| "mode must be directory or remote_git".to_string())?;
-    let path = args.get("path").and_then(Value::as_str).map(str::to_owned);
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let (project_id, node_id, req) = parse_project_bind_propose_args(args)?;
     let proposed_by = format!("bot:{}", cx.bot_id);
     let svc = super::project_access::ProjectAccessService::from_workspaces(x.workspaces.clone());
     let (binding, decision_id) = svc
-        .propose_binding(
-            &cx.ws,
-            &cx.user,
-            &proposed_by,
-            project_id,
-            node_id,
-            steve_types::ProposeProjectNodeBindingRequest { mode, path, reason },
-            false,
-        )
+        .propose_binding(&cx.ws, &cx.user, &proposed_by, &project_id, &node_id, req)
         .await
         .map_err(|e| e.to_string())?;
     Ok(serde_json::to_string(&json!({
@@ -1477,5 +1479,37 @@ mod upgrade_tests {
         }
 
         wired.domain.shutdown().await;
+    }
+
+    #[test]
+    fn parse_project_bind_propose_args_enforces_typed_request_contract() {
+        let (pid, nid, req) = parse_project_bind_propose_args(&json!({
+            "project_id": " prj_1 ",
+            "node_id": " local ",
+            "mode": "directory",
+            "path": "/srv/work/repo",
+            "reason": "move checkout",
+        }))
+        .unwrap();
+        assert_eq!(pid, "prj_1");
+        assert_eq!(nid, "local");
+        assert_eq!(req.mode, steve_types::ProjectNodeBindingMode::Directory);
+        assert_eq!(req.path.as_deref(), Some("/srv/work/repo"));
+        assert_eq!(req.reason.as_deref(), Some("move checkout"));
+
+        for bad in [
+            json!("not an object"),
+            json!({ "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "   ", "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "invalid" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "path": 123 }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "extra": true }),
+        ] {
+            assert!(
+                parse_project_bind_propose_args(&bad).is_err(),
+                "{bad} must fail typed arg parsing"
+            );
+        }
     }
 }

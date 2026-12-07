@@ -1952,7 +1952,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_project_node_binding_total",
         Count,
-        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune, verify, propose), outcome (ok, error).",
+        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune, verify), outcome (ok, error).",
     ),
     MetricSpec::gauge(
         "steve_projection_bytes",

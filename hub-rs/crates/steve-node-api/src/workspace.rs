@@ -1216,6 +1216,7 @@ pub enum RepoAccessFailureCode {
     NetworkError,
     Timeout,
     InvalidTarget,
+    #[serde(other)]
     Unknown,
 }
 
@@ -1400,5 +1401,12 @@ mod tests {
         ] {
             assert!(validate_git_branch(bad).is_err(), "{bad} should fail");
         }
+    }
+
+    #[test]
+    fn repo_access_failure_code_deserializes_unknown_variants_compatibly() {
+        let decoded: RepoAccessFailureCode =
+            serde_json::from_str("\"some_future_failure_code\"").unwrap();
+        assert_eq!(decoded, RepoAccessFailureCode::Unknown);
     }
 }

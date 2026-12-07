@@ -3,8 +3,20 @@ import { test } from "node:test"
 import { readFileSync } from "node:fs"
 
 const { OPTION_IDS, WITH_WORDS, WORDS_OPTIONS, hasOptionIds, optionKey } = await import("../src/decision-options.ts")
+const { default: i18n } = await import("../src/i18n/index.ts")
+const { decisionText, formatProjectNodeName, projectNodeAccessReasonText } = await import("../src/i18n/decision.ts")
 const zh = (await import("../src/i18n/locales/zh-CN/index.ts")).default
 const en = (await import("../src/i18n/locales/en/index.ts")).default
+
+async function inLang(lang, fn) {
+  const prev = i18n.language
+  await i18n.changeLanguage(lang)
+  try {
+    return await fn()
+  } finally {
+    await i18n.changeLanguage(prev)
+  }
+}
 
 /* the Hub's channel decisions: every option list it opens a `chan_message` decision with */
 const CHANNEL_SOURCES = ["respond.rs", "outbound.rs"].map((f) => readFileSync(new URL(`../../hub-rs/crates/steve-channels/src/${f}`, import.meta.url), "utf8"))
@@ -110,5 +122,106 @@ test("every project node alert and proposal option in steve-types has a label in
         assert.ok(decidedStr.trim(), `${lang} ${decidedKey}`)
       }
     }
+  }
+})
+
+test("project node alert & proposal copy localizes every reason without raw enums or Hub", async () => {
+  const reasonSrc = readFileSync(new URL("../src/gen/ProjectNodeAccessReason.ts", import.meta.url), "utf8")
+  const reasons = [...reasonSrc.matchAll(/"([a-z_]+)"/g)].map((m) => m[1])
+  assert.ok(reasons.includes("invalid_target"), `found reasons: ${reasons}`)
+  assert.equal(reasons.length, 14, `expected 14 access reasons, got ${reasons.length}`)
+
+  for (const [lang, expectedLocal] of [["zh-CN", "本机"], ["en", "This machine"]]) {
+    await inLang(lang, () => {
+      assert.equal(formatProjectNodeName("local", "Hub"), expectedLocal)
+      assert.equal(formatProjectNodeName("nod_dev", "BuildRunner"), "BuildRunner")
+
+      for (const reason of reasons) {
+        const reasonLabel = projectNodeAccessReasonText(reason)
+        assert.ok(reasonLabel.trim(), `${lang} ${reason} label non-empty`)
+        assert.ok(!reasonLabel.includes(reason), `${lang} ${reason} must not echo raw enum: ${reasonLabel}`)
+
+        const alertText = decisionText({
+          kind: "key",
+          template: {
+            code: "project_node_access_alert",
+            project_id: "prj_1",
+            project_name: "Payments",
+            node_id: "local",
+            node_name: "local",
+            mode: "directory",
+            path: "/srv/work/payments",
+            reason,
+            detail: null,
+          },
+        })
+        assert.ok(alertText.includes(expectedLocal), `${lang} alert uses localized local name: ${alertText}`)
+        assert.ok(!alertText.includes("Hub"), `${lang} alert must not leak Hub: ${alertText}`)
+        assert.ok(!alertText.includes(reason), `${lang} alert must not leak raw enum ${reason}: ${alertText}`)
+      }
+
+      const authText = decisionText({
+        kind: "key",
+        template: {
+          code: "project_node_access_alert",
+          project_id: "prj_1",
+          project_name: "Payments",
+          node_id: "nod_1",
+          node_name: "MacStudio",
+          mode: "directory",
+          path: "/srv/work/payments",
+          reason: "node_unauthorized",
+          detail: null,
+        },
+      })
+      const outdatedText = decisionText({
+        kind: "key",
+        template: {
+          code: "project_node_access_alert",
+          project_id: "prj_1",
+          project_name: "Payments",
+          node_id: "nod_1",
+          node_name: "MacStudio",
+          mode: "directory",
+          path: "/srv/work/payments",
+          reason: "unsupported_node",
+          detail: null,
+        },
+      })
+      const timeoutText = decisionText({
+        kind: "key",
+        template: {
+          code: "project_node_access_alert",
+          project_id: "prj_1",
+          project_name: "Payments",
+          node_id: "nod_1",
+          node_name: "MacStudio",
+          mode: "directory",
+          path: "/srv/work/payments",
+          reason: "timeout",
+          detail: null,
+        },
+      })
+      assert.notEqual(authText, outdatedText)
+      assert.notEqual(outdatedText, timeoutText)
+
+      const propText = decisionText({
+        kind: "key",
+        template: {
+          code: "project_node_binding_proposal",
+          project_id: "prj_1",
+          project_name: "Payments",
+          node_id: "local",
+          node_name: "local",
+          mode: "directory",
+          path: "/srv/work/payments",
+          proposed_by: "bot:steve",
+          reason: "Attach local checkout",
+          last_error: "outside_roots",
+        },
+      })
+      assert.ok(propText.includes(expectedLocal), `${lang} proposal uses localized local name: ${propText}`)
+      assert.ok(!propText.includes("Hub"))
+    })
   }
 })

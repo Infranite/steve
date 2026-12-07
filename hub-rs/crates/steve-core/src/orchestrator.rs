@@ -739,7 +739,7 @@ impl Core {
         ) {
             return Err(CoreError::Status(
                 409,
-                "project node binding decisions require live hub access verification".into(),
+                steve_i18n::t!("core.decision.project_binding_requires_hub"),
             ));
         }
         let revision = revision.unwrap_or(d.revision);

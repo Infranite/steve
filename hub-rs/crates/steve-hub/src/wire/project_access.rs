@@ -23,6 +23,8 @@ use steve_types::{
     ProposeProjectNodeBindingRequest, UpsertProjectNodeBindingRequest,
 };
 
+pub use store_projects::binding_subject_id;
+
 use crate::api::{AppState, Ctx, Noun};
 use crate::error::{ApiError, BackendError};
 use crate::nodes::NodeFleet;
@@ -66,6 +68,24 @@ impl CheckTrigger {
     }
 }
 
+/// Narrow project fields needed for repository access probing.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeProjectTarget<'a> {
+    pub kind: &'a str,
+    pub remote_url: Option<&'a str>,
+    pub default_branch: Option<&'a str>,
+}
+
+impl<'a> ProbeProjectTarget<'a> {
+    pub fn from_brief(p: &'a store_projects::ProjectBrief) -> Self {
+        Self {
+            kind: &p.kind,
+            remote_url: p.remote_url.as_deref(),
+            default_branch: p.default_branch.as_deref(),
+        }
+    }
+}
+
 /// Deterministic fact returned by one Node access verification probe.
 #[derive(Debug, Clone)]
 pub struct AccessProbeResult {
@@ -73,8 +93,6 @@ pub struct AccessProbeResult {
     pub access_reason: Option<ProjectNodeAccessReason>,
     pub access_detail: Option<String>,
     pub resolved_path: Option<String>,
-    pub is_git: bool,
-    pub default_branch: Option<String>,
     pub checked_at: i64,
 }
 
@@ -183,7 +201,7 @@ impl ProjectAccessService {
         &self,
         trigger: CheckTrigger,
         ws: &str,
-        proj: &store_projects::ProjectBrief,
+        proj: ProbeProjectTarget<'_>,
         node_id: &str,
         mode: ProjectNodeBindingMode,
         path: Option<&str>,
@@ -213,7 +231,7 @@ impl ProjectAccessService {
     async fn probe_access_inner(
         &self,
         ws: &str,
-        proj: &store_projects::ProjectBrief,
+        proj: ProbeProjectTarget<'_>,
         node_id: &str,
         mode: ProjectNodeBindingMode,
         path: Option<&str>,
@@ -227,8 +245,6 @@ impl ProjectAccessService {
                         access_reason: Some(ProjectNodeAccessReason::DirMissing),
                         access_detail: Some("project directory path is missing".into()),
                         resolved_path: None,
-                        is_git: false,
-                        default_branch: None,
                         checked_at,
                     };
                 };
@@ -238,25 +254,18 @@ impl ProjectAccessService {
                 }
             }
             ProjectNodeBindingMode::RemoteGit => {
-                let Some(url) = proj
-                    .remote_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                else {
+                let Some(url) = proj.remote_url.map(str::trim).filter(|u| !u.is_empty()) else {
                     return AccessProbeResult {
                         access_status: ProjectNodeAccessStatus::Denied,
                         access_reason: Some(ProjectNodeAccessReason::RemoteMissing),
                         access_detail: Some("project has no configured git remote url".into()),
                         resolved_path: None,
-                        is_git: false,
-                        default_branch: None,
                         checked_at,
                     };
                 };
                 na::RepoAccessTarget::RemoteGit {
                     remote_url: url.to_owned(),
-                    branch: proj.default_branch.clone(),
+                    branch: proj.default_branch.map(str::to_owned),
                 }
             }
         };
@@ -286,8 +295,6 @@ impl ProjectAccessService {
                             "node is paused, revoked, or not authorized for this workspace".into(),
                         ),
                         resolved_path: None,
-                        is_git: false,
-                        default_branch: None,
                         checked_at,
                     };
                 }
@@ -297,8 +304,6 @@ impl ProjectAccessService {
                         access_reason: Some(ProjectNodeAccessReason::Unknown),
                         access_detail: Some("failed reading node authorization state".into()),
                         resolved_path: None,
-                        is_git: false,
-                        default_branch: None,
                         checked_at,
                     };
                 }
@@ -312,8 +317,6 @@ impl ProjectAccessService {
                     access_reason: Some(ProjectNodeAccessReason::NodeUnauthorized),
                     access_detail: Some("invalid node identifier".into()),
                     resolved_path: None,
-                    is_git: false,
-                    default_branch: None,
                     checked_at,
                 };
             };
@@ -332,15 +335,13 @@ impl ProjectAccessService {
 
         let req = na::CheckRepoAccessRequest { target };
         match tokio::time::timeout(CHECK_RPC_TIMEOUT, node.check_repo_access(req)).await {
-            Ok(Ok(resp)) => map_node_response(mode, resp, checked_at),
-            Ok(Err(err)) => map_node_rpc_error(mode, err, checked_at),
+            Ok(Ok(resp)) => map_node_response(resp, checked_at),
+            Ok(Err(err)) => map_node_rpc_error(err, checked_at),
             Err(_) => AccessProbeResult {
                 access_status: ProjectNodeAccessStatus::Error,
                 access_reason: Some(ProjectNodeAccessReason::Timeout),
                 access_detail: Some("node repository access check timed out".into()),
                 resolved_path: None,
-                is_git: false,
-                default_branch: None,
                 checked_at,
             },
         }
@@ -375,7 +376,7 @@ impl ProjectAccessService {
             .probe_access(
                 CheckTrigger::Bind,
                 &c.ws,
-                &proj,
+                ProbeProjectTarget::from_brief(&proj),
                 node_id,
                 mode,
                 validated_path.as_deref(),
@@ -437,7 +438,7 @@ impl ProjectAccessService {
                     .into());
                 }
                 let existing = store_projects::binding(tx, &ws, &pid, &nid)?;
-                close_binding_decisions_tx(
+                let _ = store_projects::supersede_binding_decisions(
                     tx,
                     &ws,
                     &pid,
@@ -509,23 +510,8 @@ impl ProjectAccessService {
         let nid = node_id.to_owned();
         let (proj, binding) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let out: Result<_, BindingWriteError> = store.read(|r| {
-                if !Members::new(r).is_owner(&ws, &me)? {
-                    return Err(ApiError::Json(
-                        403,
-                        steve_i18n::t!("hub.project.binding_owner_only"),
-                    )
-                    .into());
-                }
-                let Some(proj) = store_projects::project(r, &ws, &pid)? else {
-                    return Err(ApiError::not_found(Noun::Project.missing()).into());
-                };
-                if proj.archived {
-                    return Err(ApiError::Json(
-                        409,
-                        steve_i18n::t!("hub.project.binding_archived"),
-                    )
-                    .into());
-                }
+                require_owner_tx(r, &ws, &me)?;
+                let proj = require_unarchived_project_tx(r, &ws, &pid)?;
                 let Some(binding) = store_projects::binding(r, &ws, &pid, &nid)? else {
                     return Err(ApiError::not_found(steve_i18n::t!(
                         "hub.project.binding_not_found"
@@ -549,7 +535,7 @@ impl ProjectAccessService {
             .probe_access(
                 CheckTrigger::Manual,
                 &c.ws,
-                &proj,
+                ProbeProjectTarget::from_brief(&proj),
                 node_id,
                 binding.mode,
                 binding.path.as_deref(),
@@ -572,7 +558,6 @@ impl ProjectAccessService {
 
     /// Propose a Project <-> Node binding (`status = proposed`) and open/update an owner
     /// confirmation decision card. Never activates without owner confirmation + live verification.
-    #[allow(clippy::too_many_arguments)]
     pub async fn propose_binding(
         &self,
         ws: &str,
@@ -581,7 +566,6 @@ impl ProjectAccessService {
         project_id: &str,
         node_id: &str,
         req: ProposeProjectNodeBindingRequest,
-        enforce_actor_owns_remote: bool,
     ) -> Result<(ProjectNodeBinding, String), ApiError> {
         if na::NodeId::new(node_id).is_err() {
             return Err(ApiError::Invalid(vec!["node_id".into()]));
@@ -607,16 +591,7 @@ impl ProjectAccessService {
         let nid = node_id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let out: Result<_, BindingWriteError> = store.write(|tx| {
-                let Some(proj) = store_projects::project(tx, &ws_owned, &pid)? else {
-                    return Err(ApiError::not_found(Noun::Project.missing()).into());
-                };
-                if proj.archived {
-                    return Err(ApiError::Json(
-                        409,
-                        steve_i18n::t!("hub.project.binding_archived"),
-                    )
-                    .into());
-                }
+                let proj = require_unarchived_project_tx(tx, &ws_owned, &pid)?;
                 if mode == ProjectNodeBindingMode::RemoteGit
                     && proj.remote_url.as_deref().is_none_or(str::is_empty)
                 {
@@ -627,15 +602,6 @@ impl ProjectAccessService {
                     .into());
                 }
                 if nid != "local" {
-                    if enforce_actor_owns_remote
-                        && steve_store::node_directory::owner(tx, &nid)?.as_deref()
-                            != Some(actor_owned.as_str())
-                    {
-                        return Err(ApiError::not_found(steve_i18n::t!(
-                            "hub.project.binding_node_not_found"
-                        ))
-                        .into());
-                    }
                     match crate::wire::node_binding::remote_refusal(tx, &nid, &ws_owned)? {
                         None => {}
                         Some(crate::wire::node_binding::RemoteRefusal::Shared) => {
@@ -660,15 +626,23 @@ impl ProjectAccessService {
                         }
                     }
                 }
+                enforce_exec_supported(&nid, mode)?;
                 let existing = store_projects::binding(tx, &ws_owned, &pid, &nid)?;
-                if let Some(cur) = &existing
-                    && cur.status == ProjectNodeBindingStatus::Active
-                {
-                    return Err(ApiError::Json(
-                        409,
-                        steve_i18n::t!("hub.project.binding_already_active"),
-                    )
-                    .into());
+                if let Some(cur) = &existing {
+                    if cur.status == ProjectNodeBindingStatus::Active {
+                        return Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.project.binding_already_active"),
+                        )
+                        .into());
+                    }
+                    if cur.status == ProjectNodeBindingStatus::Invalid {
+                        return Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.project.binding_already_exists"),
+                        )
+                        .into());
+                    }
                 }
                 let target_matches_existing = existing.as_ref().is_some_and(|b| {
                     b.status == ProjectNodeBindingStatus::Proposed
@@ -766,23 +740,8 @@ impl ProjectAccessService {
         let nid = node_id.to_owned();
         crate::api::blocking(move || -> Result<(), ApiError> {
             let out: Result<(), BindingWriteError> = store.write(|tx| {
-                if !Members::new(tx).is_owner(&ws, &me)? {
-                    return Err(ApiError::Json(
-                        403,
-                        steve_i18n::t!("hub.project.binding_owner_only"),
-                    )
-                    .into());
-                }
-                let Some(proj) = store_projects::project(tx, &ws, &pid)? else {
-                    return Err(ApiError::not_found(Noun::Project.missing()).into());
-                };
-                if proj.archived {
-                    return Err(ApiError::Json(
-                        409,
-                        steve_i18n::t!("hub.project.binding_archived"),
-                    )
-                    .into());
-                }
+                require_owner_tx(tx, &ws, &me)?;
+                let _proj = require_unarchived_project_tx(tx, &ws, &pid)?;
                 let existing = store_projects::binding(tx, &ws, &pid, &nid)?;
                 if !store_projects::remove_binding(tx, &ws, &pid, &nid)? {
                     return Err(ApiError::not_found(steve_i18n::t!(
@@ -790,7 +749,7 @@ impl ProjectAccessService {
                     ))
                     .into());
                 }
-                close_binding_decisions_tx(
+                let _ = store_projects::supersede_binding_decisions(
                     tx,
                     &ws,
                     &pid,
@@ -893,7 +852,7 @@ impl ProjectAccessService {
                         .probe_access(
                             CheckTrigger::ProposalConfirm,
                             &c.ws,
-                            &proj,
+                            ProbeProjectTarget::from_brief(&proj),
                             &node_id,
                             binding.mode,
                             binding.path.as_deref(),
@@ -914,7 +873,22 @@ impl ProjectAccessService {
 
                     let final_path = match binding.mode {
                         ProjectNodeBindingMode::Directory => {
-                            probe.resolved_path.clone().or(binding.path.clone())
+                            let raw = probe.resolved_path.clone().or(binding.path.clone());
+                            let cleaned = raw
+                                .as_deref()
+                                .map(|p| p.trim_end_matches('/').to_owned())
+                                .filter(|p| !p.is_empty());
+                            if cleaned.is_none()
+                                || (node_id == "local"
+                                    && cleaned.as_deref().is_some_and(|p| {
+                                        crate::wire::node_binding::root_id(FsPath::new(p)).is_none()
+                                    }))
+                            {
+                                return Err(ApiError::bad_request(steve_i18n::t!(
+                                    "hub.project.binding_invalid_path"
+                                )));
+                            }
+                            cleaned
                         }
                         ProjectNodeBindingMode::RemoteGit => None,
                     };
@@ -992,11 +966,7 @@ impl ProjectAccessService {
                                 None,
                             )?;
                             if !applied {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             store_projects::update_binding_access(
                                 tx,
@@ -1053,9 +1023,7 @@ impl ProjectAccessService {
                 self.reject_proposal_decision(c, decision, &project_id, &node_id, true)
                     .await
             }
-            steve_core::DecisionCommand::Undo => {
-                Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")))
-            }
+            steve_core::DecisionCommand::Undo => Err(decision_handled()),
         }
     }
 
@@ -1093,7 +1061,7 @@ impl ProjectAccessService {
                     )?
                 };
                 if !applied {
-                    return Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")).into());
+                    return Err(decision_handled().into());
                 }
                 if let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)?
                     && cur.status == ProjectNodeBindingStatus::Proposed
@@ -1263,18 +1231,21 @@ impl ProjectAccessService {
                         || binding.decision_id.as_ref().map(|d| d.as_str())
                             != Some(decision.id.as_str())
                     {
-                        return Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")));
+                        return Err(decision_handled());
                     }
-                    let probe = self
-                        .probe_access(
+                    let probe = enforce_unchanged_directory_path(
+                        binding.mode,
+                        binding.path.as_deref(),
+                        self.probe_access(
                             CheckTrigger::Manual,
                             &c.ws,
-                            &proj,
+                            ProbeProjectTarget::from_brief(&proj),
                             &node_id,
                             binding.mode,
                             binding.path.as_deref(),
                         )
-                        .await;
+                        .await,
+                    );
                     if !probe.is_verified() {
                         let due = store_projects::DueProjectBindingCheck {
                             binding,
@@ -1289,12 +1260,6 @@ impl ProjectAccessService {
                         return Err(probe.into_api_error());
                     }
 
-                    let final_path = match binding.mode {
-                        ProjectNodeBindingMode::Directory => {
-                            probe.resolved_path.clone().or(binding.path.clone())
-                        }
-                        ProjectNodeBindingMode::RemoteGit => None,
-                    };
                     let verified_at = probe.checked_at;
                     let next_check_at = verified_at.saturating_add(VERIFIED_RECHECK_INTERVAL_MS);
                     let store = self.store.clone();
@@ -1307,51 +1272,29 @@ impl ProjectAccessService {
                     let expected_default_branch = proj.default_branch.clone();
                     let settled = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                         let out: Result<_, BindingWriteError> = store.write(|tx| {
-                            if !Members::new(tx).is_owner(&ws, &me)? {
-                                return Err(ApiError::Json(
-                                    403,
-                                    steve_i18n::t!("hub.project.binding_owner_only"),
-                                )
-                                .into());
-                            }
+                            require_owner_tx(tx, &ws, &me)?;
                             let Some(proj_now) = store_projects::project(tx, &ws, &pid)? else {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             };
                             if proj_now.archived
                                 || (expected_binding.mode == ProjectNodeBindingMode::RemoteGit
                                     && (proj_now.remote_url != expected_remote_url
                                         || proj_now.default_branch != expected_default_branch))
                             {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)? else {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             };
                             if cur != expected_binding
                                 || cur.status == ProjectNodeBindingStatus::Proposed
                                 || cur.decision_id.as_ref().map(|d| d.as_str())
                                     != Some(decision.id.as_str())
                             {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             if nid == "local"
-                                && let Some(local_path) = final_path.as_deref()
+                                && let Some(local_path) = cur.path.as_deref()
                                 && store_projects::local_path_owner(
                                     tx,
                                     &ws,
@@ -1377,11 +1320,7 @@ impl ProjectAccessService {
                                 None,
                             )?;
                             if !applied {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             store_projects::update_binding_access(
                                 tx,
@@ -1390,7 +1329,7 @@ impl ProjectAccessService {
                                     project_id: &pid,
                                     node_id: &nid,
                                     status: ProjectNodeBindingStatus::Active,
-                                    path: final_path.as_deref(),
+                                    path: None,
                                     access_status: ProjectNodeAccessStatus::Verified,
                                     access_reason: None,
                                     access_detail: None,
@@ -1427,43 +1366,21 @@ impl ProjectAccessService {
                     let nid = node_id.clone();
                     let settled = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                         let out: Result<_, BindingWriteError> = store.write(|tx| {
-                            if !Members::new(tx).is_owner(&ws, &me)? {
-                                return Err(ApiError::Json(
-                                    403,
-                                    steve_i18n::t!("hub.project.binding_owner_only"),
-                                )
-                                .into());
-                            }
+                            require_owner_tx(tx, &ws, &me)?;
                             let Some(proj_now) = store_projects::project(tx, &ws, &pid)? else {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             };
                             if proj_now.archived {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)? else {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             };
                             if cur.status == ProjectNodeBindingStatus::Proposed
                                 || cur.decision_id.as_ref().map(|d| d.as_str())
                                     != Some(decision.id.as_str())
                             {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             let applied = DecisionRows(tx).resolve_choice(
                                 &decision,
@@ -1474,11 +1391,7 @@ impl ProjectAccessService {
                                 None,
                             )?;
                             if !applied {
-                                return Err(ApiError::Json(
-                                    409,
-                                    steve_i18n::t!("core.decision.handled"),
-                                )
-                                .into());
+                                return Err(decision_handled().into());
                             }
                             let _ = store_projects::remove_binding(tx, &ws, &pid, &nid)?;
                             tx.audit(
@@ -1512,10 +1425,7 @@ impl ProjectAccessService {
             },
             steve_core::DecisionCommand::Dismiss => {
                 let store = self.store.clone();
-                let ws = c.ws.clone();
                 let me = c.me.clone();
-                let pid = project_id.clone();
-                let nid = node_id.clone();
                 tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                     let out: Result<_, BindingWriteError> = store.write(|tx| {
                         let applied = DecisionRows(tx).apply_by(
@@ -1526,33 +1436,7 @@ impl ProjectAccessService {
                             Some(&me),
                         )?;
                         if !applied {
-                            return Err(ApiError::Json(
-                                409,
-                                steve_i18n::t!("core.decision.handled"),
-                            )
-                            .into());
-                        }
-                        if let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)?
-                            && cur.status != ProjectNodeBindingStatus::Proposed
-                            && cur.decision_id.as_ref().map(|d| d.as_str())
-                                == Some(decision.id.as_str())
-                        {
-                            let _ = store_projects::update_binding_access(
-                                tx,
-                                &store_projects::UpdateProjectNodeBindingAccess {
-                                    workspace_id: &ws,
-                                    project_id: &pid,
-                                    node_id: &nid,
-                                    status: cur.status,
-                                    path: None,
-                                    access_status: cur.access_status,
-                                    access_reason: cur.access_reason,
-                                    access_detail: cur.access_detail.as_deref(),
-                                    verified_at: cur.verified_at.map(|m| m.0),
-                                    next_check_at: cur.next_check_at.map(|m| m.0),
-                                    decision_id: None,
-                                },
-                            )?;
+                            return Err(decision_handled().into());
                         }
                         DecisionRows(tx)
                             .get(&decision.id)?
@@ -1563,9 +1447,7 @@ impl ProjectAccessService {
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?
             }
-            steve_core::DecisionCommand::Undo => {
-                Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")))
-            }
+            steve_core::DecisionCommand::Undo => Err(decision_handled()),
         }
     }
 
@@ -1588,20 +1470,16 @@ impl ProjectAccessService {
             futures::stream::iter(due.into_iter().map(|item| {
                 let svc = self.clone();
                 async move {
-                    let proj = store_projects::ProjectBrief {
-                        name: item.project_name.clone(),
-                        kind: item.project_kind.clone(),
-                        path: item.binding.path.clone().unwrap_or_default(),
-                        archived: false,
-                        device_id: "hub".into(),
-                        remote_url: item.remote_url.clone(),
-                        default_branch: item.default_branch.clone(),
+                    let proj = ProbeProjectTarget {
+                        kind: &item.project_kind,
+                        remote_url: item.remote_url.as_deref(),
+                        default_branch: item.default_branch.as_deref(),
                     };
                     let probe = svc
                         .probe_access(
                             CheckTrigger::Periodic,
                             item.binding.workspace_id.as_str(),
-                            &proj,
+                            proj,
                             item.binding.node_id.as_str(),
                             item.binding.mode,
                             item.binding.path.as_deref(),
@@ -1671,6 +1549,8 @@ impl ProjectAccessService {
                             );
                             return Ok((Some(cur), false));
                         }
+                        let probe =
+                            enforce_unchanged_directory_path(cur.mode, cur.path.as_deref(), probe);
                         // Never promote a Proposed binding via periodic or manual verify.
                         if cur.status == ProjectNodeBindingStatus::Proposed {
                             let saved = store_projects::update_binding_access(
@@ -1701,10 +1581,6 @@ impl ProjectAccessService {
                                 cur.decision_id.as_ref().map(|d| d.as_str()),
                                 "access_recovered",
                             )?;
-                            let canonical_path = match cur.mode {
-                                ProjectNodeBindingMode::Directory => probe.resolved_path.as_deref(),
-                                ProjectNodeBindingMode::RemoteGit => None,
-                            };
                             let next_check_at = probe
                                 .checked_at
                                 .saturating_add(VERIFIED_RECHECK_INTERVAL_MS);
@@ -1715,7 +1591,7 @@ impl ProjectAccessService {
                                     project_id: &pid,
                                     node_id: &nid,
                                     status: ProjectNodeBindingStatus::Active,
-                                    path: canonical_path,
+                                    path: None,
                                     access_status: ProjectNodeAccessStatus::Verified,
                                     access_reason: None,
                                     access_detail: None,
@@ -1756,6 +1632,38 @@ impl ProjectAccessService {
                             return Ok((saved, false));
                         }
 
+                        // A single transient Error (timeout / network error / unsupported check)
+                        // during periodic re-check keeps the current binding status and retries on
+                        // the short offline cadence; two consecutive non-verified outcomes trigger
+                        // invalidation and alert opening.
+                        let first_transient_error = trigger == CheckTrigger::Periodic
+                            && probe.access_status == ProjectNodeAccessStatus::Error
+                            && !matches!(
+                                cur.access_status,
+                                ProjectNodeAccessStatus::Error | ProjectNodeAccessStatus::Denied
+                            );
+                        if first_transient_error {
+                            let next_check_at =
+                                probe.checked_at.saturating_add(OFFLINE_RECHECK_INTERVAL_MS);
+                            let saved = store_projects::update_binding_access(
+                                tx,
+                                &store_projects::UpdateProjectNodeBindingAccess {
+                                    workspace_id: &ws,
+                                    project_id: &pid,
+                                    node_id: &nid,
+                                    status: cur.status,
+                                    path: None,
+                                    access_status: ProjectNodeAccessStatus::Error,
+                                    access_reason: Some(probe.reason_or_unknown()),
+                                    access_detail: probe.access_detail.as_deref(),
+                                    verified_at: cur.verified_at.map(|m| m.0),
+                                    next_check_at: Some(next_check_at),
+                                    decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
+                                },
+                            )?;
+                            return Ok((saved, false));
+                        }
+
                         let reason = probe.reason_or_unknown();
                         let node_name = resolve_node_name_tx(tx, &nid)?;
                         let prompt = DecisionPrompt::ProjectNodeAccessAlert {
@@ -1764,6 +1672,7 @@ impl ProjectAccessService {
                             node_id: nid.clone().into(),
                             node_name,
                             mode: cur.mode,
+                            path: cur.path.clone(),
                             reason,
                             detail: probe.access_detail.clone(),
                         };
@@ -1773,6 +1682,7 @@ impl ProjectAccessService {
                             &pid,
                             &nid,
                             cur.decision_id.as_ref().map(|d| d.as_str()),
+                            reason,
                             &prompt,
                         )?;
                         let next_check_at =
@@ -1879,17 +1789,7 @@ impl ProjectAccessService {
                 let proj = if enforce_bind_preconditions {
                     check_owner_bind_preconditions(r, &ws, &me, &pid, &nid, binding.mode)?
                 } else {
-                    let Some(p) = store_projects::project(r, &ws, &pid)? else {
-                        return Err(ApiError::not_found(Noun::Project.missing()).into());
-                    };
-                    if p.archived {
-                        return Err(ApiError::Json(
-                            409,
-                            steve_i18n::t!("hub.project.binding_archived"),
-                        )
-                        .into());
-                    }
-                    p
+                    require_unarchived_project_tx(r, &ws, &pid)?
                 };
                 Ok((proj, binding))
             });
@@ -1898,28 +1798,6 @@ impl ProjectAccessService {
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     }
-}
-
-/// Auto-close any open binding alert or proposal decision cards when a project is archived.
-pub fn close_archived_project_decisions(
-    tx: &mut W<'_>,
-    ws: &str,
-    project_id: &str,
-    actor: Option<&str>,
-) -> steve_store::Result<()> {
-    let bindings = store_projects::bindings(tx, ws, project_id)?;
-    for b in bindings {
-        close_binding_decisions_tx(
-            tx,
-            ws,
-            project_id,
-            b.node_id.as_str(),
-            b.decision_id.as_ref().map(|d| d.as_str()),
-            "project_archived",
-            actor,
-        )?;
-    }
-    Ok(())
 }
 
 /// Background periodic re-check loop driven by [`due_loop`] and woken whenever
@@ -2033,11 +1911,6 @@ pub fn validate_binding_path(
     }
 }
 
-/// Format a composite `subject_id` for a `(project_id, node_id)` decision card.
-pub fn binding_subject_id(project_id: &str, node_id: &str) -> String {
-    format!("{project_id}:{node_id}")
-}
-
 fn parse_subject_id(subject_id: &str) -> Option<(String, String)> {
     let (project_id, node_id) = subject_id.split_once(':')?;
     if project_id.is_empty() || node_id.is_empty() {
@@ -2052,12 +1925,12 @@ fn require_fs_owner(c: &Ctx) -> Result<(), ApiError> {
 
 fn validate_open_revision(decision: &Decision, revision: Option<i64>) -> Result<(), ApiError> {
     if decision.status != DecisionStatus::Open {
-        return Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")));
+        return Err(decision_handled());
     }
     if let Some(rev) = revision
         && rev != decision.revision
     {
-        return Err(ApiError::Json(409, steve_i18n::t!("core.decision.handled")));
+        return Err(decision_handled());
     }
     Ok(())
 }
@@ -2070,12 +1943,88 @@ fn decision_to_obj(decision: &Decision) -> Result<Obj, ApiError> {
     }
 }
 
+fn decision_handled() -> ApiError {
+    ApiError::Json(409, steve_i18n::t!("core.decision.handled"))
+}
+
+fn require_owner_tx(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    me: &str,
+) -> Result<(), BindingWriteError> {
+    if !Members::new(r).is_owner(ws, me)? {
+        return Err(ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into());
+    }
+    Ok(())
+}
+
+fn require_unarchived_project_tx(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    project_id: &str,
+) -> Result<store_projects::ProjectBrief, BindingWriteError> {
+    let Some(proj) = store_projects::project(r, ws, project_id)? else {
+        return Err(ApiError::not_found(Noun::Project.missing()).into());
+    };
+    if proj.archived {
+        return Err(ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into());
+    }
+    Ok(proj)
+}
+
+fn enforce_exec_supported(
+    node_id: &str,
+    mode: ProjectNodeBindingMode,
+) -> Result<(), BindingWriteError> {
+    if node_id != "local" || mode != ProjectNodeBindingMode::Directory {
+        return Err(
+            ApiError::Json(409, steve_i18n::t!("hub.project.binding_exec_unsupported")).into(),
+        );
+    }
+    Ok(())
+}
+
+fn enforce_unchanged_directory_path(
+    mode: ProjectNodeBindingMode,
+    bound_path: Option<&str>,
+    probe: AccessProbeResult,
+) -> AccessProbeResult {
+    if mode != ProjectNodeBindingMode::Directory || !probe.is_verified() {
+        return probe;
+    }
+    let expected = bound_path
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty());
+    let resolved = probe
+        .resolved_path
+        .as_deref()
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty());
+    let drifted = match (expected, resolved) {
+        (None, _) => true,
+        (Some(exp), Some(res)) => exp != res,
+        (Some(_), None) => false,
+    };
+    if drifted {
+        return AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Denied,
+            access_reason: Some(ProjectNodeAccessReason::InvalidTarget),
+            access_detail: Some(
+                "project directory resolved to a different path; re-confirm the binding".into(),
+            ),
+            resolved_path: None,
+            checked_at: probe.checked_at,
+        };
+    }
+    probe
+}
+
 fn resolve_node_name_tx(
     c: &mut impl steve_store::Read,
     node_id: &str,
 ) -> steve_store::Result<String> {
     if node_id == "local" {
-        return Ok("Hub".to_owned());
+        return Ok("local".to_owned());
     }
     Ok(steve_store::node_directory::name(c, node_id)?
         .filter(|n| !n.trim().is_empty())
@@ -2088,26 +2037,27 @@ fn upsert_alert_card_tx(
     project_id: &str,
     node_id: &str,
     current_decision_id: Option<&str>,
+    reason: ProjectNodeAccessReason,
     prompt: &DecisionPrompt,
 ) -> steve_store::Result<String> {
-    let subject_id = binding_subject_id(project_id, node_id);
+    let subject_id = store_projects::binding_subject_id(project_id, node_id);
     let options: Vec<String> = PROJECT_NODE_ACCESS_ALERT_OPTIONS
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    let existing = match current_decision_id {
+    let prior = match current_decision_id {
         Some(did) => DecisionRows(tx).get(did)?.filter(|d| {
             d.workspace_id == ws
-                && d.status == DecisionStatus::Open
                 && d.subject_type == PROJECT_NODE_ACCESS_ALERT_SUBJECT
+                && d.subject_id == subject_id
         }),
         None => None,
     };
-    let existing = match existing {
-        Some(d) => Some(d),
+    let existing_open = match prior.as_ref().filter(|d| d.status == DecisionStatus::Open) {
+        Some(d) => Some(d.clone()),
         None => DecisionRows(tx).open_for(ws, PROJECT_NODE_ACCESS_ALERT_SUBJECT, &subject_id)?,
     };
-    if let Some(open) = existing {
+    if let Some(open) = existing_open {
         let _ = DecisionRows(tx).update_template(&open.id, prompt, &options)?;
         metrics::counter!(
             "steve_project_binding_alerts_total",
@@ -2115,6 +2065,15 @@ fn upsert_alert_card_tx(
         )
         .increment(1);
         return Ok(open.id);
+    }
+    if let Some(dismissed) = prior.filter(|d| d.status == DecisionStatus::Dismissed)
+        && matches!(
+            &dismissed.question_template,
+            Some(DecisionPrompt::ProjectNodeAccessAlert { reason: prev_reason, .. })
+                if *prev_reason == reason
+        )
+    {
+        return Ok(dismissed.id);
     }
     let settled = decision_repo::settled_count(
         tx,
@@ -2161,9 +2120,9 @@ fn upsert_proposal_card_tx(
     reuse_if_same_target: bool,
     prompt: &DecisionPrompt,
 ) -> steve_store::Result<String> {
-    let subject_id = binding_subject_id(project_id, node_id);
+    let subject_id = store_projects::binding_subject_id(project_id, node_id);
     // Any stale open alert card on `(project_id, node_id)` must be superseded in the same tx so
-    // it can never approve/delete a replacement proposal (#4761886889).
+    // it can never approve/delete a replacement proposal.
     close_alert_card_tx(
         tx,
         ws,
@@ -2193,7 +2152,7 @@ fn upsert_proposal_card_tx(
     {
         return Ok(open.id);
     }
-    let _ = supersede_open_decisions_for_subject(
+    let _ = store_projects::supersede_open_decisions_for_subject(
         tx,
         ws,
         PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
@@ -2229,53 +2188,6 @@ fn upsert_proposal_card_tx(
     Ok(opened.id)
 }
 
-fn supersede_open_decisions_for_subject(
-    tx: &mut W<'_>,
-    ws: &str,
-    subject_type: &str,
-    subject_id: &str,
-    current_decision_id: Option<&str>,
-    reason: &str,
-    actor: Option<&str>,
-) -> steve_store::Result<usize> {
-    let mut closed = 0usize;
-    if let Some(did) = current_decision_id
-        && let Some(d) = DecisionRows(tx).get(did)?
-        && d.workspace_id == ws
-        && d.status == DecisionStatus::Open
-        && d.subject_type == subject_type
-        && DecisionRows(tx).apply_by(
-            &d,
-            DecisionChange::Supersede,
-            &json!({ "auto_closed": true, "reason": reason }),
-            None,
-            actor,
-        )?
-    {
-        closed += 1;
-    }
-    while let Some(d) = DecisionRows(tx).open_for(ws, subject_type, subject_id)? {
-        if !DecisionRows(tx).apply_by(
-            &d,
-            DecisionChange::Supersede,
-            &json!({ "auto_closed": true, "reason": reason }),
-            None,
-            actor,
-        )? {
-            break;
-        }
-        closed += 1;
-    }
-    if closed > 0 && subject_type == PROJECT_NODE_ACCESS_ALERT_SUBJECT {
-        metrics::counter!(
-            "steve_project_binding_alerts_total",
-            "action" => "auto_closed"
-        )
-        .increment(closed as u64);
-    }
-    Ok(closed)
-}
-
 fn close_alert_card_tx(
     tx: &mut W<'_>,
     ws: &str,
@@ -2284,8 +2196,8 @@ fn close_alert_card_tx(
     current_decision_id: Option<&str>,
     reason: &str,
 ) -> steve_store::Result<()> {
-    let subject_id = binding_subject_id(project_id, node_id);
-    let _ = supersede_open_decisions_for_subject(
+    let subject_id = store_projects::binding_subject_id(project_id, node_id);
+    let _ = store_projects::supersede_open_decisions_for_subject(
         tx,
         ws,
         PROJECT_NODE_ACCESS_ALERT_SUBJECT,
@@ -2297,33 +2209,6 @@ fn close_alert_card_tx(
     Ok(())
 }
 
-fn close_binding_decisions_tx(
-    tx: &mut W<'_>,
-    ws: &str,
-    project_id: &str,
-    node_id: &str,
-    current_decision_id: Option<&str>,
-    reason: &str,
-    actor: Option<&str>,
-) -> steve_store::Result<()> {
-    let subject_id = binding_subject_id(project_id, node_id);
-    for subject_type in [
-        PROJECT_NODE_ACCESS_ALERT_SUBJECT,
-        PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
-    ] {
-        let _ = supersede_open_decisions_for_subject(
-            tx,
-            ws,
-            subject_type,
-            &subject_id,
-            current_decision_id,
-            reason,
-            actor,
-        )?;
-    }
-    Ok(())
-}
-
 fn check_owner_bind_preconditions(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -2332,15 +2217,8 @@ fn check_owner_bind_preconditions(
     node_id: &str,
     mode: ProjectNodeBindingMode,
 ) -> Result<store_projects::ProjectBrief, BindingWriteError> {
-    if !Members::new(r).is_owner(ws, me)? {
-        return Err(ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into());
-    }
-    let Some(proj) = store_projects::project(r, ws, project_id)? else {
-        return Err(ApiError::not_found(Noun::Project.missing()).into());
-    };
-    if proj.archived {
-        return Err(ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into());
-    }
+    require_owner_tx(r, ws, me)?;
+    let proj = require_unarchived_project_tx(r, ws, project_id)?;
     if mode == ProjectNodeBindingMode::RemoteGit
         && proj.remote_url.as_deref().is_none_or(str::is_empty)
     {
@@ -2376,6 +2254,7 @@ fn check_owner_bind_preconditions(
             }
         }
     }
+    enforce_exec_supported(node_id, mode)?;
     Ok(proj)
 }
 
@@ -2385,8 +2264,6 @@ fn offline_probe(checked_at: i64, detail: &str) -> AccessProbeResult {
         access_reason: Some(ProjectNodeAccessReason::NodeOffline),
         access_detail: Some(detail.to_owned()),
         resolved_path: None,
-        is_git: false,
-        default_branch: None,
         checked_at,
     }
 }
@@ -2397,52 +2274,37 @@ fn unsupported_probe(checked_at: i64) -> AccessProbeResult {
         access_reason: Some(ProjectNodeAccessReason::UnsupportedNode),
         access_detail: Some("node does not support repository access checks; upgrade node".into()),
         resolved_path: None,
-        is_git: false,
-        default_branch: None,
         checked_at,
     }
 }
 
-fn map_node_response(
-    mode: ProjectNodeBindingMode,
-    resp: na::CheckRepoAccessResponse,
-    checked_at: i64,
-) -> AccessProbeResult {
+fn map_node_response(resp: na::CheckRepoAccessResponse, checked_at: i64) -> AccessProbeResult {
     match resp.outcome {
         na::RepoAccessOutcome::Verified => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Verified,
             access_reason: None,
             access_detail: None,
             resolved_path: resp.resolved_path,
-            is_git: resp.is_git,
-            default_branch: resp.default_branch,
             checked_at,
         },
         na::RepoAccessOutcome::Denied => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Denied,
-            access_reason: Some(map_failure_code(mode, resp.reason)),
+            access_reason: Some(map_failure_code(resp.reason)),
             access_detail: resp.detail,
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
         na::RepoAccessOutcome::Error => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Error,
-            access_reason: Some(map_failure_code(mode, resp.reason)),
+            access_reason: Some(map_failure_code(resp.reason)),
             access_detail: resp.detail,
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
     }
 }
 
-fn map_failure_code(
-    mode: ProjectNodeBindingMode,
-    code: Option<na::RepoAccessFailureCode>,
-) -> ProjectNodeAccessReason {
+fn map_failure_code(code: Option<na::RepoAccessFailureCode>) -> ProjectNodeAccessReason {
     match code {
         Some(na::RepoAccessFailureCode::AuthFailed) => ProjectNodeAccessReason::AuthFailed,
         Some(na::RepoAccessFailureCode::RepoNotFound) => ProjectNodeAccessReason::RepoNotFound,
@@ -2454,19 +2316,12 @@ fn map_failure_code(
         Some(na::RepoAccessFailureCode::GitUnavailable) => ProjectNodeAccessReason::GitUnavailable,
         Some(na::RepoAccessFailureCode::NetworkError) => ProjectNodeAccessReason::NetworkError,
         Some(na::RepoAccessFailureCode::Timeout) => ProjectNodeAccessReason::Timeout,
-        Some(na::RepoAccessFailureCode::InvalidTarget) => match mode {
-            ProjectNodeBindingMode::Directory => ProjectNodeAccessReason::DirMissing,
-            ProjectNodeBindingMode::RemoteGit => ProjectNodeAccessReason::RepoNotFound,
-        },
+        Some(na::RepoAccessFailureCode::InvalidTarget) => ProjectNodeAccessReason::InvalidTarget,
         Some(na::RepoAccessFailureCode::Unknown) | None => ProjectNodeAccessReason::Unknown,
     }
 }
 
-fn map_node_rpc_error(
-    mode: ProjectNodeBindingMode,
-    err: na::Error,
-    checked_at: i64,
-) -> AccessProbeResult {
+fn map_node_rpc_error(err: na::Error, checked_at: i64) -> AccessProbeResult {
     match err.code {
         na::Code::Unsupported => unsupported_probe(checked_at),
         na::Code::Unavailable => offline_probe(checked_at, &err.safe_detail),
@@ -2475,8 +2330,6 @@ fn map_node_rpc_error(
             access_reason: Some(ProjectNodeAccessReason::Timeout),
             access_detail: Some(err.safe_detail),
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
         na::Code::Forbidden => AccessProbeResult {
@@ -2484,20 +2337,13 @@ fn map_node_rpc_error(
             access_reason: Some(ProjectNodeAccessReason::OutsideRoots),
             access_detail: Some(err.safe_detail),
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
         na::Code::Invalid => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Denied,
-            access_reason: Some(match mode {
-                ProjectNodeBindingMode::Directory => ProjectNodeAccessReason::DirMissing,
-                ProjectNodeBindingMode::RemoteGit => ProjectNodeAccessReason::RepoNotFound,
-            }),
+            access_reason: Some(ProjectNodeAccessReason::InvalidTarget),
             access_detail: Some(err.safe_detail),
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
         _ => AccessProbeResult {
@@ -2505,8 +2351,6 @@ fn map_node_rpc_error(
             access_reason: Some(ProjectNodeAccessReason::Unknown),
             access_detail: Some(err.safe_detail),
             resolved_path: None,
-            is_git: false,
-            default_branch: None,
             checked_at,
         },
     }
@@ -2547,6 +2391,9 @@ pub fn localized_access_failure(reason: ProjectNodeAccessReason) -> String {
         }
         ProjectNodeAccessReason::UnsupportedNode => {
             steve_i18n::t!("hub.project.access.unsupported_node")
+        }
+        ProjectNodeAccessReason::InvalidTarget => {
+            steve_i18n::t!("hub.project.access.invalid_target")
         }
         ProjectNodeAccessReason::Unknown => steve_i18n::t!("hub.project.access.unknown"),
     }
@@ -2652,8 +2499,6 @@ mod tests {
             access_reason: None,
             access_detail: None,
             resolved_path: Some("/srv/work/repo".into()),
-            is_git: true,
-            default_branch: None,
             checked_at: now_ms + 2_000,
         };
         (due, probe)

@@ -577,17 +577,7 @@ impl Commands {
     }
 
     fn create_staging_tempdir(&self, prefix: &str) -> ApiResult<tempfile::TempDir> {
-        let staging_root = ensure_protected_node_subdir(&self.inner.cfg.home, NODE_STAGING_DIR)?;
-        let tmp = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(&staging_root)
-            .map_err(|e| Error::new(Code::Internal, format!("create staging dir: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700));
-        }
-        Ok(tmp)
+        create_staging_tempdir_in_home(&self.inner.cfg.home, prefix)
     }
 
     /// Validate a Git remote name against `git-check-ref-format(1)` and refspec/glob metacharacters
@@ -2140,6 +2130,32 @@ fn collect_fingerprint_index_payload(diff_raw: &[u8], others_raw: &[u8]) -> Vec<
 /// Timeout for host-side dirty-tree checks (`git status --porcelain`).
 const UNTRUSTED_DIRTY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Inherited Git config/repo/extension environment variables stripped before running network-capable
+/// remote Git operations (`clone`, remote `ls-remote` access checks) while preserving the Node
+/// owner's OS SSH and proxy configuration (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`).
+pub(crate) const REMOTE_GIT_STRIP_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_PREFIX",
+    "GIT_PROTOCOL_FROM_USER",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+];
+
 /// Inherited Git/transport environment variables stripped before running hardened host-side Git.
 pub const HOST_GIT_STRIP_ENV: &[&str] = &[
     "GIT_DIR",
@@ -3514,6 +3530,13 @@ pub(crate) fn run_untrusted_readonly_git_raw(
         },
     ) {
         Ok(o) => o,
+        Err(
+            e @ (steve_runtime::process::CommandError::TimedOut { .. }
+            | steve_runtime::process::CommandError::PipeDrainTimedOut { .. }),
+        ) => {
+            record_host_git_metrics(op, HostGitOutcome::Error, confine_label, started);
+            return Err(Error::new(Code::Timeout, format!("{op}: {e}")));
+        }
         Err(e) => {
             record_host_git_metrics(op, HostGitOutcome::Error, confine_label, started);
             return Err(Error::new(Code::Internal, format!("{op}: {e}")));
@@ -3731,34 +3754,62 @@ pub async fn check_remote_git_access(
     resp
 }
 
+pub(crate) fn sanitize_remote_git_command(cmd: &mut tokio::process::Command) {
+    for key in REMOTE_GIT_STRIP_ENV {
+        cmd.env_remove(key);
+    }
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env("GIT_CONFIG_PARAMETERS", "")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("LC_ALL", "C")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TRACE2", "0")
+        .env("GIT_TRACE2_EVENT", "0")
+        .env("GIT_TRACE2_PERF", "0");
+}
+
+pub(crate) fn create_staging_tempdir_in_home(
+    node_home: &Path,
+    prefix: &str,
+) -> ApiResult<tempfile::TempDir> {
+    let staging_root = ensure_protected_node_subdir(node_home, NODE_STAGING_DIR)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(&staging_root)
+        .map_err(|e| Error::new(Code::Internal, format!("create staging dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(tmp)
+}
+
 async fn check_remote_git_access_inner(
     node_home: &Path,
     remote_url: &str,
     branch: Option<&str>,
 ) -> (HostGitOutcome, CheckRepoAccessResponse) {
     let forbid_real_hosts = std::env::var("STEVE_FORBID_REAL_HOSTS").as_deref() == Ok("1");
-    let url = match steve_node_api::validate_git_remote(remote_url) {
-        Ok(u) => u,
-        Err(_) => {
-            return (
-                HostGitOutcome::Rejected,
-                CheckRepoAccessResponse::denied(
-                    RepoAccessFailureCode::InvalidTarget,
-                    "invalid git remote url",
-                ),
-            );
-        }
-    };
-    if steve_node_api::is_relative_local_git_remote(&url) {
+    let Ok(remote) = crate::project_setup::Remote::new(remote_url.to_owned()) else {
         return (
             HostGitOutcome::Rejected,
             CheckRepoAccessResponse::denied(
                 RepoAccessFailureCode::InvalidTarget,
-                "local git remote path must be absolute",
+                "invalid git remote url or non-absolute local path",
             ),
         );
-    }
-    if forbid_real_hosts && !is_local_or_loopback_git_url(&url) {
+    };
+    if !crate::git::target_allowed(forbid_real_hosts, remote.as_str()) {
         return (
             HostGitOutcome::Rejected,
             CheckRepoAccessResponse::error(
@@ -3768,7 +3819,7 @@ async fn check_remote_git_access_inner(
         );
     }
     let branch = match branch.filter(|b| !b.trim().is_empty()) {
-        Some(raw) => match steve_node_api::validate_git_branch(raw) {
+        Some(raw) => match crate::project_setup::Branch::new(raw.to_owned()) {
             Ok(b) => Some(b),
             Err(_) => {
                 return (
@@ -3783,8 +3834,8 @@ async fn check_remote_git_access_inner(
         None => None,
     };
 
-    let staging_dir = match ensure_protected_node_subdir(node_home, NODE_STAGING_DIR) {
-        Ok(d) => d,
+    let tmp = match create_staging_tempdir_in_home(node_home, ".steve-git-check-") {
+        Ok(t) => t,
         Err(e) if e.code == Code::Forbidden => {
             return (
                 HostGitOutcome::from_api_error(&e),
@@ -3804,45 +3855,11 @@ async fn check_remote_git_access_inner(
             );
         }
     };
-    let tmp = match tempfile::Builder::new()
-        .prefix(".steve-git-check-")
-        .tempdir_in(&staging_dir)
-    {
-        Ok(t) => t,
-        Err(_) => {
-            return (
-                HostGitOutcome::Error,
-                CheckRepoAccessResponse::error(
-                    RepoAccessFailureCode::Unknown,
-                    "cannot prepare temporary check directory",
-                ),
-            );
-        }
-    };
 
     let mut cmd = tokio::process::Command::new("git");
-    for key in HOST_GIT_STRIP_ENV {
-        cmd.env_remove(key);
-    }
-    for (name, _) in std::env::vars_os() {
-        let key = name.to_string_lossy();
-        if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
-            cmd.env_remove(name);
-        }
-    }
+    sanitize_remote_git_command(&mut cmd);
     cmd.current_dir(tmp.path())
         .env("GIT_DIR", tmp.path().join("unused-git-dir"))
-        .env("GIT_CONFIG_PARAMETERS", "")
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("SSH_ASKPASS", "")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("LC_ALL", "C")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_TRACE2", "0")
-        .env("GIT_TRACE2_EVENT", "0")
-        .env("GIT_TRACE2_PERF", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3850,13 +3867,14 @@ async fn check_remote_git_access_inner(
         .kill_on_drop(true);
     cmd.args(HOST_GIT_SAFE_CONFIG)
         .args(["ls-remote", "--symref"]);
-    if let Some(ref b) = branch {
+    let branch_name = branch.as_ref().map(|b| b.as_str().to_owned());
+    if let Some(ref b) = branch_name {
         cmd.arg("--exit-code")
             .arg("--")
-            .arg(&url)
+            .arg(remote.as_str())
             .arg(format!("refs/heads/{b}"));
     } else {
-        cmd.arg("--").arg(&url).arg("HEAD");
+        cmd.arg("--").arg(remote.as_str()).arg("HEAD");
     }
 
     let mut child = match cmd.spawn() {
@@ -3929,14 +3947,14 @@ async fn check_remote_git_access_inner(
     };
     let outcome = HostGitOutcome::from_exit_status(status);
     if status.success() {
-        let default_branch = branch.or_else(|| parse_ls_remote_head_branch(&out_bytes));
+        let default_branch = branch_name.or_else(|| parse_ls_remote_head_branch(&out_bytes));
         return (
             outcome,
             CheckRepoAccessResponse::verified_remote(default_branch),
         );
     }
     let stderr_text = String::from_utf8_lossy(&err_bytes);
-    if branch.is_some()
+    if branch_name.is_some()
         && status.code() == Some(GIT_LS_REMOTE_EXIT_NO_MATCH)
         && stderr_text.trim().is_empty()
     {
@@ -3969,41 +3987,15 @@ async fn read_capped_async<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: 
     out
 }
 
-fn is_local_or_loopback_git_url(url: &str) -> bool {
-    url.starts_with('/')
-        || url
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
-        || is_loopback_git_url(url)
-}
-
-fn is_loopback_git_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    if authority.starts_with("[::1]") {
-        return authority == "[::1]" || authority.starts_with("[::1]:");
-    }
-    let host = authority.split(':').next().unwrap_or("");
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
-}
-
 pub(crate) fn parse_ls_remote_head_branch(stdout: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(stdout).ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("ref: refs/heads/")
             && let Some((branch, target)) = rest.split_once('\t')
             && target.trim() == "HEAD"
-            && !branch.is_empty()
+            && let Ok(valid) = steve_node_api::validate_git_branch(branch)
         {
-            return Some(branch.to_string());
+            return Some(valid);
         }
     }
     None
@@ -4043,7 +4035,7 @@ fn failure_precedence(code: RepoAccessFailureCode) -> u8 {
     }
 }
 
-fn classify_remote_git_stderr_line(line: &str) -> Option<RepoAccessFailureCode> {
+pub(crate) fn classify_remote_git_stderr_line(line: &str) -> Option<RepoAccessFailureCode> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -4182,6 +4174,12 @@ fn classify_remote_git_stderr_line(line: &str) -> Option<RepoAccessFailureCode> 
 /// Classify raw `git ls-remote` stderr into a typed failure code + static safe message
 /// (never echoing raw stderr, hostnames, tokens, or credentials).
 pub(crate) fn classify_remote_git_stderr(stderr: &str) -> CheckRepoAccessResponse {
+    if crate::git::authentication_error(stderr).is_some() {
+        return CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::AuthFailed,
+            "remote repository authentication failed",
+        );
+    }
     let best = stderr
         .lines()
         .filter_map(classify_remote_git_stderr_line)
@@ -4722,6 +4720,14 @@ mod tests {
                 b"ref: refs/heads/main\tHEAD\n0123456789abcdef0123456789abcdef01234567\tHEAD\n"
             ),
             Some("main".to_string())
+        );
+        assert_eq!(
+            parse_ls_remote_head_branch(b"ref: refs/heads/-bad\tHEAD\n"),
+            None
+        );
+        assert_eq!(
+            parse_ls_remote_head_branch(b"ref: refs/heads/a..b\tHEAD\n"),
+            None
         );
         assert_eq!(parse_ls_remote_head_branch(b""), None);
     }
@@ -5386,5 +5392,25 @@ mod tests {
             .map(|(_, v)| *v)
             .sum();
         assert_eq!(total, 4, "repo_access_remote_check total: {recorded:?}");
+    }
+
+    #[test]
+    fn remote_git_env_preserves_ssh_command_and_strips_repo_overrides() {
+        assert!(!REMOTE_GIT_STRIP_ENV.contains(&"GIT_SSH_COMMAND"));
+        assert!(!REMOTE_GIT_STRIP_ENV.contains(&"GIT_SSH"));
+        assert!(!REMOTE_GIT_STRIP_ENV.contains(&"GIT_PROXY_COMMAND"));
+        assert!(REMOTE_GIT_STRIP_ENV.contains(&"GIT_DIR"));
+        assert!(REMOTE_GIT_STRIP_ENV.contains(&"GIT_CONFIG"));
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.env("GIT_SSH_COMMAND", "ssh -i /tmp/key");
+        sanitize_remote_git_command(&mut cmd);
+        let kept = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_SSH_COMMAND");
+        assert_eq!(
+            kept.and_then(|(_, v)| v),
+            Some(std::ffi::OsStr::new("ssh -i /tmp/key"))
+        );
     }
 }

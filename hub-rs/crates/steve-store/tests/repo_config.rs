@@ -857,13 +857,13 @@ fn project_node_bindings_and_workspace_node_resolution() {
     let visible: std::collections::HashSet<String> = ["mbp".to_owned()].into_iter().collect();
     let pruned = s
         .write::<_, steve_store::StoreError>(|w| {
-            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible)
+            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible, Some("owner"))
         })
         .unwrap();
     assert_eq!(pruned, vec!["broken", "pending"]);
     assert!(
         s.write::<_, steve_store::StoreError>(|w| {
-            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible)
+            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible, Some("owner"))
         })
         .unwrap()
         .is_empty()
@@ -1518,6 +1518,7 @@ fn project_node_binding_due_checks_and_decision_tiers() {
                     node_id: "nod_due".into(),
                     node_name: "DueNode".into(),
                     mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                    path: None,
                     reason: steve_types::ProjectNodeAccessReason::AuthFailed,
                     detail: None,
                 }),
@@ -1556,11 +1557,217 @@ fn project_node_binding_due_checks_and_decision_tiers() {
             r.decision_views().open()
         })
         .unwrap();
-    for id in [alert_id, proposal_id] {
+    for id in [&alert_id, &proposal_id] {
         let v = views
             .iter()
-            .find(|d| d.id.as_str() == id)
+            .find(|d| d.id.as_str() == id.as_str())
             .expect("decision in open views");
         assert_eq!(v.tier, steve_types::DecisionTier::Decide);
     }
+
+    // Archiving via Projects::patch closes both open alert and proposal cards in the same tx.
+    s.projects()
+        .patch(
+            &active_proj.id,
+            &steve_store::ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    for (id, expected_reason) in [
+        (&alert_id, "project_archived"),
+        (&proposal_id, "project_archived"),
+    ] {
+        let d = s
+            .read(|r| steve_store::decision_repo::get(r, id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.status, steve_types::DecisionStatus::Superseded);
+        assert_eq!(d.result["reason"], expected_reason);
+    }
+
+    // update_binding_access syncs projects.device_id/path across Active <-> Invalid transitions,
+    // and prune_unavailable_bindings closes open binding decisions for pruned remote nodes.
+    let sync_proj = s
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "SyncProj".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/sync-proj".into(),
+                kind: "git".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+                remote_url: None,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+    let remote_alert_id = s
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::projects::upsert_binding(
+                w,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &sync_proj.id,
+                    workspace_id: WS,
+                    node_id: "nod_keep",
+                    status: steve_types::ProjectNodeBindingStatus::Active,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/keep"),
+                    access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(100),
+                    next_check_at: Some(10_000),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            let (remote_alert, _) =
+                steve_store::DecisionRows(w).open_in(&steve_store::NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "fail".into(),
+                    subject_type: steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT.into(),
+                    subject_id: steve_store::projects::binding_subject_id(
+                        &sync_proj.id,
+                        "nod_gone",
+                    ),
+                    question: String::new(),
+                    question_template: Some(steve_types::DecisionPrompt::ProjectNodeAccessAlert {
+                        project_id: sync_proj.id.clone().into(),
+                        project_name: "SyncProj".into(),
+                        node_id: "nod_gone".into(),
+                        node_name: "Gone".into(),
+                        mode: steve_types::ProjectNodeBindingMode::Directory,
+                        path: Some("/srv/gone".into()),
+                        reason: steve_types::ProjectNodeAccessReason::DirMissing,
+                        detail: None,
+                    }),
+                    options: Some(vec!["recheck".into(), "unbind".into()]),
+                    requested_by: "steve".into(),
+                    ..Default::default()
+                })?;
+            steve_store::projects::upsert_binding(
+                w,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &sync_proj.id,
+                    workspace_id: WS,
+                    node_id: "nod_gone",
+                    status: steve_types::ProjectNodeBindingStatus::Invalid,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/gone"),
+                    access_status: steve_types::ProjectNodeAccessStatus::Denied,
+                    access_reason: Some(steve_types::ProjectNodeAccessReason::DirMissing),
+                    access_detail: None,
+                    verified_at: None,
+                    next_check_at: Some(500),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: Some(&remote_alert.id),
+                },
+            )?;
+            Ok(remote_alert.id)
+        })
+        .unwrap();
+
+    // Mark local Invalid -> projects.device_id/path must immediately fall over to nod_keep.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::update_binding_access(
+            w,
+            &steve_store::projects::UpdateProjectNodeBindingAccess {
+                workspace_id: WS,
+                project_id: &sync_proj.id,
+                node_id: "local",
+                status: steve_types::ProjectNodeBindingStatus::Invalid,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Denied,
+                access_reason: Some(steve_types::ProjectNodeAccessReason::DirMissing),
+                access_detail: None,
+                verified_at: None,
+                next_check_at: Some(200),
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let after_invalid = s.projects().get(&sync_proj.id).unwrap().unwrap();
+    assert_eq!(after_invalid.device_id, "nod_keep");
+    assert_eq!(after_invalid.path, "/srv/keep");
+
+    // Mark local Active again -> projects.device_id/path restores hub:/tmp/sync-proj.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::update_binding_access(
+            w,
+            &steve_store::projects::UpdateProjectNodeBindingAccess {
+                workspace_id: WS,
+                project_id: &sync_proj.id,
+                node_id: "local",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(300),
+                next_check_at: Some(20_000),
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let after_recover = s.projects().get(&sync_proj.id).unwrap().unwrap();
+    assert_eq!(after_recover.device_id, "hub");
+    assert_eq!(after_recover.path, "/tmp/sync-proj");
+
+    // Prune removes nod_gone and supersedes its open alert card atomically.
+    let visible: std::collections::HashSet<String> = ["nod_keep".to_owned()].into_iter().collect();
+    let pruned = s
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::projects::prune_unavailable_bindings(
+                w,
+                WS,
+                &sync_proj.id,
+                &visible,
+                Some("owner"),
+            )
+        })
+        .unwrap();
+    assert_eq!(pruned, vec!["nod_gone"]);
+    let pruned_alert = s
+        .read(|r| steve_store::decision_repo::get(r, &remote_alert_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pruned_alert.status, steve_types::DecisionStatus::Superseded);
+    assert_eq!(pruned_alert.result["reason"], "node_pruned");
+
+    // Mismatched workspace_id between projects and project_node_bindings must never match due checks.
+    s.fixture_write(|c| {
+        c.execute(
+            "INSERT INTO workspaces (id, name, created) VALUES ('other-ws', 'Other', 1)",
+            [],
+        )?;
+        c.execute(
+            "UPDATE project_node_bindings SET workspace_id = 'other-ws', next_check_at = 1 WHERE project_id = ? AND node_id = 'nod_keep'",
+            rusqlite::params![&sync_proj.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let due = s
+        .read(|r| steve_store::projects::due_bindings_for_check(r, 999_999, 50))
+        .unwrap();
+    assert!(
+        due.iter().all(|d| {
+            !(d.binding.project_id.as_str() == sync_proj.id
+                && d.binding.node_id.as_str() == "nod_keep")
+        }),
+        "mismatched workspace_id binding must not join project metadata"
+    );
 }

@@ -4943,9 +4943,16 @@ impl WorkspaceExecutor for LocalNode {
         let started = std::time::Instant::now();
         let (mode_label, resp) = match q.target {
             RepoAccessTarget::Directory { path, require_git } => {
-                let inner = self.0.clone();
-                let res = blocking(move || Ok(verify_directory_access(&inner, &path, require_git)))
-                    .await?;
+                let res = if !self.allows_project_ops() {
+                    CheckRepoAccessResponse::denied(
+                        RepoAccessFailureCode::NodeExecDisabled,
+                        "directory access verification requires exec permission on this node",
+                    )
+                } else {
+                    let inner = self.0.clone();
+                    blocking(move || Ok(verify_directory_access(&inner, &path, require_git)))
+                        .await?
+                };
                 ("directory", res)
             }
             RepoAccessTarget::RemoteGit { remote_url, branch } => {
@@ -5018,7 +5025,7 @@ fn verify_directory_access(
         Err(e) => {
             // Authorize the nearest existing ancestor BEFORE leaking any filesystem condition
             // (NotFound vs PermissionDenied vs ENOTDIR) outside configured RW roots or inside
-            // protected/sensitive paths (#4761887152).
+            // protected/sensitive paths.
             let resolved = project_setup::DirBoundary::nearest_existing_canonical_with_tail(&path);
             let authorized = if boundary.host_ops {
                 !boundary.is_sensitive_path(&path)
@@ -5079,11 +5086,35 @@ fn verify_directory_access(
             "directory is not a git repository",
         ),
         Ok(false) => CheckRepoAccessResponse::verified_dir(canon_str, false),
-        Err(e) if e.code == Code::Forbidden => CheckRepoAccessResponse::denied(
+        Err(err) => map_verify_untrusted_git_error(err, canon_str, require_git),
+    }
+}
+
+fn map_verify_untrusted_git_error(
+    err: Error,
+    canon_str: String,
+    require_git: bool,
+) -> CheckRepoAccessResponse {
+    match err.code {
+        Code::Forbidden => CheckRepoAccessResponse::denied(
             RepoAccessFailureCode::OutsideRoots,
             "git metadata points outside allowed boundaries",
         ),
-        Err(_) => CheckRepoAccessResponse::denied(
+        Code::Timeout => CheckRepoAccessResponse::error(
+            RepoAccessFailureCode::Timeout,
+            "git repository metadata verification timed out",
+        ),
+        Code::Invalid => {
+            if require_git {
+                CheckRepoAccessResponse::denied(
+                    RepoAccessFailureCode::RepoNotFound,
+                    "directory is not a valid git repository",
+                )
+            } else {
+                CheckRepoAccessResponse::verified_dir(canon_str, false)
+            }
+        }
+        _ => CheckRepoAccessResponse::error(
             RepoAccessFailureCode::GitUnavailable,
             "git repository metadata could not be verified",
         ),
@@ -6502,5 +6533,40 @@ mod fit_tests {
             before,
             "shutdown must not wait out deliver_loop backoff sleep"
         );
+    }
+
+    #[test]
+    fn verify_untrusted_git_errors_map_transient_failures_to_error_not_denied() {
+        let timeout = map_verify_untrusted_git_error(
+            Error::new(Code::Timeout, "timed out"),
+            "/tmp/repo".into(),
+            true,
+        );
+        assert_eq!(timeout.outcome, RepoAccessOutcome::Error);
+        assert_eq!(timeout.reason, Some(RepoAccessFailureCode::Timeout));
+
+        let internal = map_verify_untrusted_git_error(
+            Error::new(Code::Internal, "spawn failed"),
+            "/tmp/repo".into(),
+            true,
+        );
+        assert_eq!(internal.outcome, RepoAccessOutcome::Error);
+        assert_eq!(internal.reason, Some(RepoAccessFailureCode::GitUnavailable));
+
+        let not_git = map_verify_untrusted_git_error(
+            Error::new(Code::Invalid, "not a repo"),
+            "/tmp/dir".into(),
+            false,
+        );
+        assert_eq!(not_git.outcome, RepoAccessOutcome::Verified);
+        assert!(!not_git.is_git);
+
+        let need_git = map_verify_untrusted_git_error(
+            Error::new(Code::Invalid, "not a repo"),
+            "/tmp/dir".into(),
+            true,
+        );
+        assert_eq!(need_git.outcome, RepoAccessOutcome::Denied);
+        assert_eq!(need_git.reason, Some(RepoAccessFailureCode::RepoNotFound));
     }
 }

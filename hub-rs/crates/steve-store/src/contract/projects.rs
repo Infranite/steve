@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 
+use crate::contract::decisions::{DecisionChange, DecisionRows};
 use crate::{Read, Result, StoreError, W, now};
 use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
+use serde_json::json;
 use steve_types::{
-    ConfigEvent, Millis, ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding,
-    ProjectNodeBindingMode, ProjectNodeBindingStatus,
+    ConfigEvent, Millis, PROJECT_NODE_ACCESS_ALERT_SUBJECT, PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
+    ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
+    ProjectNodeBindingStatus,
 };
 
 const BINDING_COLUMNS: [&str; 16] = [
@@ -353,17 +356,24 @@ pub fn local_path_owner(
 }
 
 /// Atomically remove all bindings on `(ws, project_id)` whose `node_id` is not in `visible_nodes`
-/// (never pruning `"local"`). Returns the removed `node_id`s in sorted order.
+/// (never pruning `"local"`) and supersede any open alert/proposal decisions for those bindings.
+/// Returns the removed `node_id`s in sorted order.
 pub fn prune_unavailable_bindings(
     w: &mut W<'_>,
     ws: &str,
     project_id: &str,
     visible_nodes: &std::collections::HashSet<String>,
+    actor: Option<&str>,
 ) -> Result<Vec<String>> {
-    let stale: Vec<String> = bindings(w, ws, project_id)?
+    let stale: Vec<(String, Option<String>)> = bindings(w, ws, project_id)?
         .into_iter()
-        .map(|b| b.node_id.as_str().to_owned())
-        .filter(|nid| nid != "local" && !visible_nodes.contains(nid))
+        .filter(|b| b.node_id.as_str() != "local" && !visible_nodes.contains(b.node_id.as_str()))
+        .map(|b| {
+            (
+                b.node_id.as_str().to_owned(),
+                b.decision_id.map(|d| d.as_str().to_owned()),
+            )
+        })
         .collect();
     if stale.is_empty() {
         return Ok(Vec::new());
@@ -373,14 +383,25 @@ pub fn prune_unavailable_bindings(
             .from_table("project_node_bindings")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("project_id").eq(project_id))
-            .and_where(Expr::col("node_id").is_in(stale.iter().map(String::as_str))),
+            .and_where(Expr::col("node_id").is_in(stale.iter().map(|(nid, _)| nid.as_str()))),
     )?;
+    for (nid, did) in &stale {
+        let _ = supersede_binding_decisions(
+            w,
+            ws,
+            project_id,
+            nid,
+            did.as_deref(),
+            "node_pruned",
+            actor,
+        )?;
+    }
     sync_project_checkout_columns_tx(w, ws, project_id, now())?;
     w.emit(ConfigEvent::Project {
         ws: ws.into(),
         id: project_id.into(),
     });
-    Ok(stale)
+    Ok(stale.into_iter().map(|(nid, _)| nid).collect())
 }
 
 /// Remove one `(project_id, node_id)` binding in `ws`. Returns `true` when a row was removed.
@@ -441,7 +462,9 @@ pub fn next_due_check_at(c: &mut impl Read) -> Result<Option<i64>> {
             JoinType::InnerJoin,
             "projects",
             "p",
-            Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+            Expr::col(("p", "id"))
+                .eq(Expr::col(("b", "project_id")))
+                .and(Expr::col(("p", "workspace_id")).eq(Expr::col(("b", "workspace_id")))),
         )
         .and_where(Expr::col(("p", "archived")).eq(0_i64))
         .and_where(Expr::col(("b", "status")).is_in([
@@ -475,7 +498,9 @@ pub fn due_bindings_for_check(
             JoinType::InnerJoin,
             "projects",
             "p",
-            Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+            Expr::col(("p", "id"))
+                .eq(Expr::col(("b", "project_id")))
+                .and(Expr::col(("p", "workspace_id")).eq(Expr::col(("b", "workspace_id")))),
         )
         .and_where(Expr::col(("p", "archived")).eq(0_i64))
         .and_where(Expr::col(("b", "status")).is_in([
@@ -519,11 +544,16 @@ pub fn binding_by_decision(
 }
 
 /// Update deterministic access verification facts on an existing binding and emit
-/// `ConfigEvent::Project`. Returns `None` if the binding row was removed concurrently.
+/// `ConfigEvent::Project`. Keeps legacy `projects.device_id` / `projects.path` synchronized inside
+/// the same transaction whenever binding `status` or `path` changes. Returns `None` if the
+/// binding row was removed concurrently.
 pub fn update_binding_access(
     w: &mut W<'_>,
     input: &UpdateProjectNodeBindingAccess<'_>,
 ) -> Result<Option<ProjectNodeBinding>> {
+    let Some(prev) = binding(w, input.workspace_id, input.project_id, input.node_id)? else {
+        return Ok(None);
+    };
     let ts = now();
     let mut update = Query::update();
     update
@@ -546,11 +576,134 @@ pub fn update_binding_access(
     if changed == 0 {
         return Ok(None);
     }
+    let path_changed = input
+        .path
+        .is_some_and(|next| prev.path.as_deref() != Some(next));
+    if prev.status != input.status || path_changed {
+        sync_project_checkout_columns_tx(w, input.workspace_id, input.project_id, ts)?;
+    }
     w.emit(ConfigEvent::Project {
         ws: input.workspace_id.into(),
         id: input.project_id.into(),
     });
     binding(w, input.workspace_id, input.project_id, input.node_id)
+}
+
+/// Format the composite `subject_id` for a `(project_id, node_id)` binding decision card.
+pub fn binding_subject_id(project_id: &str, node_id: &str) -> String {
+    format!("{project_id}:{node_id}")
+}
+
+/// Count of open alert and proposal decision cards auto-closed in one transaction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedBindingDecisions {
+    pub alerts: usize,
+    pub proposals: usize,
+}
+
+/// Supersede any open decision cards matching `(ws, subject_type, subject_id)` (including an
+/// optional explicitly linked `current_decision_id`) inside the caller's write transaction.
+pub fn supersede_open_decisions_for_subject(
+    w: &mut W<'_>,
+    ws: &str,
+    subject_type: &str,
+    subject_id: &str,
+    current_decision_id: Option<&str>,
+    reason: &str,
+    actor: Option<&str>,
+) -> Result<usize> {
+    let mut closed = 0usize;
+    if let Some(did) = current_decision_id
+        && let Some(d) = DecisionRows(w).get(did)?
+        && d.workspace_id == ws
+        && d.status == steve_types::DecisionStatus::Open
+        && d.subject_type == subject_type
+        && DecisionRows(w).apply_by(
+            &d,
+            DecisionChange::Supersede,
+            &json!({ "auto_closed": true, "reason": reason }),
+            None,
+            actor,
+        )?
+    {
+        closed += 1;
+    }
+    while let Some(d) = DecisionRows(w).open_for(ws, subject_type, subject_id)? {
+        if !DecisionRows(w).apply_by(
+            &d,
+            DecisionChange::Supersede,
+            &json!({ "auto_closed": true, "reason": reason }),
+            None,
+            actor,
+        )? {
+            break;
+        }
+        closed += 1;
+    }
+    if closed > 0 && subject_type == PROJECT_NODE_ACCESS_ALERT_SUBJECT {
+        metrics::counter!(
+            "steve_project_binding_alerts_total",
+            "action" => "auto_closed"
+        )
+        .increment(closed as u64);
+    }
+    Ok(closed)
+}
+
+/// Supersede open access-alert and binding-proposal cards for `(project_id, node_id)` inside `w`.
+pub fn supersede_binding_decisions(
+    w: &mut W<'_>,
+    ws: &str,
+    project_id: &str,
+    node_id: &str,
+    current_decision_id: Option<&str>,
+    reason: &str,
+    actor: Option<&str>,
+) -> Result<ClosedBindingDecisions> {
+    let subject_id = binding_subject_id(project_id, node_id);
+    let alerts = supersede_open_decisions_for_subject(
+        w,
+        ws,
+        PROJECT_NODE_ACCESS_ALERT_SUBJECT,
+        &subject_id,
+        current_decision_id,
+        reason,
+        actor,
+    )?;
+    let proposals = supersede_open_decisions_for_subject(
+        w,
+        ws,
+        PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
+        &subject_id,
+        current_decision_id,
+        reason,
+        actor,
+    )?;
+    Ok(ClosedBindingDecisions { alerts, proposals })
+}
+
+/// Auto-close all open binding alert and proposal cards for a project when it is archived.
+pub fn close_archived_project_decisions(
+    w: &mut W<'_>,
+    ws: &str,
+    project_id: &str,
+    actor: Option<&str>,
+) -> Result<ClosedBindingDecisions> {
+    let mut totals = ClosedBindingDecisions::default();
+    for b in bindings(w, ws, project_id)? {
+        let closed = supersede_binding_decisions(
+            w,
+            ws,
+            project_id,
+            b.node_id.as_str(),
+            b.decision_id.as_ref().map(|d| d.as_str()),
+            "project_archived",
+            actor,
+        )?;
+        totals.alerts += closed.alerts;
+        totals.proposals += closed.proposals;
+    }
+    Ok(totals)
 }
 
 /// The columns of a project this module reads.

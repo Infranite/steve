@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use steve_node_api as na;
 use steve_store::{Members, StoreError};
 use steve_types::{
-    ProjectNodeBindingsResponse, ProjectNodeCandidate, ProposeProjectNodeBindingRequest,
-    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest,
+    ProjectNodeBindingsResponse, ProjectNodeCandidate, PruneProjectNodeBindingsResponse,
+    UpsertProjectNodeBindingRequest,
 };
 
 use super::misc::FAST;
@@ -364,9 +364,6 @@ pub async fn patch_one(
         }
         return Err(ApiError::Invalid(bad));
     }
-    let archiving = req.archived == Some(true);
-    let (ws_for_archive, me_for_archive, pid_for_archive) =
-        (c.ws.clone(), c.me.clone(), id.clone());
     let resp = st
         .write(move |r| {
             if let Some(action) = release_action {
@@ -398,20 +395,6 @@ pub async fn patch_one(
             ok(Value::Object(updated))
         })
         .await?;
-    if archiving {
-        let store = st.backend.0.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            store.write(|tx| {
-                crate::wire::project_access::close_archived_project_decisions(
-                    tx,
-                    &ws_for_archive,
-                    &pid_for_archive,
-                    Some(&me_for_archive),
-                )
-            })
-        })
-        .await;
-    }
     Ok(resp)
 }
 
@@ -632,6 +615,7 @@ async fn prune_nodes_inner(st: &AppState, c: Ctx, id: String) -> ApiResult {
                     &c.ws,
                     &id,
                     &visible_ids,
+                    Some(&c.me),
                 )?;
                 if !removed.is_empty() {
                     tx.audit(
@@ -688,26 +672,6 @@ pub async fn verify_node(
     }
     .await;
     record_binding_metric("verify", result.is_ok());
-    result
-}
-
-/// `POST /api/projects/{id}/nodes/{node_id}/propose`: propose a Project <-> Node binding (`status=proposed`)
-/// awaiting workspace-owner confirmation and live verification.
-pub async fn propose_node(
-    State(st): State<AppState>,
-    Extension(c): Extension<Ctx>,
-    Path((id, node_id)): Path<(String, String)>,
-    b: Bytes,
-) -> ApiResult {
-    let result = async {
-        let req: ProposeProjectNodeBindingRequest = json_body(&b)?;
-        let (binding, _) = crate::wire::project_access::ProjectAccessService::from_state(&st)
-            .propose_binding(&c.ws, &c.me, &c.me, &id, &node_id, req, true)
-            .await?;
-        Ok(Json(binding).into_response())
-    }
-    .await;
-    record_binding_metric("propose", result.is_ok());
     result
 }
 
@@ -788,10 +752,6 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route(
             "/projects/{id}/nodes/{node_id}/verify",
             post(projects::verify_node),
-        )
-        .route(
-            "/projects/{id}/nodes/{node_id}/propose",
-            post(projects::propose_node),
         )
         .route("/fs/browse", get(projects::browse))
 }

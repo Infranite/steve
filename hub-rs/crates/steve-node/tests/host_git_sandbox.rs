@@ -2540,7 +2540,25 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
         "LocalNode must advertise FEATURE_REPO_ACCESS_CHECK"
     );
 
-    // 1) Verified Git repo inside RW root works even when exec=false.
+    // 0) Directory check when exec=false also returns NodeExecDisabled consistently with
+    //    describe_dir / browse_dir / RemoteGit.
+    let dir_disabled = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: git_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(dir_disabled.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(
+        dir_disabled.reason,
+        Some(RepoAccessFailureCode::NodeExecDisabled)
+    );
+
+    // 1) Enable exec and verify Git repo inside RW root.
+    node.set_ceiling(PolicyCeiling::unlimited());
     let ok_git = node
         .check_repo_access(CheckRepoAccessRequest {
             target: RepoAccessTarget::Directory {
@@ -2908,6 +2926,10 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
     }
 
     // 5) RemoteGit when exec=false returns NodeExecDisabled deterministically.
+    node.set_ceiling(PolicyCeiling {
+        exec: false,
+        ..PolicyCeiling::unlimited()
+    });
     let remote_disabled = node
         .check_repo_access(CheckRepoAccessRequest {
             target: RepoAccessTarget::RemoteGit {

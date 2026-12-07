@@ -3,6 +3,6 @@
 import type { ProjectNodeBindingMode } from "./ProjectNodeBindingMode";
 
 /**
- * Request body for `POST /api/projects/{id}/nodes/{node_id}/propose`.
+ * Input contract for proposing a Project <-> Node binding (MCP tool `steve_project_bind_propose`).
  */
 export type ProposeProjectNodeBindingRequest = { mode: ProjectNodeBindingMode, path?: string | null, reason?: string | null, };

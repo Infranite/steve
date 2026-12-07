@@ -29,6 +29,7 @@ const ICONS: Record<string, LucideIcon> = {
   steve_debug: BugIcon,
   steve_upgrade: DownloadIcon,
   steve_devices: MonitorIcon,
+  steve_project_bind_propose: MonitorIcon,
   steve_reply_source: HistoryIcon,
   steve_event_get: HistoryIcon,
   steve_im_read: MessagesSquareIcon,

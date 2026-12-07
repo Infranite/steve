@@ -778,6 +778,9 @@ pub enum DecisionPrompt {
         node_id: NodeId,
         node_name: String,
         mode: crate::ProjectNodeBindingMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        path: Option<String>,
         reason: crate::ProjectNodeAccessReason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]

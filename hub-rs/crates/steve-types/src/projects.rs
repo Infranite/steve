@@ -125,6 +125,7 @@ pub enum ProjectNodeAccessReason {
     Timeout,
     RemoteMissing,
     UnsupportedNode,
+    InvalidTarget,
     Unknown,
 }
 
@@ -143,6 +144,7 @@ impl ProjectNodeAccessReason {
             Self::Timeout => "timeout",
             Self::RemoteMissing => "remote_missing",
             Self::UnsupportedNode => "unsupported_node",
+            Self::InvalidTarget => "invalid_target",
             Self::Unknown => "unknown",
         }
     }
@@ -161,6 +163,7 @@ impl ProjectNodeAccessReason {
             "timeout" => Some(Self::Timeout),
             "remote_missing" => Some(Self::RemoteMissing),
             "unsupported_node" => Some(Self::UnsupportedNode),
+            "invalid_target" => Some(Self::InvalidTarget),
             "unknown" => Some(Self::Unknown),
             _ => None,
         }
@@ -256,7 +259,7 @@ pub struct UpsertProjectNodeBindingRequest {
     pub path: Option<String>,
 }
 
-/// Request body for `POST /api/projects/{id}/nodes/{node_id}/propose`.
+/// Input contract for proposing a Project <-> Node binding (MCP tool `steve_project_bind_propose`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
