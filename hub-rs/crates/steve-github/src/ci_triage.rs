@@ -58,6 +58,16 @@ pub const MAX_EMITTED_CI_FAILURES: usize = 128;
 pub const MAX_PR_CI_NOTICES: usize = 128;
 /// `gh_repos.poll_state` key tracking the canonical failing check-name set last announced per PR.
 const PR_CI_NOTICES_KEY: &str = "pr_ci_notices";
+/// Maximum automatic infrastructure CI reruns permitted per `(pr_id, head_sha)` on an owner PR.
+/// Mirrors `scripts/rerun-unacquired.py::MAX_RERUNS` (the repository's existing CI rerun budget)
+/// and combines with live GitHub `run_attempt` counts before opening a manual decision card.
+pub const OWNER_PR_AUTO_RERUN_BUDGET: u64 = 3;
+/// Maximum open-PR entries retained per repo in `poll_state["owner_pr_auto_reruns"]`.
+pub const MAX_OWNER_PR_AUTO_RERUNS: usize = MAX_PR_CI_NOTICES;
+/// Maximum per-failure auto-rerun execution records kept on one PR entry in `poll_state`.
+const MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR: usize = 16;
+/// `gh_repos.poll_state` key tracking per-commit owner-PR auto-rerun budget and idempotent status.
+const OWNER_PR_AUTO_RERUNS_KEY: &str = "owner_pr_auto_reruns";
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1541,34 +1551,39 @@ fn all_required_checks_passing(latest: &[&CheckRow], required_contexts: &BTreeSe
     })
 }
 
-fn remove_empty_pr_ci_notices_root(poll_state: &mut Value) {
+fn remove_empty_poll_state_map_root(poll_state: &mut Value, key: &str) {
     if poll_state
-        .get(PR_CI_NOTICES_KEY)
+        .get(key)
         .and_then(Value::as_object)
         .is_some_and(Map::is_empty)
         && let Some(root) = poll_state.as_object_mut()
     {
-        root.remove(PR_CI_NOTICES_KEY);
+        root.remove(key);
     }
 }
 
-fn enforce_pr_ci_notices_cap(poll_state: &mut Value, keep_pr_id: Option<&str>) -> bool {
-    let Some(map) = poll_state
-        .get_mut(PR_CI_NOTICES_KEY)
-        .and_then(Value::as_object_mut)
-    else {
+fn enforce_poll_state_map_cap(
+    poll_state: &mut Value,
+    root_key: &str,
+    cap: usize,
+    label: &'static str,
+    keep_pr_id: Option<&str>,
+) -> bool {
+    let Some(map) = poll_state.get_mut(root_key).and_then(Value::as_object_mut) else {
         return false;
     };
-    if map.len() <= MAX_PR_CI_NOTICES {
+    if map.len() <= cap {
         return false;
     }
-    let excess = map.len() - MAX_PR_CI_NOTICES;
+    let excess = map.len() - cap;
     let mut candidates: Vec<(i64, String)> = map
         .iter()
         .filter(|(k, _)| keep_pr_id != Some(k.as_str()))
         .map(|(k, v)| {
-            let ts = serde_json::from_value::<PrCiNoticeState>(v.clone())
-                .map_or(i64::MIN, |s| s.updated_at);
+            let ts = v
+                .get("updated_at")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MIN);
             (ts, k.clone())
         })
         .collect();
@@ -1580,13 +1595,19 @@ fn enforce_pr_ci_notices_cap(poll_state: &mut Value, keep_pr_id: Option<&str>) -
         }
     }
     if evicted > 0 {
-        tracing::debug!(
-            evicted,
-            cap = MAX_PR_CI_NOTICES,
-            "evicted oldest pr_ci_notices entries"
-        );
+        tracing::debug!(evicted, cap, map = label, "evicted oldest poll_state entries");
     }
     evicted > 0
+}
+
+fn enforce_pr_ci_notices_cap(poll_state: &mut Value, keep_pr_id: Option<&str>) -> bool {
+    enforce_poll_state_map_cap(
+        poll_state,
+        PR_CI_NOTICES_KEY,
+        MAX_PR_CI_NOTICES,
+        PR_CI_NOTICES_KEY,
+        keep_pr_id,
+    )
 }
 
 /// Returns the sorted, deduplicated set of failing check names for `(repo, PR)` notice dedupe.
@@ -1737,7 +1758,7 @@ pub fn clear_pr_ci_notice(poll_state: &mut Value, pr_id: &str) -> bool {
         .and_then(|m| m.remove(pr_id))
         .is_some();
     if removed {
-        remove_empty_pr_ci_notices_root(poll_state);
+        remove_empty_poll_state_map_root(poll_state, PR_CI_NOTICES_KEY);
     }
     removed
 }
@@ -1794,8 +1815,212 @@ pub fn prune_closed_pr_ci_notices(
         );
     }
     dirty |= enforce_pr_ci_notices_cap(poll_state, None);
-    remove_empty_pr_ci_notices_root(poll_state);
+    remove_empty_poll_state_map_root(poll_state, PR_CI_NOTICES_KEY);
     Ok(dirty)
+}
+
+/// Deterministic action when CI checks fail on a pull request resolved to [`CiFailureOwner::External`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedPrCiAction {
+    /// Infrastructure failure on the instance owner's own PR within [`OWNER_PR_AUTO_RERUN_BUDGET`]:
+    /// re-run failed jobs automatically without opening a decision card.
+    AutoRerun,
+    /// Requires explicit owner confirmation via `gh_ci_rerun` decision card (either past the
+    /// owner-PR auto-rerun budget, or assigned to the owner on another author's PR).
+    AskOwnerRerun,
+    /// Do not open a decision card; evaluate notice suppression rules.
+    SuppressNotice,
+}
+
+/// Determines from already-resolved typed facts whether an owned PR failure should auto-rerun,
+/// ask the owner via `gh_ci_rerun`, or suppress notice.
+pub fn decide_owned_pr_ci_action(
+    opened_by_owner: bool,
+    notify_owner: bool,
+    category: CiFailureCategory,
+    wants_rerun: bool,
+    effective_reruns_used: u64,
+) -> OwnedPrCiAction {
+    if !notify_owner || !wants_rerun {
+        return OwnedPrCiAction::SuppressNotice;
+    }
+    if opened_by_owner
+        && category == CiFailureCategory::Infrastructure
+        && effective_reruns_used < OWNER_PR_AUTO_RERUN_BUDGET
+    {
+        OwnedPrCiAction::AutoRerun
+    } else {
+        OwnedPrCiAction::AskOwnerRerun
+    }
+}
+
+/// Highest prior Actions rerun count already observed on `run_ids` (`run_attempt - 1`).
+pub fn max_prior_run_reruns(
+    run_ids: &[i64],
+    live_runs: &BTreeMap<i64, LiveRunState>,
+    webhook_run_attempts: &BTreeMap<i64, u64>,
+) -> u64 {
+    run_ids
+        .iter()
+        .filter_map(|rid| {
+            let live = live_runs.get(rid).and_then(|r| r.run_attempt).unwrap_or(0);
+            let hook = webhook_run_attempts.get(rid).copied().unwrap_or(0);
+            let max_attempt = live.max(hook);
+            (max_attempt > 0).then(|| max_attempt.saturating_sub(1))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Idempotent execution checkpoint for one reserved automatic owner-PR rerun in `poll_state`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerPrAutoRerunExec {
+    pub tried: bool,
+    pub done: Vec<i64>,
+    pub audit_written: bool,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub finished: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnerPrAutoRerunState {
+    head_sha: String,
+    used: u64,
+    updated_at: i64,
+    #[serde(default)]
+    execs: BTreeMap<String, OwnerPrAutoRerunExec>,
+}
+
+/// Number of automatic reruns recorded in `poll_state` for `(pr_id, head_sha)`.
+pub fn owner_pr_auto_reruns_used(poll_state: &Value, pr_id: &str, head_sha: &str) -> u64 {
+    poll_state
+        .get(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(|m| m.get(pr_id))
+        .and_then(|v| serde_json::from_value::<OwnerPrAutoRerunState>(v.clone()).ok())
+        .filter(|s| s.head_sha == head_sha)
+        .map_or(0, |s| s.used)
+}
+
+/// Reserves one automatic rerun slot for `(pr_id, head_sha)` in `poll_state`, returning the
+/// updated persisted `used` count (`effective_used + 1`). Resets when `head_sha` advances.
+pub fn reserve_owner_pr_auto_rerun(
+    poll_state: &mut Value,
+    pr_id: &str,
+    head_sha: &str,
+    effective_used: u64,
+    external_id: &str,
+    now: i64,
+) -> (bool, u64) {
+    let mut state = poll_state
+        .get(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(|m| m.get(pr_id))
+        .and_then(|v| serde_json::from_value::<OwnerPrAutoRerunState>(v.clone()).ok())
+        .filter(|s| s.head_sha == head_sha)
+        .unwrap_or_else(|| OwnerPrAutoRerunState {
+            head_sha: head_sha.to_owned(),
+            used: 0,
+            updated_at: now,
+            execs: BTreeMap::new(),
+        });
+    state.used = effective_used.saturating_add(1);
+    state.updated_at = now;
+    state
+        .execs
+        .entry(external_id.to_owned())
+        .or_insert_with(|| OwnerPrAutoRerunExec {
+            updated_at: now,
+            ..Default::default()
+        });
+    if state.execs.len() > MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR {
+        let excess = state.execs.len() - MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR;
+        let mut keys: Vec<(i64, String)> = state
+            .execs
+            .iter()
+            .filter(|(k, _)| k.as_str() != external_id)
+            .map(|(k, v)| (v.updated_at, k.clone()))
+            .collect();
+        keys.sort();
+        for (_, k) in keys.into_iter().take(excess) {
+            state.execs.remove(&k);
+        }
+    }
+    if !poll_state.is_object() {
+        *poll_state = json!({});
+    }
+    if !poll_state[OWNER_PR_AUTO_RERUNS_KEY].is_object() {
+        poll_state[OWNER_PR_AUTO_RERUNS_KEY] = json!({});
+    }
+    poll_state[OWNER_PR_AUTO_RERUNS_KEY][pr_id] =
+        serde_json::to_value(&state).expect("OwnerPrAutoRerunState serializes");
+    enforce_poll_state_map_cap(
+        poll_state,
+        OWNER_PR_AUTO_RERUNS_KEY,
+        MAX_OWNER_PR_AUTO_RERUNS,
+        OWNER_PR_AUTO_RERUNS_KEY,
+        Some(pr_id),
+    );
+    (true, state.used)
+}
+
+/// Reads the persisted execution checkpoint for `(pr_id, external_id)`.
+pub fn read_owner_pr_auto_rerun_exec(
+    poll_state: &Value,
+    pr_id: &str,
+    external_id: &str,
+) -> Option<OwnerPrAutoRerunExec> {
+    poll_state
+        .get(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(|m| m.get(pr_id))
+        .and_then(|v| serde_json::from_value::<OwnerPrAutoRerunState>(v.clone()).ok())
+        .and_then(|s| s.execs.get(external_id).cloned())
+}
+
+/// Updates an existing `OwnerPrAutoRerunExec` checkpoint when `pr_id` still targets `head_sha`.
+pub fn update_owner_pr_auto_rerun_exec(
+    poll_state: &mut Value,
+    pr_id: &str,
+    head_sha: &str,
+    external_id: &str,
+    now: i64,
+    f: impl FnOnce(&mut OwnerPrAutoRerunExec),
+) -> bool {
+    let Some(mut state) = poll_state
+        .get(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(|m| m.get(pr_id))
+        .and_then(|v| serde_json::from_value::<OwnerPrAutoRerunState>(v.clone()).ok())
+        .filter(|s| s.head_sha == head_sha)
+    else {
+        return false;
+    };
+    let exec = state
+        .execs
+        .entry(external_id.to_owned())
+        .or_insert_with(|| OwnerPrAutoRerunExec {
+            updated_at: now,
+            ..Default::default()
+        });
+    exec.updated_at = now;
+    f(exec);
+    state.updated_at = now;
+    poll_state[OWNER_PR_AUTO_RERUNS_KEY][pr_id] =
+        serde_json::to_value(state).expect("OwnerPrAutoRerunState serializes");
+    true
+}
+
+/// Clears any persisted owner-PR auto-rerun budget state once the PR closes or merges.
+pub fn clear_pr_auto_rerun_state(poll_state: &mut Value, pr_id: &str) -> bool {
+    let removed = poll_state
+        .get_mut(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.remove(pr_id))
+        .is_some();
+    if removed {
+        remove_empty_poll_state_map_root(poll_state, OWNER_PR_AUTO_RERUNS_KEY);
+    }
+    removed
 }
 
 /// Deterministic owner of a PR whose CI checks failed (Rule ④).
@@ -1806,7 +2031,11 @@ pub enum CiFailureOwner {
     Item { item_id: String },
     /// PR is already owned by the workspace owner, an external implementation lane, explicit PR
     /// assignees, or draft WIP author — never open a new proposal item.
-    External { owner: String, notify_owner: bool },
+    External {
+        owner: String,
+        notify_owner: bool,
+        opened_by_owner: bool,
+    },
     /// No owner (default branch failure or unassigned external PR).
     None,
 }
@@ -1839,6 +2068,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner,
             notify_owner: true,
+            opened_by_owner: true,
         });
     }
     let assignees = pr_assignees_from_poll_state(&repo.poll_state, &pr.id);
@@ -1853,6 +2083,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner: assignees.join(", "),
             notify_owner: notify,
+            opened_by_owner: false,
         });
     }
     if pr.draft {
@@ -1864,6 +2095,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner,
             notify_owner: false,
+            opened_by_owner: false,
         });
     }
     Ok(CiFailureOwner::None)
@@ -3040,13 +3272,14 @@ mod tests {
             }
         );
 
-        // 3. opened_by == "me" (owner or external implementation lane) -> External(notify=true)
+        // 3. opened_by == "me" (owner or external implementation lane) -> External(notify=true, opened_by_owner=true)
         let pr_me = sample_pr(3, "me", None, false);
         assert_eq!(
             store.read(|r| resolve_pr_owner(r, &repo, &pr_me)).unwrap(),
             CiFailureOwner::External {
                 owner: "alice".into(),
-                notify_owner: true
+                notify_owner: true,
+                opened_by_owner: true,
             }
         );
 
@@ -3064,7 +3297,8 @@ mod tests {
                 .unwrap(),
             CiFailureOwner::External {
                 owner: "lane-bot".into(),
-                notify_owner: false
+                notify_owner: false,
+                opened_by_owner: false,
             }
         );
 
@@ -3076,7 +3310,8 @@ mod tests {
                 .unwrap(),
             CiFailureOwner::External {
                 owner: "alice".into(),
-                notify_owner: false
+                notify_owner: false,
+                opened_by_owner: false,
             }
         );
 
@@ -5451,5 +5686,135 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn owned_pr_ci_action_and_budget_tracking_follow_typed_rules() {
+        assert_eq!(
+            decide_owned_pr_ci_action(
+                true,
+                true,
+                CiFailureCategory::Infrastructure,
+                true,
+                0,
+            ),
+            OwnedPrCiAction::AutoRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(
+                true,
+                true,
+                CiFailureCategory::Infrastructure,
+                true,
+                OWNER_PR_AUTO_RERUN_BUDGET - 1,
+            ),
+            OwnedPrCiAction::AutoRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(
+                true,
+                true,
+                CiFailureCategory::Infrastructure,
+                true,
+                OWNER_PR_AUTO_RERUN_BUDGET,
+            ),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        // PR opened by someone else (merely assigned to owner) still asks instead of auto-rerunning.
+        assert_eq!(
+            decide_owned_pr_ci_action(
+                false,
+                true,
+                CiFailureCategory::Infrastructure,
+                true,
+                0,
+            ),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(true, true, CiFailureCategory::CodeFailure, false, 0),
+            OwnedPrCiAction::SuppressNotice
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(
+                false,
+                false,
+                CiFailureCategory::Infrastructure,
+                true,
+                0,
+            ),
+            OwnedPrCiAction::SuppressNotice
+        );
+
+        let mut live_runs = BTreeMap::new();
+        live_runs.insert(
+            10,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(2),
+            },
+        );
+        let mut wh = BTreeMap::new();
+        wh.insert(10, 1);
+        wh.insert(11, 4);
+        assert_eq!(max_prior_run_reruns(&[10], &live_runs, &wh), 1);
+        assert_eq!(max_prior_run_reruns(&[10, 11], &live_runs, &wh), 3);
+        assert_eq!(max_prior_run_reruns(&[99], &live_runs, &wh), 0);
+
+        let mut st = json!({});
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha1"), 0);
+        assert_eq!(
+            reserve_owner_pr_auto_rerun(&mut st, "pr_1", "sha1", 0, "ext1", 100),
+            (true, 1)
+        );
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha1"), 1);
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha2"), 0);
+        assert!(update_owner_pr_auto_rerun_exec(
+            &mut st,
+            "pr_1",
+            "sha1",
+            "ext1",
+            110,
+            |exec| {
+                exec.tried = true;
+                exec.done = vec![10];
+                exec.finished = true;
+            }
+        ));
+        let exec = read_owner_pr_auto_rerun_exec(&st, "pr_1", "ext1").expect("exec");
+        assert!(exec.tried && exec.finished && exec.done == vec![10]);
+
+        // Head advance resets budget for the same PR and ignores updates for the old head.
+        assert_eq!(
+            reserve_owner_pr_auto_rerun(&mut st, "pr_1", "sha2", 0, "ext2", 200),
+            (true, 1)
+        );
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha2"), 1);
+        assert!(!update_owner_pr_auto_rerun_exec(
+            &mut st,
+            "pr_1",
+            "sha1",
+            "ext1",
+            210,
+            |exec| exec.outcome = Some("stale".into()),
+        ));
+
+        // Evicts oldest PR entries past MAX_OWNER_PR_AUTO_RERUNS while retaining the active PR.
+        for i in 0..(MAX_OWNER_PR_AUTO_RERUNS + 5) {
+            let pid = format!("pr_cap_{i}");
+            reserve_owner_pr_auto_rerun(&mut st, &pid, "sha", 0, "ext", 300 + i as i64);
+        }
+        let map = st[OWNER_PR_AUTO_RERUNS_KEY].as_object().unwrap();
+        assert_eq!(map.len(), MAX_OWNER_PR_AUTO_RERUNS);
+        assert!(map.contains_key(&format!("pr_cap_{}", MAX_OWNER_PR_AUTO_RERUNS + 4)));
+        assert!(!map.contains_key("pr_1"));
+
+        // Clearing the final entry drops the root key cleanly.
+        let keys: Vec<String> = map.keys().cloned().collect();
+        for k in keys {
+            assert!(clear_pr_auto_rerun_state(&mut st, &k));
+        }
+        assert!(st.get(OWNER_PR_AUTO_RERUNS_KEY).is_none());
     }
 }

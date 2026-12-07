@@ -3149,7 +3149,8 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
         h.flow_core.posts()
     );
 
-    // E) Infra failure on the unassigned non-draft owned PR still opens a `gh_ci_rerun` decision card.
+    // E) Infra failure on the unassigned non-draft owned PR now auto-reruns within budget without
+    //    opening a second `gh_ci_rerun` decision card, and writes a `github.ci_auto_rerun` audit row.
     let sha_e = "2000000000000000000000000000000000000005";
     sync_fake_pr_webhook(
         &h.fake,
@@ -3165,12 +3166,39 @@ async fn b46_owner_notice_suppresses_assigned_and_draft_prs_without_affecting_de
         },
     )
     .await;
-    let (suite_e, _) = push_pr_check_run_batch(&h.fake, sha_e, &[("macos-build", "failure")], true);
+    let (suite_e, run_e) = push_pr_check_run_batch(&h.fake, sha_e, &[("macos-build", "failure")], true);
     emit_pr_check_suite(&h.fake, pr_d, "pre-online", sha_e, suite_e, "failure").await;
     settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run_e),
+        1,
+        "owner-opened PR infra failure within budget must auto-rerun"
+    );
     assert!(h.flow_core.posts().is_empty());
-    assert_eq!(h.env.store().decisions().open(WS).unwrap().len(), 2);
+    assert_eq!(
+        h.env.store().decisions().open(WS).unwrap().len(),
+        1,
+        "only Case C's assigned third-party PR card should remain open"
+    );
     assert!(h.flow_core.created().is_empty());
+    let audits_e = h
+        .env
+        .store()
+        .audit_page(WS, ME, None, 50)
+        .expect("audit page");
+    assert!(
+        audits_e.entries.iter().any(|a| {
+            a.action == "github.ci_auto_rerun"
+                && a.detail["pr_number"] == json!(pr_d)
+                && a.detail["outcome"] == json!("done")
+        }),
+        "expected github.ci_auto_rerun done audit entry for PR #{pr_d}: {:?}",
+        audits_e
+            .entries
+            .iter()
+            .map(|e| (&e.action, &e.detail))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3556,7 +3584,7 @@ async fn stale_closed_pr_webhook_does_not_expire_live_ci_rerun_card() {
             sha,
             "fix: stale close guard",
             "",
-            defaults::USER,
+            "someone-else",
         )
         .expect("open PR");
     sync_fake_pr_webhook(
@@ -3698,4 +3726,360 @@ async fn stale_closed_pr_webhook_does_not_expire_live_ci_rerun_card() {
             .and_then(Value::as_str),
         Some("ci_pr_closed")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_owner_pr_infra_auto_reruns_within_budget_and_opens_one_card_past_budget() {
+    let h = setup().await;
+    connect_pat_for_owner(&h).await;
+
+    // Third-party PR assigned to owner must still ask via `gh_ci_rerun` card rather than auto-rerun.
+    let other_sha = "6000000000000000000000000000000000000000";
+    let other_pr = h
+        .fake
+        .open_pr(
+            REPO,
+            "feat/third-party-assigned",
+            other_sha,
+            "fix: third-party PR",
+            "",
+            "someone-else",
+        )
+        .expect("open third-party PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        other_pr,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[defaults::USER]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (other_suite, other_run) =
+        push_pr_check_run_batch(&h.fake, other_sha, &[("macos-build", "failure")], true);
+    emit_pr_check_suite(
+        &h.fake,
+        other_pr,
+        "feat/third-party-assigned",
+        other_sha,
+        other_suite,
+        "failure",
+    )
+    .await;
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(other_run),
+        0,
+        "third-party PR assigned to owner must not auto-rerun"
+    );
+    let initial_open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(initial_open.len(), 1);
+    assert_eq!(initial_open[0].subject_type, steve_types::GH_CI_RERUN);
+    let m = h.env.modules.clone();
+    let who = caller(WS, ME);
+    let dec_to_close = initial_open[0].id.clone();
+    tokio::task::spawn_blocking(move || decisions::dispatch(&m, &who, &dec_to_close, "no", ""))
+        .await
+        .expect("join")
+        .expect("dismiss third-party card");
+    settle_all(&h).await;
+
+    // Owner-opened PR auto-reruns infra failures up to budget (3 per commit), records timeline/audit,
+    // and only opens 1 `gh_ci_rerun` card once budget is exhausted.
+    let branch = "feat/owner-auto-rerun";
+    let sha1 = "6111111111111111111111111111111111111111";
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha1,
+            "fix: flaky macos runner",
+            "",
+            defaults::USER,
+        )
+        .expect("open owner PR");
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "opened",
+        PrWebhookPatch {
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let pr_id = h
+        .env
+        .store()
+        .read(|r| steve_store::github::pr_by_number(r, &h.repo, pr_no as i64))
+        .expect("read pr")
+        .expect("pr exists")
+        .id;
+
+    let mut run_ids = Vec::new();
+    for attempt in 1..=3u64 {
+        let (suite_id, run_id) =
+            push_pr_check_run_batch(&h.fake, sha1, &[("macos-build", "failure")], true);
+        h.fake
+            .set_run_state(run_id, "completed", Some("failure"), attempt);
+        emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite_id, "failure").await;
+        settle_all(&h).await;
+        assert_eq!(
+            h.fake.reruns(run_id),
+            1,
+            "attempt {attempt} within budget must auto-rerun"
+        );
+        assert!(
+            h.env.store().decisions().open(WS).unwrap().is_empty(),
+            "attempt {attempt} within budget must not open a decision card"
+        );
+        run_ids.push(run_id);
+    }
+
+    assert!(
+        h.flow_core.posts().is_empty(),
+        "auto-reruns must not spam main chat: {:?}",
+        h.flow_core.posts()
+    );
+    assert!(
+        h.flow_core.created().is_empty(),
+        "auto-reruns must not create new items: {:?}",
+        h.flow_core.created()
+    );
+
+    let audits = h
+        .env
+        .store()
+        .audit_page(WS, ME, None, 100)
+        .expect("audit page");
+    let rerun_audits: Vec<_> = audits
+        .entries
+        .iter()
+        .filter(|e| {
+            e.action == "github.ci_auto_rerun"
+                && e.detail["pr_number"] == json!(pr_no)
+                && e.detail["head_sha"] == json!(sha1)
+        })
+        .collect();
+    assert_eq!(rerun_audits.len(), 3, "expected 3 auto-rerun audit entries");
+    for used in 1..=3u64 {
+        assert!(
+            rerun_audits
+                .iter()
+                .any(|e| e.detail["budget_used"] == json!(used)
+                    && e.detail["outcome"] == json!("done")),
+            "missing audit for budget_used={used}: {:?}",
+            rerun_audits
+        );
+    }
+
+    let thread_events = h
+        .env
+        .store()
+        .read(|c| {
+            let mut sr = steve_store::SignalRows(c);
+            let ids = sr.thread_events(WS, &format!("pr:{pr_id}"), "")?;
+            let mut auto_events = Vec::new();
+            for (id, _) in ids {
+                if let Some(ev) = sr.event(&id)?
+                    && ev.kind == "github.ci_auto_rerun"
+                {
+                    let triage = sr.triage(WS, &id)?;
+                    auto_events.push((ev, triage));
+                }
+            }
+            Ok::<_, steve_store::StoreError>(auto_events)
+        })
+        .expect("read thread events");
+    assert_eq!(
+        thread_events.len(),
+        3,
+        "PR thread must record 3 github.ci_auto_rerun timeline events"
+    );
+    for (ev, triage) in &thread_events {
+        assert_eq!(
+            triage.as_ref().map(|t| t.outcome.as_str()),
+            Some("recorded"),
+            "auto-rerun timeline signal must be recorded without launching flows"
+        );
+        assert!(
+            !ev.summary.is_empty(),
+            "auto-rerun timeline event must carry human-readable summary"
+        );
+    }
+
+    // 4th infra failure on sha1 exceeds budget -> opens ONE `gh_ci_rerun` decision card.
+    let (suite4, run4) =
+        push_pr_check_run_batch(&h.fake, sha1, &[("macos-build", "failure")], true);
+    h.fake.set_run_state(run4, "completed", Some("failure"), 4);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite4, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run4),
+        0,
+        "4th failure past budget must not auto-rerun"
+    );
+    let open4 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open4.len(), 1, "expected 1 decision card past budget");
+    assert_eq!(open4[0].subject_type, steve_types::GH_CI_RERUN);
+    let card_id = open4[0].id.clone();
+
+    // 5th infra failure on sha1 merges into that same 1 card without auto-rerunning.
+    let (suite5, run5) =
+        push_pr_check_run_batch(&h.fake, sha1, &[("macos-build", "failure")], true);
+    h.fake.set_run_state(run5, "completed", Some("failure"), 5);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha1, suite5, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(h.fake.reruns(run5), 0);
+    let open5 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open5.len(),
+        1,
+        "subsequent failure past budget must merge into the existing card"
+    );
+    assert_eq!(open5[0].id, card_id);
+
+    // Advancing PR to sha2 resets budget; HTTP 403 permanent refusal must finalize as "failed"
+    // without wedging the outbox, so a subsequent failure on sha2 still executes cleanly.
+    let sha2 = "6222222222222222222222222222222222222222";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha2),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    settle_all(&h).await;
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "pushing sha2 must expire sha1 rerun card"
+    );
+
+    let (suite_s2_a, run_s2_a) =
+        push_pr_check_run_batch(&h.fake, sha2, &[("macos-build", "failure")], true);
+    h.fake.fail_next_on(
+        &format!("/actions/runs/{run_s2_a}/rerun-failed-jobs"),
+        Fault::Status {
+            status: 403,
+            message: "forbidden".into(),
+        },
+    );
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha2, suite_s2_a, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run_s2_a),
+        0,
+        "HTTP 403 refusal should not count as executed rerun"
+    );
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "HTTP 403 failure within budget should record failed audit cleanly without opening card"
+    );
+    let audits_s2 = h
+        .env
+        .store()
+        .audit_page(WS, ME, None, 100)
+        .expect("audit page sha2");
+    assert!(
+        audits_s2.entries.iter().any(|e| {
+            e.action == "github.ci_auto_rerun"
+                && e.detail["pr_number"] == json!(pr_no)
+                && e.detail["head_sha"] == json!(sha2)
+                && e.detail["outcome"] == json!("failed")
+        }),
+        "expected failed auto-rerun audit on HTTP 403"
+    );
+
+    // Outbox must NOT be wedged: next infra failure on sha2 still runs auto-rerun.
+    let (suite_s2_b, run_s2_b) =
+        push_pr_check_run_batch(&h.fake, sha2, &[("macos-build", "failure")], true);
+    h.fake
+        .set_run_state(run_s2_b, "completed", Some("failure"), 2);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha2, suite_s2_b, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run_s2_b),
+        1,
+        "outbox must keep processing after permanent HTTP 403 refusal"
+    );
+
+    // Advancing PR to sha3 with live GitHub run_attempt=4 (3 prior reruns already consumed outside
+    // Steve) must respect external attempts and open a `gh_ci_rerun` card instead of auto-rerunning.
+    let sha3 = "6333333333333333333333333333333333333333";
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "synchronize",
+        PrWebhookPatch {
+            head_sha: Some(sha3),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (suite3, run3) =
+        push_pr_check_run_batch(&h.fake, sha3, &[("macos-build", "failure")], true);
+    h.fake.set_run_state(run3, "completed", Some("failure"), 4);
+    emit_pr_check_suite(&h.fake, pr_no, branch, sha3, suite3, "failure").await;
+    settle_all(&h).await;
+    assert_eq!(
+        h.fake.reruns(run3),
+        0,
+        "external run_attempt=4 must count toward per-commit rerun budget"
+    );
+    let open3 = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open3.len(), 1);
+    assert_eq!(open3[0].subject_type, steve_types::GH_CI_RERUN);
+
+    // Closing the PR must clear persisted `poll_state["owner_pr_auto_reruns"]` for that PR.
+    h.fake.with(|w| {
+        let pull = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == pr_no)
+            .expect("pull exists in fake");
+        pull.updated = pull.updated.max(steve_store::now() / 1_000 + 5);
+    });
+    sync_fake_pr_webhook(
+        &h.fake,
+        &h.gh,
+        &h.flow,
+        pr_no,
+        "closed",
+        PrWebhookPatch {
+            closed: Some(true),
+            assignees: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let poll_after_close = h
+        .env
+        .store()
+        .read(|r| {
+            steve_store::github::Repositories::new(r)
+                .poll_state(&h.repo)
+                .map(|opt| opt.unwrap_or(Value::Null))
+        })
+        .expect("read poll_state");
+    assert!(
+        poll_after_close.get("owner_pr_auto_reruns").is_none()
+            || poll_after_close["owner_pr_auto_reruns"].get(&pr_id).is_none(),
+        "closing PR must clear poll_state owner_pr_auto_reruns: {poll_after_close}"
+    );
+    let _ = run_ids;
 }
