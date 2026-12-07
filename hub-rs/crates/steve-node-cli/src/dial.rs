@@ -1273,14 +1273,14 @@ mod tests {
                 let node_pubkey = hub.node_pubkey;
                 let handle = tokio::spawn(async move {
                     if matches!(action, HubAction::MalformedChallenge) {
-                        let env = steve_node_wire::Envelope::ctl(
+                        let frame = steve_node_api::upgrade_v1::Frame::ctl(
                             "c",
                             steve_node_api::upgrade_v1::CHALLENGE,
                             0,
                             serde_json::json!({ "unexpected": true }),
                         );
                         let _ = hub_end
-                            .send_frame(steve_node_wire::Frame::Text(env.encode().unwrap()))
+                            .send_frame(steve_node_wire::Frame::Text(frame.encode().unwrap()))
                             .await;
                         return;
                     }

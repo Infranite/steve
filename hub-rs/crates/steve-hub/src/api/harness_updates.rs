@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use steve_node_api::{self as na, Discovery as _};
+use steve_node_api as na;
 use steve_store::{Read, Store, StoreError, UserRows, W, WS, WorkspaceSettings, node_directory};
 use steve_types::devices::{
     ComponentUpdateState, DevicesEvent, HarnessAutoUpgradePolicy, HarnessComponentUpdateView,

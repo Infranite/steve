@@ -40,7 +40,7 @@ async fn row(h: &Hub, node: &str) -> Value {
 fn spawn_test_pair(
     generation: u64,
     proto: u32,
-    fake: FakeNode,
+    fake: Arc<FakeNode>,
 ) -> (Arc<steve_node_wire::Conn>, Arc<steve_node_wire::Conn>) {
     use steve_node_api::PROTOCOL;
     use steve_node_api::upgrade_v1::Mode;

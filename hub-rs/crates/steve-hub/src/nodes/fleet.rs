@@ -548,7 +548,7 @@ mod tests {
     use steve_node_api::testkit::FakeNode;
     use steve_node_wire::{Conn, NodeServer, close};
 
-    use super::{LinkFailureDiscardReason, NodeFleet};
+    use super::{LinkFailure, LinkFailureDiscardReason, NodeFleet};
 
     fn test_fleet() -> (tempfile::TempDir, Arc<NodeFleet>) {
         let dir = tempfile::tempdir().unwrap();
