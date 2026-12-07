@@ -382,6 +382,32 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
     if (p === "/api/me") return json({ user: meUser, version: "0.4.12", web_version: "0.4.12" })
     if (p.startsWith("/api/stewards/")) return json({ object: { object_type: "bot", object_id: "steve", type_label: "Bot", name: "Steve", kind: null, detail: "", party_id: null }, stewards: [] })
     if (p === "/api/me/contact" || p === "/api/contacts/me") return json(contact)
+    if (p === "/api/me/profile") {
+      return json({
+        user_id: meUser.id,
+        has_directory_plugin: false,
+        name: { value: meUser.name, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+        title: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+        department: { chain: [], directory_chain: [], origin: null, overridden: false, source_label: null, updated_at: null },
+        manager: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+        work_location: { value: null, directory_value: null, origin: null, overridden: false, directory_provides_location: false, source_label: null, updated_at: null },
+        timezone: { iana: "Asia/Shanghai", configured: true, local_time: "09:30" },
+        online_hours: { status: "not_enough_data", windows: null, origin: null, overridden: false, sample_days: 0, min_active_days: 10, window_days: 28, computed_at: null },
+        languages: { shares: [], origin: null, overridden: false, sample_days: 0, computed_at: null },
+        who_i_am: [],
+        how_i_communicate: [],
+        rules: [],
+        can_edit_memory: true,
+        current_focus: [],
+        recent_results: { items: [], computed_at: null, window_days: 28 },
+        help_with: [],
+        interests: [],
+        data_sources: [],
+        prompt_header_preview: null,
+        prompt_header_chars: 0,
+        prompt_header_max_chars: 300,
+      })
+    }
     if (p.startsWith("/api/attrs/") && m === "PATCH") {
       const id = p.split("/").at(-1)
       const body = req.postDataJSON()
