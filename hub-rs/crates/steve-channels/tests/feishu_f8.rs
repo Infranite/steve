@@ -608,8 +608,8 @@ async fn quiet_hours_slow_the_pace() {
         QUIET_INTERVAL,
         "08:30"
     );
-    // Legacy unrecognized Chinese literal falls back to default quiet hours instead of disabling them;
-    // the structured `"off"` code disables quiet hours cleanly.
+    // A stored value outside the schema (e.g. the former "关闭") uses the default quiet hours
+    // instead of disabling them; the structured `"off"` code disables quiet hours cleanly.
     set_setting(&h, "quiet", "关闭");
     assert_eq!(p.next_delay(&r, night), QUIET_INTERVAL);
     set_setting(&h, "quiet", steve_types::settings::QUIET_HOURS_OFF);

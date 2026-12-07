@@ -153,32 +153,62 @@ impl Quiet {
 }
 
 /// Resolves stored workspace `quiet` setting into an active window: `"off"` disables quiet hours,
-/// unset defaults to [`DEFAULT_QUIET`], and unrecognized legacy/malformed values fall back to
-/// [`DEFAULT_QUIET`] with a metric counter increment.
-fn resolve_quiet(raw: Option<&str>) -> Option<Quiet> {
+/// unset uses [`DEFAULT_QUIET`], and unrecognized or malformed values use [`DEFAULT_QUIET`]
+/// and increment [`INVALID_QUIET_SETTING_METRIC`]. Returns `(window, invalid)`.
+fn resolve_quiet(raw: Option<&str>) -> (Option<Quiet>, bool) {
     let Some(value) = raw else {
-        return Quiet::parse(DEFAULT_QUIET);
+        return (Quiet::parse(DEFAULT_QUIET), false);
     };
     if value == steve_types::settings::QUIET_HOURS_OFF {
-        return None;
+        return (None, false);
     }
     if let Some(q) = Quiet::parse(value) {
-        return Some(q);
+        return (Some(q), false);
     }
     metrics::counter!(INVALID_QUIET_SETTING_METRIC).increment(1);
-    tracing::warn!(
-        value = %value,
-        default = DEFAULT_QUIET,
-        "unrecognized workspace quiet-hours setting; falling back to default"
-    );
-    Quiet::parse(DEFAULT_QUIET)
+    (Quiet::parse(DEFAULT_QUIET), true)
+}
+
+fn should_log_invalid_quiet(
+    last_warned: &std::sync::Mutex<Option<String>>,
+    raw: Option<&str>,
+    invalid: bool,
+) -> bool {
+    let mut guard = last_warned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if invalid && let Some(value) = raw {
+        if guard.as_deref() == Some(value) {
+            return false;
+        }
+        *guard = Some(value.to_owned());
+        return true;
+    }
+    *guard = None;
+    false
 }
 
 /// The workspace's quiet hours (`quiet`, a JSON string) in its owner's resolved time zone.
-fn in_quiet_hours(r: &mut impl Read, ws: &str, now: i64) -> ChannelResult<bool> {
+fn in_quiet_hours(
+    r: &mut impl Read,
+    ws: &str,
+    now: i64,
+    last_warned: &std::sync::Mutex<Option<String>>,
+) -> ChannelResult<bool> {
     let mut settings = Settings::new(r);
     let raw = settings.quiet_hours(ws)?;
-    let Some(q) = resolve_quiet(raw.as_deref()) else {
+    let (window, invalid) = resolve_quiet(raw.as_deref());
+    if should_log_invalid_quiet(last_warned, raw.as_deref(), invalid)
+        && let Some(value) = raw.as_deref()
+    {
+        tracing::warn!(
+            ws = %ws,
+            value = %value,
+            default = DEFAULT_QUIET,
+            "unrecognized workspace quiet-hours setting; using default"
+        );
+    }
+    let Some(q) = window else {
         return Ok(false);
     };
     let tz = steve_modules::zone::Zone::for_owner(r, ws)?;
@@ -283,6 +313,8 @@ pub struct SelfPoller {
     /// Unix ms until which the fast pace holds.
     burst_until: i64,
     settings: PollSettings,
+    /// Last invalid `quiet` raw value warned about by this poller, so repeated rounds don't spam.
+    warned_invalid_quiet: std::sync::Mutex<Option<String>>,
 }
 
 impl SelfPoller {
@@ -298,6 +330,7 @@ impl SelfPoller {
             carry: Vec::new(),
             burst_until: 0,
             settings: PollSettings::default(),
+            warned_invalid_quiet: std::sync::Mutex::new(None),
         }
     }
 
@@ -326,7 +359,7 @@ impl SelfPoller {
         let quiet = self
             .channels
             .store()
-            .read(|r| in_quiet_hours(r, &self.ws, now))
+            .read(|r| in_quiet_hours(r, &self.ws, now, &self.warned_invalid_quiet))
             .unwrap_or(false);
         delay(self.settings.interval, now < self.burst_until, quiet, r)
     }
@@ -1181,30 +1214,56 @@ mod tests {
         let invalid_count = Arc::new(AtomicU64::new(0));
         let rec = Recorder(invalid_count.clone());
         metrics::with_local_recorder(&rec, || {
-            assert_eq!(resolve_quiet(None), Quiet::parse(DEFAULT_QUIET));
+            assert_eq!(resolve_quiet(None), (Quiet::parse(DEFAULT_QUIET), false));
             assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
 
             assert_eq!(
                 resolve_quiet(Some(steve_types::settings::QUIET_HOURS_OFF)),
-                None
+                (None, false)
             );
             assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
 
             assert_eq!(
                 resolve_quiet(Some("22:00 – 09:00")),
-                Quiet::parse("22:00 – 09:00")
+                (Quiet::parse("22:00 – 09:00"), false)
             );
             assert_eq!(invalid_count.load(Ordering::SeqCst), 0);
 
-            assert_eq!(resolve_quiet(Some("关闭")), Quiet::parse(DEFAULT_QUIET));
+            assert_eq!(
+                resolve_quiet(Some("关闭")),
+                (Quiet::parse(DEFAULT_QUIET), true)
+            );
             assert_eq!(invalid_count.load(Ordering::SeqCst), 1);
 
             assert_eq!(
                 resolve_quiet(Some("not-a-window")),
-                Quiet::parse(DEFAULT_QUIET)
+                (Quiet::parse(DEFAULT_QUIET), true)
             );
             assert_eq!(invalid_count.load(Ordering::SeqCst), 2);
         });
+    }
+
+    #[test]
+    fn should_log_invalid_quiet_deduplicates_per_poller_and_resets_on_valid_change() {
+        let warned = std::sync::Mutex::new(None);
+        assert!(should_log_invalid_quiet(&warned, Some("关闭"), true));
+        assert!(!should_log_invalid_quiet(&warned, Some("关闭"), true));
+        assert!(should_log_invalid_quiet(
+            &warned,
+            Some("not-a-window"),
+            true
+        ));
+        assert!(!should_log_invalid_quiet(
+            &warned,
+            Some("not-a-window"),
+            true
+        ));
+        assert!(!should_log_invalid_quiet(&warned, Some("off"), false));
+        assert!(should_log_invalid_quiet(
+            &warned,
+            Some("not-a-window"),
+            true
+        ));
     }
 
     #[test]

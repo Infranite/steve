@@ -1209,7 +1209,7 @@ try {
     }
   }
 
-  // 2d. Empty personal connections still expose Feishu quiet hours fallback section in 我的连接 (and omit view toggle when 0 connections)
+  // 2d. Empty personal connections still expose Feishu quiet hours standalone section in 我的连接 (and omit view toggle when 0 connections)
   {
     const { ctx, page, errors } = await openPage({ owner: true, wsRole: "owner", includePersonalConns: false, width: 1512, hash: "/#/settings/myconn" })
     try {
