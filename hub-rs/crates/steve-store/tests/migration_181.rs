@@ -1,10 +1,10 @@
-//! 181: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+//! 181: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
 
 use rusqlite::{Connection, params};
 use steve_store::{NoPublisher, Store, db};
 
 #[test]
-fn migration_181_prunes_retired_nav_telemetry_and_rewrites_changeset_hrefs() {
+fn migration_181_clears_verify_failed_without_touching_vault_or_grants() {
     let migration_sql = include_str!("../migrations/181.sql");
     let before = db::MIGRATIONS
         .iter()
@@ -14,197 +14,212 @@ fn migration_181_prunes_retired_nav_telemetry_and_rewrites_changeset_hrefs() {
     let path = dir.path().join("steve_181.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
-    let href_cases = [
-        // Exact matches for all 16 prefix rules.
-        (
-            "cs_dev_overview",
-            "#/devices/overview",
-            "#/settings/mydevices",
-        ),
-        (
-            "cs_dev_nodes",
-            "#/devices/nodes",
-            "#/settings/mydevices/nodes",
-        ),
-        (
-            "cs_dev_clients",
-            "#/devices/clients",
-            "#/settings/mydevices/clients",
-        ),
-        ("cs_dev_hub", "#/devices/hub", "#/settings/devices"),
-        ("cs_dev_monitor", "#/devices/monitor", "#/settings/health"),
-        ("cs_dev_root", "#/devices", "#/settings/mydevices"),
-        ("cs_signals", "#/signals", "#/auto/signals"),
-        (
-            "cs_integrations",
-            "#/integrations",
-            "#/settings/connections",
-        ),
-        (
-            "cs_accounts",
-            "#/accounts",
-            "#/settings/connections/accounts",
-        ),
-        ("cs_github", "#/github", "#/settings/connections/github"),
-        ("cs_caps", "#/capabilities", "#/settings/caps"),
-        ("cs_vault", "#/vault", "#/settings/vault"),
-        ("cs_set_data", "#/settings/data", "#/settings/retention"),
-        ("cs_set_stats", "#/settings/stats", "#/settings/models"),
-        (
-            "cs_set_runtime",
-            "#/settings/runtime",
-            "#/settings/mydevices",
-        ),
-        (
-            "cs_set_accounts",
-            "#/settings/accounts",
-            "#/settings/connections/accounts",
-        ),
-        // Longest-prefix precedence with subpaths and queries.
-        (
-            "cs_dev_hub_sub",
-            "#/devices/hub/upgrade",
-            "#/settings/devices/upgrade",
-        ),
-        (
-            "cs_dev_nodes_q",
-            "#/devices/nodes/n_1?tab=logs",
-            "#/settings/mydevices/nodes/n_1?tab=logs",
-        ),
-        (
-            "cs_dev_mon_q",
-            "#/devices/monitor?range=1h",
-            "#/settings/health?range=1h",
-        ),
-        (
-            "cs_dev_extra_sub",
-            "#/devices/extra/sub",
-            "#/settings/mydevices/extra/sub",
-        ),
-        (
-            "cs_acc_sub_q",
-            "#/accounts/acc_1?tab=perms",
-            "#/settings/connections/accounts/acc_1?tab=perms",
-        ),
-        ("cs_sig_q", "#/signals?e=ev_1", "#/auto/signals?e=ev_1"),
-        (
-            "cs_gh_sub_q",
-            "#/github/ghr_1?tab=pr",
-            "#/settings/connections/github/ghr_1?tab=pr",
-        ),
-        (
-            "cs_int_sub",
-            "#/integrations/feishu/reg_1",
-            "#/settings/connections/feishu/reg_1",
-        ),
-        (
-            "cs_set_acc_sub",
-            "#/settings/accounts/acc_9",
-            "#/settings/connections/accounts/acc_9",
-        ),
-        (
-            "cs_set_data_sub",
-            "#/settings/data/export",
-            "#/settings/retention/export",
-        ),
-        // Non-matching boundaries and canonical routes must stay untouched.
-        ("cs_bound_num", "#/devices2", "#/devices2"),
-        ("cs_bound_under", "#/devices_old", "#/devices_old"),
-        (
-            "cs_bound_word",
-            "#/settings/database",
-            "#/settings/database",
-        ),
-        (
-            "cs_canonical",
-            "#/settings/connections/accounts/acc_2",
-            "#/settings/connections/accounts/acc_2",
-        ),
-        ("cs_general", "#/settings/general", "#/settings/general"),
-        ("cs_item", "#/items/ST-1", "#/items/ST-1"),
-        ("cs_empty", "", ""),
-    ];
+    let dek = vec![0x11u8; 16];
+    let ciphertext = vec![0xABu8; 32];
 
     {
         let c = Connection::open(&path).unwrap();
-        c.execute_batch("INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);")
-            .unwrap();
-
-        for label in [
-            "integrations",
-            "capabilities",
-            "signals",
-            "devices",
-            "accounts",
-            "vault",
-            "github",
-            "settings",
-        ] {
-            c.execute(
-                "INSERT INTO telemetry_daily(workspace_id,day,metric,label,value) VALUES('default','2026-12-06','web.nav.open',?1,5)",
-                params![label],
-            )
-            .unwrap();
-        }
-        // Different metric with the same label string must not be deleted.
-        c.execute(
-            "INSERT INTO telemetry_daily(workspace_id,day,metric,label,value) VALUES('default','2026-12-06','web.nav.other','devices',9)",
-            [],
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1);
+             INSERT INTO vaults(id,workspace_id,name,scope,owner_user,backend,created)
+               VALUES('v_sys','default','System','system',NULL,'builtin',1);",
         )
         .unwrap();
 
-        for (id, before_href, _) in href_cases {
+        for (id, title, ext_ref) in [
+            ("vi_cred_active", "Feishu app secret", Some("ext_1")),
+            ("vi_dev_active", "Feishu device ticket", None),
+            ("vi_cred_other", "Lark app secret", Some("ext_2")),
+            ("vi_unrelated", "Personal SSH token", None),
+        ] {
             c.execute(
-                "INSERT INTO changesets(id,workspace_id,target_type,target_id,target_revision,title,href,changes,ops,before,status,origin,request,basis,created_by,created,applied,undone)
-                 VALUES(?1,'default','settings',NULL,NULL,'Draft',?2,'[]','[]',NULL,'draft','chat','','','u_1',10,NULL,NULL)",
-                params![id, before_href],
+                "INSERT INTO vault_items(id,workspace_id,vault_id,template,title,site,account_id,sensitivity,dek_wrapped,kek_version,external_ref,status,created_by,created,updated)
+                 VALUES(?1,'default','v_sys','api_token',?2,'',NULL,'high',?3,1,?4,'active','u_1',10,100)",
+                params![id, title, &dek, ext_ref],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO vault_fields(id,workspace_id,item_id,label,type,secret,value_plain,value_ct,hint,sort,updated)
+                 VALUES(?1,'default',?2,'secret','password',1,'plain-keep',?3,'••••1234',0,100)",
+                params![format!("vf_{id}"), id, &ciphertext],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO grants(id,workspace_id,subject_type,subject_id,capability,resource_type,resource_id,scope,until,created_by,decision_id,revoked,created)
+                 VALUES(?1,'default','bot','bot_1','secret.use','vault_item',?2,'{}',9999999999999,'u_1',NULL,NULL,10)",
+                params![format!("gr_{id}"), id],
             )
             .unwrap();
         }
+
+        let insert_reg = "INSERT INTO chan_app_registrations
+            (id,workspace_id,initiator,brand_requested,brand,switched,device_item,user_code,verification_uri_complete,interval_s,expires_at,state,error,error_kind,app_may_exist,client_id,vault_item,connection_id,account_id,created,updated)
+            VALUES(?1,'default',?2,'feishu','feishu',0,?3,'USR-1','https://open.feishu.cn/verify',5,9999999999999,?4,?5,?6,1,'cli_1',?7,NULL,NULL,10,100)";
+
+        // (a) Active `credentials_saved` row stuck in retired `verify_failed`.
+        c.execute(
+            insert_reg,
+            params![
+                "reg_saved_vf",
+                "u_1",
+                Some("vi_dev_active"),
+                "credentials_saved",
+                Some("之前的校验失败文案"),
+                Some("verify_failed"),
+                Some("vi_cred_active"),
+            ],
+        )
+        .unwrap();
+
+        // (b) Terminal row carrying `verify_failed` must not be reactivated.
+        c.execute(
+            insert_reg,
+            params![
+                "reg_cancelled_vf",
+                "u_2",
+                Option::<&str>::None,
+                "cancelled",
+                Some("cancelled error"),
+                Some("verify_failed"),
+                Option::<&str>::None,
+            ],
+        )
+        .unwrap();
+
+        // (c) Active row already carrying a specific verify classification stays untouched.
+        c.execute(
+            insert_reg,
+            params![
+                "reg_saved_specific",
+                "u_3",
+                Option::<&str>::None,
+                "credentials_saved",
+                Some("app secret rejected"),
+                Some("verify_token_rejected"),
+                Some("vi_cred_other"),
+            ],
+        )
+        .unwrap();
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
     drop(store);
 
-    {
+    let updated_saved: i64 = {
         let c = Connection::open(&path).unwrap();
-        let mut stmt = c
-            .prepare("SELECT metric, label, value FROM telemetry_daily ORDER BY metric, label")
+        let (state, err, kind, updated, dev_item, cred_item): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = c
+            .query_row(
+                "SELECT state, error, error_kind, updated, device_item, vault_item FROM chan_app_registrations WHERE id = 'reg_saved_vf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
             .unwrap();
-        let rows: Vec<(String, String, i64)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("web.nav.open".into(), "settings".into(), 5),
-                ("web.nav.other".into(), "devices".into(), 9),
-            ]
-        );
+        assert_eq!(state, "credentials_saved");
+        assert_eq!(err, None);
+        assert_eq!(kind, None);
+        assert!(updated > 100, "updated timestamp should advance: {updated}");
+        assert_eq!(dev_item.as_deref(), Some("vi_dev_active"));
+        assert_eq!(cred_item.as_deref(), Some("vi_cred_active"));
 
-        for (id, _, expected_href) in href_cases {
-            let got: String = c
-                .query_row("SELECT href FROM changesets WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
+        let (term_state, term_err, term_kind, term_updated): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = c
+            .query_row(
+                "SELECT state, error, error_kind, updated FROM chan_app_registrations WHERE id = 'reg_cancelled_vf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(term_state, "cancelled");
+        assert_eq!(term_err, None);
+        assert_eq!(term_kind, None);
+        assert!(term_updated > 100);
+
+        let (sp_state, sp_err, sp_kind, sp_updated): (
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = c
+            .query_row(
+                "SELECT state, error, error_kind, updated FROM chan_app_registrations WHERE id = 'reg_saved_specific'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sp_state, "credentials_saved");
+        assert_eq!(sp_err.as_deref(), Some("app secret rejected"));
+        assert_eq!(sp_kind.as_deref(), Some("verify_token_rejected"));
+        assert_eq!(sp_updated, 100);
+
+        for (id, expected_ext) in [
+            ("vi_cred_active", Some("ext_1")),
+            ("vi_dev_active", None),
+            ("vi_cred_other", Some("ext_2")),
+            ("vi_unrelated", None),
+        ] {
+            let (status, got_dek, kek_v, ext_ref): (
+                String,
+                Option<Vec<u8>>,
+                Option<i64>,
+                Option<String>,
+            ) = c
+                .query_row(
+                    "SELECT status, dek_wrapped, kek_version, external_ref FROM vault_items WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
                 .unwrap();
-            assert_eq!(got, expected_href, "mismatch for {id}");
-        }
-    }
+            assert_eq!(status, "active", "{id}");
+            assert_eq!(got_dek.as_deref(), Some(dek.as_slice()), "{id}");
+            assert_eq!(kek_v, Some(1), "{id}");
+            assert_eq!(ext_ref.as_deref(), expected_ext, "{id}");
 
-    // Reopening the database is idempotent.
+            let (v_plain, v_ct, hint): (Option<String>, Option<Vec<u8>>, String) = c
+                .query_row(
+                    "SELECT value_plain, value_ct, hint FROM vault_fields WHERE item_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(v_plain.as_deref(), Some("plain-keep"), "{id}");
+            assert_eq!(v_ct.as_deref(), Some(ciphertext.as_slice()), "{id}");
+            assert_eq!(hint, "••••1234", "{id}");
+
+            let revoked: Option<i64> = c
+                .query_row(
+                    "SELECT revoked FROM grants WHERE resource_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(revoked, None, "grant for {id} must stay active");
+        }
+        updated
+    };
+
+    // Reopening the database must be idempotent and leave timestamps untouched.
     let store2 = Store::open(&path, NoPublisher).unwrap();
     drop(store2);
     let c2 = Connection::open(&path).unwrap();
-    let got: String = c2
+    let reopen_updated: i64 = c2
         .query_row(
-            "SELECT href FROM changesets WHERE id = 'cs_dev_hub_sub'",
+            "SELECT updated FROM chan_app_registrations WHERE id = 'reg_saved_vf'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(got, "#/settings/devices/upgrade");
+    assert_eq!(reopen_updated, updated_saved);
 }

@@ -69,7 +69,7 @@ pub(crate) const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// the 10-minute stall window without imposing a fixed total download ceiling.
 pub(crate) const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Short timeout for best-effort `POST /node/upgrades/{operation}/progress` reports.
-const PROGRESS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROGRESS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Short timeout for pairing and key-rotation control requests.
 const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
