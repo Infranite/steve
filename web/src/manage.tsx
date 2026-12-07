@@ -29,7 +29,7 @@ import { AutonomyChoice } from "@/components/affect/agent-permissions"
 import { PermissionPolicyPanel } from "@/approval"
 import {
   st, botName, formatBotName, isWorkspaceOwner, ownsBot, PRO, ACC, PERM, permModes, runtimeName, defaultHarness, saveBot, makeBot, draftBot, deleteBot, removeBotFromWorkspace, dupBot, addMem, editMem, delMem, setBotWorkspaces, tag, tagLabel, tagDesc, tagUses, TAG_CATS, KIND_CAT, DOMAIN_CATS, isKind, kindTags, makeTag, saveTag, deleteTag, mergeTag, setTags, it,
-  setSetting, toast, emit, closedSt, type ExecutionSurface,
+  toast, emit, closedSt, type ExecutionSurface,
 } from "@/store"
 import { api } from "@/api"
 import { go, Page, KindTag, Row, Segmented, Meta, Empty, openSheet, closeSheet, ThemeSwitch, LanguageSwitch, useRoute, Panel, Card, Section, Lead, Notice, Pill, Tile, Chevron, Loading, Blank, Strip, EASE } from "@/ui"
@@ -37,6 +37,7 @@ import { Kbd } from "@/components/ui/kbd"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { isMacNativeApp } from "@/native-shell"
 import { SETTINGS_BODY_GROUPS, resolveSettingsCategory, settingsHref, visibleSettingsGroups, type SettingsCatId } from "@/settings-nav"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { SETTINGS_ICONS, ScopeHint, SettingsFallback, SettingsFrame, settingsCategoryCopy } from "@/settings-shell"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { PersonasSection } from "@/channels/persona"
@@ -54,7 +55,7 @@ import { ModelsSettingsPane, SteveJudges } from "@/models-settings"
 import { PluginsSettingsPane } from "@/plugins"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker, effortShortLabel, normalizeEffort } from "@/effort-picker"
-import { SetSelect, SetSwitch } from "@/settings-controls"
+import { SchemaSettingSegmented, SchemaSettingSelect, SchemaSettingSub, SetSelect, SetSwitch } from "@/settings-controls"
 import { TextField } from "@/components/ui/input"
 import { TextArea } from "@/components/affect/text-area-clean"
 import { AboutVersions } from "@/version"
@@ -571,7 +572,6 @@ const PH_KEYS: Partial<Record<SettingsCatId, "phGeneral" | "phItems" | "phTags" 
   models: "phModels",
   retention: "phData",
 }
-const Sel = ({ v, o, on, testId, label }: { v: string; o: [string, string][]; on: (v: string) => void; testId?: string; label?: string }) => <SetSelect testId={testId} label={label} value={v} options={o} onChange={on} />
 
 function MobileSettingsIndex() {
   const t = useT()
@@ -607,31 +607,33 @@ function MobileSettingsIndex() {
             </Panel>
           </Section>
         ))}
-        {aboutSpec && (
-          <Panel data-settings-group="end">
-            <Row
-              icon={<Tile I={InfoIcon} />}
-              title={
-                <span className="inline-flex items-center gap-1.5">
-                  <span>{settingsCategoryCopy(t, "about").label}</span>
-                  {/* A3 scopes the About dot strictly to update.owner; preserve existing condition in A2. */}
-                  {st.update && <span className="size-1.5 shrink-0 rounded-full bg-attention" data-settings-update-dot />}
-                </span>
-              }
-              sub={
-                <span className="block truncate">
-                  {st.update
-                    ? t("manage:settings.aboutUpdateSub", { version: st.update.version })
-                    : settingsCategoryCopy(t, "about").sub}
-                </span>
-              }
-              onClick={() => go(settingsHref("about"))}
-              data-settings-cat="about"
-            >
-              <Chevron />
-            </Row>
-          </Panel>
-        )}
+        {aboutSpec && (() => {
+          const hasHubUpdate = shouldShowUpdateIndicator(st.update)
+          return (
+            <Panel data-settings-group="end">
+              <Row
+                icon={<Tile I={InfoIcon} />}
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{settingsCategoryCopy(t, "about").label}</span>
+                    {hasHubUpdate && <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-label={t("core:sidebar.updateDotAria")} data-settings-update-dot />}
+                  </span>
+                }
+                sub={
+                  <span className="block truncate">
+                    {shouldShowUpdateIndicator(st.update)
+                      ? t("manage:settings.aboutUpdateSub", { version: st.update.version })
+                      : settingsCategoryCopy(t, "about").sub}
+                  </span>
+                }
+                onClick={() => go(settingsHref("about"))}
+                data-settings-cat="about"
+              >
+                <Chevron />
+              </Row>
+            </Panel>
+          )
+        })()}
       </nav>
     </Page>
   )
@@ -701,6 +703,7 @@ function ReduceMotionRow() {
           <ScopeHint kind="device">{t("manage:settings.scopeDevice")}</ScopeHint>
         </span>
       }
+      data-row="motion"
     >
       <SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={on} onChange={setReducedMotion} />
     </Row>
@@ -768,8 +771,8 @@ function Pane({ id }: { id: SettingsCatId }) {
         <Row icon={<ActorAvatar actorId="steve" size={36} />} title={t("manage:general.assistantRow", { name: st.bots.steve?.n ?? "Steve" })} sub={t("manage:general.assistantSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row>
       </Panel>
       <Panel>
-        <Row title={t("manage:general.away")} sub={<span className="flex flex-col gap-1"><span>{t("manage:general.awaySub")}</span><ScopeHint kind="user">{t("manage:settings.scopeMemberWs")}</ScopeHint></span>}>
-          <Sel label={t("manage:general.away")} testId="away" v={awayVal} o={awayOpts} on={(v) => setSetting({ awayH: v })} />
+        <Row data-row="away" title={t("manage:general.away")} sub={<SchemaSettingSub settingKey="awayH" description={t("manage:general.awaySub")} />}>
+          <SchemaSettingSelect settingKey="awayH" label={t("manage:general.away")} testId="away" value={awayVal} options={awayOpts} />
         </Row>
       </Panel>
       {(st.owner || !isMobile) && (
@@ -831,15 +834,27 @@ function Pane({ id }: { id: SettingsCatId }) {
     return <div className="flex flex-col gap-8">
       {/* the pane's title already says 事项与验收: the first group goes without a label; the number prefix lives in 概况 */}
       <Panel>
-        <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.noExecutor")} sub={t("manage:items.noExecutorSub")}><SetSelect testId="settings-no-executor" label={t("manage:items.noExecutor")} value={c.noExecutor === "steve" ? "steve" : WORKSPACE_SETTING_DEFAULTS.noExecutor} disabled={!isWorkspaceOwner()} options={noExecOpts} onChange={(v) => setSetting({ noExecutor: v })} /></Row>
-        <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.accDefault")} sub={t("manage:items.accDefaultSub")}><Segmented size="sm" value={c.accDefault === "manual" ? "manual" : WORKSPACE_SETTING_DEFAULTS.accDefault} onChange={(v) => setSetting({ accDefault: v })} options={accOpts} /></Row>
-        <Row title={t("manage:items.depsAfter")} sub={t("manage:items.depsAfterSub")}><Sel label={t("manage:items.depsAfter")} testId="deps-after" v={c.depsAfter ?? WORKSPACE_SETTING_DEFAULTS.depsAfter} o={depsOpts} on={(v) => setSetting({ depsAfter: v })} /></Row>
-        <Row title={t("manage:items.archDays")} sub={t("manage:items.archDaysSub")}><Sel label={t("manage:items.archDays")} testId="arch-days" v={c.archDays ?? WORKSPACE_SETTING_DEFAULTS.archDays} o={archOpts} on={(v) => setSetting({ archDays: v })} /></Row>
+        <Row
+          className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2"
+          title={t("manage:items.noExecutor")}
+          sub={<SchemaSettingSub settingKey="noExecutor" alwaysShowHint lockedDataAttr="data-no-executor-owner-only" description={t("manage:items.noExecutorSub")} />}
+        >
+          <SchemaSettingSelect
+            settingKey="noExecutor"
+            testId="settings-no-executor"
+            label={t("manage:items.noExecutor")}
+            value={c.noExecutor === "steve" ? "steve" : WORKSPACE_SETTING_DEFAULTS.noExecutor}
+            options={noExecOpts}
+          />
+        </Row>
+        <Row className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2" title={t("manage:items.accDefault")} sub={<SchemaSettingSub settingKey="accDefault" description={t("manage:items.accDefaultSub")} />}><SchemaSettingSegmented settingKey="accDefault" size="sm" value={c.accDefault === "manual" ? "manual" : WORKSPACE_SETTING_DEFAULTS.accDefault} options={accOpts} /></Row>
+        <Row title={t("manage:items.depsAfter")} sub={<SchemaSettingSub settingKey="depsAfter" description={t("manage:items.depsAfterSub")} />}><SchemaSettingSelect settingKey="depsAfter" label={t("manage:items.depsAfter")} testId="deps-after" value={c.depsAfter ?? WORKSPACE_SETTING_DEFAULTS.depsAfter} options={depsOpts} /></Row>
+        <Row title={t("manage:items.archDays")} sub={<SchemaSettingSub settingKey="archDays" description={t("manage:items.archDaysSub")} />}><SchemaSettingSelect settingKey="archDays" label={t("manage:items.archDays")} testId="arch-days" value={c.archDays ?? WORKSPACE_SETTING_DEFAULTS.archDays} options={archOpts} /></Row>
         {/* the personal agent config default is the Hub's (a Node serves every workspace): set on 这台 Hub · 设备 */}
         <Row title={t("manage:items.ownerContext")} sub={t("manage:items.ownerContextSub")}><Button size="sm" variant="outline" onClick={() => go("#/settings/devices")} data-owner-context-link>{t("manage:items.ownerContextOpen")}</Button></Row></Panel>
       <Section label={t("manage:items.sessions")}><Panel>
-        <Row title={t("manage:items.quotaAutoHandoff")} sub={t("manage:items.quotaAutoHandoffSub")}><Sel label={t("manage:items.quotaAutoHandoff")} testId="quota-auto-handoff" v={c.quotaAutoHandoff ?? WORKSPACE_SETTING_DEFAULTS.quotaAutoHandoff} o={quotaAutoOpts} on={(v) => setSetting({ quotaAutoHandoff: v })} /></Row>
-        <Row title={t("manage:items.quotaWaitMinutes")} sub={t("manage:items.quotaWaitMinutesSub")}><Sel label={t("manage:items.quotaWaitMinutes")} testId="quota-wait-minutes" v={c.quotaWaitMinutes ?? WORKSPACE_SETTING_DEFAULTS.quotaWaitMinutes} o={quotaWaitOpts} on={(v) => setSetting({ quotaWaitMinutes: v })} /></Row></Panel></Section>
+        <Row title={t("manage:items.quotaAutoHandoff")} sub={<SchemaSettingSub settingKey="quotaAutoHandoff" description={t("manage:items.quotaAutoHandoffSub")} />}><SchemaSettingSelect settingKey="quotaAutoHandoff" label={t("manage:items.quotaAutoHandoff")} testId="quota-auto-handoff" value={c.quotaAutoHandoff ?? WORKSPACE_SETTING_DEFAULTS.quotaAutoHandoff} options={quotaAutoOpts} /></Row>
+        <Row title={t("manage:items.quotaWaitMinutes")} sub={<SchemaSettingSub settingKey="quotaWaitMinutes" description={t("manage:items.quotaWaitMinutesSub")} />}><SchemaSettingSelect settingKey="quotaWaitMinutes" label={t("manage:items.quotaWaitMinutes")} testId="quota-wait-minutes" value={c.quotaWaitMinutes ?? WORKSPACE_SETTING_DEFAULTS.quotaWaitMinutes} options={quotaWaitOpts} /></Row></Panel></Section>
     </div>
   }
   if (id === "notify") return st.workspace ? <NotificationSettingsPane key={`${currentHub()}:${st.workspace.id}`} workspace={st.workspace.id} /> : null
@@ -890,7 +905,23 @@ function Pane({ id }: { id: SettingsCatId }) {
       <Section label={t("manage:data.danger")} data-danger-zone><Panel className={wsOwner ? "shadow-[var(--lift),0_0_0_1px_color-mix(in_srgb,var(--destructive)_18%,transparent)]" : undefined}>
         {wsOwner
           ? <DangerRow testId="clear-mem" title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")} label={t("manage:data.clear")} what={t("manage:data.clearWhat")} onOk={() => void api.clearMemories().then(() => toast(t("manage:data.cleared")))} />
-          : <div data-danger="clear-mem"><Row title={t("manage:data.clearMem")} sub={t("manage:data.clearMemSub")}><span className="type-footnote text-muted-foreground" data-clear-mem-owner-only>{t("manage:data.clearMemOwnerOnly")}</span></Row></div>}</Panel></Section>
+          : (
+            <div data-danger="clear-mem">
+              <Row
+                title={t("manage:data.clearMem")}
+                sub={
+                  <span className="flex flex-col gap-1">
+                    <span>{t("manage:data.clearMemSub")}</span>
+                    <ScopeHint kind="owner" data-clear-mem-owner-only>{t("manage:data.clearMemOwnerOnly")}</ScopeHint>
+                  </span>
+                }
+              >
+                <Button size="sm" variant="outline" disabled title={t("manage:data.clearMemOwnerOnly")} data-danger-open-btn>
+                  <TrashIcon />{t("manage:data.clear")}
+                </Button>
+              </Row>
+            </div>
+          )}</Panel></Section>
       {st.owner && (
         <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-retention-storage-link>
           <Trans t={t} i18nKey="manage:data.storageCrosslink" components={{ a: <a href="#/settings/storage" className="steve-link" /> }} />

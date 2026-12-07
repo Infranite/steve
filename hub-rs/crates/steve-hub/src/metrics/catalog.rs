@@ -771,6 +771,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Feishu inbound events handled. Labels: kind.",
     ),
+    MetricSpec::counter(
+        "steve_feishu_quiet_setting_invalid_total",
+        Count,
+        "Unrecognized workspace quiet-hours setting values that fell back to the default window.",
+    ),
     MetricSpec::histogram(
         "steve_feishu_send_duration_seconds",
         Seconds,

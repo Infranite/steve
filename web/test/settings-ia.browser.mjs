@@ -26,6 +26,8 @@
  *    `我的` `权限` row routes to `#/settings/permissions`; zero horizontal overflow in light & dark. */
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
+import { settingEditAccess, settingRequiresWorkspaceOwner } from "../src/settings-access.ts"
+import { WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
 import { agentEntry, capsHub, mcpServer, skillEntry } from "./caps-mock.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
@@ -43,13 +45,15 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
-function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultInitialized = true } = {}) {
+function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner" : "member", includePersonalConns = true, botPatches = [], settingsPatches = [], vaultInitCalls = [], vaultInitialized = true } = {}) {
+  const isWsOwner = wsRole === "owner"
   const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
+  const settings = { awayH: "4", quiet: "23:00 – 08:00", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90" }
   let statsTzExplicit = null
   let statsTzSource = "hub"
-  const meUser = owner
-    ? { id: "usr_owner", party_id: "p_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: "owner" }
-    : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: "member" }
+  const meUser = isWsOwner
+    ? { id: owner ? "usr_owner" : "usr_ws_owner", party_id: owner ? "p_owner" : "p_ws_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: owner ? "owner" : "member" }
+    : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: owner ? "owner" : "member" }
 
   let contact = {
     id: meUser.party_id,
@@ -150,7 +154,7 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
         missing: 0,
         identities: [
           { kind: "steve", connection: sharedBotConn },
-          { kind: "you", connection: personalConn },
+          ...(includePersonalConns ? [{ kind: "you", connection: personalConn }] : []),
         ],
       },
     ],
@@ -164,7 +168,7 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
           { id: "feishu_user", name: "你本人", identity: "self", auth: "oauth", device: true, capabilities: [], pairing: null, channel: null },
         ],
         areas: [{ area: "channel", state: "supported" }, { area: "calendar", state: "supported" }],
-        connections: [sharedBotConn, personalConn],
+        connections: includePersonalConns ? [sharedBotConn, personalConn] : [sharedBotConn],
       },
       {
         id: "github",
@@ -320,17 +324,17 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
         version: "0.4.12",
         web_version: "0.4.12",
         owner,
-        update: { version: "0.4.13", owner },
+        update: { version: "0.4.13", owner: updateOwner },
         me: { user_id: meUser.id, ...meUser },
         user_timezone: { explicit: "Asia/Shanghai", effective: "Asia/Shanghai", hub: "Asia/Shanghai", source: "user" },
-        workspace: { ...ws, role: owner ? "owner" : "member" },
-        workspaces: [{ ...ws, role: owner ? "owner" : "member" }],
+        workspace: { ...ws, role: wsRole },
+        workspaces: [{ ...ws, role: wsRole }],
         bots: botList,
         allBots: botList.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
         projects: [{ id: "prj_1", name: "支付后台", archived: false, color: "#3b82f6", dir: "/tmp/billing", description: "" }],
         tags: [{ id: "bug", name: "修复", cat: "kind", desc: "缺陷修复", by: "builtin", created: "" }],
         tagUses: { bug: 2 },
-        settings: { awayH: "4", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90" },
+        settings: { ...settings },
         devices: [{ id: "local", name: "办公室 Mac mini", local: true, online: true, max_sessions: 4, active_sessions: 1 }],
         runtimes: [{ id: "claude-code", name: "Claude Code", ok: true, version: "1.0.0", path: "/usr/local/bin/claude", models: ["claude-opus-5-5"], note: "", modes: ["ask", "auto"] }],
       })
@@ -365,12 +369,22 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
         ],
       })
     }
+    if (p === "/api/node-tags") return json({ tags: {} })
+    if (p === "/api/devices") {
+      return json({
+        devices: [
+          { id: "hub", node_id: "local", name: "办公室 Mac mini", roles: ["Hub"], connected: true, can_configure: owner, revision: 0, os: "macos", version: "0.4.12", status: "online", max_sessions: 4, seen: NOW, created: NOW },
+        ],
+        runtimes: [],
+      })
+    }
     if (p === "/api/node-harnesses") return json({ harnesses: {} })
-    if (p === "/api/nodes/vitals") return json({ vitals: {} })
+    if (p === "/api/nodes/vitals" || p === "/api/vitals") return json({ vitals: {}, nodes: {} })
     if (p === "/api/nodes/harnesses") return json({ harnesses: {} })
     if (p === "/api/nodes/tailcat") return json({ available: true, enabled: false, running: false })
     if (p === "/api/nodes/upgrade-default") return json({ policy: "auto" })
     if (p === "/api/nodes/context-default") return json({ load_owner_context: true })
+    if (p === "/api/node-context") return json({ owner_context: "on" })
     if (p === "/api/access") {
       return json({
         me: meUser.id,
@@ -409,10 +423,14 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
     if (p === "/api/vault/templates") return json([{ id: "login", name: "网站登录", fields: [], default_sensitivity: "normal", source: "builtin" }])
     if (p === "/api/vault/items") return json([vaultItem])
     if (p === "/api/vault/items/vi_1") return json(vaultItem)
+    if (p === "/api/vault/init" && m === "POST") {
+      vaultInitCalls.push(m)
+      return isWsOwner ? json({ recovery_code: "RC-1234-5678" }) : json({ error: "forbidden" }, 403)
+    }
     if (p === "/api/vault/uses") return json([])
     if (p === "/api/passkeys") return json([{ id: "pk_1", name: "MacBook Pro Touch ID", rp_id: "steve.local", created: NOW - 86_400_000 * 7, last_used: NOW - 3_600_000 }])
-    if (p === "/api/permission-policy") return json({ policy: { mode: "auto", revision: 1, actor: "linzhou" }, editable: owner, harnesses: [{ id: "claude-code", name: "Claude Code", ready: true, auto: true, auto_mode: "auto", full_access: true, full_access_mode: "bypassPermissions", nested_sandbox: true }], unconfined_harnesses: [] })
-    if (p === "/api/permission-policy/delegated") return json({ policy: { enabled: false, min_confidence_pct: 85, categories: { tool_call: true, question: false, action: false, stall: true, acceptance: false }, revision: 1, actor: null }, editable: owner, breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null }, stats: { approved: 0, rejected: 0, escalated: 0, blocked_red_line: 0, errors: 0 }, recent: [] })
+    if (p === "/api/permission-policy") return json({ policy: { mode: "auto", revision: 1, actor: "linzhou" }, editable: isWsOwner, harnesses: [{ id: "claude-code", name: "Claude Code", ready: true, auto: true, auto_mode: "auto", full_access: true, full_access_mode: "bypassPermissions", nested_sandbox: true }], unconfined_harnesses: [] })
+    if (p === "/api/permission-policy/delegated") return json({ policy: { enabled: false, min_confidence_pct: 85, categories: { tool_call: true, question: false, action: false, stall: true, acceptance: false }, revision: 1, actor: null }, editable: isWsOwner, breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null }, stats: { approved: 0, rejected: 0, escalated: 0, blocked_red_line: 0, errors: 0 }, recent: [] })
     if (p === "/api/runtimes") return json([{ id: "claude-code", name: "Claude Code", ok: true, version: "1.0.0", path: "/usr/local/bin/claude", models: ["claude-opus-5-5"], note: "", modes: ["ask", "auto"], skills: true }])
     if (p === "/api/settings/models") {
       return json({
@@ -438,7 +456,7 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
         tz_explicit: statsTzExplicit,
         tz_source: statsTzSource,
         hub_tz: "Asia/Shanghai",
-        can_edit_tz: owner,
+        can_edit_tz: isWsOwner,
         custom: false,
         defaults: table,
         catalog: { source: "Models.dev", url: "https://models.dev/api.json", enabled: true, synced: NOW - 3_600_000, models: 320, error: null, tried: NOW - 3_600_000 },
@@ -448,7 +466,7 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
       })
     }
     if (p === "/api/stats/timezone" && m === "PUT") {
-      if (!owner) return json({ error: "forbidden" }, 403)
+      if (!isWsOwner) return json({ error: "forbidden" }, 403)
       const body = req.postDataJSON() ?? {}
       statsTzExplicit = body.timezone ?? null
       statsTzSource = statsTzExplicit ? "workspace" : "hub"
@@ -457,12 +475,17 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
         effective: statsTzExplicit ?? "Asia/Shanghai",
         hub: "Asia/Shanghai",
         source: statsTzSource,
-        can_edit: owner,
+        can_edit: isWsOwner,
         rebuilding: false,
       })
     }
     if (p === "/api/settings" && m === "PATCH") {
-      settingsPatches.push(req.postDataJSON() ?? {})
+      const body = req.postDataJSON() ?? {}
+      if (!isWsOwner && Object.keys(body).some((k) => settingRequiresWorkspaceOwner(k))) {
+        return json({ error: "workspace_owner_required" }, 403)
+      }
+      Object.assign(settings, body)
+      settingsPatches.push(body)
       return json({ ok: true })
     }
     if (p === "/api/system/health") return owner ? json(healthPayload) : json({ error: "forbidden" }, 403)
@@ -477,7 +500,7 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
     if (p === "/api/me/notification-policy") return json({ enabled: false, mode: "log", party_id: meUser.party_id, space_id: null, quiet_start: null, quiet_end: null, starred_in_quiet: false })
     if (p === "/api/me/notification-targets") return json({ targets: [] })
     if (p === "/api/me/notifications") return json([])
-    if (p === "/api/bot-teams") return json({ default: "team_1", editable: owner, teams: [{ id: "team_1", name: "核心交付", members: [{ bot: "dev", nodes: null }] }] })
+    if (p === "/api/bot-teams") return json({ default: "team_1", editable: isWsOwner, teams: [{ id: "team_1", name: "核心交付", members: [{ bot: "dev", nodes: null }] }] })
     if (await caps.handle(route, m, p)) return
     if (p === "/api/channels") return json({ accounts: [] })
     if (p === "/api/spaces" || p === "/api/personas") return json([])
@@ -504,24 +527,25 @@ function makeMocks({ owner = true, botPatches = [], settingsPatches = [], vaultI
   }
 }
 
-async function openPage({ owner = true, width = 1512, height = 900, scheme = "light", hash = "/#/items", vaultInitialized = true } = {}) {
+async function openPage({ owner = true, updateOwner = owner, wsRole = owner ? "owner" : "member", includePersonalConns = true, width = 1512, height = 900, scheme = "light", hash = "/#/items", vaultInitialized = true } = {}) {
   const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width, height }, reducedMotion: "reduce", colorScheme: scheme })
   const page = await ctx.newPage()
   page.setDefaultTimeout(10_000)
   const errors = []
   const botPatches = []
   const settingsPatches = []
+  const vaultInitCalls = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
-  await page.route("**/*", makeMocks({ owner, botPatches, settingsPatches, vaultInitialized }))
+  await page.route("**/*", makeMocks({ owner, updateOwner, wsRole, includePersonalConns, botPatches, settingsPatches, vaultInitCalls, vaultInitialized }))
   await page.goto(base + hash)
-  return { ctx, page, errors, botPatches, settingsPatches }
+  return { ctx, page, errors, botPatches, settingsPatches, vaultInitCalls }
 }
 
 try {
   // 1. Admin desktop: sidebar swap, 3 groups + About = 21 items, collapsed rail restore, Esc blocking, G S chord, ALL 21 pages
   {
-    const { ctx, page, errors, botPatches } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
+    const { ctx, page, errors, botPatches, settingsPatches } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
     try {
       // Collapse main sidebar first (writes sidebar_state=false cookie)
       await page.locator("[data-sidebar-toggle]").click()
@@ -533,6 +557,26 @@ try {
       await page.keyboard.press("s")
       await page.waitForFunction(() => location.hash === "#/settings")
       await page.locator("[data-settings-sidebar]").waitFor()
+
+      // A3 Item #2: Hub admin sees blue About update dot in SettingsSidebar (not orange bg-attention)
+      const sidebarAboutDot = page.locator('[data-settings-sidebar] [data-settings-update-dot]')
+      assert.equal(await sidebarAboutDot.count(), 1, "Hub admin sees About dot in SettingsSidebar")
+      const dotStyles = await sidebarAboutDot.evaluate((el) => {
+        const probe = document.createElement("span")
+        probe.style.backgroundColor = "var(--blue)"
+        document.body.appendChild(probe)
+        const blueBg = getComputedStyle(probe).backgroundColor
+        probe.remove()
+        return {
+          hasBlueClass: el.classList.contains("bg-blue"),
+          hasAttentionClass: el.classList.contains("bg-attention"),
+          bg: getComputedStyle(el).backgroundColor,
+          blueBg,
+        }
+      })
+      assert.equal(dotStyles.hasBlueClass, true)
+      assert.equal(dotStyles.hasAttentionClass, false)
+      assert.equal(dotStyles.bg, dotStyles.blueBg)
 
       // Main sidebar is replaced (no dual sidebars!)
       assert.equal(await page.locator("[data-sidebar-nav]").count(), 0, "main sidebar replaced by SettingsSidebar")
@@ -569,6 +613,7 @@ try {
       // Re-enter via footer settings button and test Esc blocking inside input, dialog, and danger confirm
       await page.locator('[data-sidebar-footer-nav] [data-nav="settings"]').click()
       await page.locator('[data-settings-pane="general"]').waitFor()
+      assert.match(await page.locator('[data-row="away"] [data-scope-hint="user"]').innerText(), /只影响你，按工作空间保存/)
       // B1 removed retired workspace `home` ("打开时进入") setting
       assert.equal(await page.locator('[data-select="home"]').count(), 0, "retired 打开时进入 stays removed")
       assert.equal(await page.locator("[data-general-shortcuts]").isVisible(), true, "desktop general shows shortcuts row")
@@ -611,6 +656,15 @@ try {
       await page.locator('[data-settings-cat="notify"]').click()
       await page.locator('[data-settings-pane="notify"] [data-personal-notifications]').waitFor()
       assert.equal(await page.locator("[data-tz-follow-link]").getAttribute("href"), "#/settings/profile?focus=timezone")
+      // A3 Item #3: Notifications cross-link row pointing to 我的连接 › 消息
+      const pullQuietCrosslink = page.locator("[data-notify-pull-quiet-link]")
+      await pullQuietCrosslink.waitFor()
+      const crosslinkText = await pullQuietCrosslink.innerText()
+      assert.match(crosslinkText, /飞书自动拉取的安静时段，在 我的连接 › 消息/)
+      assert.match(crosslinkText, /那是整个工作空间共用的另一项设置/)
+      await pullQuietCrosslink.click()
+      await page.waitForFunction(() => location.hash === "#/settings/myconn")
+      await page.locator('[data-settings-pane="myconn"] [data-row="pull-quiet"]').waitFor()
 
       await page.locator('[data-settings-cat="look"]').click()
       await page.locator('[data-settings-pane="look"] [data-language-row]').waitFor()
@@ -618,13 +672,67 @@ try {
       await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').waitFor()
       assert.equal(await page.locator("[data-reduce-motion-owner-only]").count(), 0)
       assert.equal(await page.locator('[data-settings-pane="look"] [data-ask-steve]').count(), 0, "look pane must not render AskSteve after B3")
-      assert.match(await page.locator('[data-settings-pane="look"]').innerText(), /只影响这台设备/)
+      // A3 Item #5: reduceMotion carries single device ScopeHint with no duplicated suffix in subline
+      const motionRow = page.locator('[data-settings-pane="look"] [data-row="motion"]')
+      assert.match(await motionRow.locator('[data-scope-hint="device"]').innerText(), /只影响这台设备/)
+      assert.equal(((await motionRow.innerText()).match(/只影响这台设备/g) ?? []).length, 1, "reduceMotion mentions device scope once")
       if (shots) await page.screenshot({ path: `${shots}/settings-look-owner-desktop.png`, fullPage: true, animations: "disabled" })
 
       await page.locator('[data-settings-cat="myconn"]').click()
       await page.locator('[data-settings-pane="myconn"] [data-connections-scope="mine"]').waitFor()
       assert.equal(await page.locator('[data-connection-row="con_self_fs"]').count(), 1, "personal connection shown in 我的连接")
       assert.equal(await page.locator('[data-connection-row="con_bot_fs"]').count(), 0, "company bot excluded from 我的连接")
+      // A3 Item #4: Feishu auto-fetch quiet hours editable by workspace owner right below Feishu row (aligned in both domain & account views)
+      const quietRow = page.locator('[data-domain-section="im"] [data-row="pull-quiet"]')
+      await quietRow.waitFor()
+      const imOrderOk = await page.locator('[data-domain-section="im"]').evaluate((sec) => {
+        const rows = [...sec.querySelectorAll('[role="listitem"]')]
+        const connIdx = rows.findIndex((r) => r.getAttribute("data-connection-row") === "con_self_fs")
+        const quietIdx = rows.findIndex((r) => r.getAttribute("data-row") === "pull-quiet")
+        return connIdx >= 0 && quietIdx === connIdx + 1
+      })
+      assert.equal(imOrderOk, true, "pull-quiet sits immediately after Feishu IM connection row")
+      const domainAlignDelta = await page.locator('[data-domain-section="im"]').evaluate((sec) => {
+        const connTitle = sec.querySelector('[data-connection-row="con_self_fs"] [data-slot="item-title"]')
+        const quietTitle = sec.querySelector('[data-row="pull-quiet"] [data-slot="item-title"]')
+        if (!connTitle || !quietTitle) return 999
+        return Math.abs(quietTitle.getBoundingClientRect().left - connTitle.getBoundingClientRect().left)
+      })
+      assert.ok(domainAlignDelta <= 2, `domain view pull-quiet aligns with connection name (delta=${domainAlignDelta}px)`)
+      const quietSelect = page.locator('[data-select="settings-feishu-quiet"]')
+      assert.equal(await quietSelect.isDisabled(), false)
+      assert.match(await quietSelect.innerText(), /23:00 – 08:00/)
+      assert.match(await quietRow.locator('[data-scope-hint="ws"]').innerText(), /整个工作空间共用 · 按工作空间主人的时区/)
+      await quietSelect.click()
+      await page.getByRole("option", { name: "22:00 – 09:00" }).click()
+      await page.waitForFunction(() => document.querySelector('[data-select="settings-feishu-quiet"]')?.textContent?.includes("22:00 – 09:00"))
+      assert.deepEqual(settingsPatches.at(-1), { quiet: "22:00 – 09:00" })
+
+      // Must-fix #3: switching to 按账号 (account) view keeps Feishu quiet-hours row right under Feishu account, aligned & editable
+      await page.locator('[data-connections-view-toggle] [data-view-opt="account"]').click()
+      const acctQuietRow = page.locator('[data-account-list] [data-row="pull-quiet"]')
+      await acctQuietRow.waitFor()
+      const acctOrderOk = await page.locator('[data-account-list]').evaluate((sec) => {
+        const rows = [...sec.querySelectorAll('[role="listitem"]')]
+        const connIdx = rows.findIndex((r) => r.getAttribute("data-account-row") === "con_self_fs")
+        const quietIdx = rows.findIndex((r) => r.getAttribute("data-row") === "pull-quiet")
+        return connIdx >= 0 && quietIdx === connIdx + 1
+      })
+      assert.equal(acctOrderOk, true, "account view pull-quiet sits immediately after Feishu account row")
+      const acctAlignDelta = await page.locator('[data-account-list]').evaluate((sec) => {
+        const connTitle = sec.querySelector('[data-account-row="con_self_fs"] [data-slot="item-title"]')
+        const quietTitle = sec.querySelector('[data-row="pull-quiet"] [data-slot="item-title"]')
+        if (!connTitle || !quietTitle) return 999
+        return Math.abs(quietTitle.getBoundingClientRect().left - connTitle.getBoundingClientRect().left)
+      })
+      assert.ok(acctAlignDelta <= 2, `account view pull-quiet aligns with account name (delta=${acctAlignDelta}px)`)
+      const acctQuietSelect = acctQuietRow.locator('[data-select="settings-feishu-quiet"]')
+      assert.equal(await acctQuietSelect.isDisabled(), false)
+      await acctQuietSelect.click()
+      await page.getByRole("option", { name: "关闭" }).click()
+      await page.waitForFunction(() => document.querySelector('[data-account-list] [data-select="settings-feishu-quiet"]')?.textContent?.includes("关闭"))
+      assert.deepEqual(settingsPatches.at(-1), { quiet: "off" })
+      await page.locator('[data-connections-view-toggle] [data-view-opt="domain"]').click()
 
       await page.locator('[data-settings-cat="mydevices"]').click()
       await page.locator('[data-settings-pane="mydevices"] [data-my-devices-pane]').waitFor()
@@ -643,17 +751,57 @@ try {
 
       await page.locator('[data-settings-cat="items"]').click()
       await page.locator('[data-settings-pane="items"] [data-select="settings-no-executor"]').waitFor()
+      {
+        const collectControlStates = async () =>
+          page.locator("[data-setting-key]").evaluateAll((els) =>
+            els.map((el) => {
+              const interactive = [...el.querySelectorAll("button[data-select], button[data-seg]")]
+              return {
+                key: el.getAttribute("data-setting-key"),
+                attrEditable: el.getAttribute("data-setting-editable"),
+                allDisabled: interactive.length > 0 && interactive.every((b) => b.disabled),
+                anyEnabled: interactive.some((b) => !b.disabled),
+                interactiveCount: interactive.length,
+              }
+            }),
+          )
+        const ownerSeen = new Map()
+        for (const cat of ["general", "myconn", "items"]) {
+          await page.locator(`[data-settings-cat="${cat}"]`).click()
+          await page.locator(`[data-settings-pane="${cat}"] [data-setting-key]`).first().waitFor()
+          for (const row of await collectControlStates()) ownerSeen.set(row.key, row)
+        }
+        const expectedSpecs = [
+          ...WORKSPACE_SETTINGS_SCHEMA.general,
+          ...WORKSPACE_SETTINGS_SCHEMA.myconn,
+          ...WORKSPACE_SETTINGS_SCHEMA.items,
+        ]
+        assert.deepEqual(
+          [...ownerSeen.keys()].sort(),
+          expectedSpecs.map((s) => s.key).sort(),
+          "owner DOM [data-setting-key] set matches schema categories",
+        )
+        for (const spec of expectedSpecs) {
+          const row = ownerSeen.get(spec.key)
+          const expected = settingEditAccess(spec.key, { wsOwner: true })
+          assert.ok(row.interactiveCount > 0, `${spec.key} has interactive control`)
+          assert.equal(row.attrEditable, String(expected.editable), `${spec.key} owner attrEditable`)
+          assert.equal(!row.allDisabled && row.anyEnabled, expected.editable, `${spec.key} owner disabled matches schema`)
+        }
+      }
 
       await page.locator('[data-settings-cat="tags"]').click()
       await page.locator('[data-settings-pane="tags"] [data-tags-pane]').waitFor()
 
       await page.locator('[data-settings-cat="models"]').click()
       await page.locator('[data-settings-pane="models"] [data-models-settings]').waitFor()
+      assert.match(await page.locator('[data-models-default] [data-scope-hint="hub"]').innerText(), /所有工作空间共用 · 只有 Hub 管理员能改/)
+      assert.equal(await page.locator('[data-steve-model-control="settings"]').isDisabled(), false)
       await page.locator('[data-settings-pane="models"] [data-stats-settings] [data-stats-tz]').waitFor()
       await page.locator('[data-settings-pane="models"] [data-stats-tz-select]').waitFor()
       assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-tz-source]').getAttribute("data-stats-tz-source"), "hub")
-      await page.locator('[data-settings-pane="models"] [data-catalog-sync]').waitFor()
-      await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').waitFor()
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-catalog-sync]').isDisabled(), false)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').isDisabled(), false)
       if (shots) {
         await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
         await page.screenshot({ path: `${shots}/settings-models-tz-owner-desktop.png`, fullPage: true, animations: "disabled" })
@@ -781,6 +929,8 @@ try {
     const { ctx, page, errors, botPatches, settingsPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
     try {
       await page.locator("[data-settings-sidebar]").waitFor()
+      // A3 Item #2: non-Hub-admin never sees About blue update dot even when update.owner === false is present
+      assert.equal(await page.locator('[data-settings-sidebar] [data-settings-update-dot]').count(), 0, "member hides About update dot when update.owner=false")
       const ids = await page.locator("[data-settings-sidebar] [data-settings-cat]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-cat")))
       assert.equal(ids.length, 16)
       for (const hidden of ["audit", "devices", "health", "plugins", "storage"]) {
@@ -788,6 +938,84 @@ try {
       }
       await page.locator('[data-settings-pane="general"]').waitFor()
       assert.equal((await page.locator('[data-settings-frame="general"] header, [data-settings-pane="general"]').first().innerText()).includes("首次引导"), false, "non-admin general copy omits 首次引导")
+      // A3 Item #5: awayH is editable per-member per-workspace
+      const memberAway = page.locator('[data-row="away"] [data-select="away"]')
+      assert.equal(await memberAway.isDisabled(), false)
+      assert.match(await page.locator('[data-row="away"] [data-scope-hint="user"]').innerText(), /只影响你，按工作空间保存/)
+      await memberAway.click()
+      await page.getByRole("option", { name: "8 小时" }).click()
+      await page.waitForFunction(() => document.querySelector('[data-select="away"]')?.textContent?.includes("8 小时"))
+      assert.deepEqual(settingsPatches.at(-1), { awayH: "8" })
+
+      // A3 Item #4: member sees disabled Feishu quiet hours + owner-only reason in 我的连接 › 消息 (domain + account views)
+      await page.goto(base + "/#/settings/myconn")
+      const memberQuietRow = page.locator('[data-domain-section="im"] [data-row="pull-quiet"]')
+      await memberQuietRow.waitFor()
+      assert.equal(await memberQuietRow.locator('[data-select="settings-feishu-quiet"]').isDisabled(), true)
+      assert.match(await memberQuietRow.locator('[data-pull-quiet-owner-only]').innerText(), /整个工作空间共用 · 按工作空间主人的时区 · 只有工作空间主人能改/)
+      await page.locator('[data-connections-view-toggle] [data-view-opt="account"]').click()
+      const memberAcctQuietRow = page.locator('[data-account-list] [data-row="pull-quiet"]')
+      await memberAcctQuietRow.waitFor()
+      assert.equal(await memberAcctQuietRow.locator('[data-select="settings-feishu-quiet"]').isDisabled(), true)
+      assert.match(await memberAcctQuietRow.locator('[data-pull-quiet-owner-only]').innerText(), /只有工作空间主人能改/)
+
+      // A3 Item #1: items noExecutor shows disabled + owner-only reason
+      await page.goto(base + "/#/settings/items")
+      assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true)
+      assert.match(await page.locator('[data-no-executor-owner-only]').innerText(), /只有工作空间主人能改/)
+      {
+        const collectControlStates = async () =>
+          page.locator("[data-setting-key]").evaluateAll((els) =>
+            els.map((el) => {
+              const interactive = [...el.querySelectorAll("button[data-select], button[data-seg]")]
+              return {
+                key: el.getAttribute("data-setting-key"),
+                attrEditable: el.getAttribute("data-setting-editable"),
+                allDisabled: interactive.length > 0 && interactive.every((b) => b.disabled),
+                anyDisabled: interactive.some((b) => b.disabled),
+                interactiveCount: interactive.length,
+              }
+            }),
+          )
+        const memberSeen = new Map()
+        for (const cat of ["general", "myconn", "items"]) {
+          await page.goto(`${base}/#/settings/${cat}`)
+          await page.locator(`[data-settings-pane="${cat}"] [data-setting-key]`).first().waitFor()
+          for (const row of await collectControlStates()) memberSeen.set(row.key, row)
+        }
+        const expectedSpecs = [
+          ...WORKSPACE_SETTINGS_SCHEMA.general,
+          ...WORKSPACE_SETTINGS_SCHEMA.myconn,
+          ...WORKSPACE_SETTINGS_SCHEMA.items,
+        ]
+        assert.deepEqual(
+          [...memberSeen.keys()].sort(),
+          expectedSpecs.map((s) => s.key).sort(),
+          "member DOM [data-setting-key] set matches schema categories",
+        )
+        for (const spec of expectedSpecs) {
+          const row = memberSeen.get(spec.key)
+          const expected = settingEditAccess(spec.key, { wsOwner: false })
+          assert.ok(row.interactiveCount > 0, `${spec.key} has interactive control`)
+          assert.equal(row.attrEditable, String(expected.editable), `${spec.key} member attrEditable`)
+          assert.equal(
+            expected.editable ? !row.anyDisabled : row.allDisabled,
+            true,
+            `${spec.key} member disabled state matches schema editor`,
+          )
+        }
+      }
+
+      // A3 Item #1: retention clear memories shows disabled button + owner-only reason
+      await page.goto(base + "/#/settings/retention")
+      assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').count(), 1)
+      assert.equal(await page.locator('[data-danger="clear-mem"] [data-danger-open-btn]').isDisabled(), true)
+      assert.match(await page.locator('[data-clear-mem-owner-only]').innerText(), /只有工作空间主人能清除/)
+
+      // A3 Item #1: about check button disabled + Hub admin reason
+      await page.goto(base + "/#/settings/about")
+      assert.equal(await page.locator('[data-upgrade-check]').isDisabled(), true)
+      assert.match(await page.locator('[data-upgrade-check-owner-only]').innerText(), /只有 Hub 管理员能检查更新和升级/)
       await page.goto(base + "/#/settings/devices")
       await page.locator('[data-settings-fallback="forbidden"]').waitFor()
       await page.goto(base + "/#/settings/audit")
@@ -806,18 +1034,20 @@ try {
       for (const k of ["harness", "model", "reasoning_effort", "fallback_surfaces"]) {
         assert.equal(k in memberPatch, false, `non-admin Steve save must omit ${k} to avoid 403`)
       }
-      // S-4: unified #/settings/vault shows read-only owner-only notices for recovery and rotation when not workspace owner
+      // A3 Item #1: unified #/settings/vault shows disabled rotate & recover buttons + workspace-owner reasons when not workspace owner
       await page.goto(base + "/#/settings/vault")
       await page.locator('[data-settings-pane="vault"] [data-vault-unified]').waitFor()
       const recoverOwnerOnly = page.locator("[data-vault-recover-owner-only]")
       await recoverOwnerOnly.waitFor()
       assert.equal(await recoverOwnerOnly.getAttribute("role"), "listitem")
-      assert.match(await recoverOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
+      assert.match(await recoverOwnerOnly.innerText(), /只有工作空间主人能轮换或恢复主密钥/)
       const rotateOwnerOnly = page.locator("[data-vault-rotate-owner-only]")
       await rotateOwnerOnly.waitFor()
-      assert.match(await rotateOwnerOnly.innerText(), /只有工作空间所有者可以轮换或恢复主密钥/)
-      assert.equal(await page.locator("[data-rotate]").count(), 0, "non-owner sees no rotate button on unified vault page")
-      assert.equal(await page.locator("[data-recover]").count(), 0, "non-owner sees no recover button on unified vault page")
+      assert.match(await rotateOwnerOnly.innerText(), /只有工作空间主人能轮换或恢复主密钥/)
+      assert.equal(await page.locator("[data-rotate]").count(), 1)
+      assert.equal(await page.locator("[data-rotate]").isDisabled(), true, "non-owner sees disabled rotate button on unified vault page")
+      assert.equal(await page.locator("[data-recover]").count(), 1)
+      assert.equal(await page.locator("[data-recover]").isDisabled(), true, "non-owner sees disabled recover button on unified vault page")
       assert.equal(await page.locator("[data-recover-code]").count(), 0, "non-owner sees no recover input on unified vault page")
       // Initialized PasskeysSection stays ungated for personal passkeys on #/settings/mydevices
       await page.goto(base + "/#/settings/mydevices")
@@ -832,22 +1062,35 @@ try {
       await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').waitFor()
       assert.equal(await page.locator("[data-reduce-motion-owner-only]").count(), 0)
       assert.equal(await page.locator('[data-settings-pane="look"] [data-ask-steve]').count(), 0)
+      const beforeMotionPatches = settingsPatches.length
       await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').click()
       await page.waitForFunction(() => !document.documentElement.classList.contains("reduce-motion"))
       assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: false })
       await page.locator('[data-settings-pane="look"] [data-switch="reduce-motion"]').click()
       await page.waitForFunction(() => document.documentElement.classList.contains("reduce-motion"))
       assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-look"))), { reduceMotion: true })
-      assert.equal(settingsPatches.length, 0, "device-local reduceMotion never sends PATCH /api/settings")
+      assert.equal(settingsPatches.length, beforeMotionPatches, "device-local reduceMotion never sends PATCH /api/settings")
       if (shots) await page.screenshot({ path: `${shots}/settings-look-member-desktop.png`, fullPage: true, animations: "disabled" })
 
       await page.goto(base + "/#/settings/models")
+      const steveControl = page.locator('[data-steve-model-control="settings"]')
+      await steveControl.waitFor()
+      assert.equal(await steveControl.count(), 1, "non-Hub-admin sees disabled configure button")
+      assert.equal(await steveControl.isDisabled(), true)
+      assert.match((await steveControl.getAttribute("title")) ?? "", /只有 Hub 管理员能改/)
+      await steveControl.click({ force: true })
+      assert.equal(await page.locator('[data-steve-model-sheet]').count(), 0, "clicking disabled configure button never opens sheet")
+      assert.match(await page.locator('[data-models-default] [data-scope-hint="hub"]').innerText(), /所有工作空间共用 · 只有 Hub 管理员能改/)
       await page.locator('[data-settings-pane="models"] [data-stats-tz-readonly="Asia/Shanghai"]').waitFor()
       assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-tz-select]').count(), 0)
-      assert.equal(await page.locator('[data-settings-pane="models"] [data-catalog-sync]').count(), 0)
-      await page.locator('[data-settings-pane="models"] [data-catalog-sync-owner-only]').waitFor()
-      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').count(), 0)
-      await page.locator('[data-settings-pane="models"] [data-stats-rebuild-owner-only]').waitFor()
+      assert.match(await page.locator('[data-settings-pane="models"] [data-stats-tz] [data-scope-hint="owner"]').first().innerText(), /只有工作空间主人能改/)
+      assert.equal((await page.locator('[data-settings-pane="models"] [data-stats-tz]').innerText()).includes("工作空间所有者"), false)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-catalog-sync]').count(), 1)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-catalog-sync]').isDisabled(), true)
+      assert.match(await page.locator('[data-settings-pane="models"] [data-catalog-sync-owner-only]').innerText(), /只有 Hub 管理员能手动同步/)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').count(), 1)
+      assert.equal(await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').isDisabled(), true)
+      assert.match(await page.locator('[data-settings-pane="models"] [data-stats-rebuild-owner-only]').innerText(), /只有工作空间主人能用/)
       if (shots) {
         await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
         await page.screenshot({ path: `${shots}/settings-models-tz-member-desktop.png`, fullPage: true, animations: "disabled" })
@@ -870,11 +1113,42 @@ try {
       assert.equal(await ownerOnlyRow.getAttribute("tabindex"), null, "owner-only hint row must not be focusable/clickable")
       const rowText = await ownerOnlyRow.innerText()
       assert.match(rowText, /保险箱还没有启用/)
-      assert.match(rowText, /请联系工作空间所有者启用保险箱/)
+      assert.match(rowText, /请联系工作空间主人启用保险箱/)
       assert.equal(rowText.includes("去启用"), false, "non-owner must not see 去启用 on #/settings/mydevices")
       assert.equal(await ownerOnlyRow.locator("svg").count(), 1, "only tile icon rendered, no chevron")
       await ownerOnlyRow.click()
       assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices", "clicking owner-only hint does not navigate")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors, vaultInitCalls } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    try {
+      const enableCard = page.locator("[data-enable-vault]")
+      await enableCard.waitFor()
+      const initBtn = enableCard.locator("[data-vault-init]")
+      await initBtn.waitFor()
+      assert.equal(await initBtn.isDisabled(), true, "non-workspace-owner sees disabled EnableVault button even when Hub admin")
+      assert.match((await initBtn.getAttribute("title")) ?? "", /工作空间主人/)
+      assert.match(await enableCard.locator("[data-vault-owner-only]").innerText(), /只有工作空间主人能启用保险箱/)
+      await initBtn.click({ force: true })
+      assert.deepEqual(vaultInitCalls, [], "disabled EnableVault never posts /api/vault/init")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    try {
+      const enableCard = page.locator("[data-enable-vault]")
+      await enableCard.waitFor()
+      const initBtn = enableCard.locator("[data-vault-init]")
+      await initBtn.waitFor()
+      assert.equal(await initBtn.isDisabled(), false, "workspace owner sees enabled EnableVault button even when not Hub admin")
+      assert.equal(await enableCard.locator("[data-vault-owner-only]").count(), 0)
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()
@@ -897,11 +1171,108 @@ try {
     }
   }
 
+  // 2c. Cross-role split: workspace owner who is NOT Hub admin vs Hub admin who is NOT workspace owner
+  {
+    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/settings/myconn" })
+    try {
+      await page.locator('[data-settings-sidebar]').waitFor()
+      assert.equal(await page.locator('[data-settings-sidebar] [data-settings-update-dot]').count(), 0)
+      assert.equal(await page.locator('[data-select="settings-feishu-quiet"]').isDisabled(), false, "workspace owner edits Feishu quiet hours")
+      await page.goto(base + "/#/settings/items")
+      assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), false, "workspace owner edits noExecutor")
+      await page.goto(base + "/#/settings/models")
+      await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').waitFor()
+      assert.equal(await page.locator('[data-steve-model-control="settings"]').isDisabled(), true, "non-Hub-admin workspace owner cannot configure Steve model")
+      assert.equal(await page.locator('[data-catalog-sync]').isDisabled(), true, "non-Hub-admin workspace owner cannot sync catalog")
+      assert.equal(await page.locator('[data-stats-rebuild]').isDisabled(), false, "workspace owner can rebuild stats")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/settings/myconn" })
+    try {
+      await page.locator('[data-settings-sidebar]').waitFor()
+      assert.equal(await page.locator('[data-settings-sidebar] [data-settings-update-dot]').count(), 1)
+      assert.equal(await page.locator('[data-select="settings-feishu-quiet"]').isDisabled(), true, "Hub admin member cannot edit Feishu quiet hours")
+      await page.goto(base + "/#/settings/items")
+      assert.equal(await page.locator('[data-select="settings-no-executor"]').isDisabled(), true, "Hub admin member cannot edit noExecutor")
+      await page.goto(base + "/#/settings/models")
+      await page.locator('[data-settings-pane="models"] [data-stats-rebuild]').waitFor()
+      assert.equal(await page.locator('[data-steve-model-control="settings"]').isDisabled(), false, "Hub admin can configure Steve model")
+      assert.equal(await page.locator('[data-catalog-sync]').isDisabled(), false, "Hub admin can sync catalog")
+      assert.equal(await page.locator('[data-stats-rebuild]').isDisabled(), true, "Hub admin member cannot rebuild stats")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 2d. Empty personal connections still expose Feishu quiet hours standalone section in 我的连接 (and omit view toggle when 0 connections)
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, wsRole: "owner", includePersonalConns: false, width: 1512, hash: "/#/settings/myconn" })
+    try {
+      await page.locator('[data-settings-pane="myconn"] [data-feishu-quiet-section] [data-row="pull-quiet"]').waitFor()
+      assert.equal(await page.locator('[data-select="settings-feishu-quiet"]').isDisabled(), false)
+      assert.equal(await page.locator('[data-connections-view-toggle]').count(), 0)
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 2e. Must-fix #5a: DevicesHub & DevicesMap strictly gate the upgrade indicator on update.owner === true
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, updateOwner: true, width: 1512, hash: "/#/settings/devices" })
+    try {
+      await page.locator("[data-hub-management]").waitFor()
+      await page.locator("[data-hub-update]").waitFor()
+      assert.match(await page.locator("[data-hub-update]").innerText(), /0\.4\.13/)
+      await page.goto(base + "/test/fixtures/devices.html?updateOwner=true#/devices")
+      await page.locator('[data-map-card="hub"]').waitFor()
+      await page.locator('[data-map-card="hub"] [data-map-hub-update]').waitFor()
+      assert.match(await page.locator('[data-map-card="hub"] [data-map-hub-update]').innerText(), /0\.4\.13/)
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+  {
+    const { ctx, page, errors } = await openPage({ owner: true, updateOwner: false, width: 1512, hash: "/#/settings/devices" })
+    try {
+      await page.locator("[data-hub-version]").waitFor()
+      assert.equal(await page.locator("[data-hub-update]").count(), 0, "DevicesHub hides update indicator when update.owner=false")
+      await page.goto(base + "/test/fixtures/devices.html?updateOwner=false#/devices")
+      await page.locator('[data-map-card="hub"]').waitFor()
+      assert.equal(await page.locator("[data-map-hub-update]").count(), 0, "DevicesMap hides update indicator when update.owner=false")
+      assert.equal((await page.locator('[data-map-card="hub"]').innerText()).includes("0.4.13"), false)
+      await page.goto(base + "/test/fixtures/devices.html?member&updateOwner=false#/devices")
+      await page.locator('[data-map-card="hub"]').waitFor()
+      assert.equal(await page.locator("[data-map-hub-update]").count(), 0, "DevicesMap hides update indicator for member when update.owner=false")
+      assert.equal((await page.locator('[data-map-card="hub"]').innerText()).includes("0.4.13"), false)
+      await page.goto(base + "/test/fixtures/devices.html?member&updateOwner=false#/devices/hub")
+      await page.locator("[data-hub-version]").waitFor()
+      assert.equal(await page.locator("[data-hub-update]").count(), 0, "DevicesHub hides update indicator for member when update.owner=false")
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
   // 3. Mobile 390px (light & dark): 3-group settings list, < 我的 back link, general hides keyboard shortcuts, 我的 › 权限 -> #/settings/permissions
   for (const scheme of ["light", "dark"]) {
     const { ctx, page, errors } = await openPage({ owner: true, width: 390, height: 844, scheme, hash: "/#/more" })
     try {
       await page.locator('[data-more-nav="settings/permissions"]').waitFor()
+      if (scheme === "light") {
+        const mineDot = page.locator("[data-mine] [data-mine-update-dot]")
+        await page.goto(base + "/#/items")
+        await mineDot.waitFor()
+        assert.equal(await mineDot.evaluate((el) => el.classList.contains("bg-blue")), true, "mobile MineButton dot is blue")
+        assert.equal(await mineDot.evaluate((el) => el.classList.contains("bg-attention")), false, "mobile MineButton dot is not orange")
+        await page.goto(base + "/#/more")
+      }
       await page.locator('[data-more-nav="settings/permissions"]').click()
       await page.waitForFunction(() => location.hash === "#/settings/permissions")
       await page.locator('[data-settings-pane="permissions"] [data-permission-policy]').waitFor()
@@ -909,6 +1280,10 @@ try {
 
       await page.goto(base + "/#/settings")
       await page.locator("[data-settings-mobile-index]").waitFor()
+      const mobileAboutRow = page.locator('[data-settings-mobile-index] [data-settings-cat="about"]')
+      assert.equal(await mobileAboutRow.locator("[data-settings-update-dot]").evaluate((el) => el.classList.contains("bg-blue")), true)
+      assert.equal(await mobileAboutRow.locator("[data-settings-update-dot]").evaluate((el) => el.classList.contains("bg-attention")), false)
+      assert.match(await mobileAboutRow.innerText(), /新版本 0\.4\.13 可升级/)
       assert.equal(await page.locator("[data-back]").getAttribute("href"), "#/more")
       const groupIds = await page.locator("[data-settings-mobile-index] [data-settings-group]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-group")))
       assert.deepEqual(groupIds, ["mine", "workspace", "hub", "end"])
@@ -931,12 +1306,62 @@ try {
         await page.goto(base + "/#/settings/models")
         await page.locator('[data-settings-pane="models"] [data-stats-tz]').waitFor()
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "models/stats overflow 390 light")
+        // Must-fix #2: primary model card at 390px stacks action below wide text column instead of squishing text to ~150px
+        const ownerCardLayout = await page.locator('[data-models-default]').evaluate((el) => {
+          const hint = el.querySelector('[data-scope-hint="hub"]')
+          const btn = el.querySelector('[data-steve-model-control="settings"]')
+          const textCol = hint?.parentElement
+          if (!hint || !btn || !textCol) return null
+          return {
+            textWidth: textCol.getBoundingClientRect().width,
+            hintBottom: hint.getBoundingClientRect().bottom,
+            btnTop: btn.getBoundingClientRect().top,
+          }
+        })
+        assert.ok(ownerCardLayout && ownerCardLayout.textWidth >= 220, `owner 390 model card textWidth >= 220 (got ${ownerCardLayout?.textWidth})`)
+        assert.ok(ownerCardLayout && ownerCardLayout.btnTop >= ownerCardLayout.hintBottom - 1, "owner 390 configure button wraps cleanly onto its own row")
         if (shots) {
           await page.locator('[data-settings-pane="models"] [data-stats-tz]').scrollIntoViewIfNeeded()
           await page.screenshot({ path: `${shots}/settings-models-tz-mobile.png`, fullPage: true, animations: "disabled" })
         }
       }
 
+      assert.deepEqual(errors, [])
+    } finally {
+      await ctx.close()
+    }
+  }
+
+  // 3b. Mobile 390px non-Hub-admin hides update dot & version subtitle everywhere
+  {
+    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "member", width: 390, height: 844, scheme: "light", hash: "/#/items" })
+    try {
+      await page.locator("[data-mine]").waitFor()
+      assert.equal(await page.locator("[data-mine] [data-mine-update-dot]").count(), 0)
+      await page.goto(base + "/#/settings")
+      await page.locator("[data-settings-mobile-index]").waitFor()
+      const mobileAbout = page.locator('[data-settings-mobile-index] [data-settings-cat="about"]')
+      assert.equal(await mobileAbout.locator("[data-settings-update-dot]").count(), 0)
+      const aboutText = await mobileAbout.innerText()
+      assert.equal(aboutText.includes("0.4.13"), false)
+      assert.match(aboutText, /版本、检查与升级/)
+      // Must-fix #2: member 390px primary model card wraps configure button cleanly below wide text column
+      await page.goto(base + "/#/settings/models")
+      await page.locator('[data-models-default] [data-steve-model-control="settings"]').waitFor()
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "models member overflow 390 light")
+      const memberCardLayout = await page.locator('[data-models-default]').evaluate((el) => {
+        const hint = el.querySelector('[data-scope-hint="hub"]')
+        const btn = el.querySelector('[data-steve-model-control="settings"]')
+        const textCol = hint?.parentElement
+        if (!hint || !btn || !textCol) return null
+        return {
+          textWidth: textCol.getBoundingClientRect().width,
+          hintBottom: hint.getBoundingClientRect().bottom,
+          btnTop: btn.getBoundingClientRect().top,
+        }
+      })
+      assert.ok(memberCardLayout && memberCardLayout.textWidth >= 220, `member 390 model card textWidth >= 220 (got ${memberCardLayout?.textWidth})`)
+      assert.ok(memberCardLayout && memberCardLayout.btnTop >= memberCardLayout.hintBottom - 1, "member 390 configure button wraps cleanly onto its own row")
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()

@@ -1,3 +1,5 @@
--- 176: per-Node Hub-enforced upgrade download rate limit in bytes/sec (NULL = unlimited).
-ALTER TABLE nodes ADD COLUMN upgrade_rate_limit_bps INTEGER
-  CHECK (upgrade_rate_limit_bps IS NULL OR upgrade_rate_limit_bps > 0);
+-- 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
+-- Removing the row restores the default 23:00 – 08:00 window until a workspace owner re-saves "off".
+DELETE FROM settings
+WHERE key = 'quiet'
+  AND (value IS NULL OR value NOT IN ('"23:00 – 08:00"', '"22:00 – 09:00"', '"off"'));
