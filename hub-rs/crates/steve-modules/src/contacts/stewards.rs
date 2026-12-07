@@ -880,7 +880,13 @@ fn record(
             "已记录「{}」的负责人变更；24 小时内可在变更记录撤销（{}）",
             o.name, p.id
         );
-        let _ = steve_store::notify::notify(&m.store, &who.ws, "steward", "info", &notice, None);
+        let _ = steve_store::notify::post(
+            &m.store,
+            &who.ws,
+            "steward",
+            steve_store::notify::NoticeClass::info(None),
+            &notice,
+        );
     }
     Ok(Some(p.id))
 }
@@ -1429,7 +1435,13 @@ pub fn apply_with_undo(
         person.name,
         cs.id
     );
-    steve_store::notify::notify_in(tx, ws, "steward", "info", &notice, None)?;
+    steve_store::notify::post_in(
+        tx,
+        ws,
+        "steward",
+        steve_store::notify::NoticeClass::info(None),
+        &notice,
+    )?;
     Ok(Proposed::Opened(cs.id))
 }
 

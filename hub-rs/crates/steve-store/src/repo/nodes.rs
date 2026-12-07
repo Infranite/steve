@@ -161,6 +161,15 @@ pub fn set_state(tx: &mut W<'_>, node_id: &str, owner: &str, from: &str, to: &st
         "UPDATE nodes SET state=?4 WHERE node_id=?1 AND owner=?2 AND state=?3",
         params![node_id, owner, from, to],
     )?;
+    if n == 1 && from == "paused" && to == "active" {
+        crate::notify::close_cause_in(
+            tx,
+            crate::WS,
+            crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
+            crate::notify::NoticeCloseReason::Recovered,
+            crate::now(),
+        )?;
+    }
     told(tx, node_id, n)
 }
 
@@ -171,6 +180,15 @@ pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bo
          WHERE node_id=?1 AND owner=?2 AND state!='revoked'",
         params![node_id, owner, now],
     )?;
+    if n == 1 {
+        crate::notify::close_cause_in(
+            tx,
+            crate::WS,
+            crate::notify::NoticeCause::NodeTakeoverSuspected { node_id },
+            crate::notify::NoticeCloseReason::Recovered,
+            now,
+        )?;
+    }
     told(tx, node_id, n)
 }
 
