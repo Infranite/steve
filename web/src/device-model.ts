@@ -82,7 +82,7 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       paused: localDevice ? localDevice.status === "paused" : localNode?.state === "paused",
       running: localDevice?.running ?? localNode?.running, waiting: localDevice?.waiting ?? localNode?.waiting,
       max: localDevice?.max_sessions ?? localNode?.max_sessions, lastSeen: localNode?.last_seen, linkError: localNode?.link_error ?? null,
-      version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),
+      version: localNode?.node_version ?? (hubVersion || localDevice?.version || null),
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
       localUpdating: resolvedLocalUpdating,
       fingerprint: localNode?.fingerprint,
@@ -97,7 +97,7 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: n.node_id, name: n.name, local: false, device, node: n, state: n.state, linked: n.linked,
       linkMode: n.link_mode ?? "normal", protocolOlder: n.protocol_older ?? null, paused: n.state === "paused",
       running: n.running, waiting: n.waiting, max: n.max_sessions, lastSeen: n.last_seen, linkError: n.link_error ?? null,
-      version: n.node_version ?? n.upgrade?.build?.version ?? null,
+      version: n.upgrade?.stale ? null : (n.node_version ?? null),
       hubVersion: n.hub_version ?? (hubVersion || null),
       fingerprint: n.fingerprint,
     })
@@ -343,7 +343,7 @@ export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
   if (latest && stillFailedUpgrade(v, latest, hubVersion)) {
     return { kind: "failed", run: latest, rolledBack: isUpgradeRolledBack(latest), steps: upgradeFailureSteps(latest) }
   }
-  const to = hubVersion || u.build?.version || ""
+  const to = hubVersion || (u.stale ? "" : u.build?.version) || ""
   if (u.reason === "outdated" && u.can) return { kind: "outdated", from: v.version ?? null, to }
   if (u.reason === "manual") {
     const behind = (!!v.version && !!hubVersion && v.version !== hubVersion)

@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use steve_node_api::{self as na, Discovery as _};
+use steve_node_api as na;
 use steve_store::{Read, Store, StoreError, UserRows, W, WS, WorkspaceSettings, node_directory};
 use steve_types::devices::{
     ComponentUpdateState, DevicesEvent, HarnessAutoUpgradePolicy, HarnessComponentUpdateView,
@@ -1128,13 +1128,12 @@ pub async fn run_auto_upgrade_pass(
     }
     if let Some(svc) = svc {
         for row in rows.into_iter().filter(|n| !n.local && n.state == "active") {
-            if svc.registry.current(&row.node_id).is_some()
+            let snap = svc.fleet.link_snapshot(&row.node_id);
+            if snap.linked()
+                && !snap.upgrade_only()
                 && let Ok(nid) = na::NodeId::new(row.node_id.clone())
             {
-                let remote = svc.fleet.remote(&nid);
-                if !remote.is_upgrade_only() {
-                    targets.push((row.node_id, remote));
-                }
+                targets.push((row.node_id, svc.fleet.remote(&nid)));
             }
         }
     }
