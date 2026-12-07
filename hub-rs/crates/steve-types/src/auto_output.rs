@@ -175,7 +175,7 @@ pub struct AutoOutput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-pub struct ItemOrigin {
+pub struct ItemOriginView {
     pub kind: String,
     pub label: String,
     pub text: String,

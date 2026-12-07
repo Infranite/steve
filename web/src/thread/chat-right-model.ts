@@ -17,7 +17,7 @@ import {
 import { isSnoozed, type Todo } from "../todos/model.ts"
 import type { Ev } from "../data/transcript-model.ts"
 import { describeSteveTool, unwrapSteveTool } from "../data/steve-tool-display.ts"
-import type { ItemOrigin } from "../gen/ItemOrigin.ts"
+import type { ItemOriginView } from "../gen/ItemOriginView.ts"
 import type { Out, Rel } from "../store.ts"
 import type { ChatTodoRow } from "./chat-todos-model.ts"
 
@@ -288,7 +288,7 @@ export type OriginMessageLike = {
 export function extractItemOrigin(params: {
   originMsgId?: string | null
   messages: readonly OriginMessageLike[]
-  serverOrigin?: ItemOrigin | null
+  serverOrigin?: ItemOriginView | null
 }): ItemOriginInfo | null {
   const originId = params.originMsgId?.trim()
   if (originId) {

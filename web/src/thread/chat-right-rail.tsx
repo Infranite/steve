@@ -669,9 +669,9 @@ function ItemOverviewView({
       extractItemOrigin({
         originMsgId: item.thread?.origin_msg,
         messages,
-        serverOrigin: item.origin ?? null,
+        serverOrigin: item.originView ?? null,
       }),
-    [item.thread?.origin_msg, messages, item.origin],
+    [item.thread?.origin_msg, messages, item.originView],
   )
 
   const { prs, others: nonPrOutputs, release } = useMemo(

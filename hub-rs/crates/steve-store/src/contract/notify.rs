@@ -116,6 +116,8 @@ pub enum NoticeCause<'a> {
     UnlinkedRollback { version: &'a str },
     /// Release report in `releases/result.json` not bound to any tracked item.
     UnlinkedRelease { version: &'a str },
+    /// Plaintext credential exposure alert detected in a digest batch child item.
+    DigestSecurityExposure { child_item_id: &'a str },
 }
 
 impl NoticeCause<'_> {
@@ -159,6 +161,10 @@ impl NoticeCause<'_> {
             Self::UnlinkedRelease { version } => format!(
                 "release.result_unlinked:{}",
                 escape_key_part(normalize_key_part(version))
+            ),
+            Self::DigestSecurityExposure { child_item_id } => format!(
+                "digest.security:{}",
+                escape_key_part(normalize_key_part(child_item_id))
             ),
         };
         NoticeCausalKey(raw)

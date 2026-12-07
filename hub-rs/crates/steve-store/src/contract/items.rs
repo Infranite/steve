@@ -131,6 +131,20 @@ pub fn add_progress(w: &mut W<'_>, item: &str, actor: &str, text: &str, at: i64)
     store_timeline(w, item, actor, "progress", text, None, None, at)
 }
 
+/// Latest `kind='progress'` line on `item`, if any.
+pub fn latest_progress(r: &mut impl Read, item: &str) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("text")
+            .from("timeline")
+            .and_where(Expr::col("item_id").eq(item))
+            .and_where(Expr::col("kind").eq("progress"))
+            .order_by("id", sea_query::Order::Desc)
+            .limit(1),
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn store_timeline_coded(
     w: &mut W<'_>,
     item: &str,

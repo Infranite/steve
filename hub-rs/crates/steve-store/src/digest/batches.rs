@@ -1,6 +1,6 @@
 //! Storage for daily digest parent items and their per-batch child item runs (#1202).
 
-use sea_query::{Expr, ExprTrait, Func, Order, Query};
+use sea_query::{Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query};
 use steve_types::DigestInputConv;
 
 use crate::contract::{Json, Row};
@@ -208,6 +208,50 @@ impl<C: Read> Batches<'_, C> {
             .is_some())
     }
 
+    pub fn active_stale_parents(
+        &mut self,
+        ws: &str,
+        flow_id: &str,
+        exclude_local_day: &str,
+    ) -> Result<Vec<DailyParent>> {
+        self.0.all(
+            Query::select()
+                .columns(PARENT_COLS.map(|c| ("p", c)))
+                .from_as("digest_daily_parents", "p")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "items",
+                    "i",
+                    Expr::col(("i", "id")).equals(("p", "parent_item_id")),
+                )
+                .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+                .and_where(Expr::col(("p", "flow_id")).eq(flow_id))
+                .and_where(Expr::col(("p", "local_day")).ne(exclude_local_day))
+                .and_where(Expr::col(("i", "phase")).ne("closed"))
+                .order_by(("p", "local_day"), Order::Asc),
+            parent_row,
+        )
+    }
+
+    pub fn active_parents_for_flow(&mut self, ws: &str, flow_id: &str) -> Result<Vec<DailyParent>> {
+        self.0.all(
+            Query::select()
+                .columns(PARENT_COLS.map(|c| ("p", c)))
+                .from_as("digest_daily_parents", "p")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "items",
+                    "i",
+                    Expr::col(("i", "id")).equals(("p", "parent_item_id")),
+                )
+                .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+                .and_where(Expr::col(("p", "flow_id")).eq(flow_id))
+                .and_where(Expr::col(("i", "phase")).ne("closed"))
+                .order_by(("p", "local_day"), Order::Asc),
+            parent_row,
+        )
+    }
+
     pub fn child_item_heads(
         &mut self,
         ws: &str,
@@ -245,17 +289,9 @@ impl<C: Read> Batches<'_, C> {
 }
 
 impl Batches<'_, W<'_>> {
-    pub fn insert_daily_parent(&mut self, p: &NewDailyParent<'_>) -> Result<()> {
-        if let Some(existing) = self.daily_parent(p.ws, p.flow_id, p.local_day)? {
-            if existing.parent_item_id != p.parent_item_id {
-                return Err(StoreError::Conflict(format!(
-                    "daily parent already exists for {} on {}",
-                    p.flow_id, p.local_day
-                )));
-            }
-            return Ok(());
-        }
-        self.0.exec(
+    /// Insert the daily parent row idempotently and return the winning `parent_item_id`.
+    pub fn insert_daily_parent(&mut self, p: &NewDailyParent<'_>) -> Result<String> {
+        let inserted = self.0.exec(
             Query::insert()
                 .into_table("digest_daily_parents")
                 .columns(PARENT_COLS)
@@ -268,9 +304,19 @@ impl Batches<'_, W<'_>> {
                     p.backlog_initial.into(),
                     p.now.into(),
                     p.now.into(),
-                ]),
+                ])
+                .on_conflict(
+                    OnConflict::columns(["workspace_id", "flow_id", "local_day"])
+                        .do_nothing()
+                        .to_owned(),
+                ),
         )?;
-        Ok(())
+        if inserted == 0
+            && let Some(existing) = self.daily_parent(p.ws, p.flow_id, p.local_day)?
+        {
+            return Ok(existing.parent_item_id);
+        }
+        Ok(p.parent_item_id.to_owned())
     }
 
     pub fn touch_parent(&mut self, ws: &str, parent_item_id: &str, now: i64) -> Result<()> {

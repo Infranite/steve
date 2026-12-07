@@ -101,7 +101,10 @@ function NeedsOwnerList({
   const t = useT()
   const stateOf = (item: DigestRollupNeedsOwner): string | null =>
     (item.todo_id ? liveStateById?.get(item.todo_id) : undefined) ?? item.todo_state ?? null
-  const active = items.filter((item) => stateOf(item) !== "dropped")
+  const active = items.filter((item) => {
+    const state = stateOf(item)
+    return state !== "dropped" && state !== "deleted"
+  })
   if (!active.length) return null
   return (
     <div className="flex flex-col gap-1.5" data-digest-needs>

@@ -33,10 +33,6 @@ pub struct ItemRequest {
     pub accept_auto: bool,
     /// The flow run that asked for it (for logs; the `from` link is written by this module).
     pub run_id: String,
-    /// Optional parent item id when creating child batch items under a daily parent.
-    pub parent_item_id: Option<String>,
-    /// Container-only parent item (active container, no Bot session launched).
-    pub container_only: bool,
 }
 
 impl Default for ItemRequest {
@@ -56,10 +52,37 @@ impl Default for ItemRequest {
             proposal_draft: None,
             accept_auto: false,
             run_id: String::new(),
-            parent_item_id: None,
-            container_only: false,
         }
     }
+}
+
+/// Request to atomically create/reopen a daily digest parent and create a child batch item (#1202).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchRequest {
+    pub ws: String,
+    pub flow_id: String,
+    pub flow_run_id: String,
+    pub schedule_name: String,
+    pub local_day: String,
+    pub mm_dd: String,
+    pub what: String,
+    pub planned: String,
+    pub last: String,
+    pub bot: String,
+    pub project: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub requester: Option<String>,
+    pub propose: bool,
+    pub accept_auto: bool,
+    pub now: i64,
+}
+
+/// Outcome returned by [`Core::create_digest_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchCreated {
+    pub parent_item_id: String,
+    pub child_item_id: String,
+    pub batch_no: i64,
 }
 
 /// Typed failure returned by [`Core::supplement`].
@@ -86,9 +109,12 @@ pub trait Core: Send + Sync {
     async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
     /// The `/汇报` text (`digestText`).
     async fn digest_text(&self, ws: &str) -> Result<String, String>;
-    /// Reopen a closed container-only parent item so a new child batch can attach safely.
-    async fn reopen_parent(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
-        Ok(())
+    /// Atomically ensure/reopen today's daily digest parent and create a child batch (#1202).
+    async fn create_digest_batch(
+        &self,
+        _req: DigestBatchRequest,
+    ) -> Result<DigestBatchCreated, String> {
+        Err("digest batch creation not wired".into())
     }
     /// Whether a schedule's item could run at all: its principal (`requester` while a member,
     /// else the workspace's service principal) with `bot` (its harness installed, ready and

@@ -99,6 +99,51 @@ pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
     Ok(normalized)
 }
 
+/// Request to atomically ensure/reopen today's daily digest parent and create a child batch (#1202).
+#[derive(Debug, Clone)]
+pub struct DigestBatchCreateRequest {
+    pub ws: String,
+    pub flow_id: String,
+    pub flow_run_id: String,
+    pub schedule_name: String,
+    pub local_day: String,
+    pub mm_dd: String,
+    pub what: String,
+    pub planned: String,
+    pub last: String,
+    pub bot: String,
+    pub project: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub requester: Option<String>,
+    pub propose: bool,
+    pub accept_auto: bool,
+    pub now: i64,
+}
+
+/// Outcome returned by [`Core::create_digest_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchCreated {
+    pub parent_item_id: String,
+    pub child_item_id: String,
+    pub batch_no: i64,
+}
+
+pub(crate) enum CreateItemTxOutcome {
+    MergedOpen(String),
+    SuppressedSettled {
+        item_id: String,
+        notify_active: bool,
+    },
+    Created {
+        item: Item,
+        bot: Option<Bot>,
+        project: Option<crate::repo::Project>,
+        blocked: Option<steve_types::PlacementBlocked>,
+        dispatching: bool,
+        deferred_by_setting: bool,
+    },
+}
+
 /// What to create (orchestrator `NewItem`).
 #[derive(Debug, Clone, Default)]
 pub struct CreateItem {
@@ -476,42 +521,236 @@ impl Core {
         self.tx().create_item(n)
     }
 
-    /// Reopen a closed container-only daily digest parent before attaching a new child batch (#1202).
-    pub fn reopen_digest_parent(&self, ws: &str, item_id: &str) -> Result<()> {
+    /// Atomically create/reuse/reopen today's daily digest parent container and create a child
+    /// batch item with `digest_batch_runs` and `from` link strictly before starting its session (#1202).
+    pub fn create_digest_batch(&self, req: DigestBatchCreateRequest) -> Result<DigestBatchCreated> {
+        enum ParentRace {
+            Winner(String),
+            Core(CoreError),
+        }
+        impl From<steve_store::StoreError> for ParentRace {
+            fn from(e: steve_store::StoreError) -> Self {
+                Self::Core(e.into())
+            }
+        }
+
         let mut tx = self.tx();
-        let item = tx.item(item_id)?;
-        if item.workspace_id != ws {
-            return Err(crate::error::msg(steve_i18n::t!("core.item.not_found")));
+        let store = tx.db().store().clone();
+        let ws = req.ws.as_str();
+        let parent_req = CreateItem {
+            ws: req.ws.clone(),
+            title: format!("{} · {}", req.schedule_name, req.mm_dd),
+            goal: format!("{}（{} 每日汇总）", req.schedule_name, req.local_day),
+            bot: Some(req.bot.clone()),
+            project: req.project.clone().map(Some),
+            tag_ids: req.tag_ids.clone(),
+            source: Some(("定时整理".into(), steve_types::ItemSourceKind::DigestParent)),
+            actor: Some("steve".into()),
+            requester: req.requester.clone(),
+            container_only: true,
+            ..Default::default()
+        };
+
+        struct PreparedBatch {
+            parent_id: String,
+            parent_outcome: Option<CreateItemTxOutcome>,
+            child_req: CreateItem,
+            child_outcome: CreateItemTxOutcome,
+            batch_no: i64,
+            stale_parent_ids: Vec<String>,
         }
-        if item.phase == crate::cycle::CLOSED {
-            tx.start_new_cycle(item_id, "steve", None)?;
+
+        let prepared = store.write::<_, CoreError>(|w| {
+            let (queued, leased, _) = steve_store::digest::packets_on(w).backlog_counts(ws)?;
+            let backlog_now = queued + leased;
+
+            let mut stale_parent_ids = Vec::new();
+            for stale in steve_store::digest::batches_on(w).active_stale_parents(
+                ws,
+                &req.flow_id,
+                &req.local_day,
+            )? {
+                if !steve_store::digest::batches_on(w)
+                    .has_open_batches(ws, &stale.parent_item_id)?
+                {
+                    stale_parent_ids.push(stale.parent_item_id);
+                }
+            }
+
+            let mut parent_outcome: Option<CreateItemTxOutcome> = None;
+            let parent_id = match steve_store::digest::batches_on(w).daily_parent(
+                ws,
+                &req.flow_id,
+                &req.local_day,
+            )? {
+                Some(existing) => existing.parent_item_id,
+                None => {
+                    let created_in_scope = w.scope::<_, ParentRace>(|sw| {
+                        let out = tx
+                            .create_item_in_tx(sw, &parent_req, |_, _, _, _, _| Ok(()))
+                            .map_err(ParentRace::Core)?;
+                        let created_id = match &out {
+                            CreateItemTxOutcome::Created { item, .. } => item.id.clone(),
+                            CreateItemTxOutcome::MergedOpen(id)
+                            | CreateItemTxOutcome::SuppressedSettled { item_id: id, .. } => {
+                                id.clone()
+                            }
+                        };
+                        let winning_id = steve_store::digest::batches_on(sw).insert_daily_parent(
+                            &steve_store::digest::NewDailyParent {
+                                ws,
+                                flow_id: &req.flow_id,
+                                local_day: &req.local_day,
+                                parent_item_id: &created_id,
+                                schedule_name: &req.schedule_name,
+                                backlog_initial: backlog_now,
+                                now: req.now,
+                            },
+                        )?;
+                        if winning_id != created_id {
+                            return Err(ParentRace::Winner(winning_id));
+                        }
+                        Ok((created_id, out))
+                    });
+                    match created_in_scope {
+                        Ok((created_id, out)) => {
+                            parent_outcome = Some(out);
+                            created_id
+                        }
+                        Err(ParentRace::Winner(winner)) => winner,
+                        Err(ParentRace::Core(e)) => return Err(e),
+                    }
+                }
+            };
+
+            if parent_outcome.is_none()
+                && steve_store::item_repo::item_brief(w, ws, &parent_id)?
+                    .is_some_and(|(_, ph)| ph == "closed")
+            {
+                tx.start_new_cycle(&parent_id, "steve", None)?;
+                tx.start_item_work(&parent_id)?;
+            }
+
+            let batch_no = steve_store::digest::batches_on(w).next_batch_no(ws, &parent_id)?;
+            let child_req = CreateItem {
+                ws: req.ws.clone(),
+                title: format!("{} · {} · 第 {} 批", req.schedule_name, req.mm_dd, batch_no),
+                goal: format!(
+                    "{}\n\n（定时整理 · {} · 第 {} 批，{}{}）",
+                    req.what, req.local_day, batch_no, req.planned, req.last
+                ),
+                bot: Some(req.bot.clone()),
+                project: req.project.clone().map(Some),
+                tag_ids: req.tag_ids.clone(),
+                source: Some(("整理批次".into(), steve_types::ItemSourceKind::DigestBatch)),
+                parent: Some(Parent {
+                    item: Some(Some(parent_id.clone())),
+                    ..Default::default()
+                }),
+                propose: req.propose,
+                actor: Some("steve".into()),
+                requester: req.requester.clone(),
+                container_only: false,
+                ..Default::default()
+            };
+
+            let child_outcome = tx.create_item_in_tx(w, &child_req, |cw, child, _, _, _| {
+                if req.accept_auto {
+                    let p = steve_store::ItemPatch {
+                        accept_mode: Some(Some("auto".into())),
+                        ..Default::default()
+                    };
+                    store.items().patch(&child.id, &p)?;
+                }
+                let prior =
+                    steve_store::digest::batches_on(cw).batches_for_parent(ws, &parent_id)?;
+                let done_so_far: i64 = prior.iter().map(|b| b.packets_done).sum();
+                let failed_so_far: i64 = prior.iter().map(|b| b.packets_failed).sum();
+                steve_store::digest::batches_on(cw).insert_batch_run(
+                    &steve_store::digest::NewBatchRun {
+                        child_item_id: &child.id,
+                        parent_item_id: &parent_id,
+                        ws,
+                        flow_id: &req.flow_id,
+                        flow_run_id: &req.flow_run_id,
+                        batch_no,
+                        backlog_at_start: backlog_now,
+                        now: req.now,
+                    },
+                )?;
+                let total_segments = (done_so_far + backlog_now + failed_so_far).max(done_so_far);
+                let line = format!("已整理 {done_so_far} / {total_segments} 段（{batch_no} 批）");
+                if steve_store::item_repo::latest_progress(cw, &parent_id)?.as_deref()
+                    != Some(line.as_str())
+                {
+                    steve_store::item_repo::add_progress(cw, &parent_id, "steve", &line, req.now)?;
+                    cw.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: req.ws.clone().into(),
+                            id: parent_id.clone().into(),
+                        },
+                    ));
+                }
+                steve_store::base::links::Links(cw).add(
+                    ws,
+                    &steve_store::base::links::NewLink::new(
+                        steve_store::base::ObjRef::new("item", &child.id),
+                        "from",
+                        steve_store::base::ObjRef::new("flow_run", &req.flow_run_id),
+                        "sched",
+                    ),
+                )?;
+                Ok(())
+            })?;
+
+            Ok(PreparedBatch {
+                parent_id,
+                parent_outcome,
+                child_req,
+                child_outcome,
+                batch_no,
+                stale_parent_ids,
+            })
+        })?;
+
+        for stale_id in prepared.stale_parent_ids {
+            if let Err(err) = tx.converge_digest_parent(ws, &stale_id, true, req.now) {
+                tracing::warn!(
+                    ws,
+                    parent_item_id = %stale_id,
+                    "closing stale daily digest parent skipped: {err}"
+                );
+            }
         }
-        tx.start_item_work(item_id)?;
-        Ok(())
+        if let Some(parent_outcome) = prepared.parent_outcome {
+            let _ = tx.finish_created_item(&parent_req, parent_outcome)?;
+        }
+        let child_meta = tx.finish_created_item(&prepared.child_req, prepared.child_outcome)?;
+        metrics::counter!("steve_digest_batches_total", "outcome" => "started").increment(1);
+        metrics::counter!(
+            "steve_digest_parent_summary_updates_total",
+            "trigger" => "batch_started"
+        )
+        .increment(1);
+
+        Ok(DigestBatchCreated {
+            parent_item_id: prepared.parent_id,
+            child_item_id: child_meta.item.id,
+            batch_no: prepared.batch_no,
+        })
     }
 
-    /// Automatically complete a daily digest parent when all child batches closed and backlog drained (#1202).
-    pub fn complete_digest_parent(&self, ws: &str, item_id: &str) -> Result<bool> {
-        let mut tx = self.tx();
-        let item = tx.item(item_id)?;
-        if item.workspace_id != ws || item.phase == crate::cycle::CLOSED {
-            return Ok(false);
-        }
-        let ready = tx.db().store().read(|r| -> steve_store::Result<bool> {
-            let open = steve_store::digest::batches_on(r).has_open_batches(ws, item_id)?;
-            let (queued, leased, _) = steve_store::digest::packets_on(r).backlog_counts(ws)?;
-            Ok(!open && queued == 0 && leased == 0)
-        })?;
-        if !ready {
-            return Ok(false);
-        }
-        let close = crate::cycle::CloseRequest {
-            kind: crate::cycle::CloseKind::Complete,
-            reason: "digest_day_drained".into(),
-            policy: Some(crate::cycle::ClosePolicy::Automatic),
-            ..crate::cycle::CloseRequest::default()
-        };
-        tx.commit_cycle(&item, &close, None, None)
+    /// Converge a daily digest parent container to terminal state once all open child batches have
+    /// closed and either no runnable same-day backlog remains or the schedule was unbound/paused (#1202).
+    pub fn converge_digest_parent(
+        &self,
+        ws: &str,
+        item_id: &str,
+        force_stale_or_unbound: bool,
+        now: i64,
+    ) -> Result<bool> {
+        self.tx()
+            .converge_digest_parent(ws, item_id, force_stale_or_unbound, now)
     }
     pub fn start_session(
         &self,
@@ -2324,6 +2563,104 @@ impl Tx<'_> {
         }
     }
 
+    pub(crate) fn converge_digest_parent(
+        &mut self,
+        ws: &str,
+        item_id: &str,
+        force_stale_or_unbound: bool,
+        now: i64,
+    ) -> Result<bool> {
+        let item = self.item(item_id)?;
+        if item.workspace_id != ws || item.phase == crate::cycle::CLOSED {
+            return Ok(false);
+        }
+        let decision = self.db().store().read(
+            |r| -> steve_store::Result<Option<(crate::cycle::CloseKind, &'static str)>> {
+                if steve_store::digest::batches_on(r).has_open_batches(ws, item_id)? {
+                    return Ok(None);
+                }
+                let has_runnable_backlog = if force_stale_or_unbound {
+                    false
+                } else if let Some(parent) =
+                    steve_store::digest::batches_on(r).parent_by_item(ws, item_id)?
+                {
+                    let bound_id = steve_store::digest::packets_on(r).schedule(ws)?;
+                    let bound_matches = bound_id.as_deref() == Some(parent.flow_id.as_str());
+                    let schedule_row = steve_store::FlowRows(r).get(&parent.flow_id)?;
+                    let schedule_active =
+                        schedule_row.is_some_and(|row| row.enabled && !row.deleted);
+                    let tz_name = steve_store::FlowRows(r)
+                        .schedule_config(&parent.flow_id)?
+                        .and_then(|v| v.get("tz").and_then(|t| t.as_str()).map(str::to_owned));
+                    let zone = tz_name
+                        .as_deref()
+                        .and_then(|name| steve_runtime::tz::Zone::parse(name).ok())
+                        .unwrap_or_else(steve_runtime::tz::Zone::system);
+                    let today_local_day = zone
+                        .local(now)
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    let same_day =
+                        today_local_day.is_empty() || parent.local_day == today_local_day;
+                    let (queued, leased, _) =
+                        steve_store::digest::packets_on(r).backlog_counts(ws)?;
+                    let batching = steve_store::digest::packets_on(r).batching(ws)?;
+                    let due_now = queued > 0
+                        && steve_store::digest::packets_on(r)
+                            .due(ws, now, &batching)?
+                            .is_some();
+                    bound_matches && schedule_active && same_day && (leased > 0 || due_now)
+                } else {
+                    false
+                };
+                if has_runnable_backlog {
+                    return Ok(None);
+                }
+
+                let batches = steve_store::digest::batches_on(r).batches_for_parent(ws, item_id)?;
+                let heads = steve_store::digest::batches_on(r).child_item_heads(ws, item_id)?;
+                let done_total: i64 = batches.iter().map(|b| b.packets_done).sum();
+                let failed_total: i64 = batches.iter().map(|b| b.packets_failed).sum();
+                let any_child_failed = heads
+                    .values()
+                    .any(|(_, _, outcome)| outcome.as_deref() == Some("failed"));
+                let all_children_cancelled = !heads.is_empty()
+                    && heads
+                        .values()
+                        .all(|(_, _, outcome)| outcome.as_deref() == Some("cancelled"));
+
+                let (kind, reason) = if done_total > 0 {
+                    (
+                        crate::cycle::CloseKind::Complete,
+                        if failed_total > 0 {
+                            "digest_day_drained_with_failures"
+                        } else {
+                            "digest_day_drained"
+                        },
+                    )
+                } else if failed_total > 0 || any_child_failed {
+                    (crate::cycle::CloseKind::Fail, "digest_batch_failed")
+                } else if all_children_cancelled {
+                    (crate::cycle::CloseKind::Cancel, "digest_batch_cancelled")
+                } else {
+                    (crate::cycle::CloseKind::Complete, "digest_day_drained")
+                };
+                Ok(Some((kind, reason)))
+            },
+        )?;
+
+        let Some((kind, reason)) = decision else {
+            return Ok(false);
+        };
+        let close = crate::cycle::CloseRequest {
+            kind,
+            reason: reason.into(),
+            policy: Some(crate::cycle::ClosePolicy::Automatic),
+            ..crate::cycle::CloseRequest::default()
+        };
+        self.commit_cycle(&item, &close, None, None)
+    }
+
     pub(crate) fn create_item_with<F>(
         &mut self,
         n: CreateItem,
@@ -2338,525 +2675,518 @@ impl Tx<'_> {
             bool,
         ) -> Result<()>,
     {
+        let outcome = self
+            .db()
+            .store()
+            .write::<_, crate::CoreError>(|w| self.create_item_in_tx(w, &n, on_write))?;
+        self.finish_created_item(&n, outcome)
+    }
+
+    pub(crate) fn create_item_in_tx<F>(
+        &self,
+        w: &mut steve_store::W<'_>,
+        n: &CreateItem,
+        on_write: F,
+    ) -> Result<CreateItemTxOutcome>
+    where
+        F: FnOnce(
+            &mut steve_store::W<'_>,
+            &Item,
+            Option<&steve_types::BotPlacement>,
+            Option<&steve_types::PlacementBlocked>,
+            bool,
+        ) -> Result<()>,
+    {
         let db = self.db();
-        enum CreateItemTxOutcome {
-            MergedOpen(String),
-            SuppressedSettled {
-                item_id: String,
-                notify_active: bool,
-            },
-            Created {
-                item: Item,
-                bot: Option<Bot>,
-                project: Option<crate::repo::Project>,
-                blocked: Option<steve_types::PlacementBlocked>,
-                dispatching: bool,
-                deferred_by_setting: bool,
-            },
-        }
-        let outcome = db.store().write::<_, crate::CoreError>(|w| {
-            let ws = n.ws.as_str();
-            let mut proposal_prompt = n.proposal_prompt.clone();
-            let mut proposal_draft =
-                strip_untrusted_fences(n.proposal_draft.as_deref().unwrap_or(&n.goal));
-            if n.propose
-                && let Some(incoming_notice) = n
-                    .proposal_prompt
+        let ws = n.ws.as_str();
+        let mut proposal_prompt = n.proposal_prompt.clone();
+        let mut proposal_draft =
+            strip_untrusted_fences(n.proposal_draft.as_deref().unwrap_or(&n.goal));
+        if n.propose
+            && let Some(incoming_notice) = n
+                .proposal_prompt
+                .as_ref()
+                .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+        {
+            let fold_since = incoming_notice
+                .last_at
+                .saturating_sub(steve_types::BOT_NOTICE_FOLD_WINDOW_MS);
+            let existing =
+                steve_store::decision_repo::recent_templated_proposals(w, ws, "item", 0)?;
+            if let Some(open) = existing.iter().find(|d| {
+                d.status == steve_types::DecisionStatus::Open
+                    && d.item_id.is_some()
+                    && d.question_template
+                        .as_ref()
+                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                        .is_some_and(|p| {
+                            p.space_id == incoming_notice.space_id
+                                && p.kind_key == incoming_notice.kind_key
+                                && p.first_at >= fold_since
+                        })
+            }) && let Some(item_id) = open.item_id.clone()
+                && let Some(prev) = open
+                    .question_template
                     .as_ref()
                     .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
             {
-                let fold_since = incoming_notice
-                    .last_at
-                    .saturating_sub(steve_types::BOT_NOTICE_FOLD_WINDOW_MS);
-                let existing = steve_store::decision_repo::recent_templated_proposals(
-                    w,
-                    ws,
-                    "item",
-                    0,
-                )?;
-                if let Some(open) = existing.iter().find(|d| {
-                    d.status == steve_types::DecisionStatus::Open
-                        && d.item_id.is_some()
-                        && d.question_template
-                            .as_ref()
-                            .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                            .is_some_and(|p| {
-                                p.space_id == incoming_notice.space_id
-                                    && p.kind_key == incoming_notice.kind_key
-                                    && p.first_at >= fold_since
-                            })
-                }) && let Some(item_id) = open.item_id.clone()
-                    && let Some(prev) = open
-                        .question_template
-                        .as_ref()
-                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                {
-                    let merged = prev
-                        .merge_incoming(incoming_notice, steve_types::BOT_NOTICE_RECENT_MAX);
-                    let mut merged_prompt =
-                        steve_types::DecisionPrompt::BotNoticeProposal(Box::new(merged));
-                    steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
-                    if let Some(clean_merged) = merged_prompt.bot_notice_proposal() {
-                        let merged_draft = clean_merged.render_draft();
-                        let options = clean_merged.decision_options();
-                        let updated = steve_store::DecisionRows(w).update_template_and_draft(
-                            &open.id,
-                            &merged_prompt,
-                            &merged_draft,
-                            &options,
-                        )?;
-                        if updated {
-                            steve_store::item_repo::append_goal_in(
-                                w,
-                                ws,
-                                &item_id,
-                                &merged_draft,
-                                incoming_notice.last_at,
-                            )?;
-                            metrics::counter!(
-                                "steve_bot_notice_total",
-                                "outcome" => "folded"
-                            )
-                            .increment(1);
-                            return Ok(CreateItemTxOutcome::MergedOpen(item_id));
-                        }
-                    }
-                }
-            }
-            if n.propose
-                && let Some(incoming_prompt) = n.proposal_prompt.as_ref()
-                && let Some(identity) = incoming_prompt.ci_failure_identity()
-            {
-                let dedupe_key = identity.to_key();
-                // Cross-category escalation + single-transaction atomic dedupe:
-                // 1) Fold any open infrastructure `gh_ci_rerun` card with the same structured
-                //    `(repo, head_sha, sorted failed job set)` identity into this proposal and
-                //    supersede it so the owner never sees duplicate cards for the same failure set.
-                // 2) Deduplicate against open/settled `"item"` proposals on `(repo, head_sha,
-                //    sorted failed job set)` inside the same write transaction that creates the
-                //    item and opens its proposal card, eliminating concurrent TOCTOU duplicates.
-                let mut escalated_prompt = incoming_prompt.clone();
-                let mut escalated_draft = proposal_draft.clone();
-                let existing_reruns = steve_store::decision_repo::recent_templated_proposals(
-                    w,
-                    ws,
-                    steve_types::GH_CI_RERUN,
-                    CI_PROPOSAL_DEDUPE_SCAN_LIMIT,
-                )?;
-                let mut open_reruns = Vec::new();
-                for rerun in existing_reruns {
-                    let matches_key = rerun.subject_id == dedupe_key
-                        || rerun
-                            .question_template
-                            .as_ref()
-                            .and_then(steve_types::DecisionPrompt::ci_failure_identity)
-                            .as_ref()
-                            == Some(&identity);
-                    if matches_key
-                        && rerun.status == steve_types::DecisionStatus::Open
-                        && rerun.result.get("expire_reason").is_none()
-                    {
-                        if let Some(prev) = rerun.question_template.as_ref()
-                            && let Some(merged) = prev.merge_ci_failure(&escalated_prompt)
-                        {
-                            escalated_prompt = merged;
-                        }
-                        escalated_draft = merge_ci_proposal_draft(
-                            &rerun.draft,
-                            &escalated_draft,
-                            &escalated_prompt,
-                        );
-                        open_reruns.push(rerun);
-                    }
-                }
-                steve_modules::outbound::strip_decision_prompt_fences(&mut escalated_prompt);
-
-                let existing = steve_store::decision_repo::recent_templated_proposals(
-                    w,
-                    ws,
-                    "item",
-                    CI_PROPOSAL_DEDUPE_SCAN_LIMIT,
-                )?;
-                let matching: Vec<_> = existing
-                    .into_iter()
-                    .filter(|d| {
-                        d.question_template
-                            .as_ref()
-                            .and_then(steve_types::DecisionPrompt::ci_failure_identity)
-                            .as_ref()
-                            == Some(&identity)
-                    })
-                    .collect();
-                for rerun in &open_reruns {
-                    steve_store::DecisionRows(w).apply(
-                        rerun,
-                        DecisionChange::Supersede,
-                        &json!({"reason": "ci_failure_escalated_to_code_fix"}),
-                        None,
-                    )?;
-                    metrics::counter!(
-                        "steve_github_ci_dedupe_total",
-                        "subject" => steve_types::GH_CI_RERUN,
-                        "outcome" => "escalated"
-                    )
-                    .increment(1);
-                }
-                if let Some(open) = matching
-                    .iter()
-                    .find(|d| {
-                        d.status == steve_types::DecisionStatus::Open
-                            && d.result.get("expire_reason").is_none()
-                    })
-                    && let Some(item_id) = open.item_id.clone()
-                {
-                    let mut merged_prompt = open
-                        .question_template
-                        .as_ref()
-                        .and_then(|prev| prev.merge_ci_failure(&escalated_prompt))
-                        .unwrap_or_else(|| escalated_prompt.clone());
-                    steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
-                    let merged_draft =
-                        merge_ci_proposal_draft(&open.draft, &escalated_draft, &merged_prompt);
+                let merged =
+                    prev.merge_incoming(incoming_notice, steve_types::BOT_NOTICE_RECENT_MAX);
+                let mut merged_prompt =
+                    steve_types::DecisionPrompt::BotNoticeProposal(Box::new(merged));
+                steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
+                if let Some(clean_merged) = merged_prompt.bot_notice_proposal() {
+                    let merged_draft = clean_merged.render_draft();
+                    let options = clean_merged.decision_options();
                     let updated = steve_store::DecisionRows(w).update_template_and_draft(
                         &open.id,
                         &merged_prompt,
                         &merged_draft,
-                        &open.options,
+                        &options,
                     )?;
                     if updated {
+                        steve_store::item_repo::append_goal_in(
+                            w,
+                            ws,
+                            &item_id,
+                            &merged_draft,
+                            incoming_notice.last_at,
+                        )?;
                         metrics::counter!(
-                            "steve_github_ci_dedupe_total",
-                            "subject" => "item",
-                            "outcome" => "merged"
+                            "steve_bot_notice_total",
+                            "outcome" => "folded"
                         )
                         .increment(1);
                         return Ok(CreateItemTxOutcome::MergedOpen(item_id));
                     }
-                    tracing::warn!(
-                        decision_id = %open.id,
-                        item_id = %item_id,
-                        ws,
-                        "ci failure item proposal merge skipped: decision no longer open"
-                    );
-                    metrics::counter!(
-                        "steve_github_ci_dedupe_total",
-                        "subject" => "item",
-                        "outcome" => "skipped_not_open"
-                    )
-                    .increment(1);
                 }
-                if let Some(settled) = matching.iter().find(|d| {
-                    matches!(
-                        d.status,
-                        steve_types::DecisionStatus::Resolved
-                            | steve_types::DecisionStatus::Dismissed
-                    ) && d.item_id.is_some()
-                }) && let Some(item_id) = settled.item_id.clone()
-                {
-                    let notify_active = settled.status == steve_types::DecisionStatus::Resolved
-                        && settled.result["choice"].as_str() == Some("yes");
-                    metrics::counter!(
-                        "steve_github_ci_dedupe_total",
-                        "subject" => "item",
-                        "outcome" => "suppressed"
-                    )
-                    .increment(1);
-                    return Ok(CreateItemTxOutcome::SuppressedSettled {
-                        item_id,
-                        notify_active,
-                    });
-                }
-                proposal_prompt = Some(escalated_prompt);
-                proposal_draft = escalated_draft;
             }
-
-            for dep in &n.deps {
-                let _prerequisite = db
-                    .item(dep)?
-                    .filter(|i| i.workspace_id == ws && i.kind == "task")
-                    .ok_or_else(|| {
-                        crate::cycle::conflict("前置事项不存在或不属于当前工作空间")
-                    })?;
-            }
-            let team = steve_store::bot_dispatch::selected(w, ws, n.team.as_deref())?;
-            let resolved_node = match n
-                .node
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => Some(
-                    steve_store::node_directory::resolve_workspace_node(w, ws, raw)?
-                        .unwrap_or_else(|| raw.to_owned()),
-                ),
-                None => None,
-            };
-            let node_tags = normalize_node_tags(&n.node_tags)?;
-            let required_nodes = (!node_tags.is_empty())
-                .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
-                .transpose()?;
-            let explicit_bot = n.bot.as_deref().filter(|b| !b.is_empty());
-            if explicit_bot.is_none()
-                && let Some(Some(pid)) = &n.project
-                && !pid.is_empty()
-                && db
-                    .project(Some(pid))?
-                    .filter(|p| p.workspace_id == ws && !p.archived)
-                    .is_none()
-            {
-                return Err(CoreError::Placement(steve_types::PlacementBlocked {
-                    reason: steve_types::PlacementRejection::Project,
-                    rejected: vec![],
-                }));
-            }
-            let req = crate::placement::DispatchRequest {
-                workspace: ws,
-                bot: explicit_bot,
-                harness: None,
-                model: None,
-                effort: None,
-                team: team.as_ref(),
-                project: &n.project,
-                required_specialties: &n.required_specialties,
-                node: resolved_node.as_deref(),
-                required_nodes: required_nodes.as_deref(),
-                excluded_bots: if explicit_bot.is_some() {
-                    &[]
-                } else {
-                    &n.excluded_bots
-                },
-                allow_main: n.placement_reason != Some(steve_types::PlacementReason::SteveSelected),
-            };
-            let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
-            let (placement, bot, project, blocked, dispatching, deferred_by_setting) =
-                if n.container_only {
-                    let project = match &n.project {
-                        Some(Some(pid)) => db.project(Some(pid))?,
-                        _ => None,
-                    };
-                    (None, None, project, None, false, false)
-                } else if explicit_bot.is_some() {
-                    let (placement, project) = crate::placement::validate(
-                        db,
-                        self.rt(),
-                        &req,
-                        default_model,
-                        n.placement_reason
-                            .unwrap_or(steve_types::PlacementReason::Explicit),
-                        n.placement_why.clone(),
-                    )?;
-                    let bot = db
-                        .bot(placement.explanation.bot.as_str())?
-                        .ok_or(steve_store::StoreError::NotFound("Bot"))?;
-                    (Some(placement), Some(bot), project, None, false, false)
-                } else {
-                    match self.plan_auto_dispatch_in(w, &req)? {
-                        AutoDispatchOutcome::Placed {
-                            placement,
-                            bot,
-                            project,
-                            deferred_by_setting,
-                        } => (
-                            Some(placement),
-                            Some(bot),
-                            project,
-                            None,
-                            false,
-                            deferred_by_setting,
-                        ),
-                        AutoDispatchOutcome::Dispatching { project } => {
-                            (None, None, project, None, true, false)
-                        }
-                        AutoDispatchOutcome::Blocked { project, blocked } => {
-                            (None, None, project, Some(blocked), false, false)
-                        }
-                    }
-                };
-            /* at most one optional category, in the same write as the item */
-            let tags = crate::kinds::settle(db, ws, &n.tag_ids)?;
-            /* whose access its runs use: the member who asked (Steve, a flow or a stranger: nobody) */
-            let requested_by = match n.requester.as_deref().or(n.actor.as_deref()) {
-                Some(a) if db.store().workspaces().is_member(ws, a)? => Some(a.to_string()),
-                _ => None,
-            };
-            let item = db.item_create(
+        }
+        if n.propose
+            && let Some(incoming_prompt) = n.proposal_prompt.as_ref()
+            && let Some(identity) = incoming_prompt.ci_failure_identity()
+        {
+            let dedupe_key = identity.to_key();
+            // Cross-category escalation + single-transaction atomic dedupe:
+            // 1) Fold any open infrastructure `gh_ci_rerun` card with the same structured
+            //    `(repo, head_sha, sorted failed job set)` identity into this proposal and
+            //    supersede it so the owner never sees duplicate cards for the same failure set.
+            // 2) Deduplicate against open/settled `"item"` proposals on `(repo, head_sha,
+            //    sorted failed job set)` inside the same write transaction that creates the
+            //    item and opens its proposal card, eliminating concurrent TOCTOU duplicates.
+            let mut escalated_prompt = incoming_prompt.clone();
+            let mut escalated_draft = proposal_draft.clone();
+            let existing_reruns = steve_store::decision_repo::recent_templated_proposals(
+                w,
                 ws,
-                &NewItem {
-                    title: n.title.clone(),
-                    goal: n.goal.clone(),
-                    bot_id: bot.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
-                    project_id: project.as_ref().map(|p| p.id.clone()),
-                    kind: None,
-                    phase: n.container_only.then_some(steve_types::ItemPhase::Active),
-                    source: n.source.clone(),
-                    parent: n.parent.clone(),
-                    tags,
-                    requested_by,
-                    title_fallback: n.title_fallback,
-                },
+                steve_types::GH_CI_RERUN,
+                CI_PROPOSAL_DEDUPE_SCAN_LIMIT,
             )?;
-            for dep in &n.deps {
-                db.dep_add(&item.id, dep)?;
-            }
-            let waiting_deps = !deps_open(db, &item.id)?.is_empty();
-            if waiting_deps {
-                db.store().dependency_waits().arm(&item.id)?;
-            }
-            if (waiting_deps || blocked.is_some() || dispatching)
-                && (n.opening.is_some() || !n.files.is_empty())
-            {
-                // The timeline owns the original input and attachments across a restart. No
-                // execution session (or queued harness message) exists before admission.
-                db.timeline_add_files(
-                    &item.id,
-                    "steve",
-                    &format!("deferred_start:{}", item.cycle),
-                    n.opening.as_deref().unwrap_or(""),
-                    None,
-                    &n.files,
-                )?;
-            }
-            if let Some(team) = &team {
-                steve_store::bot_dispatch::snapshot(
-                    w,
-                    &item.id,
-                    team,
-                    if n.team.is_some() {
-                        "explicit"
-                    } else {
-                        "default"
-                    },
-                )?;
-            }
-            if !node_tags.is_empty() && !steve_store::nodes::set_item_tags(w, &item.id, &node_tags)? {
-                return Err(CoreError::Placement(steve_types::PlacementBlocked {
-                    reason: steve_types::PlacementRejection::Tag,
-                    rejected: vec![],
-                }));
-            }
-            if let Some(placement) = &placement {
-                steve_store::bot_dispatch::record(w, ws, &item.id, None, Ok(placement))?;
-            }
-            let dispatch_constraints = steve_store::bot_dispatch::DispatchConstraints {
-                required_node: resolved_node.clone(),
-                required_specialties: n.required_specialties.clone(),
-                project_explicit: n.project.is_some(),
-            };
-            if dispatching && !n.propose {
-                steve_store::bot_dispatch::enqueue_dispatch(
-                    w,
-                    ws,
-                    &item.id,
-                    &dispatch_constraints,
-                )?;
-            }
-            let mut detail =
-                json!({"bot":item.bot_id, "project":item.project_id, "deps":n.deps});
-            if let Some((a, b)) = &n.source {
-                detail["source"] = json!([a, b]);
-            }
-            if let Some(blocked) = &blocked {
-                steve_store::bot_dispatch::record_wait(
-                    w,
-                    ws,
-                    &item.id,
-                    blocked,
-                    None,
-                    &dispatch_constraints,
-                )?;
-                detail["placement_blocked"] = serde_json::to_value(blocked)?;
-            }
-            db.audit(
-                n.actor.as_deref().unwrap_or("steve"),
-                "item.create",
-                &item.id,
-                &detail,
-                ws,
-            )?;
-            on_write(w, &item, placement.as_ref(), blocked.as_ref(), dispatching)?;
-            if n.propose {
-                let is_ci_proposal = proposal_prompt
-                    .as_ref()
-                    .and_then(steve_types::DecisionPrompt::ci_failure_identity)
-                    .is_some();
-                if let Some(p) = proposal_prompt.as_mut() {
-                    steve_modules::outbound::strip_decision_prompt_fences(p);
-                }
-                let is_bot_notice_proposal = proposal_prompt
-                    .as_ref()
-                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                    .is_some();
-                let options = proposal_prompt
-                    .as_ref()
-                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                    .map(steve_types::BotNoticeProposalPrompt::decision_options)
-                    .unwrap_or_else(|| vec!["yes".into(), "no".into()]);
-                if is_bot_notice_proposal
-                    && let Some(clean) = proposal_prompt
+            let mut open_reruns = Vec::new();
+            for rerun in existing_reruns {
+                let matches_key = rerun.subject_id == dedupe_key
+                    || rerun
+                        .question_template
                         .as_ref()
-                        .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                        .and_then(steve_types::DecisionPrompt::ci_failure_identity)
+                        .as_ref()
+                        == Some(&identity);
+                if matches_key
+                    && rerun.status == steve_types::DecisionStatus::Open
+                    && rerun.result.get("expire_reason").is_none()
                 {
-                    proposal_draft = clean.render_draft();
+                    if let Some(prev) = rerun.question_template.as_ref()
+                        && let Some(merged) = prev.merge_ci_failure(&escalated_prompt)
+                    {
+                        escalated_prompt = merged;
+                    }
+                    escalated_draft =
+                        merge_ci_proposal_draft(&rerun.draft, &escalated_draft, &escalated_prompt);
+                    open_reruns.push(rerun);
                 }
-                let wait = if is_bot_notice_proposal {
-                    Some(
-                        steve_types::WaitContract::bounded(
-                            steve_types::WaitOwner::Owner,
-                            steve_store::now(),
-                            steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS,
-                            steve_types::WaitTimeoutAction::Close,
-                        )
-                        .map_err(|err| steve_store::StoreError::Rejected(err.into()))?,
-                    )
-                } else {
-                    None
-                };
-                steve_store::DecisionRows(w).open(&NewDecision {
-                    workspace_id: ws.into(),
-                    kind: "propose".into(),
-                    subject_type: "item".into(),
-                    subject_id: item.id.clone(),
-                    item_id: Some(item.id.clone()),
-                    question: if proposal_prompt.is_some() {
-                        String::new()
-                    } else {
-                        "先给你方案：按这个方向做？".into()
-                    },
-                    question_template: proposal_prompt,
-                    draft: Some(proposal_draft),
-                    options: Some(options),
-                    requested_by: "steve".into(),
-                    source: Some(steve_store::DecisionSource::Revision {
-                        revision: format!("create:{}", item.cycle),
-                    }),
-                    wait,
-                    ..Default::default()
-                })?;
-                if is_ci_proposal {
+            }
+            steve_modules::outbound::strip_decision_prompt_fences(&mut escalated_prompt);
+
+            let existing = steve_store::decision_repo::recent_templated_proposals(
+                w,
+                ws,
+                "item",
+                CI_PROPOSAL_DEDUPE_SCAN_LIMIT,
+            )?;
+            let matching: Vec<_> = existing
+                .into_iter()
+                .filter(|d| {
+                    d.question_template
+                        .as_ref()
+                        .and_then(steve_types::DecisionPrompt::ci_failure_identity)
+                        .as_ref()
+                        == Some(&identity)
+                })
+                .collect();
+            for rerun in &open_reruns {
+                steve_store::DecisionRows(w).apply(
+                    rerun,
+                    DecisionChange::Supersede,
+                    &json!({"reason": "ci_failure_escalated_to_code_fix"}),
+                    None,
+                )?;
+                metrics::counter!(
+                    "steve_github_ci_dedupe_total",
+                    "subject" => steve_types::GH_CI_RERUN,
+                    "outcome" => "escalated"
+                )
+                .increment(1);
+            }
+            if let Some(open) = matching.iter().find(|d| {
+                d.status == steve_types::DecisionStatus::Open
+                    && d.result.get("expire_reason").is_none()
+            }) && let Some(item_id) = open.item_id.clone()
+            {
+                let mut merged_prompt = open
+                    .question_template
+                    .as_ref()
+                    .and_then(|prev| prev.merge_ci_failure(&escalated_prompt))
+                    .unwrap_or_else(|| escalated_prompt.clone());
+                steve_modules::outbound::strip_decision_prompt_fences(&mut merged_prompt);
+                let merged_draft =
+                    merge_ci_proposal_draft(&open.draft, &escalated_draft, &merged_prompt);
+                let updated = steve_store::DecisionRows(w).update_template_and_draft(
+                    &open.id,
+                    &merged_prompt,
+                    &merged_draft,
+                    &open.options,
+                )?;
+                if updated {
                     metrics::counter!(
                         "steve_github_ci_dedupe_total",
                         "subject" => "item",
-                        "outcome" => "created"
+                        "outcome" => "merged"
                     )
                     .increment(1);
+                    return Ok(CreateItemTxOutcome::MergedOpen(item_id));
                 }
-                if is_bot_notice_proposal {
-                    metrics::counter!(
-                        "steve_bot_notice_total",
-                        "outcome" => "created"
-                    )
-                    .increment(1);
-                }
+                tracing::warn!(
+                    decision_id = %open.id,
+                    item_id = %item_id,
+                    ws,
+                    "ci failure item proposal merge skipped: decision no longer open"
+                );
+                metrics::counter!(
+                    "steve_github_ci_dedupe_total",
+                    "subject" => "item",
+                    "outcome" => "skipped_not_open"
+                )
+                .increment(1);
             }
-            Ok(CreateItemTxOutcome::Created {
-                item,
-                bot,
-                project,
+            if let Some(settled) = matching.iter().find(|d| {
+                matches!(
+                    d.status,
+                    steve_types::DecisionStatus::Resolved | steve_types::DecisionStatus::Dismissed
+                ) && d.item_id.is_some()
+            }) && let Some(item_id) = settled.item_id.clone()
+            {
+                let notify_active = settled.status == steve_types::DecisionStatus::Resolved
+                    && settled.result["choice"].as_str() == Some("yes");
+                metrics::counter!(
+                    "steve_github_ci_dedupe_total",
+                    "subject" => "item",
+                    "outcome" => "suppressed"
+                )
+                .increment(1);
+                return Ok(CreateItemTxOutcome::SuppressedSettled {
+                    item_id,
+                    notify_active,
+                });
+            }
+            proposal_prompt = Some(escalated_prompt);
+            proposal_draft = escalated_draft;
+        }
+
+        for dep in &n.deps {
+            let _prerequisite = db
+                .item(dep)?
+                .filter(|i| i.workspace_id == ws && i.kind == "task")
+                .ok_or_else(|| crate::cycle::conflict("前置事项不存在或不属于当前工作空间"))?;
+        }
+        let team = steve_store::bot_dispatch::selected(w, ws, n.team.as_deref())?;
+        let resolved_node = match n.node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                steve_store::node_directory::resolve_workspace_node(w, ws, raw)?
+                    .unwrap_or_else(|| raw.to_owned()),
+            ),
+            None => None,
+        };
+        let node_tags = normalize_node_tags(&n.node_tags)?;
+        let required_nodes = (!node_tags.is_empty())
+            .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
+            .transpose()?;
+        let explicit_bot = n.bot.as_deref().filter(|b| !b.is_empty());
+        if explicit_bot.is_none()
+            && let Some(Some(pid)) = &n.project
+            && !pid.is_empty()
+            && db
+                .project(Some(pid))?
+                .filter(|p| p.workspace_id == ws && !p.archived)
+                .is_none()
+        {
+            return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Project,
+                rejected: vec![],
+            }));
+        }
+        let req = crate::placement::DispatchRequest {
+            workspace: ws,
+            bot: explicit_bot,
+            harness: None,
+            model: None,
+            effort: None,
+            team: team.as_ref(),
+            project: &n.project,
+            required_specialties: &n.required_specialties,
+            node: resolved_node.as_deref(),
+            required_nodes: required_nodes.as_deref(),
+            excluded_bots: if explicit_bot.is_some() {
+                &[]
+            } else {
+                &n.excluded_bots
+            },
+            allow_main: n.placement_reason != Some(steve_types::PlacementReason::SteveSelected),
+        };
+        let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
+        let (placement, bot, project, blocked, dispatching, deferred_by_setting) =
+            if n.container_only {
+                let bot = match explicit_bot {
+                    Some(id) => db.bot(id)?,
+                    None => None,
+                };
+                let project = match &n.project {
+                    Some(Some(pid)) => db.project(Some(pid))?,
+                    _ => None,
+                };
+                (None, bot, project, None, false, false)
+            } else if explicit_bot.is_some() {
+                let (placement, project) = crate::placement::validate(
+                    db,
+                    self.rt(),
+                    &req,
+                    default_model,
+                    n.placement_reason
+                        .unwrap_or(steve_types::PlacementReason::Explicit),
+                    n.placement_why.clone(),
+                )?;
+                let bot = db
+                    .bot(placement.explanation.bot.as_str())?
+                    .ok_or(steve_store::StoreError::NotFound("Bot"))?;
+                (Some(placement), Some(bot), project, None, false, false)
+            } else {
+                match self.plan_auto_dispatch_in(w, &req)? {
+                    AutoDispatchOutcome::Placed {
+                        placement,
+                        bot,
+                        project,
+                        deferred_by_setting,
+                    } => (
+                        Some(placement),
+                        Some(bot),
+                        project,
+                        None,
+                        false,
+                        deferred_by_setting,
+                    ),
+                    AutoDispatchOutcome::Dispatching { project } => {
+                        (None, None, project, None, true, false)
+                    }
+                    AutoDispatchOutcome::Blocked { project, blocked } => {
+                        (None, None, project, Some(blocked), false, false)
+                    }
+                }
+            };
+        /* at most one optional category, in the same write as the item */
+        let tags = crate::kinds::settle(db, ws, &n.tag_ids)?;
+        /* whose access its runs use: the member who asked (Steve, a flow or a stranger: nobody) */
+        let requested_by = match n.requester.as_deref().or(n.actor.as_deref()) {
+            Some(a) if db.store().workspaces().is_member(ws, a)? => Some(a.to_string()),
+            _ => None,
+        };
+        let item = db.item_create(
+            ws,
+            &NewItem {
+                title: n.title.clone(),
+                goal: n.goal.clone(),
+                bot_id: bot.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
+                project_id: project.as_ref().map(|p| p.id.clone()),
+                kind: None,
+                phase: n.container_only.then_some(steve_types::ItemPhase::Active),
+                source: n.source.clone(),
+                parent: n.parent.clone(),
+                tags,
+                requested_by,
+                title_fallback: n.title_fallback,
+            },
+        )?;
+        for dep in &n.deps {
+            db.dep_add(&item.id, dep)?;
+        }
+        let waiting_deps = !deps_open(db, &item.id)?.is_empty();
+        if waiting_deps {
+            db.store().dependency_waits().arm(&item.id)?;
+        }
+        if (waiting_deps || blocked.is_some() || dispatching)
+            && (n.opening.is_some() || !n.files.is_empty())
+        {
+            // The timeline owns the original input and attachments across a restart. No
+            // execution session (or queued harness message) exists before admission.
+            db.timeline_add_files(
+                &item.id,
+                "steve",
+                &format!("deferred_start:{}", item.cycle),
+                n.opening.as_deref().unwrap_or(""),
+                None,
+                &n.files,
+            )?;
+        }
+        if let Some(team) = &team {
+            steve_store::bot_dispatch::snapshot(
+                w,
+                &item.id,
+                team,
+                if n.team.is_some() {
+                    "explicit"
+                } else {
+                    "default"
+                },
+            )?;
+        }
+        if !node_tags.is_empty() && !steve_store::nodes::set_item_tags(w, &item.id, &node_tags)? {
+            return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Tag,
+                rejected: vec![],
+            }));
+        }
+        if let Some(placement) = &placement {
+            steve_store::bot_dispatch::record(w, ws, &item.id, None, Ok(placement))?;
+        }
+        let dispatch_constraints = steve_store::bot_dispatch::DispatchConstraints {
+            required_node: resolved_node.clone(),
+            required_specialties: n.required_specialties.clone(),
+            project_explicit: n.project.is_some(),
+        };
+        if dispatching && !n.propose {
+            steve_store::bot_dispatch::enqueue_dispatch(w, ws, &item.id, &dispatch_constraints)?;
+        }
+        let mut detail = json!({"bot":item.bot_id, "project":item.project_id, "deps":n.deps});
+        if let Some((a, b)) = &n.source {
+            detail["source"] = json!([a, b]);
+        }
+        if let Some(blocked) = &blocked {
+            steve_store::bot_dispatch::record_wait(
+                w,
+                ws,
+                &item.id,
                 blocked,
-                dispatching,
-                deferred_by_setting,
-            })
-        })?;
+                None,
+                &dispatch_constraints,
+            )?;
+            detail["placement_blocked"] = serde_json::to_value(blocked)?;
+        }
+        db.audit(
+            n.actor.as_deref().unwrap_or("steve"),
+            "item.create",
+            &item.id,
+            &detail,
+            ws,
+        )?;
+        on_write(w, &item, placement.as_ref(), blocked.as_ref(), dispatching)?;
+        if n.propose {
+            let is_ci_proposal = proposal_prompt
+                .as_ref()
+                .and_then(steve_types::DecisionPrompt::ci_failure_identity)
+                .is_some();
+            if let Some(p) = proposal_prompt.as_mut() {
+                steve_modules::outbound::strip_decision_prompt_fences(p);
+            }
+            let is_bot_notice_proposal = proposal_prompt
+                .as_ref()
+                .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                .is_some();
+            let options = proposal_prompt
+                .as_ref()
+                .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+                .map(steve_types::BotNoticeProposalPrompt::decision_options)
+                .unwrap_or_else(|| vec!["yes".into(), "no".into()]);
+            if is_bot_notice_proposal
+                && let Some(clean) = proposal_prompt
+                    .as_ref()
+                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
+            {
+                proposal_draft = clean.render_draft();
+            }
+            let wait = if is_bot_notice_proposal {
+                Some(
+                    steve_types::WaitContract::bounded(
+                        steve_types::WaitOwner::Owner,
+                        steve_store::now(),
+                        steve_types::BOT_NOTICE_PROPOSAL_WAIT_MS,
+                        steve_types::WaitTimeoutAction::Close,
+                    )
+                    .map_err(|err| steve_store::StoreError::Rejected(err.into()))?,
+                )
+            } else {
+                None
+            };
+            steve_store::DecisionRows(w).open(&NewDecision {
+                workspace_id: ws.into(),
+                kind: "propose".into(),
+                subject_type: "item".into(),
+                subject_id: item.id.clone(),
+                item_id: Some(item.id.clone()),
+                question: if proposal_prompt.is_some() {
+                    String::new()
+                } else {
+                    "先给你方案：按这个方向做？".into()
+                },
+                question_template: proposal_prompt,
+                draft: Some(proposal_draft),
+                options: Some(options),
+                requested_by: "steve".into(),
+                source: Some(steve_store::DecisionSource::Revision {
+                    revision: format!("create:{}", item.cycle),
+                }),
+                wait,
+                ..Default::default()
+            })?;
+            if is_ci_proposal {
+                metrics::counter!(
+                    "steve_github_ci_dedupe_total",
+                    "subject" => "item",
+                    "outcome" => "created"
+                )
+                .increment(1);
+            }
+            if is_bot_notice_proposal {
+                metrics::counter!(
+                    "steve_bot_notice_total",
+                    "outcome" => "created"
+                )
+                .increment(1);
+            }
+        }
+        Ok(CreateItemTxOutcome::Created {
+            item,
+            bot,
+            project,
+            blocked,
+            dispatching,
+            deferred_by_setting,
+        })
+    }
+
+    pub(crate) fn finish_created_item(
+        &mut self,
+        n: &CreateItem,
+        outcome: CreateItemTxOutcome,
+    ) -> Result<CreatedItemMeta> {
+        let db = self.db();
         let (item, bot, project, blocked, dispatching, deferred_by_setting) = match outcome {
             CreateItemTxOutcome::MergedOpen(existing_item_id) => {
                 if n.proposal_prompt
@@ -2949,7 +3279,7 @@ impl Tx<'_> {
         if n.propose || n.container_only {
             // Container parents never launch a session; proposal decisions already opened above.
         } else if let Some(ref blocked) = blocked {
-            match self.rt().propose_bot(&n, blocked) {
+            match self.rt().propose_bot(n, blocked) {
                 Ok(Some(proposal)) => {
                     db.store().write(|w| {
                         steve_store::bot_dispatch::set_wait_proposal(w, &item.id, &proposal.id)

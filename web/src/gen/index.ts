@@ -133,7 +133,7 @@ export type { ItemGitFileStatus } from "./ItemGitFileStatus";
 export type { ItemGitResponse } from "./ItemGitResponse";
 export type { ItemGitStatus } from "./ItemGitStatus";
 export type { ItemId } from "./ItemId";
-export type { ItemOrigin } from "./ItemOrigin";
+export type { ItemOriginView } from "./ItemOriginView";
 export type { ItemOutcome } from "./ItemOutcome";
 export type { ItemParent } from "./ItemParent";
 export type { ItemReleaseStatus } from "./ItemReleaseStatus";

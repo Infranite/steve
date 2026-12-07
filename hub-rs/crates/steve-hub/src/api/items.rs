@@ -382,7 +382,7 @@ pub async fn get_one(
             goal_ref.as_deref(),
         )?;
         if let Some(origin) = origin {
-            out.insert("origin".into(), json!(origin));
+            out.insert("origin_view".into(), json!(origin));
         }
         if let Some(rollup) = digest_rollup {
             out.insert("digest_rollup".into(), json!(rollup));
@@ -416,7 +416,7 @@ fn resolve_item_detail(
     goal: Option<&str>,
 ) -> std::result::Result<
     (
-        Option<steve_types::ItemOrigin>,
+        Option<steve_types::ItemOriginView>,
         Option<steve_types::DigestRollup>,
         Option<steve_types::DigestBatchSummary>,
     ),
@@ -460,7 +460,7 @@ fn resolve_item_detail(
                     .as_ref()
                     .map(|p| p.backlog_initial)
                     .unwrap_or(rollup.progress.backlog_initial);
-                Some(steve_types::ItemOrigin {
+                Some(steve_types::ItemOriginView {
                     kind: "digest_parent".into(),
                     label: steve_i18n::t!("hub.item.origin.digest_parent"),
                     text: steve_i18n::t!(
@@ -479,7 +479,7 @@ fn resolve_item_detail(
                     batch_no: None,
                 })
             } else if let Some(ref batch) = digest_batch {
-                Some(steve_types::ItemOrigin {
+                Some(steve_types::ItemOriginView {
                     kind: "digest_batch".into(),
                     label: steve_i18n::t!("hub.item.origin.digest_batch", n = batch.batch_no),
                     text: steve_i18n::t!(
@@ -498,7 +498,7 @@ fn resolve_item_detail(
                     batch_no: Some(batch.batch_no),
                 })
             } else if let Some(ref msg) = thread_origin_msg {
-                Some(steve_types::ItemOrigin {
+                Some(steve_types::ItemOriginView {
                     kind: "thread".into(),
                     label: steve_i18n::t!("hub.item.origin.thread"),
                     text: clip_origin_text(&msg.text, MAX_ORIGIN_TEXT_CHARS),
@@ -534,7 +534,7 @@ fn resolve_item_detail(
                             None,
                         ),
                     };
-                    Some(steve_types::ItemOrigin {
+                    Some(steve_types::ItemOriginView {
                         kind,
                         label,
                         text: clip_origin_text(goal_str, MAX_ORIGIN_TEXT_CHARS),
@@ -554,7 +554,7 @@ fn resolve_item_detail(
                     && let Some((parent_title, _)) =
                         steve_store::item_repo::item_brief(sr, ws, pid)?
                 {
-                    Some(steve_types::ItemOrigin {
+                    Some(steve_types::ItemOriginView {
                         kind: "subitem".into(),
                         label: steve_i18n::t!("hub.item.origin.subitem"),
                         text: parent_title,
@@ -591,7 +591,7 @@ fn resolve_item_detail(
                             .unwrap_or("")
                             .to_owned()
                     };
-                    Some(steve_types::ItemOrigin {
+                    Some(steve_types::ItemOriginView {
                         kind,
                         label,
                         text: fallback_text,

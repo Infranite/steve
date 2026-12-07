@@ -100,10 +100,7 @@ impl steve_flow::Core for FlowCore {
                     required_specialties: vec![],
                     project: req.project.map(Some),
                     source: Some(req.source),
-                    parent: req.parent_item_id.map(|id| steve_store::Parent {
-                        item: Some(Some(id)),
-                        ..Default::default()
-                    }),
+                    parent: None,
                     tag_ids: req.tag_ids,
                     deps: vec![],
                     propose: req.propose,
@@ -113,7 +110,6 @@ impl steve_flow::Core for FlowCore {
                     files: vec![],
                     actor: Some("steve".into()),
                     requester: req.requester,
-                    container_only: req.container_only,
                     ..Default::default()
                 })
                 .map_err(|e| e.to_string())?;
@@ -154,9 +150,39 @@ impl steve_flow::Core for FlowCore {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.digest_text(&ws).map_err(|e| e.to_string())).await
     }
-    async fn reopen_parent(&self, ws: &str, item_id: &str) -> Result<(), String> {
-        let (c, ws, id) = (self.core.clone(), ws.to_string(), item_id.to_string());
-        blocking(move || c.reopen_digest_parent(&ws, &id).map_err(|e| e.to_string())).await
+    async fn create_digest_batch(
+        &self,
+        req: steve_flow::DigestBatchRequest,
+    ) -> Result<steve_flow::DigestBatchCreated, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            let created = c
+                .create_digest_batch(steve_core::DigestBatchCreateRequest {
+                    ws: req.ws,
+                    flow_id: req.flow_id,
+                    flow_run_id: req.flow_run_id,
+                    schedule_name: req.schedule_name,
+                    local_day: req.local_day,
+                    mm_dd: req.mm_dd,
+                    what: req.what,
+                    planned: req.planned,
+                    last: req.last,
+                    bot: req.bot,
+                    project: req.project,
+                    tag_ids: req.tag_ids,
+                    requester: req.requester,
+                    propose: req.propose,
+                    accept_auto: req.accept_auto,
+                    now: req.now,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(steve_flow::DigestBatchCreated {
+                parent_item_id: created.parent_item_id,
+                child_item_id: created.child_item_id,
+                batch_no: created.batch_no,
+            })
+        })
+        .await
     }
     /// `item.link` (S2): the text goes to the item like a user supplement (`auto`: steer a running
     /// turn, else a new one).

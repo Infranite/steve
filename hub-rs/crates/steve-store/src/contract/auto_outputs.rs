@@ -123,7 +123,10 @@ pub fn insert(w: &mut W<'_>, out: &NewAutoOutput<'_>) -> ContractResult<String> 
     {
         return Err(AutoOutputError::MissingOwnerRef);
     }
-    if let Some(dedupe) = out.dedupe_key
+    let id = crate::uid("ao");
+    let inserted = w.exec(&build_insert_query(&id, headline, out))?;
+    if inserted == 0
+        && let Some(dedupe) = out.dedupe_key
         && let Some(existing) = w.one(
             Query::select()
                 .column("id")
@@ -135,45 +138,59 @@ pub fn insert(w: &mut W<'_>, out: &NewAutoOutput<'_>) -> ContractResult<String> 
     {
         return Ok(existing);
     }
-    let id = crate::uid("ao");
-    w.exec(
-        Query::insert()
-            .into_table("auto_outputs")
-            .columns(COLUMNS.into_iter().chain(["workspace_id", "dedupe_key"]))
-            .values_panic([
-                id.as_str().into(),
-                out.producer_kind.as_str().into(),
-                out.producer_id.into(),
-                out.audience_kind.as_str().into(),
-                out.audience_ref.into(),
-                out.ask_kind.as_str().into(),
-                out.due.into(),
-                out.severity.as_str().into(),
-                headline.into(),
-                out.source_conv.into(),
-                out.source_message_id.into(),
-                out.source_label.into(),
-                out.source_href.into(),
-                out.target_kind.into(),
-                out.target_id.into(),
-                out.parent_item_id.into(),
-                out.child_item_id.into(),
-                Option::<i64>::None.into(),
-                out.now.into(),
-                out.ws.into(),
-                out.dedupe_key.into(),
-            ])
-            .on_conflict(OnConflict::column("id").do_nothing().to_owned()),
-    )?;
-    metrics::counter!(
-        "steve_auto_output_total",
-        "producer" => out.producer_kind.as_str(),
-        "audience" => out.audience_kind.as_str(),
-        "ask" => out.ask_kind.as_str(),
-        "severity" => out.severity.as_str(),
-    )
-    .increment(1);
+    if inserted > 0 {
+        metrics::counter!(
+            "steve_auto_output_total",
+            "producer" => out.producer_kind.as_str(),
+            "audience" => out.audience_kind.as_str(),
+            "ask" => out.ask_kind.as_str(),
+            "severity" => out.severity.as_str(),
+        )
+        .increment(1);
+    }
     Ok(id)
+}
+
+fn build_insert_query(
+    id: &str,
+    headline: &str,
+    out: &NewAutoOutput<'_>,
+) -> sea_query::InsertStatement {
+    let conflict = match out.dedupe_key {
+        Some(_) => OnConflict::columns(["workspace_id", "dedupe_key"])
+            .target_and_where(Expr::col("dedupe_key").is_not_null())
+            .do_nothing()
+            .to_owned(),
+        None => OnConflict::column("id").do_nothing().to_owned(),
+    };
+    let mut stmt = Query::insert();
+    stmt.into_table("auto_outputs")
+        .columns(COLUMNS.into_iter().chain(["workspace_id", "dedupe_key"]))
+        .values_panic([
+            id.into(),
+            out.producer_kind.as_str().into(),
+            out.producer_id.into(),
+            out.audience_kind.as_str().into(),
+            out.audience_ref.into(),
+            out.ask_kind.as_str().into(),
+            out.due.into(),
+            out.severity.as_str().into(),
+            headline.into(),
+            out.source_conv.into(),
+            out.source_message_id.into(),
+            out.source_label.into(),
+            out.source_href.into(),
+            out.target_kind.into(),
+            out.target_id.into(),
+            out.parent_item_id.into(),
+            out.child_item_id.into(),
+            Option::<i64>::None.into(),
+            out.now.into(),
+            out.ws.into(),
+            out.dedupe_key.into(),
+        ])
+        .on_conflict(conflict);
+    stmt
 }
 
 pub fn list_for_parent(
@@ -239,4 +256,46 @@ pub fn delete_for_target(
             .and_where(Expr::col("target_kind").eq(target_kind))
             .and_where(Expr::col("target_id").eq(target_id)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
+
+    #[test]
+    fn deduped_insert_targets_partial_unique_index_for_both_dialects() {
+        let out = NewAutoOutput {
+            ws: "default",
+            producer_kind: ProducerKind::Digest,
+            producer_id: "flw_1",
+            audience_kind: AudienceKind::Record,
+            audience_ref: None,
+            ask_kind: AskKind::None,
+            due: None,
+            severity: AutoOutputSeverity::Normal,
+            headline: "Saved item",
+            source_conv: None,
+            source_message_id: None,
+            source_label: None,
+            source_href: None,
+            target_kind: None,
+            target_id: None,
+            parent_item_id: None,
+            child_item_id: None,
+            dedupe_key: Some("k_1"),
+            now: 1,
+        };
+        let q = build_insert_query("ao_1", "Saved item", &out);
+        let (sqlite_sql, _) = q.build(SqliteQueryBuilder);
+        let (pg_sql, _) = q.build(PostgresQueryBuilder);
+        for sql in [sqlite_sql, pg_sql] {
+            assert!(
+                sql.contains(
+                    r#"ON CONFLICT ("workspace_id", "dedupe_key") WHERE "dedupe_key" IS NOT NULL DO NOTHING"#
+                ),
+                "unexpected SQL: {sql}"
+            );
+        }
+    }
 }

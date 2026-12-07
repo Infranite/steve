@@ -69,9 +69,9 @@ pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
-    CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
-    WorkspaceBotMemoryMode, WorkspaceBotRemoval, compose_fenced_goal, design_pending,
-    split_goal_trust,
+    CreateItem, DecisionCommand, DigestBatchCreateRequest, DigestBatchCreated, Forked,
+    GoalTrustParts, ItemAction, SendNow, SupplementMode, WorkspaceBotMemoryMode,
+    WorkspaceBotRemoval, compose_fenced_goal, design_pending, split_goal_trust,
 };
 pub use quota::has_quota_reset;
 pub use release::{

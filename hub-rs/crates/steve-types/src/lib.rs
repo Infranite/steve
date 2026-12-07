@@ -63,7 +63,7 @@ pub use auto_output::{
     AskKind, AudienceKind, AutoOutput, AutoOutputSeverity, DigestBatchSummary, DigestInputConv,
     DigestRollup, DigestRollupAuditChange, DigestRollupChild, DigestRollupExposure,
     DigestRollupNeedsOwner, DigestRollupProgress, DigestRollupRecorded, InferredTodoKind,
-    ItemOrigin, ProducerKind,
+    ItemOriginView, ProducerKind,
 };
 pub use error::{
     ALL_REASONS, Code, Error, HttpErrorBody, NOW_MAX_ATTEMPTS, Param, Params, Reason, ReasonCode,

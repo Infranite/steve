@@ -323,7 +323,7 @@ pub fn format_parent_markdown(r: &DigestRollup) -> String {
     let active_needs: Vec<_> = r
         .needs_owner
         .iter()
-        .filter(|n| n.todo_state.as_deref() != Some("dropped"))
+        .filter(|n| !matches!(n.todo_state.as_deref(), Some("dropped" | "deleted")))
         .collect();
     if !active_needs.is_empty() {
         out.push("## 需要你处理".to_owned());
@@ -370,6 +370,9 @@ pub fn refresh_parent_progress(
         return Ok(None);
     };
     let line = progress_line(&rollup);
+    if item_repo::latest_progress(w, parent_item_id)?.as_deref() == Some(line.as_str()) {
+        return Ok(Some(rollup));
+    }
     item_repo::add_progress(w, parent_item_id, "steve", &line, now)?;
     w.emit(DomainEvent::from(WorkEvent::Item {
         ws: ws.into(),
@@ -493,7 +496,7 @@ mod tests {
 
         env.store()
             .write(|w| -> Result<()> {
-                batches_on(w).insert_daily_parent(&NewDailyParent {
+                let _ = batches_on(w).insert_daily_parent(&NewDailyParent {
                     ws: WS,
                     flow_id: "flw_digest",
                     local_day: "2026-12-07",
@@ -727,7 +730,7 @@ mod tests {
 
         env.store()
             .write(|w| -> std::result::Result<(), StoreError> {
-                batches_on(w).insert_daily_parent(&NewDailyParent {
+                let _ = batches_on(w).insert_daily_parent(&NewDailyParent {
                     ws: WS,
                     flow_id: "flw_sec",
                     local_day: "2026-12-07",

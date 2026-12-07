@@ -106,9 +106,9 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
     assert!(matches!(err_owner, AutoOutputError::MissingOwnerRef));
 
     // Parent/child repository CRUD + deduped auto_outputs.
-    let ao1 = store
+    let (ao1, ao_null_1, ao_null_2) = store
         .write(|w| {
-            w.digest_batches().insert_daily_parent(&NewDailyParent {
+            let parent_id = w.digest_batches().insert_daily_parent(&NewDailyParent {
                 ws: "default",
                 flow_id: "flw_digest",
                 local_day: "2026-12-07",
@@ -117,6 +117,17 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
                 backlog_initial: 50,
                 now: 10,
             })?;
+            assert_eq!(parent_id, "ST-P");
+            let winning = w.digest_batches().insert_daily_parent(&NewDailyParent {
+                ws: "default",
+                flow_id: "flw_digest",
+                local_day: "2026-12-07",
+                parent_item_id: "ST-P-DUP",
+                schedule_name: "对话整理",
+                backlog_initial: 50,
+                now: 11,
+            })?;
+            assert_eq!(winning, "ST-P");
             assert_eq!(w.digest_batches().next_batch_no("default", "ST-P")?, 1);
             w.digest_batches().insert_batch_run(&NewBatchRun {
                 child_item_id: "ST-C",
@@ -180,7 +191,58 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
             )
             .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
             assert_eq!(id, dup);
-            Ok::<_, steve_store::StoreError>(id)
+            let n1 = auto_outputs::insert(
+                w,
+                &NewAutoOutput {
+                    ws: "default",
+                    producer_kind: ProducerKind::Digest,
+                    producer_id: "flw_digest",
+                    audience_kind: AudienceKind::Record,
+                    audience_ref: None,
+                    ask_kind: AskKind::None,
+                    due: None,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: "Summary packet 1",
+                    source_conv: None,
+                    source_message_id: None,
+                    source_label: None,
+                    source_href: None,
+                    target_kind: None,
+                    target_id: None,
+                    parent_item_id: Some("ST-P"),
+                    child_item_id: Some("ST-C"),
+                    dedupe_key: None,
+                    now: 14,
+                },
+            )
+            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
+            let n2 = auto_outputs::insert(
+                w,
+                &NewAutoOutput {
+                    ws: "default",
+                    producer_kind: ProducerKind::Digest,
+                    producer_id: "flw_digest",
+                    audience_kind: AudienceKind::Record,
+                    audience_ref: None,
+                    ask_kind: AskKind::None,
+                    due: None,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: "Summary packet 2",
+                    source_conv: None,
+                    source_message_id: None,
+                    source_label: None,
+                    source_href: None,
+                    target_kind: None,
+                    target_id: None,
+                    parent_item_id: Some("ST-P"),
+                    child_item_id: Some("ST-C"),
+                    dedupe_key: None,
+                    now: 15,
+                },
+            )
+            .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?;
+            assert_ne!(n1, n2);
+            Ok::<_, steve_store::StoreError>((id, n1, n2))
         })
         .unwrap();
 
@@ -197,9 +259,11 @@ fn migration_184_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
     assert_eq!(parent.unwrap().backlog_initial, 50);
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].batch_no, 1);
-    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs.len(), 3);
     assert_eq!(outputs[0].id, ao1);
     assert_eq!(outputs[0].severity, AutoOutputSeverity::SecurityExposure);
+    assert_eq!(outputs[1].id, ao_null_1);
+    assert_eq!(outputs[2].id, ao_null_2);
     drop(store);
 
     // SQLite CHECK constraints reject invalid inferred_kind / blank headline directly.

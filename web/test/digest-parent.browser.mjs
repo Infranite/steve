@@ -20,7 +20,7 @@ const bots = [
 ]
 
 const baseItems = [
-  { id: "ST-800", ws: "ws_dg", no: 800, title: "对话整理 · 12-07", state: { kind: "active" }, cycle: 1, revision: 2, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: null, source: "digest_parent", parent: null, created: NOW - 40 * 60_000, updated: NOW - 2 * 60_000, goals: 0, tags: [], deps: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false, sessionIds: [] },
+  { id: "ST-800", ws: "ws_dg", no: 800, title: "对话整理 · 12-07", state: { kind: "active" }, cycle: 1, revision: 2, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "bot_digest", source: "digest_parent", parent: null, created: NOW - 40 * 60_000, updated: NOW - 2 * 60_000, goals: 0, tags: [], deps: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false, sessionIds: [] },
   { id: "ST-801", ws: "ws_dg", no: 801, title: "对话整理 · 第 1 批", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "bot_digest", source: "digest_batch", parent: { item: "ST-800" }, created: NOW - 35 * 60_000, updated: NOW - 20 * 60_000, goals: 0, tags: [], deps: [], plan_done: 1, plan_total: 1, detail_stamp: 0, has_branch: false, sessionIds: [] },
   { id: "ST-802", ws: "ws_dg", no: 802, title: "对话整理 · 第 2 批", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "bot_digest", source: "digest_batch", parent: { item: "ST-800" }, created: NOW - 15 * 60_000, updated: NOW - 60_000, goals: 0, tags: [], deps: [], plan_done: 0, plan_total: 1, detail_stamp: 0, has_branch: false, sessionIds: ["sess_802"] },
   { id: "ST-803", ws: "ws_dg", no: 803, title: "检查网关最近动作", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: null, bot_id: "bot_digest", source: "sched", parent: null, created: NOW - 12 * 60_000, updated: NOW - 30_000, goals: 0, tags: [], deps: [], plan_done: 0, plan_total: 1, detail_stamp: 0, has_branch: false, sessionIds: ["sess_803"] },
@@ -145,7 +145,7 @@ async function mountPage({ width = 1440, theme = "light", lang = "zh-CN" } = {})
         id: "ST-800",
         source: ["整理", "digest_parent"],
         cwd: null, branch: null, plan: [], goalsList: [], planRounds: [], timeline: [], artifacts: [], decisions: [], dependents: [], annotations: [],
-        origin: { kind: "digest_parent", label: "定期整理", text: "计划「对话整理」：12-07 当日汇总（54 段对话）", href: "#/auto?flow=flw_digest" },
+        origin_view: { kind: "digest_parent", label: "定期整理", text: "计划「对话整理」：12-07 当日汇总（54 段对话）", href: "#/auto?flow=flw_digest" },
         digest_rollup: {
           parent_item_id: "ST-800",
           flow_id: "flw_digest",
@@ -179,7 +179,7 @@ async function mountPage({ width = 1440, theme = "light", lang = "zh-CN" } = {})
         source: ["整理批次", "digest_batch"],
         parent: { item: "ST-800" },
         cwd: null, branch: null, plan: [], goalsList: [], planRounds: [], timeline: [], artifacts: [], decisions: [], dependents: [], annotations: [],
-        origin: { kind: "digest_batch", label: "整理批次", text: "计划「对话整理」 · 第 1 批：54 段对话待整理", href: "#/auto?flow=flw_digest" },
+        origin_view: { kind: "digest_batch", label: "整理批次", text: "计划「对话整理」 · 第 1 批：54 段对话待整理", href: "#/auto?flow=flw_digest" },
         digest_rollup: null,
         digest_batch: {
           child_item_id: "ST-801",
@@ -209,7 +209,7 @@ async function mountPage({ width = 1440, theme = "light", lang = "zh-CN" } = {})
         source: ["整理批次", "digest_batch"],
         parent: { item: "ST-800" },
         cwd: null, branch: null, plan: [], goalsList: [], planRounds: [], timeline: [], artifacts: [], decisions: [], dependents: [], annotations: [],
-        origin: { kind: "digest_batch", label: "定期整理", text: "计划「对话整理」：54 段对话待整理", href: "#/auto?flow=flw_digest" },
+        origin_view: { kind: "digest_batch", label: "定期整理", text: "计划「对话整理」：54 段对话待整理", href: "#/auto?flow=flw_digest" },
         digest_rollup: null,
         digest_batch: {
           child_item_id: "ST-802",
@@ -238,7 +238,7 @@ async function mountPage({ width = 1440, theme = "light", lang = "zh-CN" } = {})
         id: "ST-803",
         source: ["schedule", "flow_run"],
         cwd: "/tmp/wt", branch: null, plan: [], goalsList: [], planRounds: [], timeline: [], artifacts: [], decisions: [], dependents: [], annotations: [],
-        origin: { kind: "schedule", label: "定期整理", text: "计划「对话整理」：54 段对话待整理", href: "#/auto?flow=flw_digest" },
+        origin_view: { kind: "schedule", label: "定期整理", text: "计划「对话整理」：54 段对话待整理", href: "#/auto?flow=flw_digest" },
         digest_rollup: null,
         digest_batch: null,
         thread: { follow: false, origin_msg: null },

@@ -81,6 +81,20 @@ pub(super) fn exclude_analysis_reports(q: &mut SelectStatement, item_alias: &'st
     q.and_where(crate::github::has_analysis_report_link(item_alias).not());
 }
 
+/// Excludes rows whose joined `items` table (`item_alias`) is a `digest_batch_runs` child item.
+pub(super) fn exclude_digest_batches(q: &mut SelectStatement, item_alias: &'static str) {
+    q.and_where(
+        Expr::exists(
+            Query::select()
+                .expr(Expr::cust("1"))
+                .from("digest_batch_runs")
+                .and_where(Expr::col("child_item_id").equals((item_alias, "id")))
+                .take(),
+        )
+        .not(),
+    );
+}
+
 pub(super) fn token_sum(table: &'static str) -> Expr {
     Expr::col((table, "input"))
         .add(Expr::col((table, "output")))
@@ -97,6 +111,7 @@ impl<C: Read> ItemHistory<'_, C> {
             .and_where(Expr::col(("i", "kind")).eq("task"))
             .and_where(range(Expr::col(("i", "created")), scope));
         dimensions(&mut q, "i", scope);
+        exclude_digest_batches(&mut q, "i");
         self.0.all(&q, |r| Ok(r.get::<Json<_>>(0)?.0))
     }
 
@@ -109,6 +124,7 @@ impl<C: Read> ItemHistory<'_, C> {
             .and_where(Expr::col(("i", "archived")).eq(0_i64))
             .and_where(Expr::col(("i", "phase")).is_in(states.iter().copied()));
         dimensions(&mut q, "i", scope);
+        exclude_digest_batches(&mut q, "i");
         Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
     }
 }
@@ -142,6 +158,7 @@ impl<C: Read> MarkReads<'_, C> {
     pub fn work_changes(&mut self, scope: ReportScope<'_>, kind: &str) -> Result<Vec<MarkChange>> {
         let mut q = Self::changes_query(scope, kind);
         exclude_analysis_reports(&mut q, "i");
+        exclude_digest_batches(&mut q, "i");
         self.0
             .all(&q, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     }
@@ -160,6 +177,7 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(range(Expr::col(("s", "done_at")), scope));
         join_items(&mut q, "s", scope);
         exclude_analysis_reports(&mut q, "i");
+        exclude_digest_batches(&mut q, "i");
         self.0.all(&q, |r| {
             Ok(CompletedItem {
                 id: r.get(0)?,
@@ -184,6 +202,7 @@ impl<C: Read> ItemStats<'_, C> {
             .and_where(range(Expr::col(("s", "first_deliver")), scope))
             .and_where(Expr::col(("s", "first_pass")).is_not_null());
         join_items(&mut q, "s", scope);
+        exclude_digest_batches(&mut q, "i");
         self.0.all(&q, |r| r.get(0))
     }
 }
@@ -250,6 +269,7 @@ impl<C: Read> DecisionReads<'_, C> {
     pub fn work_reworks(&mut self, scope: ReportScope<'_>) -> Result<i64> {
         let mut q = self.reworks_query(scope);
         exclude_analysis_reports(&mut q, "i");
+        exclude_digest_batches(&mut q, "i");
         Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
     }
 }
@@ -276,6 +296,7 @@ impl<C: Read> TimelineReads<'_, C> {
     pub fn work_owner_messages(&mut self, scope: ReportScope<'_>) -> Result<i64> {
         let mut q = Self::owner_messages_query(scope);
         exclude_analysis_reports(&mut q, "i");
+        exclude_digest_batches(&mut q, "i");
         Ok(self.0.one(&q, |r| r.get(0))?.unwrap_or_default())
     }
 }
@@ -436,5 +457,206 @@ mod tests {
             !joined.contains("SCAN al"),
             "unexpected table scan on links:\n{joined}"
         );
+    }
+
+    #[test]
+    fn digest_batches_are_excluded_from_reports_and_views_while_parent_stays_included() {
+        use crate::digest::{NewBatchRun, NewDailyParent, batches_on};
+        use crate::statistics::ItemFacts;
+        use crate::{FlowRows, NewFlowRow, NewMark};
+        use steve_types::{ItemPhase, ItemSourceKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .bots()
+            .seed(
+                "steve",
+                true,
+                &crate::NewBot {
+                    name: "Steve".into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+        let lo = 1_793_491_200_000_i64;
+        let hi = lo + 86_400_000;
+        let parent = store
+            .items()
+            .create(
+                WS,
+                &crate::NewItem {
+                    title: "整理 · 12-07".into(),
+                    goal: "每日汇总".into(),
+                    bot_id: "steve".into(),
+                    phase: Some(ItemPhase::Active),
+                    source: Some(("定时整理".into(), ItemSourceKind::DigestParent)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let child = store
+            .items()
+            .create(
+                WS,
+                &crate::NewItem {
+                    title: "整理 · 12-07 · 第 1 批".into(),
+                    goal: "第 1 批".into(),
+                    bot_id: "steve".into(),
+                    phase: Some(ItemPhase::Active),
+                    source: Some(("整理批次".into(), ItemSourceKind::DigestBatch)),
+                    parent: Some(crate::Parent {
+                        item: Some(Some(parent.id.clone())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let parent_created = parent.created;
+        let child_created = child.created;
+        let created_lo = std::cmp::min(std::cmp::min(parent_created, child_created), lo) - 10;
+        let created_hi = std::cmp::max(std::cmp::max(parent_created, child_created), hi) + 10_000;
+        let scope = ReportScope {
+            ws: WS,
+            lo: created_lo,
+            hi: created_hi,
+            project: None,
+            bot: None,
+        };
+
+        store
+            .write(|w| -> crate::Result<()> {
+                FlowRows(w).create(&NewFlowRow {
+                    id: "flw_digest",
+                    ws: WS,
+                    actor: "steve",
+                    kind: "schedule",
+                    name: "对话整理",
+                    description: "",
+                    enabled: true,
+                    graph: &serde_json::json!({}),
+                    origin: "sched",
+                    origin_label: "sched",
+                    schedule: None,
+                    now: lo + 10,
+                })?;
+                let _ = batches_on(w).insert_daily_parent(&NewDailyParent {
+                    ws: WS,
+                    flow_id: "flw_digest",
+                    local_day: "2026-12-07",
+                    parent_item_id: &parent.id,
+                    schedule_name: "对话整理",
+                    backlog_initial: 5,
+                    now: lo + 20,
+                })?;
+                batches_on(w).insert_batch_run(&NewBatchRun {
+                    child_item_id: &child.id,
+                    parent_item_id: &parent.id,
+                    ws: WS,
+                    flow_id: "flw_digest",
+                    flow_run_id: "run_1",
+                    batch_no: 1,
+                    backlog_at_start: 5,
+                    now: lo + 30,
+                })?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store
+                .read(|r| ItemHistory(r).open_tasks(scope, &["active"]))
+                .unwrap(),
+            1
+        );
+
+        store
+            .write(|w| -> crate::Result<()> {
+                crate::lifecycle_write_in(
+                    w,
+                    &parent.id,
+                    &crate::LifecycleWrite {
+                        phase: ItemPhase::Closed,
+                        outcome: Some("completed".into()),
+                        closed_at: Some(lo + 5_000),
+                        ..Default::default()
+                    },
+                )?;
+                crate::lifecycle_write_in(
+                    w,
+                    &child.id,
+                    &crate::LifecycleWrite {
+                        phase: ItemPhase::Closed,
+                        outcome: Some("completed".into()),
+                        closed_at: Some(lo + 4_000),
+                        ..Default::default()
+                    },
+                )?;
+                for (id, created, done_at, lead) in [
+                    (&parent.id, parent_created, lo + 5_000, 5_000_i64),
+                    (&child.id, child_created, lo + 4_000, 4_000_i64),
+                ] {
+                    ItemStats(w).put(
+                        WS,
+                        id,
+                        &ItemFacts {
+                            created,
+                            done_at: Some(done_at),
+                            lead_ms: Some(lead),
+                            ..Default::default()
+                        },
+                        done_at,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        for (id, done_at) in [(&parent.id, lo + 5_000), (&child.id, lo + 4_000)] {
+            store
+                .stats()
+                .mark_add(&NewMark {
+                    workspace_id: WS.into(),
+                    item_id: id.clone(),
+                    ts: done_at,
+                    kind: "status".into(),
+                    from_v: Some("active".into()),
+                    to_v: Some("completed".into()),
+                    actor: "steve".into(),
+                    r#ref: None,
+                    detail: serde_json::json!({}),
+                })
+                .unwrap();
+        }
+
+        store
+            .read(|r| -> crate::Result<()> {
+                let sources = ItemHistory(r).created_sources(scope)?;
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0][1], "digest_parent");
+
+                let completed = ItemStats(r).completed(scope)?;
+                assert_eq!(completed.len(), 1);
+                assert_eq!(completed[0].id, parent.id);
+
+                let created_at = ItemHistory(r).created_at(scope)?;
+                assert_eq!(created_at.len(), 1);
+
+                let leads = ItemStats(r).completed_leads(scope)?;
+                assert_eq!(leads, vec![(lo + 5_000, 5_000)]);
+
+                let views = ItemStats(r).item_views(scope, None)?;
+                assert_eq!(views.len(), 1);
+                assert_eq!(views[0].id, parent.id);
+                Ok(())
+            })
+            .unwrap();
     }
 }

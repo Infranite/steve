@@ -107,7 +107,7 @@ export type RItemDetail = { id: string; source?: [string, string]; cwd?: string 
   annotations?: RAnnotation[]
   /** the item came from the main conversation (thread-routing §5): whether it reports back there */
   thread?: { follow: boolean; origin_msg: string } | null
-  origin?: import("@/gen").ItemOrigin | null
+  origin_view?: import("@/gen").ItemOriginView | null
   digest_rollup?: import("@/gen").DigestRollup | null
   digest_batch?: import("@/gen").DigestBatchSummary | null }
 /** a message waiting for the session's next turn */

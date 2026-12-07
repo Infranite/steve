@@ -337,7 +337,7 @@ fn bindings_match() {
         AutoOutputSeverity,
         InferredTodoKind,
         AutoOutput,
-        ItemOrigin,
+        ItemOriginView,
         DigestInputConv,
         DigestRollupProgress,
         DigestRollupNeedsOwner,
