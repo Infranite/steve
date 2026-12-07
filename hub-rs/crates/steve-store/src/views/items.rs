@@ -589,14 +589,6 @@ impl<C: Read> ItemViews<'_, C> {
         Ok(Some(ItemText { plan, goals_list }))
     }
 
-    pub fn hot(&mut self) -> Result<Vec<ItemView>> {
-        let rows = self.0.all(
-            select().and_where(Expr::col(Alias::new("archived")).eq(false)),
-            row,
-        )?;
-        hydrate(self.0, rows)
-    }
-
     /// Reads hot items while isolating corrupt `items.source` rows into [`ItemViewBatch::skipped`]
     /// so one bad row never blocks startup snapshot loading.
     pub fn hot_isolated(&mut self) -> Result<ItemViewBatch> {

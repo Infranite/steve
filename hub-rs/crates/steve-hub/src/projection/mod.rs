@@ -458,7 +458,9 @@ mod tests {
             }
             let snapshot = f.p.snapshot(ws).await.unwrap();
             let snap = snapshot.views.item.unwrap();
-            let read = f.store.read(|r| r.item_views().hot()).unwrap();
+            let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+            assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+            let read = batch.views;
             assert_eq!(snap, read, "full read at sequence {sequence}");
 
             // The stream can still have older patches in flight when the snapshot is returned.
@@ -1259,7 +1261,9 @@ mod tests {
             })
             .unwrap();
         let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
-        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+        assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+        let hot = batch.views;
         assert_eq!(
             snap, hot,
             "snapshot after record_dispatch matches hot store"
@@ -1272,7 +1276,9 @@ mod tests {
                 .unwrap()
         );
         let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
-        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+        assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+        let hot = batch.views;
         assert_eq!(snap, hot, "snapshot after unfollow matches hot store");
         assert_eq!(f.p.reconcile().await, Some(0));
 

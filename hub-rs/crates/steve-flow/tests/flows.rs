@@ -923,7 +923,7 @@ async fn item_link_on_closed_item_ignores_or_falls_back_without_failing() {
             title: "Original work",
             bot: "steve",
             project: None,
-            source: &json!(["GitHub", "sig"]),
+            source: ("GitHub", steve_types::ItemSourceKind::Sig),
             requester: None,
             tag_ids: &[],
             propose: false,

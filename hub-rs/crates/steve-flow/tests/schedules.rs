@@ -1820,7 +1820,7 @@ async fn report_skips_model_when_nothing_changed_and_runs_only_on_changes() {
             title: "修复告警",
             bot: "steve",
             project: None,
-            source: &json!({"kind": "chat"}),
+            source: ("对话", steve_types::ItemSourceKind::Chat),
             requester: Some(ME),
             tag_ids: &[],
             propose: false,

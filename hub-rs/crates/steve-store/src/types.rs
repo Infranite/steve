@@ -109,7 +109,7 @@ pub struct Release {
 }
 
 /// Parses a stored `items.source` JSON tuple `["label", "code"]` strictly into a typed `ItemSourceKind`.
-pub(crate) fn parse_item_source_json(
+pub fn parse_item_source_json(
     raw: &str,
 ) -> std::result::Result<(String, steve_types::ItemSourceKind), crate::ItemSourceError> {
     let (label, code): (String, String) =

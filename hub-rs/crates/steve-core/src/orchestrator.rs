@@ -1660,16 +1660,6 @@ pub(crate) fn goal_line(source: &(String, steve_types::ItemSourceKind), goal: &s
     }
 }
 
-/// Whether an item's `source.1` kind uses inline untrusted fences (`UNTRUSTED_OPEN`..`UNTRUSTED_CLOSE`)
-/// to separate trusted user/flow instructions from embedded external data (matching [`goal_line`]).
-/// Ordinary user items (`chat`, `manual`, `schedule`) keep literal text verbatim; whole-goal
-/// external sources (`mail`, etc.) are quoted in full by [`goal_line`].
-pub fn supports_inline_untrusted_fences(source_kind: &str) -> bool {
-    source_kind
-        .parse::<steve_types::ItemSourceKind>()
-        .is_ok_and(steve_types::ItemSourceKind::supports_inline_untrusted_fences)
-}
-
 /// Separation of a stored item goal into trusted user/flow text and untrusted external blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalTrustParts {

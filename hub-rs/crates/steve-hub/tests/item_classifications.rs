@@ -308,10 +308,16 @@ async fn item_wait_decision_matches_open_decisions_and_updates_live() {
     let (live, dec) = tokio::join!(stream, dec);
     assert!(has_wait(&live, "decision"));
 
-    let (open_decisions, store_hot) = e
+    let (open_decisions, hot_batch) = e
         .store
-        .read(|r| Ok::<_, StoreError>((r.decision_views().open()?, r.item_views().hot()?)))
+        .read(|r| Ok::<_, StoreError>((r.decision_views().open()?, r.item_views().hot_isolated()?)))
         .unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_batch.skipped
+    );
+    let store_hot = hot_batch.views;
     assert!(open_decisions.iter().any(|d| d.id.as_str() == dec.id));
     let store_item = store_hot
         .into_iter()
@@ -336,10 +342,16 @@ async fn item_wait_decision_matches_open_decisions_and_updates_live() {
     let (live2, _) = tokio::join!(stream2, dismiss);
     assert!(!has_wait(&live2, "decision"));
 
-    let (open_after, hot_after) = e
+    let (open_after, hot_after_batch) = e
         .store
-        .read(|r| Ok::<_, StoreError>((r.decision_views().open()?, r.item_views().hot()?)))
+        .read(|r| Ok::<_, StoreError>((r.decision_views().open()?, r.item_views().hot_isolated()?)))
         .unwrap();
+    assert!(
+        hot_after_batch.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_after_batch.skipped
+    );
+    let hot_after = hot_after_batch.views;
     assert!(
         open_after
             .iter()
@@ -480,10 +492,16 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
         .expect("stored item")
         .cwd
         .is_none();
-    let (open_sessions, hot_views) = e
+    let (open_sessions, hot_batch) = e
         .store
-        .read(|r| Ok::<_, StoreError>((r.session_views().hot()?, r.item_views().hot()?)))
+        .read(|r| Ok::<_, StoreError>((r.session_views().hot()?, r.item_views().hot_isolated()?)))
         .unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_batch.skipped
+    );
+    let hot_views = hot_batch.views;
     assert!(raw_cwd_is_null);
     assert!(open_sessions.iter().any(|s| {
         s.item_id.as_ref().map(|id| id.as_str()) == Some(item.id.as_str()) && s.status != "ended"
@@ -1035,10 +1053,16 @@ async fn item_wait_queued_matches_all_non_ended_sessions_and_updates_live() {
     assert!(has_wait(&live, "queued"));
 
     // Parity with SessionView.queued sum across all non-ended sessions for this item.
-    let (sess_views, hot_items) = e
+    let (sess_views, hot_batch) = e
         .store
-        .read(|r| Ok::<_, StoreError>((r.session_views().hot()?, r.item_views().hot()?)))
+        .read(|r| Ok::<_, StoreError>((r.session_views().hot()?, r.item_views().hot_isolated()?)))
         .unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_batch.skipped
+    );
+    let hot_items = hot_batch.views;
     let q_rows = e.store.queued().list(&s1.id).unwrap();
     let total_q: u32 = sess_views
         .iter()
@@ -1211,12 +1235,12 @@ async fn item_source_kind_parity_and_strict_rejection() {
         .unwrap();
     id_by_kind.insert(ItemSourceKind::Workflow, wf_item.id.clone());
 
-    // 3. Parity across Store `ItemViews::{hot, archived}`, `/api/snapshot`, `/api/views/page`, and stats.
-    let (hot, (arch, _)) = e
+    // 3. Parity across Store `ItemViews::{hot_isolated, archived}`, `/api/snapshot`, `/api/views/page`, and stats.
+    let (hot_batch, (arch, _)) = e
         .store
         .read(|r| {
             Ok::<_, StoreError>((
-                r.item_views().hot()?,
+                r.item_views().hot_isolated()?,
                 r.item_views().archived(
                     WS,
                     &steve_store::views::Page {
@@ -1227,6 +1251,12 @@ async fn item_source_kind_parity_and_strict_rejection() {
             ))
         })
         .unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped hot items: {:?}",
+        hot_batch.skipped
+    );
+    let hot = hot_batch.views;
     let (_, snap_items) = e.item_snapshot().await;
     let snap_views: HashMap<String, Value> = snap_items
         .into_iter()
@@ -1308,8 +1338,13 @@ async fn item_source_kind_parity_and_strict_rejection() {
     );
     let item_err = e.store.items().get(&target_id);
     assert!(
-        item_err.is_err(),
-        "expected Item::from_row to reject corrupt source: {item_err:?}"
+        matches!(
+            item_err,
+            Err(StoreError::InvalidItemSource(
+                steve_store::ItemSourceError::UnknownKind { ref code }
+            )) if code == "mystery"
+        ),
+        "expected InvalidItemSource(UnknownKind) on Item::from_row: {item_err:?}"
     );
     let (status, err_body) = e
         .call(
@@ -1318,9 +1353,16 @@ async fn item_source_kind_parity_and_strict_rejection() {
             None,
         )
         .await;
-    assert!(
-        status >= 400,
-        "expected HTTP error on corrupt source, got {status}: {err_body}"
+    assert_eq!(
+        status, 400,
+        "expected HTTP 400 on corrupt source in /api/views, got {status}: {err_body}"
+    );
+    let (item_status, item_err_body) = e
+        .call("GET", &format!("/api/items/{target_id}"), None)
+        .await;
+    assert_eq!(
+        item_status, 400,
+        "expected HTTP 400 on corrupt source in /api/items/:id, got {item_status}: {item_err_body}"
     );
 }
 
@@ -1646,15 +1688,19 @@ async fn projection_isolates_corrupt_item_source_rows_without_stalling() {
     };
     assert!(items.iter().any(|v| v["id"] == good_after.id));
 
-    // Strict GET /api/views?kind=item&ids=... still errors on a directly requested corrupt item.
-    let (status, _) = e
+    // Strict GET /api/views?kind=item&ids=... and GET /api/items/:id return HTTP 400 on corrupt items.
+    let (status, err_body) = e
         .call(
             "GET",
             &format!("/api/views?kind=item&ids={}", bad_unknown.id),
             None,
         )
         .await;
-    assert!(status >= 400);
+    assert_eq!(status, 400, "views error body: {err_body}");
+    let (item_status, item_err_body) = e
+        .call("GET", &format!("/api/items/{}", bad_unknown.id), None)
+        .await;
+    assert_eq!(item_status, 400, "item error body: {item_err_body}");
 
     let prom = steve_hub::metrics::render().expect("metrics installed");
     assert!(
@@ -1672,5 +1718,654 @@ async fn projection_isolates_corrupt_item_source_rows_without_stalling() {
                 && line.contains("reason=\"invalid_source_json\"")
         }),
         "missing invalid_source_json counter in metrics:\n{prom}"
+    );
+}
+
+// Guard against raw SQL test fixtures writing invalid `items.source` values (such as `'[]'` or
+// `'{"kind":"chat"}'`) that bypass typed `NewItem`/`FixtureItem` helpers and panic at read time.
+
+const TYPED_ITEM_SOURCE_INSERT_ALLOWLIST: &[&str] = &[
+    "steve-store/src/repo/items.rs",
+    "steve-store/src/testkit/flow.rs",
+];
+
+const ITEM_SOURCE_UPDATE_ALLOWLIST: &[&str] = &["steve-store/src/testkit/hub/views.rs"];
+
+fn extract_rust_string_literals(src: &str) -> Vec<(usize, String)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    let newline_offsets: Vec<usize> = src
+        .bytes()
+        .enumerate()
+        .filter_map(|(idx, b)| (b == b'\n').then_some(idx))
+        .collect();
+    let line_of = |offset: usize| newline_offsets.partition_point(|&nl| nl < offset) + 1;
+
+    while i < n {
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Check raw string prefix (`r`, `br`, `cr`) only at identifier boundary.
+        let at_ident_boundary =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_ident_boundary {
+            let prefix_len = if bytes[i] == b'r' {
+                1
+            } else if i + 1 < n && (bytes[i] == b'b' || bytes[i] == b'c') && bytes[i + 1] == b'r' {
+                2
+            } else {
+                0
+            };
+            if prefix_len > 0 {
+                let mut j = i + prefix_len;
+                let mut hashes = 0usize;
+                while j < n && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    let line = line_of(i);
+                    j += 1;
+                    let start = j;
+                    while j < n {
+                        if bytes[j] == b'"'
+                            && j + hashes < n
+                            && bytes[j + 1..=j + hashes].iter().all(|&b| b == b'#')
+                        {
+                            out.push((line, src[start..j].to_owned()));
+                            j += 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
+                i += 1;
+            }
+        }
+
+        // Skip character literals (including `'"'`, `'\''`, `'\\'`, `'我'`) without confusing lifetimes.
+        if bytes[i] == b'\'' {
+            if i + 1 < n && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j < n {
+                    j += 1;
+                    while j < n && bytes[j] != b'\'' {
+                        if bytes[j] == b'\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            } else if i + 1 < n
+                && let Some(ch) = src[i + 1..].chars().next()
+                && ch != '\''
+            {
+                let close = i + 1 + ch.len_utf8();
+                if close < n && bytes[close] == b'\'' {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            let line = line_of(i);
+            i += 1;
+            let mut literal = String::new();
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i >= n {
+                        break;
+                    }
+                    match bytes[i] {
+                        b'n' => {
+                            literal.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            literal.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            literal.push('\t');
+                            i += 1;
+                        }
+                        b'0' => {
+                            literal.push('\0');
+                            i += 1;
+                        }
+                        b'\\' | b'"' | b'\'' => {
+                            literal.push(bytes[i] as char);
+                            i += 1;
+                        }
+                        b'\n' => {
+                            i += 1;
+                            while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                                i += 1;
+                            }
+                        }
+                        other => {
+                            literal.push('\\');
+                            literal.push(other as char);
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                literal.push(ch);
+                i += ch.len_utf8();
+            }
+            out.push((line, literal));
+            continue;
+        }
+
+        i += 1;
+    }
+    out
+}
+
+fn is_sql_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws_and_sql_comments(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    loop {
+        while pos < n && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos + 1 < n && bytes[pos] == b'-' && bytes[pos + 1] == b'-' {
+            pos += 2;
+            while pos < n && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos += 2;
+            while pos + 1 < n && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            pos = (pos + 2).min(n);
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+fn match_sql_keyword(s: &str, pos: usize, kw: &str) -> Option<usize> {
+    if pos > 0 && is_sql_ident_byte(s.as_bytes()[pos - 1]) {
+        return None;
+    }
+    let end = pos + kw.len();
+    let slice = s.get(pos..end)?;
+    if !slice.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    if end < s.len() && is_sql_ident_byte(s.as_bytes()[end]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn match_sql_items_table(s: &str, pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let quote = bytes.get(pos).copied().filter(|b| matches!(b, b'`' | b'"'));
+    let word_start = if quote.is_some() { pos + 1 } else { pos };
+    if quote.is_none() && pos > 0 && is_sql_ident_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let word_end = word_start + 5;
+    if !s.get(word_start..word_end)?.eq_ignore_ascii_case("items") {
+        return None;
+    }
+    if let Some(q) = quote {
+        if bytes.get(word_end).copied() != Some(q) {
+            return None;
+        }
+        return Some(word_end + 1);
+    }
+    if word_end < bytes.len() && is_sql_ident_byte(bytes[word_end]) {
+        return None;
+    }
+    Some(word_end)
+}
+
+fn skip_sql_single_quoted(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_sql_double_quoted(bytes: &[u8], mut i: usize) -> usize {
+    let q = bytes[i];
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == q {
+            if i + 1 < bytes.len() && bytes[i + 1] == q {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn read_paren_body(s: &str, open_pos: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_pos).copied() != Some(b'(') {
+        return None;
+    }
+    let mut i = open_pos + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => i = skip_sql_single_quoted(bytes, i),
+            b'"' | b'`' => i = skip_sql_double_quoted(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[open_pos + 1..i], i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => i = skip_sql_single_quoted(bytes, i),
+            b'"' | b'`' => i = skip_sql_double_quoted(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn decode_sql_string_literal(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' {
+        return None;
+    }
+    let end = skip_sql_single_quoted(bytes, 0);
+    if end != bytes.len() || bytes[end - 1] != b'\'' {
+        return None;
+    }
+    Some(trimmed[1..end - 1].replace("''", "'"))
+}
+
+fn normalize_sql_col(col: &str) -> String {
+    col.trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .to_ascii_lowercase()
+}
+
+fn check_sql_item_sources(
+    rel_path: &str,
+    line: usize,
+    sql: &str,
+    checked_literals: &mut usize,
+    violations: &mut Vec<String>,
+) {
+    let bytes = sql.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(after_ins) =
+            match_sql_keyword(sql, pos, "INSERT").or_else(|| match_sql_keyword(sql, pos, "REPLACE"))
+        {
+            let is_replace = sql[pos..after_ins].eq_ignore_ascii_case("REPLACE");
+            let mut cur = skip_ws_and_sql_comments(sql, after_ins);
+            if !is_replace && let Some(after_or) = match_sql_keyword(sql, cur, "OR") {
+                cur = skip_ws_and_sql_comments(sql, after_or);
+                while cur < bytes.len() && is_sql_ident_byte(bytes[cur]) {
+                    cur += 1;
+                }
+                cur = skip_ws_and_sql_comments(sql, cur);
+            }
+            if let Some(after_into) = match_sql_keyword(sql, cur, "INTO") {
+                cur = skip_ws_and_sql_comments(sql, after_into);
+                if let Some(after_table) = match_sql_items_table(sql, cur) {
+                    cur = skip_ws_and_sql_comments(sql, after_table);
+                    if let Some((cols_body, after_cols)) = read_paren_body(sql, cur) {
+                        let cols = split_top_level_commas(cols_body);
+                        let source_idx = cols.iter().position(|c| normalize_sql_col(c) == "source");
+                        cur = skip_ws_and_sql_comments(sql, after_cols);
+                        if let Some(idx) = source_idx {
+                            if let Some(mut vpos) = match_sql_keyword(sql, cur, "VALUES") {
+                                loop {
+                                    vpos = skip_ws_and_sql_comments(sql, vpos);
+                                    let Some((row_body, after_row)) = read_paren_body(sql, vpos)
+                                    else {
+                                        violations.push(format!(
+                                            "{rel_path}:{line}: expected VALUES (...) tuple for items INSERT: {sql:?}"
+                                        ));
+                                        break;
+                                    };
+                                    let fields = split_top_level_commas(row_body);
+                                    let Some(expr) = fields.get(idx).copied() else {
+                                        violations.push(format!(
+                                            "{rel_path}:{line}: items INSERT tuple missing source column #{idx}: ({row_body})"
+                                        ));
+                                        vpos = skip_ws_and_sql_comments(sql, after_row);
+                                        if bytes.get(vpos).copied() == Some(b',') {
+                                            vpos += 1;
+                                            continue;
+                                        }
+                                        break;
+                                    };
+                                    if let Some(decoded) = decode_sql_string_literal(expr) {
+                                        *checked_literals += 1;
+                                        if let Err(err) =
+                                            steve_store::parse_item_source_json(&decoded)
+                                        {
+                                            violations.push(format!(
+                                                "{rel_path}:{line}: invalid items.source SQL literal {expr}: {err} (expected [\"label\",\"<code>\"] matching ItemSourceKind)"
+                                            ));
+                                        }
+                                    } else if !TYPED_ITEM_SOURCE_INSERT_ALLOWLIST
+                                        .contains(&rel_path)
+                                    {
+                                        violations.push(format!(
+                                            "{rel_path}:{line}: dynamic items.source {expr} outside allowlist; pass typed ItemSourceKind or literal [\"label\",\"<code>\"]"
+                                        ));
+                                    }
+                                    vpos = skip_ws_and_sql_comments(sql, after_row);
+                                    if bytes.get(vpos).copied() == Some(b',') {
+                                        vpos += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                pos = vpos;
+                                continue;
+                            } else {
+                                violations.push(format!(
+                                    "{rel_path}:{line}: INSERT INTO items(...) with `source` must use explicit VALUES (...) (got {sql:?})"
+                                ));
+                            }
+                        }
+                        pos = cur;
+                        continue;
+                    } else if match_sql_keyword(sql, cur, "VALUES").is_some() {
+                        violations.push(format!(
+                            "{rel_path}:{line}: columnless items INSERT ... VALUES (...) is forbidden; list columns explicitly"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(after_upd) = match_sql_keyword(sql, pos, "UPDATE") {
+            let mut cur = skip_ws_and_sql_comments(sql, after_upd);
+            if let Some(after_or) = match_sql_keyword(sql, cur, "OR") {
+                cur = skip_ws_and_sql_comments(sql, after_or);
+                while cur < bytes.len() && is_sql_ident_byte(bytes[cur]) {
+                    cur += 1;
+                }
+                cur = skip_ws_and_sql_comments(sql, cur);
+            }
+            if let Some(after_table) = match_sql_items_table(sql, cur) {
+                cur = skip_ws_and_sql_comments(sql, after_table);
+                if let Some(after_set) = match_sql_keyword(sql, cur, "SET") {
+                    let set_start = skip_ws_and_sql_comments(sql, after_set);
+                    let mut depth = 0usize;
+                    let mut i = set_start;
+                    let mut set_end = bytes.len();
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\'' => i = skip_sql_single_quoted(bytes, i),
+                            b'"' | b'`' => i = skip_sql_double_quoted(bytes, i),
+                            b'(' => {
+                                depth += 1;
+                                i += 1;
+                            }
+                            b')' => {
+                                depth = depth.saturating_sub(1);
+                                i += 1;
+                            }
+                            b';' if depth == 0 => {
+                                set_end = i;
+                                break;
+                            }
+                            _ if depth == 0
+                                && (match_sql_keyword(sql, i, "WHERE").is_some()
+                                    || match_sql_keyword(sql, i, "RETURNING").is_some()
+                                    || match_sql_keyword(sql, i, "FROM").is_some()) =>
+                            {
+                                set_end = i;
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    for assign in split_top_level_commas(&sql[set_start..set_end]) {
+                        if let Some((lhs, rhs)) = assign.split_once('=')
+                            && normalize_sql_col(lhs) == "source"
+                        {
+                            let rhs = rhs.trim();
+                            if let Some(decoded) = decode_sql_string_literal(rhs) {
+                                *checked_literals += 1;
+                                if let Err(err) = steve_store::parse_item_source_json(&decoded) {
+                                    violations.push(format!(
+                                        "{rel_path}:{line}: invalid items UPDATE (source = {rhs}): {err}"
+                                    ));
+                                }
+                            } else if !ITEM_SOURCE_UPDATE_ALLOWLIST.contains(&rel_path) {
+                                violations.push(format!(
+                                    "{rel_path}:{line}: dynamic items UPDATE (source = {rhs}) outside allowlist"
+                                ));
+                            }
+                        }
+                    }
+                    pos = set_end;
+                    continue;
+                }
+            }
+        }
+
+        pos += 1;
+    }
+}
+
+fn walk_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "target" || name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            walk_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn raw_item_source_sql_in_fixtures_and_tests_decodes_as_item_source_kind() {
+    // Self-check the SQL guard against regressions (`'[]'`, `'{"kind":"chat"}'`, multi-row, etc.)
+    // without embedding contiguous SQL table patterns that would self-trigger the workspace scan.
+    let bad_samples = [
+        concat!(
+            "INSERT INTO ",
+            "items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-2', 'default', 99, 'x', 'closed', '[]', 1, 1)"
+        ),
+        concat!(
+            "INSERT INTO ",
+            "items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-1', 'default', 1, 'x', 'active', '{\"kind\":\"chat\"}', 1, 1)"
+        ),
+        concat!(
+            "INSERT INTO ",
+            "items(id, source, created) VALUES ('a', '[\"对话\",\"chat\"]', 1), ('b', '[\"x\",\"bogus\"]', 2)"
+        ),
+        concat!(
+            "INSERT INTO ",
+            "items(id, no, source) VALUES (?1, (SELECT coalesce(max(no), 0) + 1 FROM items), '[]')"
+        ),
+        concat!("INSERT INTO ", "items(id, source) VALUES ('x', ?)"),
+        concat!("INSERT INTO ", "items VALUES ('x', '[]')"),
+        concat!(
+            "UPDATE ",
+            "items SET title = 'ok', source = '[]' WHERE id = 'x'"
+        ),
+    ];
+    for sample in bad_samples {
+        let mut count = 0usize;
+        let mut errs = Vec::new();
+        check_sql_item_sources("self-test.rs", 1, sample, &mut count, &mut errs);
+        assert!(
+            !errs.is_empty(),
+            "expected SQL guard to reject bad sample: {sample}"
+        );
+    }
+
+    let good_samples = [
+        concat!(
+            "INSERT INTO ",
+            "items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-2', 'default', 99, 'x', 'closed', '[\"手动\",\"manual\"]', 1, 1), ('ST-3', 'default', 100, 'y', 'closed', '[\"协作工作\",\"workflow\"]', 1, 1)"
+        ),
+        concat!(
+            "INSERT INTO ",
+            "items(id, workspace_id, no, title, phase, created, updated) VALUES ('ST-1', 'default', 1, 'ok', 'active', 1, 1)"
+        ),
+    ];
+    for sample in good_samples {
+        let mut count = 0usize;
+        let mut errs = Vec::new();
+        check_sql_item_sources("self-test.rs", 1, sample, &mut count, &mut errs);
+        assert!(
+            errs.is_empty(),
+            "expected SQL guard to accept valid sample {sample}: {errs:?}"
+        );
+    }
+
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hub-rs/crates dir");
+    let mut files = Vec::new();
+    walk_rs_files(crates_dir, &mut files);
+    files.sort();
+    assert!(
+        files.len() > 20,
+        "expected full hub-rs/crates scan, found only {} files",
+        files.len()
+    );
+
+    let mut checked_literals = 0usize;
+    let mut violations = Vec::new();
+    for path in &files {
+        let rel_path = path
+            .strip_prefix(crates_dir)
+            .expect("relative to crates_dir")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(path).expect("read rust source");
+        for (line, lit) in extract_rust_string_literals(&src) {
+            check_sql_item_sources(
+                &rel_path,
+                line,
+                &lit,
+                &mut checked_literals,
+                &mut violations,
+            );
+        }
+    }
+
+    assert!(
+        checked_literals >= 15,
+        "expected >= 15 SQL items.source literals verified across fixtures/tests, got {checked_literals}"
+    );
+    assert!(
+        violations.is_empty(),
+        "found invalid raw SQL items.source writes:\n{}",
+        violations.join("\n")
     );
 }

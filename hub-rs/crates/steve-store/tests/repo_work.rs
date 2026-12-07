@@ -218,7 +218,12 @@ fn item_json_shape() {
         ("派生".to_string(), steve_types::ItemSourceKind::Fork)
     );
     steve_store::testkit::hub::views::set_item_source_json(s, "ST-1", "").unwrap();
-    assert!(s.items().get("ST-1").is_err());
+    assert!(matches!(
+        s.items().get("ST-1"),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -1622,14 +1627,19 @@ fn item_source_typing_strict_row_and_isolated_view_reads() {
     steve_store::testkit::hub::views::set_item_source_json(s, &bad_json.id, "not-json").unwrap();
 
     // Direct Item::from_row must fail strictly instead of falling back to "chat".
-    assert!(s.items().get(&bad_unknown.id).is_err());
-    assert!(s.items().get(&bad_json.id).is_err());
-
-    // Direct strict ItemViews::{hot, of} still reject corrupt rows.
     assert!(matches!(
-        s.read(|r| r.item_views().hot()),
-        Err(StoreError::InvalidItemSource(_))
+        s.items().get(&bad_unknown.id),
+        Err(StoreError::InvalidItemSource(ItemSourceError::UnknownKind { ref code }))
+            if code == "mystery"
     ));
+    assert!(matches!(
+        s.items().get(&bad_json.id),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
+
+    // Direct strict ItemViews::of still rejects corrupt rows.
     assert!(matches!(
         s.read(|r| r.item_views().of(WS, std::slice::from_ref(&bad_json.id))),
         Err(StoreError::InvalidItemSource(

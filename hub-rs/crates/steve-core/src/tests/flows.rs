@@ -2460,11 +2460,6 @@ fn revise_goal_preserves_untrusted_fences_and_fails_closed() {
         .revise_goal_with_trust(&plain_item.id, "改成 Python 脚本", "me", true)
         .unwrap();
     assert_eq!(k.db().goal(&plain_item.id).unwrap(), "改成 Python 脚本");
-    assert!(!crate::supports_inline_untrusted_fences("chat"));
-    assert!(!crate::supports_inline_untrusted_fences("manual"));
-    assert!(!crate::supports_inline_untrusted_fences("mail"));
-    assert!(crate::supports_inline_untrusted_fences("sig"));
-    assert!(crate::supports_inline_untrusted_fences("chan"));
 
     // 7) Whole-external source (`mail`) never splits inline markers on revision; `goal_line`
     //    always quotes the entire goal unconditionally.
