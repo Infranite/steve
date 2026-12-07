@@ -5644,6 +5644,7 @@ mod tests {
     struct StagingDiscovery {
         base: Arc<FakeNode>,
         phase: Mutex<String>,
+        op_phases: Mutex<HashMap<String, String>>,
         outcome_error: Mutex<Option<String>>,
         outcome_failure: Mutex<Option<NodeUpgradeFailure>>,
         staged_ask: Mutex<Option<NodeUpgrade>>,
@@ -5701,7 +5702,19 @@ mod tests {
         }
         async fn upgrade_switch(&self, s: UpgradeSwitch) -> ApiResult<NodeUpgradeState> {
             if s.abandon {
-                *self.phase.lock().unwrap() = "abandoned".into();
+                self.op_phases
+                    .lock()
+                    .unwrap()
+                    .insert(s.operation.as_str().to_string(), "abandoned".into());
+                if self
+                    .staged_ask
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|a| a.operation == s.operation)
+                {
+                    *self.phase.lock().unwrap() = "abandoned".into();
+                }
                 return Ok(NodeUpgradeState {
                     operation: s.operation,
                     phase: "abandoned".into(),
@@ -5725,9 +5738,16 @@ mod tests {
             })
         }
         async fn upgrade_status(&self, op: OperationId) -> ApiResult<NodeUpgradeState> {
+            let phase = self
+                .op_phases
+                .lock()
+                .unwrap()
+                .get(op.as_str())
+                .cloned()
+                .unwrap_or_else(|| self.phase.lock().unwrap().clone());
             Ok(NodeUpgradeState {
                 operation: op,
-                phase: self.phase.lock().unwrap().clone(),
+                phase,
                 version: "2.0.0".into(),
                 previous: Some("1.0.0".into()),
                 error: self.outcome_error.lock().unwrap().clone(),
@@ -5786,6 +5806,7 @@ mod tests {
         let disc = Arc::new(StagingDiscovery {
             base,
             phase: Mutex::new("staging".into()),
+            op_phases: Mutex::new(HashMap::new()),
             outcome_error: Mutex::new(None),
             outcome_failure: Mutex::new(None),
             staged_ask: Mutex::new(None),
@@ -6853,14 +6874,15 @@ mod tests {
             async move {
                 let started = std::time::Instant::now();
                 loop {
-                    if let Some(row) = up.row(&op).await
-                        && UPGRADE_DONE.contains(&row.phase.as_str())
+                    let row = up.row(&op).await;
+                    if let Some(ref r) = row
+                        && UPGRADE_DONE.contains(&r.phase.as_str())
                     {
-                        return row;
+                        return row.unwrap();
                     }
                     assert!(
                         started.elapsed() < Duration::from_secs(5),
-                        "timed out waiting for {op} to settle"
+                        "timed out waiting for {op} to settle: {row:?}"
                     );
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -6887,6 +6909,10 @@ mod tests {
         assert_ne!(op2, "nup_ar_1");
         let r2 = wait_settled(op2.clone()).await;
         assert_eq!(r2.phase, "failed");
+        disc.op_phases
+            .lock()
+            .unwrap()
+            .insert(op2.clone(), "failed".into());
         assert_eq!(
             r2.failure.as_ref().map(|x| (&x.code, x.transient_error)),
             Some((
@@ -6935,6 +6961,10 @@ mod tests {
             Arc::clone(&recorder),
         )
         .await;
+        disc.op_phases
+            .lock()
+            .unwrap()
+            .insert(op3.clone(), "failed".into());
         *disc.phase.lock().unwrap() = "failed".into();
         *disc.outcome_error.lock().unwrap() = Some("download stalled".into());
         *disc.outcome_failure.lock().unwrap() = Some(f3);
