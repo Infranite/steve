@@ -115,7 +115,7 @@ pub struct ItemCandidate {
     pub project: Option<Option<String>>,
     pub tag_ids: Vec<String>,
     pub deps: Vec<String>,
-    pub source: (String, String),
+    pub source: (String, steve_types::ItemSourceKind),
     pub accept_auto: bool,
     pub opening: Option<String>,
     pub files: Vec<FileRef>,

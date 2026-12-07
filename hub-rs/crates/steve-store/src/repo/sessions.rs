@@ -706,6 +706,24 @@ pub fn discard_queue_in(w: &mut crate::W<'_>, session: &str) -> Result<usize> {
     Ok(changed)
 }
 
+fn publish_session_changed(w: &crate::WriteConn<'_>, session_id: &str) -> Result<()> {
+    if let Some((ws, item_id)) = crate::repo::one(
+        w.c,
+        "SELECT workspace_id, item_id FROM sessions WHERE id = ?",
+        [session_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )? {
+        w.publish(steve_types::DomainEvent::from(
+            steve_types::WorkEvent::Session {
+                ws: ws.into(),
+                id: session_id.into(),
+                item_id: Some(item_id.map(Into::into)),
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub struct QueuedRepo<'a>(&'a Store);
 
 impl QueuedRepo<'_> {
@@ -727,23 +745,7 @@ impl QueuedRepo<'_> {
                 "INSERT INTO queued (id, session_id, text, via, created, files) VALUES (?, ?, ?, ?, ?, ?)",
                 params![uid("q"), session_id, text, via, now(), super::file_refs(files)?],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(())
         })
     }
@@ -774,23 +776,7 @@ impl QueuedRepo<'_> {
                 "INSERT INTO queued (id, session_id, text, via, created, files) VALUES (?, ?, ?, ?, ?, ?)",
                 params![uid("q"), session_id, text, via, now(), refs],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(true)
         })
     }
@@ -839,23 +825,7 @@ impl QueuedRepo<'_> {
                 text: text.to_owned(),
                 ..before.clone()
             };
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(Some((before, after)))
         })
     }
@@ -870,23 +840,7 @@ impl QueuedRepo<'_> {
                 Queued::from_row,
             )?;
             if q.is_some() {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [session_id],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: session_id.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, session_id)?;
             }
             Ok(q)
         })
@@ -905,23 +859,7 @@ impl QueuedRepo<'_> {
                 Queued::from_row,
             )?;
             if q.is_some() {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [session_id],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: session_id.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, session_id)?;
                 return Ok(q);
             }
             // already first (or alone), or gone
@@ -943,23 +881,7 @@ impl QueuedRepo<'_> {
                 |r| r.get(0),
             )?;
             if let Some(s) = s {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [&s],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: s.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, &s)?;
             }
             Ok(())
         })

@@ -27,8 +27,8 @@ pub struct ItemRequest {
     /// `None` = the bot's default project.
     pub project: Option<String>,
     pub tag_ids: Vec<String>,
-    /// `["定时", "sched"]`.
-    pub source: (String, String),
+    /// `["定时", ItemSourceKind::Sched]`.
+    pub source: (String, steve_types::ItemSourceKind),
     /// `mode: "propose"`: start with a 方案 decision instead of a session.
     pub propose: bool,
     /// Structured prompt for a `mode: "propose"` decision card (replaces generic fallback question).
@@ -52,7 +52,7 @@ pub struct ItemCandidateRequest {
     pub node_tag: Option<String>,
     pub project: Option<String>,
     pub tag_ids: Vec<String>,
-    pub source: (String, String),
+    pub source: (String, steve_types::ItemSourceKind),
     pub accept_auto: bool,
     pub run_id: String,
     pub title_fallback: bool,

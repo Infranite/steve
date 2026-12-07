@@ -3,6 +3,14 @@ use steve_types::{AvatarRef, MemberIdentity};
 
 use crate::{Read, Result, W};
 
+/// Account-level role granting Hub administrator authority.
+pub const HUB_ADMIN_ROLE: &str = "owner";
+
+/// Whether an account-level `users.role` grants Hub administrator authority.
+pub fn is_hub_admin_role(role: Option<&str>) -> bool {
+    role == Some(HUB_ADMIN_ROLE)
+}
+
 pub struct UserRows<'a, C>(pub &'a mut C);
 pub struct AuthSessions<'a, C>(pub &'a mut C);
 
@@ -20,19 +28,26 @@ impl<C: Read> UserRows<'_, C> {
             .flatten())
     }
 
-    /// The instance owner who first registered, for instance-wide Node administration.
+    /// The earliest registered Hub administrator, ordered deterministically by `(created ASC, id ASC)`
+    /// across all databases, used strictly as a default initial owner ID (for example when
+    /// registering the local Node before an explicit actor exists) — never for authorization
+    /// decisions, which use [`Self::is_hub_admin`].
     pub fn first_owner(&mut self) -> Result<Option<String>> {
-        let order = self.0.db().dialect().insertion_order(None);
         self.0.one(
             Query::select()
                 .column("id")
                 .from("users")
-                .and_where(Expr::col("role").eq("owner"))
+                .and_where(Expr::col("role").eq(HUB_ADMIN_ROLE))
                 .order_by("created", Order::Asc)
-                .order_by_expr(order, Order::Asc)
+                .order_by("id", Order::Asc)
                 .limit(1),
             |r| r.get(0),
         )
+    }
+
+    /// Whether `user` holds the Hub administrator account role (`users.role = 'owner'`).
+    pub fn is_hub_admin(&mut self, user: &str) -> Result<bool> {
+        Ok(is_hub_admin_role(self.role(user)?.as_deref()))
     }
 
     pub fn role(&mut self, user: &str) -> Result<Option<String>> {

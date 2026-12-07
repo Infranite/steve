@@ -35,9 +35,7 @@ test("navItemOf and isChatRoute map routes, DMs, channel threads, and legacy key
     ["#/teams/t_1", "contacts"],
     ["#/contacts/me", "me"],
     ["#/auto/signals", "auto"],
-    ["#/signals", "signals"],
-    ["#/integrations", "integrations"],
-    ["#/capabilities", "capabilities"],
+    ["#/settings/connections", "settings"],
     ["#/stats/items/ST-1", "stats"],
     ["#/settings/general", "settings"],
     ["#/more", null],
@@ -55,9 +53,6 @@ test("navItemOf and isChatRoute map routes, DMs, channel threads, and legacy key
   assert.deepEqual(navMetaOf("inbox"), { href: "#/inbox", group: "today" })
   assert.deepEqual(navMetaOf("projects"), { href: "#/projects", group: "work" })
   assert.deepEqual(navMetaOf("stats"), { href: "#/stats", group: "automate" })
-  assert.deepEqual(navMetaOf("signals"), { href: "#/auto/signals", group: "automate" })
-  assert.deepEqual(navMetaOf("integrations"), { href: "#/settings/connections", group: "account" })
-  assert.deepEqual(navMetaOf("capabilities"), { href: "#/settings/caps", group: "account" })
   assert.deepEqual(navMetaOf("settings"), { href: "#/settings", group: "account" })
   assert.equal(navMetaOf("unknown"), null)
 })

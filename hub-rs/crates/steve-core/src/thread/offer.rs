@@ -1028,7 +1028,10 @@ impl Core {
             project: n.project,
             tag_ids: n.tags,
             deps: n.deps,
-            source: ("对话里别人的提议".into(), "chat_proposal".into()),
+            source: (
+                "对话里别人的提议".into(),
+                steve_types::ItemSourceKind::ChatProposal,
+            ),
             accept_auto: false,
             opening,
             files: n.files,
@@ -1156,7 +1159,14 @@ impl Core {
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
                     project: n.project,
-                    source: Some(("对话".into(), "chat".into())),
+                    source: Some(if n.start {
+                        ("对话".into(), steve_types::ItemSourceKind::Chat)
+                    } else {
+                        (
+                            "对话里别人的提议".into(),
+                            steve_types::ItemSourceKind::ChatProposal,
+                        )
+                    }),
                     parent: None,
                     tag_ids: n.tags,
                     deps: n.deps,

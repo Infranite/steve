@@ -344,7 +344,7 @@ async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> 
             required_specialties: vec![],
             excluded_bots: vec![],
             project,
-            source: Some((format!("MCP · {source}"), "mcp".into())),
+            source: Some((format!("MCP · {source}"), steve_types::ItemSourceKind::Mcp)),
             parent: None,
             tag_ids,
             deps,

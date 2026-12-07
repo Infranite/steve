@@ -1,9 +1,11 @@
 //! Read views: what clients (and, later, plugins) read of the core's data. A view holds one entity's
-//! own fields and the ids of the entities it refers to, never another entity's data; values are
-//! code values, and text is as it was written. The Hub keeps the views of the hot entities in
-//! memory and sends what changed as [`Patch`] frames; [`Snapshot`], [`ById`] and [`PageOf`] are
-//! the reads around them. Every one carries a `rev` (the bus revision it is as of): a client keeps,
-//! per entity, the copy with the larger `rev`.
+//! own fields, the ids of the entities it refers to, and canonical Hub classification summaries
+//! (such as item wait flags, `project_pending_next_session`, and `release_status`, kept live by
+//! invalidating the parent view when its underlying records commit); values are code values, and
+//! text is as it was written. The Hub keeps the views of the hot entities in memory and sends what
+//! changed as [`Patch`] frames; [`Snapshot`], [`ById`] and [`PageOf`] are the reads around them.
+//! Every one carries a `rev` (the bus revision it is as of): a client keeps, per entity, the copy
+//! with the larger `rev`.
 
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -87,7 +89,7 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub design_gate: bool,
-    pub source: String,
+    pub source: ItemSourceKind,
     pub created: Millis,
     pub updated: Millis,
     #[serde(skip_serializing_if = "zero")]
@@ -133,6 +135,154 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub analysis_report: Option<ItemAnalysisReport>,
+    /// True when the item's working directory was cleared (for example after changing project)
+    /// while at least one non-ended session still runs in the previous directory.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub project_pending_next_session: bool,
+    /// Structured status summary of the item's newest approved release decision, omitted when
+    /// superseded by an open release decision, resolved away on close, or dismissed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_status: Option<ItemReleaseStatus>,
+}
+
+/// Canonical item origin code stored in `items.source[1]`.
+///
+/// `Workflow` represents retired dynamic work-graph child items retained only in closed history
+/// (migration 142); new items must satisfy [`Self::is_creatable`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Deserialize,
+    Serialize,
+    strum::AsRefStr,
+    strum::EnumString,
+    strum::Display,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ItemSourceKind {
+    Chat,
+    ChatProposal,
+    Manual,
+    Sig,
+    Chan,
+    Mail,
+    Sched,
+    Fork,
+    Script,
+    Mcp,
+    A2a,
+    Workflow,
+}
+
+impl ItemSourceKind {
+    pub const ALL: [Self; 12] = [
+        Self::Chat,
+        Self::ChatProposal,
+        Self::Manual,
+        Self::Sig,
+        Self::Chan,
+        Self::Mail,
+        Self::Sched,
+        Self::Fork,
+        Self::Script,
+        Self::Mcp,
+        Self::A2a,
+        Self::Workflow,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ChatProposal => "chat_proposal",
+            Self::Manual => "manual",
+            Self::Sig => "sig",
+            Self::Chan => "chan",
+            Self::Mail => "mail",
+            Self::Sched => "sched",
+            Self::Fork => "fork",
+            Self::Script => "script",
+            Self::Mcp => "mcp",
+            Self::A2a => "a2a",
+            Self::Workflow => "workflow",
+        }
+    }
+
+    pub const fn supports_inline_untrusted_fences(self) -> bool {
+        matches!(self, Self::Chan | Self::Sig)
+    }
+
+    /// Whether new items may be created with this source kind.
+    /// `Workflow` was retired by migration 142 and is readable only for closed history.
+    pub const fn is_creatable(self) -> bool {
+        !matches!(self, Self::Workflow)
+    }
+}
+
+/// Canonical outcome of an approved release decision shown on an item.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Deserialize,
+    Serialize,
+    strum::AsRefStr,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ReleaseOutcome {
+    Releasing,
+    Released,
+    NotReleased,
+    Failed,
+}
+
+/// Target surface updated by a release decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ReleaseTargetKind {
+    Hub,
+    Web,
+    #[serde(rename = "hub+web")]
+    HubAndWeb,
+}
+
+/// Structured summary of an item's latest relevant release approval outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ItemReleaseStatus {
+    pub decision_id: DecisionId,
+    pub outcome: ReleaseOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub target_kind: Option<ReleaseTargetKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub hub_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -285,6 +435,8 @@ pub enum ItemWait {
     Operation,
     Dispatching,
     Workflow,
+    Decision,
+    Queued,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -438,6 +590,10 @@ pub struct DecisionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub wait: Option<WaitContract>,
+    /// Canonical outcome of an approved `approve`/`release` decision, decoded by the Hub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_status: Option<ItemReleaseStatus>,
 }
 
 /// The text shown on a decision card.

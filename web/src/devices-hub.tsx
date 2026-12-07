@@ -1,4 +1,4 @@
-/* Devices · Hub (#/devices/hub, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
+/* Devices · Hub (#/settings/devices, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
  * and ID, the alias this client shows it by; the computer it runs on and its own Node; how remote Nodes reach it; and
  * how clients sign in. The shared name is written with its revision: a conflict, a failed or timed-out save is read
  * back and compared, never taken for success, and a draft is kept until it is saved or discarded. */
@@ -15,7 +15,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { FormField } from "@/components/affect/form-field-clean"
-import { Blank, Chevron, Panel, Row, Section, Tile, go } from "@/ui"
+import { Chevron, Panel, Row, Tile, go } from "@/ui"
 import { Select } from "@/view-shared"
 import { shouldShowUpdateIndicator } from "@/settings-access"
 import { deviceWorkEvidence, st, toast, useStore } from "@/store"
@@ -29,6 +29,7 @@ import { useDevices, useNodeVitals } from "@/devices-data"
 import { deviceGroups } from "@/devices-work"
 import { Chip, DCard, DRow, Figure } from "@/devices-ui"
 import { ContextDefaultRow } from "@/devices-context"
+import { HubAdminNodesSection } from "@/hub-admin-nodes"
 
 const draftOf = (m: HubMetadata): HubDraft => ({ display_name: m.display_name, purpose_note: m.purpose_note })
 const equal = (a: HubDraft, b: HubDraft) => JSON.stringify(normalizeHubDraft(a)) === JSON.stringify(normalizeHubDraft(b))
@@ -41,6 +42,7 @@ export function HubOfflinePage() {
 
 export function HubTab({ stacked = false }: { stacked?: boolean }) {
   const t = useT()
+  useStore()
   const { access: v } = useDevices()
   if (stacked) {
     return (
@@ -61,10 +63,7 @@ export function HubTab({ stacked = false }: { stacked?: boolean }) {
             <Chevron />
           </Row>
         </Panel>
-        {/* Phase 1 B4 slot: honest empty placeholder until the Hub admin list-all-nodes API lands. Zero fake rows. */}
-        <Section label={t("manage:hubDevices.allNodesTitle")} data-hub-all-nodes-slot>
-          <Blank>{t("manage:hubDevices.allNodesEmpty")}</Blank>
-        </Section>
+        {st.owner ? <HubAdminNodesSection /> : null}
         <NodeDefaults />
         <SignIn />
       </div>

@@ -109,6 +109,10 @@ fn err(e: s::StoreError) -> BackendError {
             status: 409,
             message: conflict_shown(&c),
         },
+        s::StoreError::InvalidItemSource(error) => BackendError {
+            status: 400,
+            message: error.to_string(),
+        },
         e => BackendError::msg(e.to_string()),
     }
 }
@@ -353,7 +357,7 @@ impl StoreBackend {
             .write(|w| -> Result<(), SettingsWriteError> {
                 let role = steve_store::Members::new(w).role(ws, actor)?;
                 if let Some(owner_msg) = require_workspace_owner
-                    && role.as_deref() != Some("owner")
+                    && !steve_store::is_workspace_owner_role(role.as_deref())
                 {
                     return Err(SettingsWriteError::Forbidden(owner_msg.to_string()));
                 }

@@ -32,10 +32,10 @@ test("parseNodeTab accepts known tabs and falls back to overview; nodeHref omits
   assert.equal(parseNodeTab(undefined), "overview")
   assert.equal(parseNodeTab(""), "overview")
   assert.equal(parseNodeTab("unknown-tab"), "overview")
-  assert.equal(nodeHref("n-1"), "#/devices/nodes/n-1")
-  assert.equal(nodeHref("n-1", "overview"), "#/devices/nodes/n-1")
-  assert.equal(nodeHref("n-1", "harness"), "#/devices/nodes/n-1/harness")
-  assert.equal(nodeHref("a/b", "diagnostics"), "#/devices/nodes/a%2Fb/diagnostics")
+  assert.equal(nodeHref("n-1"), "#/settings/mydevices/nodes/n-1")
+  assert.equal(nodeHref("n-1", "overview"), "#/settings/mydevices/nodes/n-1")
+  assert.equal(nodeHref("n-1", "harness"), "#/settings/mydevices/nodes/n-1/harness")
+  assert.equal(nodeHref("a/b", "diagnostics"), "#/settings/mydevices/nodes/a%2Fb/diagnostics")
 })
 
 test("nodeActionItems surfaces offline, file access, harness auth, upgrades and waiting sessions in severity order", () => {

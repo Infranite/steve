@@ -1088,7 +1088,9 @@ async fn readonly_tools_only_suggest_binding_and_never_mutate_gh_repos() {
     assert!(!status.awaiting_approval);
     assert!(
         status.text.contains("repo_suggested")
-            && status.text.contains(&format!("#/github/{repo_id}")),
+            && status
+                .text
+                .contains(&format!("#/settings/connections/github/{repo_id}")),
         "{}",
         status.text
     );
@@ -1102,7 +1104,8 @@ async fn readonly_tools_only_suggest_binding_and_never_mutate_gh_repos() {
     .await
     .expect_err("open_pr must not auto-bind");
     assert!(
-        open_err.contains("repo_suggested") && open_err.contains(&format!("#/github/{repo_id}")),
+        open_err.contains("repo_suggested")
+            && open_err.contains(&format!("#/settings/connections/github/{repo_id}")),
         "{open_err}"
     );
     assert_eq!(metrics_rec.count("repo_suggested"), 2);
@@ -1392,7 +1395,8 @@ async fn revoked_connection_is_filtered_in_resolve_prompt_and_patch() {
         .await
         .expect("status");
     assert!(
-        status.text.contains("repo_connection_revoked") && status.text.contains("#/github"),
+        status.text.contains("repo_connection_revoked")
+            && status.text.contains("#/settings/connections/github"),
         "{}",
         status.text
     );
@@ -1529,7 +1533,7 @@ async fn gh_prompt_context_reflects_repo_and_connection_state() {
     assert!(
         disabled
             .task_context
-            .contains(&format!("#/github/{repo_id}"))
+            .contains(&format!("#/settings/connections/github/{repo_id}"))
             && disabled.task_context.contains("disabled"),
         "{}",
         disabled.task_context
@@ -1555,7 +1559,9 @@ async fn gh_prompt_context_reflects_repo_and_connection_state() {
         .expect("unbound git project prompt context");
     assert!(
         unbound.task_context.contains("steve_github_read")
-            && unbound.task_context.contains("#/github")
+            && unbound
+                .task_context
+                .contains("#/settings/connections/github")
             && !unbound.task_context.contains("auto-bind"),
         "{}",
         unbound.task_context
@@ -1631,7 +1637,9 @@ async fn disabled_repo_returns_repo_disabled_with_recovery_route() {
         .expect("status");
     assert!(
         status.text.contains("repo_disabled")
-            && status.text.contains(&format!("#/github/{repo_id}")),
+            && status
+                .text
+                .contains(&format!("#/settings/connections/github/{repo_id}")),
         "{}",
         status.text
     );
@@ -1644,7 +1652,8 @@ async fn disabled_repo_returns_repo_disabled_with_recovery_route() {
     .await
     .expect_err("open_pr error");
     assert!(
-        err.contains("repo_disabled") && err.contains(&format!("#/github/{repo_id}")),
+        err.contains("repo_disabled")
+            && err.contains(&format!("#/settings/connections/github/{repo_id}")),
         "{err}"
     );
 }
@@ -2062,7 +2071,7 @@ async fn assert_revoked_pr_blocks_all_tools(
     assert!(!status.awaiting_approval);
     assert!(
         status.text.contains("repo_connection_revoked")
-            && status.text.contains("#/github")
+            && status.text.contains("#/settings/connections/github")
             && !status.text.contains(&format!("#{pr_number}")),
         "status leaked revoked PR or missed repo_connection_revoked: {}",
         status.text

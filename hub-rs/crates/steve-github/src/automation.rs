@@ -1467,7 +1467,7 @@ fn create_completed_report(
                 project_id: current.project_id.clone(),
                 kind: None,
                 phase: None,
-                source: Some(("GitHub".into(), "sig".into())),
+                source: Some(("GitHub".into(), steve_types::ItemSourceKind::Sig)),
                 parent: None,
                 tags: vec![report_category(store, input.ws)?],
                 requested_by: None,

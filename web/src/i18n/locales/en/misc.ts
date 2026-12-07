@@ -90,7 +90,6 @@ export default {
   },
   signals: {
     title: "Signals",
-    sub: "Mail, IM, calendar and other outside events, and how the bots handled them",
     byOutcome: "By outcome",
     bySource: "By source",
     today: "Today",

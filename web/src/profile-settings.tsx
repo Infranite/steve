@@ -10,7 +10,7 @@ import { useT } from "@/i18n"
 import { nameOf, people, type Attr, type Contact } from "@/api/people"
 import { useHubQuery } from "@/data/use-hub-query"
 import { useMe } from "@/mine"
-import { currentWorkspaceRole, st, useShellStore } from "@/store"
+import { currentWorkspaceRole, isWorkspaceOwnerRole, st, useShellStore } from "@/store"
 import { AvatarEdit } from "@/people/avatar-edit"
 import { act } from "@/people/common"
 import { ScopeHint } from "@/settings-shell"
@@ -179,7 +179,7 @@ export function ProfileSettingsPane() {
   if (me?.login) roles.push(me.login)
   if (me?.email) roles.push(me.email)
   if (st.owner) roles.push(t("core:sidebar.role.hubAdmin"))
-  if (wsRole === "owner") {
+  if (isWorkspaceOwnerRole(wsRole)) {
     roles.push(wsName ? t("core:sidebar.role.wsOwner", { ws: wsName }) : t("core:sidebar.role.owner"))
   } else if (wsRole === "member") {
     roles.push(wsName ? t("core:sidebar.role.wsMember", { ws: wsName }) : t("core:sidebar.role.member"))

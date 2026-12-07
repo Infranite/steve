@@ -1,4 +1,4 @@
-/* Pure view model for a single Node's tabbed page (#/devices/nodes/<id>[/<tab>]).
+/* Pure view model for a single Node's tabbed page (#/settings/mydevices/nodes/<id>[/<tab>]).
  * Keeps URL parsing, prioritized "needs your attention" items, per-tab badge counts,
  * and sanitized diagnostic snapshots in one testable module (node --test loads .ts directly). */
 import type { NodeUpgradeStep, RNodeHarnessReport, RVitals } from "./api.ts"
@@ -17,7 +17,7 @@ export function parseNodeTab(segment?: string | null): NodeTab {
 
 /** Canonical link to a Node's page, optionally targeting a specific tab. */
 export function nodeHref(id: string, tab: NodeTab = "overview"): string {
-  const base = "#/devices/nodes/" + encodeURIComponent(id)
+  const base = "#/settings/mydevices/nodes/" + encodeURIComponent(id)
   return tab === "overview" ? base : `${base}/${tab}`
 }
 
@@ -364,7 +364,7 @@ export function nodeDiagnosticSnapshot(
     },
     upgrade: v.node?.upgrade
       ? {
-          build: v.node.upgrade.build ?? null,
+          build: v.node.upgrade.stale ? null : (v.node.upgrade.build ?? null),
           policy: v.node.upgrade.policy,
           own_policy: v.node.upgrade.own_policy ?? null,
           can: v.node.upgrade.can,

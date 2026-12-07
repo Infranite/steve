@@ -71,7 +71,7 @@ pub fn refusal(
     match Principal::parse(principal) {
         Principal::User(u) if u == me => {}
         Principal::Svc(w) if w == ws => {
-            if Members::new(c).role(ws, me)?.as_deref() != Some("owner") {
+            if !Members::new(c).is_owner(ws, me)? {
                 return Ok(Some(
                     "only the workspace's owner sets its service principal's".into(),
                 ));

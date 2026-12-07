@@ -1,4 +1,4 @@
-/* #/github/:repo —— 一个关联的仓库：设置（github.md §3.4）、PR、Issue、投递记录 */
+/* #/settings/connections/github/:repo —— 一个关联的仓库：设置（github.md §3.4）、PR、Issue、投递记录 */
 import { useRef, useState, type ReactNode } from "react"
 import { ExternalLinkIcon, RefreshCwIcon, UnlinkIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -27,7 +27,7 @@ const delivery = (k: string): [string, string] =>
 export function RepoView({ id, embedded = false }: { id: string; embedded?: boolean }) {
   const t = useT()
   const [ov, load] = useOverview()
-  const back: [string, string] = [embedded ? "#/settings/connections/github" : "#/github", "GitHub"]
+  const back: [string, string] = ["#/settings/connections/github", "GitHub"]
   const wrap = (children: ReactNode) =>
     embedded
       ? <SettingsFrame title={t("github:repo.title")} back={back} wide paneId="connections">{children}</SettingsFrame>
@@ -53,7 +53,7 @@ function Repo({ r: r0, reload, embedded }: { r: GhRepo; reload: () => void; embe
   const set = <K extends keyof GhSettings>(k: K) => (v: GhSettings[K]) => void save({ settings: { [k]: v } as Partial<GhSettings> })
   const sync = async () => { setSyncing(true); try { await gh.sync(r.id); toast(t("github:repo.syncStarted")); setTimeout(reload, 2500) } catch (e) { toast(errMsg(e)) } finally { setSyncing(false) } }
   const s = r.settings
-  const back: [string, string] = [embedded ? "#/settings/connections/github" : "#/github", "GitHub"]
+  const back: [string, string] = ["#/settings/connections/github", "GitHub"]
   const subNode = <Meta><span>{r.private ? t("github:repo.private") : t("github:repo.public")}</span><span><Trans t={t} i18nKey="github:repo.defaultBranch" values={{ branch: r.default_branch }} components={{ mono: <span className="font-mono" /> }} /></span><span>{t(r.connection.kind === "app" ? "github:repo.viaApp" : "github:repo.viaPat", { account: r.connection.account })}</span><Health r={r} />{r.last_delivery ? <span>{t("github:repo.lastDelivery", { time: tm(r.last_delivery) })}</span> : null}</Meta>
   const actionsNode = <>
     <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => void sync()} disabled={syncing} data-gh-sync>{syncing ? <Spinner className="size-3.5" /> : <RefreshCwIcon />}{t("github:repo.syncNow")}</Button>
@@ -176,7 +176,7 @@ function RunTrace({ run }: { run: GhRun }) {
   const requesting = useRef(false), [busy, setBusy] = useState(false)
   const report = run.item_id
   const publish = run.publication
-  const status = run.outcome === "ignored" && run.status === "done" ? "skipped" : run.status
+  const status = run.status
   const draft = async () => {
     if (!report || requesting.current) return
     requesting.current = true

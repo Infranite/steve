@@ -2759,7 +2759,7 @@ impl Channels {
                                     tag_ids: crate::compose::str_list(&set.item_defaults["tags"]),
                                     source: (
                                         space_title.clone(),
-                                        crate::replies::LINK_SOURCE.into(),
+                                        steve_types::ItemSourceKind::Chan,
                                     ),
                                     accept_auto: false,
                                     run_id: String::new(),

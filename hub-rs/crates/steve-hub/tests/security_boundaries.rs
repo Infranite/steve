@@ -2646,10 +2646,10 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
     let bob_core_1 = seed("settings", &bob_id);
     let bob_core_2 = seed("settings", &bob_id);
     let bob_mod_1 = seed("schedule", &bob_id);
-    let legacy_me = seed("settings", "me");
+    let unattributed = seed("settings", "");
 
     // 1. Non-drafter non-owner Carol is refused 403 on Bob's drafts (and localized in en too).
-    for id in [&bob_core_1, &bob_mod_1, &legacy_me] {
+    for id in [&bob_core_1, &bob_mod_1, &unattributed] {
         let (s, body) = hub
             .call_as(
                 &carol_cookie,
@@ -2697,20 +2697,17 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
         "expected en 403 error: {en_body}"
     );
 
-    // 2. Drafter Bob cannot drop unattributed legacy `"me"` draft, but CAN drop his own drafts.
+    // 2. Drafter Bob cannot drop an unattributed draft (stored without an actor), but CAN drop his own drafts.
     let (s, body) = hub
         .call_as(
             &bob_cookie,
             Some("default"),
             "POST",
-            &format!("/api/config/{legacy_me}/drop"),
+            &format!("/api/config/{unattributed}/drop"),
             None,
         )
         .await;
-    assert_eq!(
-        s, 403,
-        "member cannot drop unattributed legacy draft: {body}"
-    );
+    assert_eq!(s, 403, "member cannot drop unattributed draft: {body}");
 
     for id in [&bob_core_1, &bob_mod_1] {
         let (s, ok_out) = hub
@@ -2726,8 +2723,8 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
         assert_eq!(status_of(id), "dropped");
     }
 
-    // 3. Workspace owner (users.role = member) can drop Bob's draft and unattributed legacy draft.
-    for id in [&bob_core_2, &legacy_me] {
+    // 3. Workspace owner (users.role = member) can drop Bob's draft and the unattributed draft.
+    for id in [&bob_core_2, &unattributed] {
         let (s, ok_out) = hub
             .call_as(
                 &ws_owner_cookie,

@@ -90,7 +90,7 @@ pub struct StoredProposalCandidate {
     pub chat_origin: Option<PendingChatOrigin>,
     pub kind: Option<String>,
     pub tags: Vec<String>,
-    pub source: (String, String),
+    pub source: (String, steve_types::ItemSourceKind),
     pub title_fallback: bool,
     #[serde(default)]
     pub links: Vec<PendingLinkSpec>,

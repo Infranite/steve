@@ -627,12 +627,9 @@ fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
     }
     match super::principal::Principal::parse(&cx.user) {
         super::principal::Principal::Svc(ws) => ws == cx.ws,
-        super::principal::Principal::User(uid) => steve_store::UserRows(r)
-            .role(&uid)
-            .ok()
-            .flatten()
-            .as_deref()
-            .is_some_and(|role| crate::upgrades::is_instance_owner_role(Some(role))),
+        super::principal::Principal::User(uid) => {
+            crate::api::is_hub_admin_in_db(r, &uid).unwrap_or(false)
+        }
     }
 }
 

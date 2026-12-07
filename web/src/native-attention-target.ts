@@ -28,7 +28,7 @@ export async function landAttentionTarget(route: string, targetID: string, works
     const row = await waitForElement(`[data-feed-target="${escaped}"] [data-feed-body][data-feed-ready=true]`, signal, active)
     row.scrollIntoView({ block: "start" }); return
   }
-  if (route === "#/inbox") {
+  if (route.split("?")[0] === "#/inbox") {
     const card = await waitForElement(`[data-decision-id="${escaped}"]`, signal, active)
     card.scrollIntoView({ block: "center" }); return
   }

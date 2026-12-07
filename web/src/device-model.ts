@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
+import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgrade, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
 import { bytesLine, formatBytes, percentOf } from "./devices-install.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
@@ -29,6 +29,45 @@ export const CLIENT_UNUSED_MS = 30 * DAY
 /** the upgrade phases after which nothing more happens on its own */
 const SETTLED = new Set(["succeeded", "failed", "rolled_back", "abandoned", "unknown"])
 const FAILED = new Set(["failed", "rolled_back", "unknown"])
+/** Pre-switch upgrade phases that can still be cancelled by the instance owner. */
+export const UPGRADE_CANCELLABLE_PHASES = new Set(["preparing", "staging", "staged", "draining"])
+/** Standard per-Node Hub download rate-limit presets in bytes/sec (powers of 1024 matching `formatBytes`). */
+export const UPGRADE_RATE_LIMIT_PRESETS_BPS = [
+  256 * 1024,
+  512 * 1024,
+  1024 * 1024,
+  2 * 1024 * 1024,
+  5 * 1024 * 1024,
+  10 * 1024 * 1024,
+  25 * 1024 * 1024,
+  50 * 1024 * 1024,
+] as const
+
+export function canCancelUpgradePhase(phase: string | null | undefined): boolean {
+  return !!phase && UPGRADE_CANCELLABLE_PHASES.has(phase)
+}
+
+export function formatUpgradeRateLimit(bps: number | null | undefined): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) return t("devices:upgrade.rateLimitUnlimited")
+  return `${formatBytes(bps)}/s`
+}
+
+export function upgradeRetryHint(
+  u: (Pick<RNodeUpgrade, "auto_retry"> & { policy?: RNodeUpgrade["policy"] }) | null | undefined,
+): string {
+  const ar = u?.auto_retry
+  if (!ar) return t("devices:upgrade.noRetry")
+  if (ar.will_retry) {
+    return t("devices:upgrade.autoRetryScheduled", {
+      attempt: Math.min(ar.attempts + 1, ar.max_attempts),
+      max: ar.max_attempts,
+    })
+  }
+  if (ar.attempts >= ar.max_attempts && (u?.policy == null || u.policy === "auto")) {
+    return t("devices:upgrade.autoRetryExhausted", { max: ar.max_attempts })
+  }
+  return t("devices:upgrade.noRetry")
+}
 
 export type NodeView = {
   /** the Node's id (`local` for the Hub's own) */
@@ -79,10 +118,10 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: LOCAL_NODE, name: localDevice?.name ?? localNode!.name, local: true, device: localDevice, node: localNode,
       state: localNode?.state ?? "active", linked: localNode ? localNode.linked : localDevice?.connected !== false,
       linkMode: localNode?.link_mode ?? "normal", protocolOlder: localNode?.protocol_older ?? null,
-      paused: localNode ? localNode.state === "paused" : localDevice?.status === "paused",
+      paused: localDevice ? localDevice.status === "paused" : localNode?.state === "paused",
       running: localDevice?.running ?? localNode?.running, waiting: localDevice?.waiting ?? localNode?.waiting,
       max: localDevice?.max_sessions ?? localNode?.max_sessions, lastSeen: localNode?.last_seen, linkError: localNode?.link_error ?? null,
-      version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),
+      version: localNode?.node_version ?? (hubVersion || localDevice?.version || null),
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
       localUpdating: resolvedLocalUpdating,
       fingerprint: localNode?.fingerprint,
@@ -97,7 +136,7 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: n.node_id, name: n.name, local: false, device, node: n, state: n.state, linked: n.linked,
       linkMode: n.link_mode ?? "normal", protocolOlder: n.protocol_older ?? null, paused: n.state === "paused",
       running: n.running, waiting: n.waiting, max: n.max_sessions, lastSeen: n.last_seen, linkError: n.link_error ?? null,
-      version: n.node_version ?? n.upgrade?.build?.version ?? null,
+      version: n.upgrade?.stale ? null : (n.node_version ?? null),
       hubVersion: n.hub_version ?? (hubVersion || null),
       fingerprint: n.fingerprint,
     })
@@ -305,7 +344,7 @@ export type UpgradeCard =
   | { kind: "running"; run: RNodeUpgradeRun; steps: StepState[] }
   | { kind: "offline"; last: string | null }
   | { kind: "failed"; run: RNodeUpgradeRun; rolledBack: boolean; steps: StepState[] | null }
-  | { kind: "outdated"; from: string | null; to: string }
+  | { kind: "outdated"; from: string | null; to: string; lastCancelled?: RNodeUpgradeRun }
   | { kind: "manual"; from: string | null; to: string; behind: boolean }
   | { kind: "current"; last: RNodeUpgradeRun | null }
 
@@ -316,6 +355,18 @@ export function upgradeFailureSteps(run: Pick<RNodeUpgradeRun, "phase" | "failur
   const idx = step && step !== "unknown" ? UPGRADE_STEPS.indexOf(step) : -1
   if (idx < 0) return null
   return UPGRADE_STEPS.map((_, i) => (i < idx ? "done" : i === idx ? "bad" : "todo"))
+}
+
+const RESUMABLE_FAILURE_CODES = new Set<string>(["stage_stall", "download_stall", "stage_conflict"])
+
+/** Allowlist of staging failures where the Node still keeps `.partial-<sha256>` on disk for resume. */
+export function canResumeUpgradeFailure(failure: RNodeUpgradeRun["failure"] | null | undefined): boolean {
+  return failure?.step === "staging" && RESUMABLE_FAILURE_CODES.has(failure.code)
+}
+
+/** True only when the owner cancelled during `staging` (`.partial-<sha256>` preserved on disk). */
+export function canResumeCancelledUpgrade(run: Pick<RNodeUpgradeRun, "phase" | "cancelled_from"> | null | undefined): boolean {
+  return run?.phase === "abandoned" && run.cancelled_from === "staging"
 }
 
 /** What a Node's version card says, one of: built into the Hub; an upgrade under way (and its step); offline (its last
@@ -343,8 +394,11 @@ export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
   if (latest && stillFailedUpgrade(v, latest, hubVersion)) {
     return { kind: "failed", run: latest, rolledBack: isUpgradeRolledBack(latest), steps: upgradeFailureSteps(latest) }
   }
-  const to = hubVersion || u.build?.version || ""
-  if (u.reason === "outdated" && u.can) return { kind: "outdated", from: v.version ?? null, to }
+  const to = hubVersion || (u.stale ? "" : u.build?.version) || ""
+  if (u.reason === "outdated" && u.can) {
+    const lastCancelled = latest?.phase === "abandoned" && (!to || latest.version === to) ? latest : undefined
+    return { kind: "outdated", from: v.version ?? null, to, ...(lastCancelled ? { lastCancelled } : {}) }
+  }
   if (u.reason === "manual") {
     const behind = (!!v.version && !!hubVersion && v.version !== hubVersion)
       || (isUpgradeOnlyLink(v) && (v.protocolOlder ?? v.node?.protocol_older) !== "hub")

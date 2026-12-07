@@ -789,6 +789,103 @@ pub struct DescribeDirResponse {
     pub readmes: Vec<(String, String)>,
 }
 
+/// Request to register an existing project directory as a persistent read-write root on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootRequest {
+    pub path: String,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootResponse {
+    pub root: crate::discovery::RootInfo,
+    pub canonical_path: String,
+}
+
+/// Request to remove a previously registered project root from a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootResponse {
+    pub removed: bool,
+}
+
+/// Maximum accepted Git remote URL length (bytes).
+pub const MAX_GIT_REMOTE_LEN: usize = 4096;
+/// Maximum accepted Git branch name length (bytes).
+pub const MAX_GIT_BRANCH_LEN: usize = 255;
+
+/// Deterministic [`RootId`] for a canonical absolute project directory path.
+pub fn host_root_id(path: &str) -> Option<RootId> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    RootId::new(derived_id("host-root", path)).ok()
+}
+
+fn is_ext_git_remote(trimmed: &str) -> bool {
+    trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext::"))
+        || trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext://"))
+}
+
+/// Validate a Git remote URL or local filesystem path before invoking host-side Git.
+/// Rejects empty, oversized, option-like (`-...`), or control-character values and blocks
+/// Git's `ext::` external command transport helper (case-insensitive after trimming).
+/// Allows `https://`, `http://` (including non-loopback), `ssh://`, SCP `host:path`,
+/// `git://`, `file://`, and local paths.
+pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_REMOTE_LEN
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || is_ext_git_remote(trimmed)
+    {
+        return Err(ProjectSetupError::Remote);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// True when `target` (already trimmed) names a relative local filesystem path rather than an
+/// absolute path, a `scheme://` URL, a `<helper>::` transport address, or an SCP `host:path`
+/// address (where no `/` precedes the first `:`).
+pub fn is_relative_local_git_remote(target: &str) -> bool {
+    !target.starts_with('/')
+        && !target.contains("://")
+        && !target.contains("::")
+        && target
+            .split_once(':')
+            .is_none_or(|(before, _)| before.contains('/'))
+}
+
+/// Validate a literal Git branch name (never a revision expression, flag, wildcard, or `HEAD`).
+pub fn validate_git_branch(raw: &str) -> Result<String, ProjectSetupError> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw == "HEAD"
+        || raw.len() > MAX_GIT_BRANCH_LEN
+        || raw.contains("..")
+        || raw.contains("@{")
+        || raw.ends_with('.')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        || raw
+            .split('/')
+            .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"))
+    {
+        return Err(ProjectSetupError::Branch);
+    }
+    Ok(raw.to_string())
+}
+
 /// Colocated path check (canonicalization + directory check, e.g. for knowledge folder policy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathCheckRequest {
@@ -1058,4 +1155,105 @@ pub struct McpStdioCallResponse {
 pub struct McpStdioSweepRequest {
     /// Currently existing `(server_id, updated)` versions in the Hub store.
     pub live: Vec<(String, i64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_root_id_requires_absolute_path_and_is_deterministic() {
+        assert!(host_root_id("relative/path").is_none());
+        let a = host_root_id("/srv/repos/demo").unwrap();
+        let b = host_root_id("/srv/repos/demo").unwrap();
+        let c = host_root_id("/srv/repos/other").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn validate_git_remote_blocks_only_ext_and_malformed_inputs() {
+        assert_eq!(
+            validate_git_remote("  https://github.com/org/repo.git  ").unwrap(),
+            "https://github.com/org/repo.git"
+        );
+        for ok in [
+            "HTTPS://github.com/org/repo.git",
+            "http://example.com/repo.git",
+            "http://127.0.0.1:8080/repo.git",
+            "http://[::1]:8080/repo.git",
+            "http://localhost:9000/repo.git",
+            "ssh://git@github.com:2222/org/repo.git",
+            "git@github.com:org/repo.git",
+            "git://github.com/org/repo.git",
+            "file:///tmp/repo.git",
+            "file:///tmp/my repo/repo.git",
+            "/tmp/repo.git",
+            "/tmp/项目/repo.git",
+            "../repo.git",
+            "./repo.git",
+        ] {
+            assert!(validate_git_remote(ok).is_ok(), "{ok} should be allowed");
+        }
+        let oversized = "a".repeat(MAX_GIT_REMOTE_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "-ufoo",
+            "--upload-pack=sh",
+            "ext::sh -c id",
+            "  EXT::sh -c id  ",
+            "ExT::cmd",
+            "ext::",
+            "ext://helper",
+            "https://example.com/\nrepo",
+            "a\0b",
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(validate_git_remote(bad), Err(ProjectSetupError::Remote)),
+                "{bad:?} must fail"
+            );
+        }
+        for rel in [
+            "../repo.git",
+            "./repo.git",
+            "repo.git",
+            "dir/repo.git",
+            "./a:b.git",
+        ] {
+            assert!(
+                is_relative_local_git_remote(rel),
+                "{rel} should count as relative local path"
+            );
+        }
+        for non_rel in [
+            "/tmp/repo.git",
+            "file:///tmp/repo.git",
+            "file:/tmp/repo.git",
+            "git@github.com:org/repo.git",
+            "ssh-alias:repo.git",
+            "https://github.com/org/repo.git",
+            "ext::cmd",
+        ] {
+            assert!(
+                !is_relative_local_git_remote(non_rel),
+                "{non_rel} must not count as relative local path"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_git_branch_rejects_revs_flags_and_special_names() {
+        assert_eq!(validate_git_branch("main").unwrap(), "main");
+        assert_eq!(
+            validate_git_branch("feat/host-git").unwrap(),
+            "feat/host-git"
+        );
+        for bad in [
+            "", "-main", "HEAD", "a..b", "refs@{0}", "a/", "/a", "a.", "a.lock", "a//b", "a*b",
+        ] {
+            assert!(validate_git_branch(bad).is_err(), "{bad} should fail");
+        }
+    }
 }

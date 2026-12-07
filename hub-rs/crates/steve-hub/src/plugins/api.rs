@@ -75,14 +75,10 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .layer(Extension(conns))
 }
 
-fn is_owner(cx: &Ctx) -> bool {
-    cx.user.get("role").and_then(Value::as_str) == Some("owner")
-}
-
 /// Installing a plugin runs a program as the Hub's user, and a library is where programs come
-/// from: both are the instance owner's.
+/// from: both are a Hub admin's.
 fn owner(cx: &Ctx) -> Result<(), Refused> {
-    if is_owner(cx) {
+    if crate::api::is_hub_admin(cx) {
         Ok(())
     } else {
         Err(Refused::Rule(403, steve_i18n::t!("hub.plugins.owner_only")))
@@ -101,7 +97,7 @@ async fn list(
     Extension(cx): Extension<Ctx>,
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
-    let owner = is_owner(&cx);
+    let owner = crate::api::is_hub_admin(&cx);
     tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
         p.list(&who, owner)
     })))
@@ -291,7 +287,7 @@ async fn connect(
     p.connect(
         &conns,
         &who,
-        is_owner(&cx),
+        crate::api::is_hub_admin(&cx),
         &store,
         &plugin,
         b.identity,

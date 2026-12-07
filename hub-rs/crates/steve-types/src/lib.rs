@@ -98,10 +98,11 @@ pub use view::{
     AnalysisPublishState, AnalysisReportKind, ById, CiFailedCheck, CiFailureCategory,
     CiFailureIdentity, CiFailureProposalData, CiFailureTarget, CiSuggestedAction, CloseKind,
     ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason, GH_CI_RERUN,
-    ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState, ItemView,
-    ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
-    PatchTag, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot, SnapshotViews, View,
-    ViewKind, WfBudgetScope,
+    ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze,
+    ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
+    OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome, ReleaseTargetKind,
+    Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind,
+    WfBudgetScope,
 };
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
@@ -109,8 +110,9 @@ pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction}
 mod r#gen;
 
 pub use automation::{
-    AutomationEvent, BlockedSignalGroup, CalendarReason, FlowSignalCounts, SignalBlockKind,
-    SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason, SignalStats,
+    AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,
+    SignalBlockKind, SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason,
+    SignalStats,
 };
 pub use autonomy::{
     ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
@@ -123,7 +125,10 @@ pub use autonomy::{
 pub use bot_accessory::BotAccessory;
 pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
-pub use devices::{DevicesEvent, SessionOpenReason};
+pub use devices::{
+    AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
+    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{

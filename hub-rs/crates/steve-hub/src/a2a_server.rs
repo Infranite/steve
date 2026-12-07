@@ -354,7 +354,10 @@ async fn create_task(
                 r.as_ref().and_then(|r| r.project.clone()).map(Some)
             },
             tag_ids: r.map(|r| r.tag_ids).unwrap_or_default(),
-            source: [format!("A2A · {}", who.token), "a2a".into()],
+            source: (
+                format!("A2A · {}", who.token),
+                steve_types::ItemSourceKind::A2a,
+            ),
             mode: "start".into(),
             actor: who.user.id.clone(),
             opening: None,

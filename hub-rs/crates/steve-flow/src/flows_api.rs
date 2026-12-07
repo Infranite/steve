@@ -116,8 +116,7 @@ async fn allow_private_put(
     hosts.sort();
     let now = cx.now();
     cx.store().write(|w| -> ApiResult<()> {
-        let role = w.members().role(&who.ws, &who.me)?;
-        if role.as_deref() != Some("owner") {
+        if !w.members().is_owner(&who.ws, &who.me)? {
             return Err(ApiError::forbidden(steve_i18n::t!(
                 "flow.settings.owner_only"
             )));

@@ -363,10 +363,6 @@ impl Operation {
     }
 }
 
-/// Determine whether an instance-user role holds instance-owner upgrade authority (matching HTTP `/api/updates`).
-pub fn is_instance_owner_role(role: Option<&str>) -> bool {
-    role == Some("owner")
-}
 #[derive(Clone)]
 pub struct Updates {
     pub home: PathBuf,

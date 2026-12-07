@@ -1,6 +1,6 @@
 import { useNativeShell } from "@/use-native-shell"
 import { lazyView } from "@/lazy"
-import { useEffect, useLayoutEffect, useState } from "react"
+import { useEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
 import { CHAT_SIDEBAR_COOKIE_NAME, SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
@@ -16,7 +16,7 @@ import { HubChooser, hubErrorText, HubLine, HubLostBanner, HubsDialog, HubsOffer
 import { readHubInfo } from "@/api/hub-management"
 import { st, useSession, useShellSelector, start, type Sess } from "@/store"
 import { lang, useT } from "@/i18n"
-import { useCommandShortcut, useRoute, getSheet, openSheet, replaceRoute } from "@/ui"
+import { useCommandShortcut, useRoute, getSheet, openSheet } from "@/ui"
 import { getRouteHash } from "@/route"
 import { Sidebar, MobileTabs, ShortcutsDialog } from "@/shell"
 import { SettingsFallback, SettingsFrame, SettingsSidebar, rememberNonSettingsHash, settingsCategoryCopy } from "@/settings-shell"
@@ -24,7 +24,7 @@ import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Trans } from "react-i18next"
 import { isChatRoute, navItemOf } from "@/nav"
-import { resolveLegacyHash } from "@/nav-redirects"
+import { parseInboxFocus } from "@/inbox-link"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -230,7 +230,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const root = a.split("?")[0]
   const label = isChatRoute(root) ? t("core:nav.chat")
     : root === "more" ? t("core:nav.mine")
-    : t("core:nav." + root, { defaultValue: root === "github" ? "GitHub" : "Steve" })
+    : t("core:nav." + root, { defaultValue: "Steve" })
   const pageTitle = root === "items" && b ? itemTitle ?? label
     : root === "projects" && b ? projectTitle ?? label
     : root === "sessions" && b ? session?.title ?? label : label
@@ -245,7 +245,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
   const bBase = b?.split("?")[0]
-  if (((a === "settings" && (bBase === "hub" || bBase === "devices")) || (a === "devices" && bBase === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  if (a === "settings" && bBase === "devices" && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -387,24 +387,19 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   const owner = useShellSelector(() => st.owner)
   const isDesktop = !useIsMobile()
   const rawHash = getRouteHash() || (location.hash || "#/")
-  const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner })
-  useLayoutEffect(() => {
-    if (legacyTarget) replaceRoute(legacyTarget)
-  }, [legacyTarget])
   const routeRoot = a.split("?")[0]
-  const inSettings = !legacyTarget && routeRoot === "settings"
+  const inSettings = routeRoot === "settings"
   useEffect(() => {
-    if (!legacyTarget && routeRoot !== "settings") rememberNonSettingsHash(rawHash)
-  }, [legacyTarget, routeRoot, rawHash])
+    if (routeRoot !== "settings") rememberNonSettingsHash(rawHash)
+  }, [routeRoot, rawHash])
   const navPath = a === "contacts" && b === "me" ? "#/contacts/me" : "#/" + a
-  const navKey = legacyTarget ? null : navItemOf(navPath)
+  const navKey = navItemOf(navPath)
   useEffect(() => { if (navKey) recordNavOpen(navPath) }, [navKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  if (legacyTarget) return null
   const resolvedSettings = inSettings ? resolveSettingsCategory(b, { hubAdmin: owner, isDesktop }) : null
   const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
   const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
-    a === "inbox" ? <InboxView /> :
+    a.split("?")[0] === "inbox" ? <InboxView focusDecisionId={parseInboxFocus(a.split("?")[1])} /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :

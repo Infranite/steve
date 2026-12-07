@@ -1,14 +1,18 @@
-//! Item views. The list reads item facts in one statement, with no session or decision data.
+//! Item views. The list reads item facts plus canonical Hub item classifications (wait flags,
+//! pending project switch, and batch-hydrated release status); full child payloads live on their
+//! own views.
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use sea_query::{Alias, Expr, ExprTrait, Query, SelectStatement};
+use sea_query::{Alias, Expr, ExprTrait, Order, Query, SelectStatement};
 use serde::{Deserialize, Serialize};
 use steve_types::{
-    BotPlacement, CloseKind, ClosedBy, ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState,
-    ItemView, ItemWait, Millis, OperationBlocker,
+    BotPlacement, CloseKind, ClosedBy, ItemOutcome, ItemParent, ItemPhase, ItemReleaseStatus,
+    ItemSnooze, ItemState, ItemView, ItemWait, Millis, OperationBlocker, ReleaseOutcome,
+    ReleaseTargetKind,
 };
 
-use super::{Page, page, read_ids};
+use super::{CHUNK, Page, page, read_ids};
 use crate::contract::{Json, Row};
 use crate::{Goal, Parent, PlanStep, Read, Result, Snooze};
 
@@ -44,6 +48,9 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM wf_runs r WHERE r.parent_item_id=items.id AND r.parent_cycle=items.cycle AND r.status='running' AND r.single_session_override=0)"))
         .column(Alias::new("title_fallback"))
         .expr(crate::github::has_analysis_report_link("items"))
+        .expr(Expr::cust("EXISTS (SELECT 1 FROM decisions d WHERE d.workspace_id=items.workspace_id AND d.item_id=items.id AND d.status='open')"))
+        .expr(Expr::cust("EXISTS (SELECT 1 FROM queued q JOIN sessions s ON s.id=q.session_id WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
+        .expr(Expr::cust("items.cwd IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
         .and_where(Expr::col(Alias::new("kind")).eq("task"));
     q
 }
@@ -194,7 +201,15 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         if r.get::<bool>(37)? {
             waits.push(ItemWait::Workflow);
         }
+        if r.get::<bool>(40)? {
+            waits.push(ItemWait::Decision);
+        }
+        if r.get::<bool>(41)? {
+            waits.push(ItemWait::Queued);
+        }
     }
+    let project_pending_next_session =
+        !matches!(state, ItemState::Closed { .. }) && r.get::<bool>(42)?;
     let prerequisite_wait = if !matches!(state, ItemState::Closed { .. }) {
         r.get::<Option<Json<StoredWait>>>(35)
             .ok()
@@ -203,6 +218,8 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
     } else {
         None
     };
+    let raw_source: String = r.get(19)?;
+    let (_source_label, source) = crate::types::parse_item_source_json(&raw_source)?;
     let mut v = ItemView {
         placement: r
             .get::<Option<Json<BotPlacement>>>(31)?
@@ -226,10 +243,7 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         snooze,
         accept_mode: r.get(17)?,
         design_gate: r.get(18)?,
-        source: r
-            .get::<Json<(String, String)>>(19)
-            .map(|s| s.0.1)
-            .unwrap_or_else(|_| crate::types::default_source().1),
+        source,
         created: Millis(r.get(20)?),
         updated: Millis(r.get(21)?),
         plan_done: r.get::<i64>(24)? as u32,
@@ -246,9 +260,226 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         title_fallback: r.get(38)?,
         is_analysis_report: r.get(39)?,
         analysis_report: None,
+        project_pending_next_session,
+        release_status: None,
     };
     apply_operations(&mut v, delivery_revision, r.get::<Json<Vec<_>>>(29)?.0);
     Ok(v)
+}
+
+fn json_truthy(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+/// Decodes a settled `approve` / `release` decision result into [`ItemReleaseStatus`].
+/// Abandoned releases (`outcome = "unknown"`) open their own `release` fail card instead of
+/// showing an item release badge, so they return `None` here (matching `marks::release_value`).
+pub fn decode_release_status(
+    decision_id: &str,
+    status: &str,
+    result: Option<&serde_json::Value>,
+) -> Option<ItemReleaseStatus> {
+    if status != "resolved" {
+        return None;
+    }
+    let obj = result?.as_object()?;
+    if !json_truthy(obj.get("approved")) {
+        return None;
+    }
+    let outcome = obj
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)?
+        .parse::<ReleaseOutcome>()
+        .ok()?;
+    let target_kind = match obj.get("kind").and_then(serde_json::Value::as_str) {
+        Some("hub") => Some(ReleaseTargetKind::Hub),
+        Some("web") => Some(ReleaseTargetKind::Web),
+        Some("hub+web") => Some(ReleaseTargetKind::HubAndWeb),
+        _ => None,
+    };
+    let opt_str = |key: &str| {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let hub_only = outcome == ReleaseOutcome::Failed
+        && json_truthy(obj.get("hub_ok"))
+        && !json_truthy(obj.get("web_ok"));
+    Some(ItemReleaseStatus {
+        decision_id: decision_id.to_owned().into(),
+        outcome,
+        target_kind,
+        version: opt_str("version"),
+        reason: opt_str("reason"),
+        note: opt_str("note"),
+        hub_only,
+    })
+}
+
+fn hydrate_release_statuses(c: &mut impl Read, mut rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let mut by_ws: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        by_ws.entry(row.ws.to_string()).or_default().push(idx);
+    }
+    for (ws, indices) in by_ws {
+        let mut item_ids: Vec<String> = indices.iter().map(|&i| rows[i].id.to_string()).collect();
+        item_ids.sort_unstable();
+        item_ids.dedup();
+        let mut decoded_by_item: HashMap<String, ItemReleaseStatus> = HashMap::new();
+        for chunk in item_ids.chunks(CHUNK) {
+            let open_release_items: HashSet<String> = c
+                .all(
+                    Query::select()
+                        .distinct()
+                        .column(Alias::new("item_id"))
+                        .from(Alias::new("decisions"))
+                        .and_where(Expr::col(Alias::new("workspace_id")).eq(ws.as_str()))
+                        .and_where(
+                            Expr::col(Alias::new("item_id"))
+                                .is_in(chunk.iter().map(String::as_str)),
+                        )
+                        .and_where(Expr::col(Alias::new("subject_type")).eq("release"))
+                        .and_where(Expr::col(Alias::new("status")).eq("open")),
+                    |r| r.get(0),
+                )?
+                .into_iter()
+                .collect();
+            let candidate_ids: Vec<&str> = chunk
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !open_release_items.contains(*id))
+                .collect();
+            if candidate_ids.is_empty() {
+                continue;
+            }
+            // Match historical `itemRel` semantics: pick the newest release decision first, then
+            // decode its outcome (so a later non-approved/expired release does not fall back to an
+            // older released card).
+            let settled_rows: Vec<(String, String, String, Option<String>)> = c.all(
+                Query::select()
+                    .columns(["id", "item_id", "status", "result"].map(Alias::new))
+                    .from(Alias::new("decisions"))
+                    .and_where(Expr::col(Alias::new("workspace_id")).eq(ws.as_str()))
+                    .and_where(Expr::col(Alias::new("item_id")).is_in(candidate_ids))
+                    .and_where(Expr::col(Alias::new("kind")).eq("approve"))
+                    .and_where(Expr::col(Alias::new("subject_type")).eq("release"))
+                    .and_where(Expr::col(Alias::new("status")).ne("open"))
+                    .order_by(Alias::new("created"), Order::Desc)
+                    .order_by(Alias::new("id"), Order::Desc),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let mut seen_items: HashSet<String> = HashSet::new();
+            for (dec_id, item_id, status, result_raw) in settled_rows {
+                if !seen_items.insert(item_id.clone()) {
+                    continue;
+                }
+                let result_val = result_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                if let Some(rel) = decode_release_status(&dec_id, &status, result_val.as_ref()) {
+                    decoded_by_item.insert(item_id, rel);
+                }
+            }
+        }
+        if decoded_by_item.is_empty() {
+            continue;
+        }
+        // Check failure suppression against thread_notices for open items with Failed / NotReleased.
+        let mut fail_item_ids: Vec<String> = Vec::new();
+        let mut fail_dec_ids: Vec<String> = Vec::new();
+        for &idx in &indices {
+            let row = &rows[idx];
+            if matches!(row.state, ItemState::Closed { .. }) {
+                continue;
+            }
+            if let Some(rel) = decoded_by_item.get(row.id.as_str())
+                && matches!(
+                    rel.outcome,
+                    ReleaseOutcome::Failed | ReleaseOutcome::NotReleased
+                )
+            {
+                fail_item_ids.push(row.id.to_string());
+                fail_dec_ids.push(rel.decision_id.to_string());
+            }
+        }
+        let mut dismissed_dec_ids: HashSet<String> = HashSet::new();
+        for chunk in fail_dec_ids.chunks(CHUNK) {
+            let dismissed: Vec<(String, Option<String>, String)> =
+                c.all(
+                    Query::select()
+                        .columns(["id", "causal_key", "kind"].map(Alias::new))
+                        .from(Alias::new("thread_notices"))
+                        .and_where(Expr::col(Alias::new("workspace_id")).eq(ws.as_str()))
+                        .and_where(Expr::col(Alias::new("closed_at")).is_not_null())
+                        .and_where(
+                            Expr::col(Alias::new("causal_key"))
+                                .is_in(chunk.iter().map(String::as_str))
+                                .or(Expr::col(Alias::new("id"))
+                                    .is_in(chunk.iter().map(String::as_str))),
+                        ),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            for (id, causal_key, kind) in dismissed {
+                let key = if kind == "alert" {
+                    causal_key.unwrap_or(id)
+                } else {
+                    id
+                };
+                dismissed_dec_ids.insert(key);
+            }
+        }
+        let mut closed_fail_notice_items: HashSet<String> = HashSet::new();
+        for chunk in fail_item_ids.chunks(CHUNK) {
+            let order = c.db().dialect().insertion_order(None);
+            let notice_rows: Vec<(String, String, Option<i64>)> = c.all(
+                Query::select()
+                    .columns(["item_id", "level", "closed_at"].map(Alias::new))
+                    .from(Alias::new("thread_notices"))
+                    .and_where(Expr::col(Alias::new("workspace_id")).eq(ws.as_str()))
+                    .and_where(
+                        Expr::col(Alias::new("item_id")).is_in(chunk.iter().map(String::as_str)),
+                    )
+                    .and_where(Expr::col(Alias::new("kind")).eq("release"))
+                    .order_by(Alias::new("created"), Order::Desc)
+                    .order_by_expr(order, Order::Desc),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let mut newest_seen: HashSet<String> = HashSet::new();
+            for (item_id, level, closed_at) in notice_rows {
+                if !newest_seen.insert(item_id.clone()) {
+                    continue;
+                }
+                if level == "fail" && closed_at.is_some() {
+                    closed_fail_notice_items.insert(item_id);
+                }
+            }
+        }
+        for &idx in &indices {
+            let row = &mut rows[idx];
+            let Some(rel) = decoded_by_item.get(row.id.as_str()) else {
+                continue;
+            };
+            if matches!(
+                rel.outcome,
+                ReleaseOutcome::Failed | ReleaseOutcome::NotReleased
+            ) && (matches!(row.state, ItemState::Closed { .. })
+                || dismissed_dec_ids.contains(rel.decision_id.as_str())
+                || closed_fail_notice_items.contains(row.id.as_str()))
+            {
+                continue;
+            }
+            row.release_status = Some(rel.clone());
+        }
+    }
+    Ok(rows)
 }
 
 fn hydrate_analysis_reports(c: &mut impl Read, mut rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
@@ -266,12 +497,60 @@ fn hydrate_analysis_reports(c: &mut impl Read, mut rows: Vec<ItemView>) -> Resul
     Ok(rows)
 }
 
+fn hydrate(c: &mut impl Read, rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
+    let rows = hydrate_analysis_reports(c, rows)?;
+    hydrate_release_statuses(c, rows)
+}
+
 /// Full text read only when opening an item's detail.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemText {
     pub plan: Vec<PlanStep>,
     pub goals_list: Vec<Goal>,
+}
+
+/// One corrupt item row skipped during isolated projection loading/flushing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedItemRow {
+    pub ws: String,
+    pub id: String,
+    pub error: crate::ItemSourceError,
+}
+
+/// Result of an isolated [`ItemViews`] batch read: valid hydrated views plus skipped corrupt rows.
+#[derive(Debug, Clone)]
+pub struct ItemViewBatch {
+    pub views: Vec<ItemView>,
+    pub skipped: Vec<SkippedItemRow>,
+}
+
+fn row_isolated(r: &Row<'_>) -> Result<std::result::Result<ItemView, SkippedItemRow>> {
+    match row(r) {
+        Ok(view) => Ok(Ok(view)),
+        Err(crate::StoreError::InvalidItemSource(error)) => Ok(Err(SkippedItemRow {
+            ws: r.get(1)?,
+            id: r.get(0)?,
+            error,
+        })),
+        Err(other) => Err(other),
+    }
+}
+
+fn split_and_hydrate(
+    c: &mut impl Read,
+    rows: Vec<std::result::Result<ItemView, SkippedItemRow>>,
+) -> Result<ItemViewBatch> {
+    let mut valid = Vec::with_capacity(rows.len());
+    let mut skipped = Vec::new();
+    for entry in rows {
+        match entry {
+            Ok(view) => valid.push(view),
+            Err(skip) => skipped.push(skip),
+        }
+    }
+    let views = hydrate(c, valid)?;
+    Ok(ItemViewBatch { views, skipped })
 }
 
 pub struct ItemViews<'a, C>(pub(super) &'a mut C);
@@ -310,17 +589,26 @@ impl<C: Read> ItemViews<'_, C> {
         Ok(Some(ItemText { plan, goals_list }))
     }
 
-    pub fn hot(&mut self) -> Result<Vec<ItemView>> {
+    /// Reads hot items while isolating corrupt `items.source` rows into [`ItemViewBatch::skipped`]
+    /// so one bad row never blocks startup snapshot loading.
+    pub fn hot_isolated(&mut self) -> Result<ItemViewBatch> {
         let rows = self.0.all(
             select().and_where(Expr::col(Alias::new("archived")).eq(false)),
-            row,
+            row_isolated,
         )?;
-        hydrate_analysis_reports(self.0, rows)
+        split_and_hydrate(self.0, rows)
     }
 
     pub fn of(&mut self, ws: &str, ids: &[String]) -> Result<Vec<ItemView>> {
         let rows = read_ids(self.0, select(), ws, ids, row)?;
-        hydrate_analysis_reports(self.0, rows)
+        hydrate(self.0, rows)
+    }
+
+    /// Reads requested items while isolating corrupt `items.source` rows into
+    /// [`ItemViewBatch::skipped`] so one bad row never stalls workspace view flushes.
+    pub fn of_isolated(&mut self, ws: &str, ids: &[String]) -> Result<ItemViewBatch> {
+        let rows = read_ids(self.0, select(), ws, ids, row_isolated)?;
+        split_and_hydrate(self.0, rows)
     }
 
     pub fn archived(
@@ -337,7 +625,7 @@ impl<C: Read> ItemViews<'_, C> {
             row,
             |v| (v.updated.0, v.id.as_str()),
         )?;
-        let views = hydrate_analysis_reports(self.0, rows)?;
+        let views = hydrate(self.0, rows)?;
         Ok((views, next))
     }
 }

@@ -4,9 +4,11 @@ import { isClosedAnalysisReport, partitionDoneAndReports } from "../analysis-rep
 import { resolveTodayTz, todayKeyIn } from "../calendar/model.ts"
 import { laneOf } from "../item-lanes.ts"
 import { itemState, type StateKind } from "../item-state.ts"
+import { inboxDecisionHref } from "../inbox-link.ts"
 import { byUrgency, dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { ItemAnalysisReport } from "../gen/ItemAnalysisReport.ts"
+import type { ItemSourceKind } from "../gen/ItemSourceKind.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
 export const GROUP_VISIBLE_LIMIT = 5
@@ -21,7 +23,7 @@ const CHAN_UNKNOWN_SEND_OPTION = "sent"
 const MAIL_UNKNOWN_SEND_OPTION = "confirmed_not_sent"
 
 export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
-export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal"
+export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal" | "signal" | "integration"
 export type ProjectFilter =
   | { kind: "all" }
   | { kind: "none" }
@@ -41,7 +43,8 @@ export type ChatTodoItemInput = {
   b: string
   st: string
   phase?: "ready" | "active" | "paused" | "closing" | "closed"
-  src: readonly [string, string]
+  source: ItemSourceKind
+  src?: readonly [string, ItemSourceKind]
   project: string | null
   progress: string
   planDone?: number
@@ -49,11 +52,11 @@ export type ChatTodoItemInput = {
   arch?: boolean
   snoozeUntil?: number
   waits?: { q: string }[]
-  queued?: number
-  q?: unknown[] | null
+  awaitingDecision?: boolean
+  hasQueued?: boolean
   dispatching?: boolean
   waitingSubtasks?: boolean
-  isAnalysisReport?: boolean
+  isAnalysisReport: boolean
   analysisReport?: ItemAnalysisReport
   created: number
   updated: number
@@ -241,28 +244,51 @@ export function sourceKindForTodo(todo: Todo): { kind: ChatTodoSourceKind; label
   return { kind: "personal" }
 }
 
-export function sourceKindForItem(source: string): ChatTodoSourceKind {
+const ITEM_SOURCE_BUCKET: Record<ItemSourceKind, ChatTodoSourceKind> = {
+  chat: "chat",
+  chat_proposal: "chat",
+  chan: "chat",
+  mail: "mail",
+  sched: "calendar",
+  manual: "personal",
+  fork: "session",
+  script: "session",
+  workflow: "session",
+  sig: "signal",
+  mcp: "integration",
+  a2a: "integration",
+}
+
+/**
+ * Groups canonical Hub `ItemSourceKind` codes into compact sidebar icon/label buckets (pure
+ * presentation). Unknown values are never defaulted to `"chat"`.
+ */
+export function sourceKindForItem(source: ItemSourceKind): ChatTodoSourceKind {
   switch (source) {
+    case "chat":
+    case "chat_proposal":
+    case "chan":
     case "mail":
-    case "mail_thread":
-      return "mail"
-    case "calendar":
-    case "cal":
-      return "calendar"
-    case "meeting":
-    case "doc":
-      return "doc"
-    case "session":
-      return "session"
-    default:
-      return "chat"
+    case "sched":
+    case "manual":
+    case "fork":
+    case "script":
+    case "workflow":
+    case "sig":
+    case "mcp":
+    case "a2a":
+      return ITEM_SOURCE_BUCKET[source]
+    default: {
+      const exhaustive: never = source
+      throw new Error(`Unknown item source kind: ${String(exhaustive)}`)
+    }
   }
 }
 
 export function sourceKindForDecision(
   subjectType: string,
   spaceId: string | null,
-  itemSource?: string,
+  itemSource?: ItemSourceKind,
 ): ChatTodoSourceKind {
   if (subjectType === "mail_draft") return "mail"
   if (subjectType === "chan_message" || spaceId) return "chat"
@@ -452,7 +478,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
           ? (labels.sendFailed ?? "Not sent")
           : (question && question !== title ? question : "")
     const proj = projectInfo(linked?.project ?? (session ? matchSessionProject(session.cwd, projects) : null))
-    const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.src[0])
+    const srcKind = sourceKindForDecision(d.subject_type, d.space_id, linked?.source)
     const harness = visibleHarness(
       session?.harness,
       session?.bot_id ?? linked?.b ?? d.requested_by,
@@ -462,7 +488,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       ? `#/items/${linked.id}`
       : session
         ? `#/sessions/${session.id}`
-        : "#/inbox"
+        : inboxDecisionHref(d.id)
     const escalated = isDecideEscalated(d)
 
     decideCandidates.push({
@@ -587,7 +613,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     const state = itemState(item, live)
     if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {
       const key = `done:item:${item.id}`
-      if (isClosedAnalysisReport(state.kind, Boolean(item.isAnalysisReport))) closedReportKeys.add(key)
+      if (isClosedAnalysisReport(state.kind, item.isAnalysisReport)) closedReportKeys.add(key)
       const proj = projectInfo(item.project)
       closedToday.push({
         key,
@@ -599,7 +625,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         title: item.t,
         note: item.id,
         ...proj,
-        sourceKind: sourceKindForItem(item.src[0]),
+        sourceKind: sourceKindForItem(item.source),
         href: `#/items/${item.id}`,
         harness: visibleHarness(null, item.b, bots),
         time: { kind: "hm", at: item.updated },
@@ -631,7 +657,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         title: item.t,
         note: step ? `${idleLabel} · ${step}` : idleLabel,
         ...proj,
-        sourceKind: sourceKindForItem(item.src[0]),
+        sourceKind: sourceKindForItem(item.source),
         href: `#/items/${item.id}`,
         harness: visibleHarness(null, item.b, bots),
         time: decisionTime(stalledAt, now, resolvedTz),
@@ -660,7 +686,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       title: item.t,
       note,
       ...proj,
-      sourceKind: sourceKindForItem(item.src[0]),
+      sourceKind: sourceKindForItem(item.source),
       href: `#/items/${item.id}`,
       harness: visibleHarness(active?.harness, active?.bot_id ?? item.b, bots),
       time: runningTime(startedAt, now),

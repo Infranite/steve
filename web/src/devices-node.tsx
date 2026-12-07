@@ -1,4 +1,4 @@
-/* Devices · a Node (#/devices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
+/* Devices · a Node (#/settings/mydevices/nodes/<id>[/<tab>]): task-oriented tabs instead of one crowded wall of cards.
  * - Overview: can this Node take work right now? Needs-your-attention pinned at top, live snapshot, 4 module gateways.
  * - Harness: per-Node probes, local runtime setup/install, and CLI/ACP updates.
  * - Work & Resources: active/waiting sessions, token & network & disk usage, 24h charts, dispatch rules.
@@ -49,7 +49,7 @@ import { NodeHarnesses } from "@/devices-harnesses"
 import { NodeActionControls, useNodeActions, type NodeActions } from "@/devices-node-actions"
 import { cn } from "cn"
 
-const BACK = "#/devices/nodes"
+const BACK = "#/settings/mydevices"
 
 export function NodePage({ id, tab = "overview", embedded = false }: { id: string; tab?: NodeTab; embedded?: boolean }) {
   const t = useT(), { views, nodesRead, devicesError } = useDevices()
@@ -955,7 +955,7 @@ function DiagnosticsNodeTab({ v }: { v: NodeView }) {
 /** who and what it is: its id, the fingerprint checked when it was paired, its owner, when it last connected */
 function Identity({ v }: { v: NodeView }) {
   const t = useT()
-  const build = v.node?.upgrade?.build
+  const build = v.node?.upgrade?.stale ? null : v.node?.upgrade?.build
   const row = (k: string, val: ReactNode, data?: Record<string, string>) => <div className="contents" {...data}><dt className="type-callout text-muted-foreground">{k}</dt><dd className="min-w-0 type-callout [overflow-wrap:anywhere]">{val}</dd></div>
   return (
     <DCard icon={<ShieldCheckIcon />} title={t("devices:node.identity")} sub={t("devices:node.identitySub")} data-node-identity>

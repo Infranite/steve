@@ -16,7 +16,7 @@
  *    - `models` includes both primary model & price table (`StatsSettingsPane`)
  *    - `permissions` hosts approval policy + delegated approval; `workspace` (`概况`) no longer duplicates it
  *    - `retention` shows all 3 settings (`keepSess`, `keepRaw`, `keepMail`) + danger zone; `storage` holds HubData + Disk (`工作目录与磁盘`) + Outbox
- *    - `devices` (`这台 Hub · 设备`) shows Hub metadata, honest empty B4 slot (`data-hub-all-nodes-slot`, zero fake computers), defaults, sign-in methods
+ *    - `devices` (`这台 Hub · 设备`) shows Hub metadata, B4 Hub-admin all-nodes table (`data-hub-all-nodes-slot` with teammate computer pause & two-step revoke), defaults, sign-in methods
  *    - `health` shows unified monitor dashboard; `about` keeps link pointing to `#/settings/health`
  * 7. Unknown category (`#/settings/no-such-page`) and non-admin visiting `#/settings/devices` / `#/settings/audit`
  *    render a non-blank fallback notice (never empty!).
@@ -25,11 +25,30 @@
  * 9. Mobile 390px: `#/settings` 3-group list + `< 我的` back breadcrumb; `general` hides keyboard shortcuts;
  *    `我的` `权限` row routes to `#/settings/permissions`; zero horizontal overflow in light & dark. */
 import assert from "node:assert/strict"
+import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
 import { settingEditAccess, settingRequiresWorkspaceOwner } from "../src/settings-access.ts"
 import { WORKSPACE_SETTINGS_SCHEMA } from "../src/gen/settings-schema.ts"
 import { agentEntry, capsHub, mcpServer, skillEntry } from "./caps-mock.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
+const sseClients = new Set()
+let sseSeq = 1
+const sseServer = createServer((req, res) => {
+  if (req.url?.startsWith("/api/stream")) {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" })
+    res.write(": ok\n\n")
+    sseClients.add(res)
+    req.on("close", () => sseClients.delete(res))
+    return
+  }
+  res.writeHead(404).end()
+})
+await new Promise((resolve) => sseServer.listen(0, "127.0.0.1", resolve))
+const ssePort = sseServer.address().port
+const emitSse = (payload) => {
+  const frame = `id: e1:${sseSeq++}\ndata: ${JSON.stringify(payload)}\n\n`
+  for (const res of sseClients) res.write(frame)
+}
 const browser = await chromium.launch({
   headless: true,
   ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}),
@@ -45,15 +64,32 @@ const bots = [
   { id: "dev", name: "开发", role: "代码实现", main: false, harness: "claude-code", model: "claude-sonnet-5-5", reasoning_effort: "default", rules: "", persona: "", proactive: 1, accept_mode: "inherit", perm_mode: "auto", avatar: { color: "#14b8a6" }, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: NOW, workspaces: ["ws_prod"], memories: 1 },
 ]
 
-function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner" : "member", includePersonalConns = true, botPatches = [], settingsPatches = [], vaultInitCalls = [], vaultInitialized = true } = {}) {
+function makeDefaultAdminNodes(owner) {
+  return [
+    { node_id: "local", name: "办公室 Mac mini", local: true, owner_kind: "hub", owner: "usr_00000000000000a1", owner_name: null, owner_is_hub_admin: false, is_mine: false, state: "active", linked: true, node_version: "0.4.12", version_behind: false, last_seen: NOW, max_sessions: 4, running: 1, waiting: 0, created: 1 },
+    { node_id: "node_mbp", name: "林舟的 MacBook Pro", local: false, owner_kind: "user", owner: "usr_00000000000000a1", owner_name: "林舟", owner_is_hub_admin: true, is_mine: owner, state: "active", linked: true, node_version: "0.4.13", version_behind: false, last_seen: NOW - 30_000, max_sessions: 4, running: 0, waiting: 0, created: 2 },
+    { node_id: "node_takeover", name: "苏岩的台式机", local: false, owner_kind: "user", owner: "usr_00000000000000a2", owner_name: "苏岩", owner_is_hub_admin: true, is_mine: false, state: "paused", pause_reason: "takeover_suspected", linked: true, node_version: "0.4.12", version_behind: false, last_seen: NOW - 180_000, max_sessions: 4, running: 0, waiting: 0, created: 3 },
+    { node_id: "node_member", name: "王磊的 MacBook Pro", local: false, owner_kind: "user", owner: "usr_00000000000000b1", owner_name: "王磊", owner_is_hub_admin: false, is_mine: !owner, state: "active", linked: true, node_version: "0.4.11", version_behind: true, last_seen: NOW - 120_000, max_sessions: 2, running: 2, waiting: 0, created: 4 },
+    { node_id: "node_offline", name: "实习生工作站", local: false, owner_kind: "user", owner: "usr_00000000000000b2", owner_name: null, owner_is_hub_admin: false, is_mine: false, state: "active", linked: false, offline: { reason: "protocol_mismatch", since: NOW - 7_200_000, duration_ms: 7_200_000 }, node_version: "0.4.9", version_behind: true, last_seen: NOW - 7_200_000, max_sessions: 2, running: 0, waiting: 0, created: 5 },
+    { node_id: "node_revoked", name: "测试 Linux", local: false, owner_kind: "user", owner: "usr_00000000000000b1", owner_name: "王磊", owner_is_hub_admin: false, is_mine: !owner, state: "revoked", linked: false, offline: { reason: "revoked", since: NOW - 3_600_000, duration_ms: 3_600_000 }, node_version: "0.4.10", version_behind: true, last_seen: NOW - 86_400_000, revoked_at: NOW - 3_600_000, revoked_by: "usr_00000000000000a1", revoked_by_name: "林舟", max_sessions: 1, running: 0, waiting: 0, created: 6 },
+  ]
+}
+
+function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner" : "member", includePersonalConns = true, botPatches = [], settingsPatches = [], vaultInitCalls = [], vaultInitialized = true, adminState } = {}) {
   const isWsOwner = wsRole === "owner"
   const botList = bots.map((b) => ({ ...b, fallback_surfaces: [...(b.fallback_surfaces ?? [])] }))
   const settings = { awayH: "4", quiet: "23:00 – 08:00", noExecutor: "ask", accDefault: "auto", keepSess: "永久", keepRaw: "7", keepMail: "90" }
   let statsTzExplicit = null
   let statsTzSource = "hub"
   const meUser = isWsOwner
-    ? { id: owner ? "usr_owner" : "usr_ws_owner", party_id: owner ? "p_owner" : "p_ws_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: owner ? "owner" : "member" }
-    : { id: "usr_member", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: owner ? "owner" : "member" }
+    ? { id: owner ? "usr_00000000000000a1" : "usr_00000000000000a2", party_id: owner ? "p_owner" : "p_ws_owner", name: "林舟", login: "linzhou", email: "linzhou@example.com", role: owner ? "owner" : "member" }
+    : { id: "usr_00000000000000b1", party_id: "p_member", name: "王磊", login: "wanglei", email: "wanglei@example.com", role: owner ? "owner" : "member" }
+  const state = adminState ?? {
+    reads: 0,
+    acts: [],
+    failNextPause: false,
+    nodes: makeDefaultAdminNodes(owner),
+  }
 
   let contact = {
     id: meUser.party_id,
@@ -318,6 +354,7 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
 
     if (p === "/auth/hello") return json({ name: "steve", version: "0.4.12", api: 2, login: { token: false, oidc: false } })
     if (!p.startsWith("/api/")) return route.continue()
+    if (p === "/api/stream") return route.continue({ url: `http://127.0.0.1:${ssePort}${u.pathname}${u.search}` })
 
     if (p === "/api/shell") {
       return json({
@@ -368,6 +405,37 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
           { node_id: "node_mbp", name: `${meUser.name}的 MacBook Pro`, fingerprint: "fp_mbp_0002", local: false, state: "active", linked: true, node_version: "0.4.12", max_sessions: 4, running: 0, waiting: 0, link: { route: "lan", tls: true }, host: { os: "macos", arch: "arm64", cpus: 12, hostname: "mbp.local" } },
         ],
       })
+    }
+    if (p === "/api/admin/nodes") {
+      state.reads += 1
+      if (!owner) return json({ error: "只有 Hub 管理员能查看和管理所有人的电脑" }, 403)
+      return json({
+        hub_version: "0.4.12",
+        nodes: state.nodes,
+      })
+    }
+    if (p.startsWith("/api/admin/nodes/") && m === "POST") {
+      const parts = p.split("/")
+      const id = decodeURIComponent(parts[4] || "")
+      const action = parts[5] || ""
+      if (!owner) return json({ error: "仅 Hub 管理员可以管理全部 Node", code: "forbidden", reason: "node.admin_only" }, 403)
+      if (id === "local") return json({ error: "这台 Hub 自带的内置电脑请在原卡片里暂停、恢复或管理", code: "conflict", reason: "node.admin_local_managed_separately" }, 409)
+      if (state.failNextPause && action === "pause") {
+        state.failNextPause = false
+        return json({ error: "not possible", code: "conflict", reason: "node.admin_state_conflict" }, 409)
+      }
+      state.acts.push({ id, action })
+      state.nodes = state.nodes.map((n) => {
+        if (n.node_id !== id) return n
+        if (action === "pause") return { ...n, state: "paused", pause_reason: "manual" }
+        if (action === "resume") {
+          const { pause_reason: _drop, ...rest } = n
+          return { ...rest, state: "active" }
+        }
+        if (action === "revoke") return { ...n, state: "revoked", linked: false, offline: { reason: "revoked", since: NOW, duration_ms: 0 }, revoked_at: NOW, revoked_by: meUser.id, revoked_by_name: meUser.name }
+        return n
+      })
+      return json({ ok: true })
     }
     if (p === "/api/node-tags") return json({ tags: {} })
     if (p === "/api/devices") {
@@ -534,18 +602,24 @@ async function openPage({ owner = true, updateOwner = owner, wsRole = owner ? "o
   const errors = []
   const botPatches = []
   const settingsPatches = []
+  const adminState = {
+    reads: 0,
+    acts: [],
+    failNextPause: true,
+    nodes: makeDefaultAdminNodes(owner),
+  }
   const vaultInitCalls = []
   page.on("pageerror", (e) => { console.error("[pageerror]", e.stack || e.message); errors.push(e.message) })
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
-  await page.route("**/*", makeMocks({ owner, updateOwner, wsRole, includePersonalConns, botPatches, settingsPatches, vaultInitCalls, vaultInitialized }))
+  await page.route("**/*", makeMocks({ owner, updateOwner, wsRole, includePersonalConns, botPatches, settingsPatches, vaultInitCalls, vaultInitialized, adminState }))
   await page.goto(base + hash)
-  return { ctx, page, errors, botPatches, settingsPatches, vaultInitCalls }
+  return { ctx, page, errors, botPatches, settingsPatches, vaultInitCalls, adminState }
 }
 
 try {
   // 1. Admin desktop: sidebar swap, 3 groups + About = 21 items, collapsed rail restore, Esc blocking, G S chord, ALL 21 pages
   {
-    const { ctx, page, errors, botPatches, settingsPatches } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
+    const { ctx, page, errors, botPatches, settingsPatches, adminState } = await openPage({ owner: true, width: 1512, hash: "/#/items" })
     try {
       // Collapse main sidebar first (writes sidebar_state=false cookie)
       await page.locator("[data-sidebar-toggle]").click()
@@ -859,7 +933,70 @@ try {
       await page.locator('[data-settings-pane="devices"] [data-devices-hub]').waitFor()
       await page.locator("[data-hub-management]").waitFor()
       await page.locator("[data-hub-all-nodes-slot]").waitFor()
-      assert.equal(await page.locator("[data-hub-all-nodes-slot] table").count(), 0, "B4 slot must have zero fake computer rows")
+      await page.locator('[data-admin-nodes-table]').waitFor()
+      const localAdminRow = page.locator('[data-admin-node="local"]')
+      await localAdminRow.waitFor()
+      assert.match(await localAdminRow.innerText(), /这台 Hub/)
+      assert.equal(await localAdminRow.locator("[data-admin-node-pause]").count(), 0, "built-in Hub Node offers no admin pause")
+      assert.equal(await localAdminRow.locator("[data-admin-node-resume]").count(), 0, "built-in Hub Node offers no admin resume")
+      assert.equal(await localAdminRow.locator("[data-admin-node-revoke]").count(), 0, "built-in Hub Node cannot be revoked")
+      await localAdminRow.locator("[data-admin-node-manage-local]").waitFor()
+
+      const mbpRow = page.locator('[data-admin-node="node_mbp"]')
+      assert.equal(await mbpRow.locator("[data-admin-node-version-behind]").count(), 0, "newer node than Hub is never version_behind")
+
+      const takeoverRow = page.locator('[data-admin-node="node_takeover"]')
+      await takeoverRow.locator('[data-admin-node-pause-reason="takeover_suspected"]').waitFor()
+      await takeoverRow.locator('[data-admin-node-resume="node_takeover"]').click()
+      const takeoverDialog = page.locator("[data-admin-node-resume-dialog]")
+      await takeoverDialog.locator("[data-admin-node-takeover-warning]").waitFor()
+      assert.match(await takeoverDialog.locator("[data-admin-node-takeover-warning]").innerText(), /steve-node rotate/)
+      await page.keyboard.press("Escape")
+      await takeoverDialog.waitFor({ state: "detached" })
+
+      const offlineRow = page.locator('[data-admin-node="node_offline"]')
+      assert.match(await offlineRow.innerText(), /未命名成员/)
+      assert.equal((await offlineRow.innerText()).includes("usr_00000000000000b2"), false, "unnamed owner never exposes raw user ID")
+      assert.match(await offlineRow.locator('[data-admin-node-offline-reason="protocol_mismatch"]').innerText(), /协议/)
+
+      const memberAdminRow = page.locator('[data-admin-node="node_member"]')
+      await memberAdminRow.waitFor()
+      assert.match(await memberAdminRow.innerText(), /王磊/)
+      assert.match(await memberAdminRow.innerText(), /在线/)
+      assert.match(await memberAdminRow.locator("[data-admin-node-version-behind]").innerText(), /版本落后/)
+      assert.equal(await page.locator('[data-admin-node="node_revoked"] button').count(), 0, "revoked node has no action buttons")
+      // Pause teammate's computer via explicit confirmation dialog naming owner + computer + running count;
+      // first attempt returns 409 reason `node.admin_state_conflict` which must render localized i18n text.
+      await memberAdminRow.locator('[data-admin-node-pause="node_member"]').click()
+      const pauseDialog = page.locator("[data-admin-node-pause-dialog]")
+      await pauseDialog.waitFor()
+      assert.match(await pauseDialog.innerText(), /王磊/)
+      assert.match(await pauseDialog.innerText(), /王磊的 MacBook Pro/)
+      assert.match(await pauseDialog.locator("[data-admin-node-pause-running]").innerText(), /2 个运行中的会话/)
+      await pauseDialog.locator("[data-admin-node-pause-confirm]").click()
+      const errLine = pauseDialog.locator("[data-admin-node-error]")
+      await errLine.waitFor()
+      const errText = await errLine.innerText()
+      assert.match(errText, /不允许这项操作/)
+      assert.equal(errText.includes("not possible"), false)
+      await pauseDialog.locator("[data-admin-node-pause-confirm]").click()
+      await pauseDialog.waitFor({ state: "detached" })
+      assert.equal(await memberAdminRow.getAttribute("data-admin-node-state"), "paused")
+      // Revoke teammate's computer via two-step confirmation dialog naming owner + consequences
+      await memberAdminRow.locator('[data-admin-node-revoke="node_member"]').click()
+      const revokeDialog = page.locator("[data-admin-node-revoke-dialog]")
+      await revokeDialog.waitFor()
+      assert.match(await revokeDialog.innerText(), /王磊/)
+      assert.match(await revokeDialog.innerText(), /重新配对/)
+      await revokeDialog.locator("[data-admin-node-revoke-confirm]").click()
+      await revokeDialog.waitFor({ state: "detached" })
+      assert.equal(await memberAdminRow.getAttribute("data-admin-node-state"), "revoked")
+      assert.deepEqual(adminState.acts, [{ id: "node_member", action: "pause" }, { id: "node_member", action: "revoke" }])
+      // Real-time `node` SSE event triggers admin table refetch
+      const beforeReads = adminState.reads
+      emitSse({ type: "node", id: "node_member", user: "usr_00000000000000b1" })
+      for (let i = 0; i < 40 && adminState.reads === beforeReads; i++) await page.waitForTimeout(50)
+      assert.ok(adminState.reads > beforeReads, "SSE node event must refresh admin nodes table")
       assert.equal(await page.locator("[data-devices-tabs]").count(), 0, "no legacy tab bar / clients tab on Hub devices")
 
       await page.locator('[data-settings-cat="health"]').click()
@@ -926,7 +1063,7 @@ try {
 
   // 2. Non-admin desktop: 16 categories (no `hub` group, no `audit`), visiting admin-only route renders clear forbidden notice
   {
-    const { ctx, page, errors, botPatches, settingsPatches } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
+    const { ctx, page, errors, botPatches, settingsPatches, adminState } = await openPage({ owner: false, width: 1512, hash: "/#/settings" })
     try {
       await page.locator("[data-settings-sidebar]").waitFor()
       // A3 Item #2: non-Hub-admin never sees About blue update dot even when update.owner === false is present
@@ -1018,6 +1155,7 @@ try {
       assert.match(await page.locator('[data-upgrade-check-owner-only]').innerText(), /只有 Hub 管理员能检查更新和升级/)
       await page.goto(base + "/#/settings/devices")
       await page.locator('[data-settings-fallback="forbidden"]').waitFor()
+      assert.equal(adminState.reads, 0, "non-admin must not issue GET /api/admin/nodes")
       await page.goto(base + "/#/settings/audit")
       await page.locator('[data-settings-fallback="forbidden"]').waitFor()
       // MF-1: non-admin sees main Bot fallback surfaces read-only and saveAll omits all 4 model fields (no 403)
@@ -1124,7 +1262,7 @@ try {
     }
   }
   {
-    const { ctx, page, errors, vaultInitCalls } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    const { ctx, page, errors, vaultInitCalls } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/settings/vault", vaultInitialized: false })
     try {
       const enableCard = page.locator("[data-enable-vault]")
       await enableCard.waitFor()
@@ -1141,7 +1279,7 @@ try {
     }
   }
   {
-    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/settings/vault", vaultInitialized: false })
     try {
       const enableCard = page.locator("[data-enable-vault]")
       await enableCard.waitFor()
@@ -1326,6 +1464,10 @@ try {
         }
       }
 
+      await page.goto(base + "/#/settings/devices")
+      await page.locator('[data-settings-pane="devices"] [data-admin-node-mobile="node_member"]').waitFor()
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `hub devices admin list overflow 390 ${scheme}`)
+
       assert.deepEqual(errors, [])
     } finally {
       await ctx.close()
@@ -1370,5 +1512,6 @@ try {
 
   console.log("settings-ia browser smoke: ok")
 } finally {
+  sseServer.close()
   await browser.close()
 }

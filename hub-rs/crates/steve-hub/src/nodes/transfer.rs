@@ -2,6 +2,7 @@
 //! Held strictly in memory: interrupted transfers after a Hub restart are settled, not resumed.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,8 +19,80 @@ pub const STAGE_STALL: Duration = steve_node_wire::identity::UPGRADE_STAGE_STALL
 pub const RATE_FRESH: Duration = Duration::from_secs(3);
 /// Extended rate freshness window when throughput is driven by periodic Node progress reports.
 pub const NODE_RATE_FRESH: Duration = steve_node_wire::identity::UPGRADE_NODE_RATE_FRESH;
-/// Minimum transfer duration before a throughput estimate is published.
+/// Minimum duration before a throughput estimate is published.
 pub const RATE_MIN_ELAPSED: Duration = Duration::from_secs(1);
+/// Minimum Hub read buffer size when per-Node download bandwidth pacing is active (4 KiB bounds
+/// syscall overhead while keeping chunks well below the Node's 60 s per-read timeout even at the
+/// 64 KiB/s rate floor).
+pub const PACED_MIN_CHUNK_BYTES: usize = 4 * 1024;
+/// Target slice cadence (~250 ms, ~4 chunks/sec) so progress displays, speed readouts, and cancel
+/// wakeups stay smooth under low rate limits without starving connections.
+pub const PACED_TARGET_SLICE_MS: u64 = 250;
+
+/// Exact virtual-clock byte pacer using `u128` nanosecond remainders so arbitrary rates sustain
+/// zero cumulative rounding drift and idle periods never accumulate burst debt credit.
+#[derive(Debug)]
+pub struct BytePacer {
+    rate_bps: NonZeroU64,
+    next_ready: Instant,
+    rem_ns: u128,
+}
+
+impl BytePacer {
+    pub fn new(rate_bps: NonZeroU64, now: Instant) -> Self {
+        Self {
+            rate_bps,
+            next_ready: now,
+            rem_ns: 0,
+        }
+    }
+
+    pub fn rate_bps(&self) -> NonZeroU64 {
+        self.rate_bps
+    }
+
+    pub fn set_rate(&mut self, rate_bps: NonZeroU64, now: Instant) {
+        if self.rate_bps != rate_bps {
+            self.rate_bps = rate_bps;
+            self.rem_ns = 0;
+            let max_pending = Duration::from_millis(PACED_TARGET_SLICE_MS);
+            if self.next_ready > now + max_pending {
+                self.next_ready = now + max_pending;
+            }
+        }
+    }
+
+    pub fn max_chunk_bytes_for_rate(rate_bps: NonZeroU64, default_max: usize) -> usize {
+        let ceiling = default_max.max(1);
+        let floor = PACED_MIN_CHUNK_BYTES.min(ceiling);
+        let target = (rate_bps.get().saturating_mul(PACED_TARGET_SLICE_MS) / 1000) as usize;
+        target.clamp(floor, ceiling)
+    }
+
+    pub fn max_chunk_bytes(&self, default_max: usize) -> usize {
+        Self::max_chunk_bytes_for_rate(self.rate_bps, default_max)
+    }
+
+    pub fn reserve_wait(&mut self, bytes: u64, now: Instant) -> Duration {
+        if bytes == 0 {
+            return Duration::ZERO;
+        }
+        let base = self.next_ready.max(now);
+        let total_ns = u128::from(bytes) * 1_000_000_000u128 + self.rem_ns;
+        let rate = u128::from(self.rate_bps.get());
+        let step_ns = total_ns / rate;
+        self.rem_ns = total_ns % rate;
+        let step = Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX));
+        let target = base + step;
+        self.next_ready = target;
+        target.saturating_duration_since(now)
+    }
+}
+
+struct NodeRateLimit {
+    bps: NonZeroU64,
+    pacer: Option<BytePacer>,
+}
 
 /// How far a remote install step or transfer is.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -128,15 +201,95 @@ impl Entry {
     }
 }
 
-/// Per-operation in-memory transfer progress & active HTTP stream cancellation board.
-/// Entries are created solely by [`TransferBoard::begin`] and retired solely by
+/// Per-operation in-memory transfer progress, active HTTP stream cancellation, and per-Node
+/// download bandwidth pacing board.
+/// Operation entries are created solely by [`TransferBoard::begin`] and retired solely by
 /// [`TransferBoard::finish_staging`].
 #[derive(Default)]
-pub struct TransferBoard(Mutex<HashMap<String, Entry>>);
+pub struct TransferBoard {
+    ops: Mutex<HashMap<String, Entry>>,
+    rate_limits: Mutex<HashMap<String, NodeRateLimit>>,
+}
 
 impl TransferBoard {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.ops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_rates(&self) -> std::sync::MutexGuard<'_, HashMap<String, NodeRateLimit>> {
+        self.rate_limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Updates or clears (`None`) the Hub-enforced download rate limit for `node_id` across both
+    /// active and future transfers without granting burst credit when raised.
+    pub fn sync_node_rate_limit(&self, node_id: &str, rate_bps: Option<NonZeroU64>) {
+        let mut rates = self.lock_rates();
+        match rate_bps {
+            None => {
+                rates.remove(node_id);
+            }
+            Some(bps) => {
+                let now_i = Instant::now();
+                match rates.get_mut(node_id) {
+                    Some(state) => {
+                        state.bps = bps;
+                        if let Some(pacer) = state.pacer.as_mut() {
+                            pacer.set_rate(bps, now_i);
+                        }
+                    }
+                    None => {
+                        rates.insert(node_id.to_string(), NodeRateLimit { bps, pacer: None });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the currently synced bandwidth cap for `node_id` (`None` = unlimited).
+    pub fn node_rate_limit(&self, node_id: &str) -> Option<NonZeroU64> {
+        self.lock_rates().get(node_id).map(|s| s.bps)
+    }
+
+    /// Chooses an adaptive read buffer size for `node_id` so low rate limits stream smooth slices.
+    pub fn max_chunk_bytes_for(&self, node_id: &str, default_max: usize) -> usize {
+        self.node_rate_limit(node_id)
+            .map_or(default_max.max(1), |bps| {
+                BytePacer::max_chunk_bytes_for_rate(bps, default_max)
+            })
+    }
+
+    /// Reserves pacing delay against `node_id`'s shared byte budget and records throttling metrics
+    /// when a rate limit is configured; returns `None` when unlimited.
+    pub fn pace_chunk(
+        &self,
+        node_id: &str,
+        path: NodeUpgradeTransferPath,
+        bytes: u64,
+        now: Instant,
+    ) -> Option<Duration> {
+        let wait = self.reserve_pace_wait(node_id, bytes, now)?;
+        let path_label = path.metric_label();
+        metrics::counter!(
+            "steve_hub_node_upgrade_throttled_bytes_total",
+            "path" => path_label,
+        )
+        .increment(bytes);
+        metrics::histogram!(
+            "steve_hub_node_upgrade_throttle_wait_seconds",
+            "path" => path_label,
+        )
+        .record(wait.as_secs_f64());
+        Some(wait)
+    }
+
+    /// Reserves pacing delay against `node_id`'s shared byte budget; returns `None` when unlimited.
+    pub fn reserve_pace_wait(&self, node_id: &str, bytes: u64, now: Instant) -> Option<Duration> {
+        let mut rates = self.lock_rates();
+        let entry = rates.get_mut(node_id)?;
+        let pacer = entry
+            .pacer
+            .get_or_insert_with(|| BytePacer::new(entry.bps, now));
+        Some(pacer.reserve_wait(bytes, now))
     }
 
     /// Registers a `staging` transfer with known archive `total` bytes.
@@ -332,6 +485,13 @@ impl TransferBoard {
         if let Some(entry) = self.lock().remove(op) {
             let _ = entry.cancel_tx.send(true);
         }
+    }
+
+    #[cfg(test)]
+    fn pacer_rate(&self, node_id: &str) -> Option<NonZeroU64> {
+        self.lock_rates()
+            .get(node_id)
+            .and_then(|s| s.pacer.as_ref().map(BytePacer::rate_bps))
     }
 }
 
@@ -611,5 +771,81 @@ mod tests {
         let st_adv = board.staging_state("op_reported").unwrap();
         assert_eq!(st_adv.node_received, Some(400));
         assert!(st_adv.last_byte_instant.unwrap() > t_rep);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn byte_pacer_and_transfer_board_enforce_rates_without_drift_or_burst_credit() {
+        let board = TransferBoard::default();
+        assert_eq!(
+            board.reserve_pace_wait("n_fast", 65_536, Instant::now()),
+            None,
+            "unlimited node is never throttled"
+        );
+
+        // 1. 1 MiB at 256 KiB/s finishes in exact 4.000 s.
+        let cap_256k = NonZeroU64::new(256 * 1024).unwrap();
+        board.sync_node_rate_limit("n_a", Some(cap_256k));
+        let start = Instant::now();
+        let chunk = board.max_chunk_bytes_for("n_a", 64 * 1024);
+        assert_eq!(chunk, 64 * 1024);
+        let mut sent = 0u64;
+        while sent < 1024 * 1024 {
+            let step = chunk as u64;
+            if let Some(wait) = board.reserve_pace_wait("n_a", step, Instant::now())
+                && !wait.is_zero()
+            {
+                tokio::time::sleep(wait).await;
+            }
+            sent += step;
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+
+        // 2. Idle pause does NOT accumulate burst debt credit.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let t_after_idle = Instant::now();
+        let after_pause_wait = board
+            .reserve_pace_wait("n_a", 128 * 1024, t_after_idle)
+            .unwrap();
+        assert_eq!(after_pause_wait, Duration::from_millis(500));
+
+        // 3. Prime rate across uneven chunk sizes has zero cumulative drift (within 1%).
+        let prime_rate = NonZeroU64::new(100_003).unwrap();
+        let mut pacer = BytePacer::new(prime_rate, Instant::now());
+        let prime_start = Instant::now();
+        let mut prime_sent = 0u64;
+        for sz in [1_111u64, 7_919, 13_007, 4_099, 25_001, 48_866] {
+            let wait = pacer.reserve_wait(sz, Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            prime_sent += sz;
+        }
+        assert_eq!(prime_sent, 100_003);
+        let elapsed = prime_start.elapsed();
+        assert!(
+            elapsed.abs_diff(Duration::from_secs(1)) <= Duration::from_millis(10),
+            "prime rate total duration drifted: {elapsed:?}"
+        );
+
+        // 4. Two concurrent streams on the same Node share one budget and live rate updates work.
+        let cap_128k = NonZeroU64::new(128 * 1024).unwrap();
+        board.sync_node_rate_limit("n_shared", Some(cap_128k));
+        let shared_start = Instant::now();
+        let w1 = board
+            .reserve_pace_wait("n_shared", 64 * 1024, shared_start)
+            .unwrap();
+        let w2 = board
+            .reserve_pace_wait("n_shared", 64 * 1024, shared_start)
+            .unwrap();
+        assert_eq!(w1, Duration::from_millis(500));
+        assert_eq!(w2, Duration::from_millis(1000));
+        let cap_512k = NonZeroU64::new(512 * 1024).unwrap();
+        board.sync_node_rate_limit("n_shared", Some(cap_512k));
+        assert_eq!(board.pacer_rate("n_shared"), Some(cap_512k));
+        board.sync_node_rate_limit("n_shared", None);
+        assert_eq!(
+            board.reserve_pace_wait("n_shared", 64 * 1024, Instant::now()),
+            None
+        );
     }
 }

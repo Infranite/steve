@@ -13,7 +13,7 @@ import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { go, Page, Group, Row, SectionLabel, Segmented, Meta, Empty, Panel, Section, Note, Notice, Blank, Disclosure } from "@/ui"
 import { Select } from "@/view-shared"
-import { botName, st, tm } from "@/store"
+import { botName, isWorkspaceOwnerRole, st, tm } from "@/store"
 import { useBusy, report } from "@/accounts/load"
 import { fetchSharedPersonas } from "@/data/personas"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -65,7 +65,7 @@ export function SpaceView({ id }: { id: string }) {
   /* replies waiting for you here, newest first */
   const waiting = recent.filter((m) => m.direction === "out" && m.decision_id && (m.status === "draft" || m.status === "pending"))
   const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
-  const isOwner = wsRole === undefined || wsRole === "owner"
+  const isOwner = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
   const participation = s.participation_mode ?? "record"
   const itemIntake = s.item_intake ?? "propose"
   const shownMsgs = allMsgs ? recent : recent.slice(0, MSG_PREVIEW)

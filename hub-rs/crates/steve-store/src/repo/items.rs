@@ -39,7 +39,7 @@ pub struct NewItem {
     pub project_id: Option<String>,
     pub kind: Option<String>,
     pub phase: Option<ItemPhase>,
-    pub source: Option<(String, String)>,
+    pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
     /// Written in the same transaction; for a task item they may hold at most one category
     /// ([`super::kinds::checked`]); ambiguous multiple categories are refused.
@@ -311,8 +311,16 @@ fn create_on(
     };
     let t = now();
     let source = match &p.source {
-        Some(s) => to_json(s)?,
-        None => r#"["对话","chat"]"#.to_string(),
+        Some((label, kind)) => {
+            if !kind.is_creatable() {
+                return Err(crate::ItemSourceError::RetiredKind {
+                    code: kind.as_str().to_owned(),
+                }
+                .into());
+            }
+            to_json(&(label, kind))?
+        }
+        None => to_json(&("对话", steve_types::ItemSourceKind::Chat))?,
     };
     let parent = p.parent.as_ref().map(to_json).transpose()?;
     conn.run(

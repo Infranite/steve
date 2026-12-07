@@ -1318,15 +1318,15 @@ async fn connections_passkeys_and_github_are_mounted() {
     for (path, to) in [
         (
             "/auth/connect/callback?code=x&state=y",
-            "/#/accounts?error=",
+            "/#/settings/connections/accounts?error=",
         ),
         (
             "/api/github/app/manifest/callback?code=x&state=y",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
         (
             "/api/github/app/installed?installation_id=1",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
     ] {
         let r = get(path).await.expect("get");

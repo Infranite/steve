@@ -173,7 +173,7 @@ export function RuleView({ id }: { id: string }) {
                 <Button size="xs" variant="ghost" onClick={async () => { const res = await copyText(JSON.stringify(work, null, 2)); if (!res.ok) { console.warn("flow json copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("auto:rule.copiedJson")) }}><CopyIcon />{t("auto:rule.copyJson")}</Button></div>
             </div>}
         <Composer placeholder={t("auto:rule.composer")} onSend={(x) => void steve(x)} testId="rule" disabled={busy === "steve"} />
-        <div className="px-1 type-footnote text-muted-foreground">{t("auto:rule.footer")} <a href="#/signals" className="steve-link">{t("auto:rule.viewInSignals")}</a></div>
+        <div className="px-1 type-footnote text-muted-foreground">{t("auto:rule.footer")} <a href="#/auto/signals" className="steve-link">{t("auto:rule.viewInSignals")}</a></div>
         <section data-versions>
           <SectionLabel>{t("auto:rule.versions")}</SectionLabel>
           <Panel>{(allVersions ? f.versions : f.versions.slice(0, 3)).map((v) => (

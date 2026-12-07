@@ -289,7 +289,7 @@ fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() 
                 ws: WS.into(),
                 goal: "执行工作流子任务 A".into(),
                 title: "子任务 A".into(),
-                source: Some(("workflow".into(), "script".into())),
+                source: Some(("workflow".into(), steve_types::ItemSourceKind::Script)),
                 ..crate::CreateItem::test_me("", "", "")
             },
             |w, child, _placement, _blocked, _dispatching| {

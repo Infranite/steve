@@ -6,9 +6,9 @@ import type { Item } from "@/store"
  */
 export const MAX_ITEM_HIERARCHY_DEPTH = 3
 
-/** Whether an item was spawned as a workflow subtask rather than a manually forked item. */
+/** Whether an item was spawned as a workflow subtask (current `script` or historical `workflow` code) rather than a manually forked item. */
 export function isWorkflowChildItem(item: Pick<Item, "src">): boolean {
-  return item.src[1] === "script" || item.src[0] === "workflow"
+  return item.src[1] === "script" || item.src[1] === "workflow"
 }
 
 /**

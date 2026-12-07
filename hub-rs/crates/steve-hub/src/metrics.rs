@@ -846,7 +846,7 @@ pub(crate) fn health(window: health::HealthWindow) -> Option<health::Health> {
 
 /// The pages a web report may name (a bounded label covering every nav destination plus detail
 /// views); anything else is `other`.
-pub(crate) const WEB_PAGES: [&str; 28] = [
+pub(crate) const WEB_PAGES: [&str; 21] = [
     "chat",
     "inbox",
     "items",
@@ -859,21 +859,14 @@ pub(crate) const WEB_PAGES: [&str; 28] = [
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "session",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
     "other",
 ];
 
@@ -895,20 +888,13 @@ pub(crate) const WEB_NAV_ITEMS: &[&str] = &[
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
 ];
 
 /// What a web client measured on `page` since its last report (`POST /api/system/web-perf`): its
@@ -1255,7 +1241,7 @@ async fn scrape(State(st): State<Endpoint>, headers: HeaderMap) -> Response {
     })
     .await;
     match user {
-        Ok(Some((user, _))) if user.role == "owner" => {}
+        Ok(Some((user, _))) if crate::api::is_hub_admin_role(Some(user.role.as_str())) => {}
         Ok(Some(_)) => return StatusCode::FORBIDDEN.into_response(),
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

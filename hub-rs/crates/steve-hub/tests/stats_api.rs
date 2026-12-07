@@ -27,7 +27,7 @@ struct Env {
 impl Env {
     async fn reconcile(&self) {
         if let Some(projection) = &self.projection {
-            let _ = projection.reconcile().await;
+            projection.reconcile().await.expect("reconcile projection");
         }
     }
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -1971,7 +1971,9 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
         }
     }
 
-    // 2. Single-item read (`GET /api/views?kind=item&ids=...`)
+    // 2. Single-item read (`GET /api/views?kind=item&ids=...`) — also collect completed
+    // non-report item IDs directly from returned ItemViews instead of hardcoding expectations below.
+    let mut expected_done_ids: Vec<String> = Vec::new();
     for &(id, is_report, _) in &expected {
         let (status, by_id) = e
             .call("GET", &format!("/api/views?kind=item&ids={id}"), None)
@@ -1980,6 +1982,7 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
         let views = by_id["views"].as_array().expect("by_id views");
         assert_eq!(views.len(), 1, "{id}: {by_id}");
         let v = &views[0];
+        let reported_flag = v.get("is_analysis_report").and_then(Value::as_bool) == Some(true);
         assert_eq!(
             v.get("is_analysis_report").and_then(Value::as_bool),
             if is_report { Some(true) } else { None },
@@ -1987,6 +1990,11 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
         );
         if id == corrupt_report {
             assert!(v.get("analysis_report").is_none(), "{v}");
+        }
+        let is_finished = v["state"]["kind"].as_str() == Some("closed")
+            && v["state"]["outcome"].as_str() == Some("finished");
+        if is_finished && !reported_flag {
+            expected_done_ids.push(v["id"].as_str().expect("item view id").to_string());
         }
     }
 
@@ -2006,11 +2014,16 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
         Some(true),
         "{arch_view}"
     );
+    assert!(!expected_done_ids.is_empty());
 
     // 4. Stats summary + drill-down exclusion must agree with `is_analysis_report`
     let (status, sm) = e.call("GET", "/api/stats/summary?range=today", None).await;
     assert_eq!(status, 200, "{sm}");
-    assert_eq!(sm["throughput"]["done"], json!(2), "{sm}");
+    assert_eq!(
+        sm["throughput"]["done"],
+        json!(expected_done_ids.len()),
+        "{sm}"
+    );
 
     let (status, done_items) = e
         .call("GET", "/api/stats/items?range=today&only=done", None)
@@ -2023,7 +2036,7 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
         .filter_map(|r| r["item_id"].as_str())
         .collect();
     done_ids.sort();
-    let mut want_done = vec![real_done.as_str(), title_only.as_str()];
-    want_done.sort();
+    expected_done_ids.sort();
+    let want_done: Vec<&str> = expected_done_ids.iter().map(String::as_str).collect();
     assert_eq!(done_ids, want_done, "{done_items}");
 }

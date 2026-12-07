@@ -322,8 +322,14 @@ fn ordinary_items_and_report_states_project_truthfully_across_views() {
     link_analysis(&t.store, &archived_report.id, &issue_subject, "ev_issue_1");
     t.events.take();
 
-    // Check hot(), of(), archived()
-    let hot = t.store.read(|c| c.item_views().hot()).unwrap();
+    // Check hot_isolated(), of(), archived()
+    let hot_batch = t.store.read(|c| c.item_views().hot_isolated()).unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped: {:?}",
+        hot_batch.skipped
+    );
+    let hot = hot_batch.views;
     let ord_view = hot.iter().find(|v| v.id.as_str() == ordinary.id).unwrap();
     assert!(!ord_view.is_analysis_report);
     assert_eq!(ord_view.analysis_report, None);
@@ -1210,8 +1216,14 @@ fn batch_hydration_tolerates_corrupt_and_scalar_subject_props() {
         Some(AnalysisPublishState::Available)
     );
 
-    // hot() must also succeed despite malformed JSON props in active items.
-    let hot = t.store.read(|c| c.item_views().hot()).unwrap();
+    // hot_isolated() must also succeed despite malformed JSON props in active items.
+    let hot_batch = t.store.read(|c| c.item_views().hot_isolated()).unwrap();
+    assert!(
+        hot_batch.skipped.is_empty(),
+        "skipped: {:?}",
+        hot_batch.skipped
+    );
+    let hot = hot_batch.views;
     assert!(hot.iter().any(|v| v.id.as_str() == ok1.id));
     for expected in [&corrupt.id, &scalar.id, &malformed.id, &old_good_new_bad.id] {
         let view = hot.iter().find(|v| v.id.as_str() == expected).unwrap();

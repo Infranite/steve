@@ -379,7 +379,7 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     assert_eq!(ti.origin_message_id, mid);
     let it = k.db().item(&id).unwrap().unwrap();
     assert_eq!(it.origin, "inferred");
-    assert_eq!(it.source.1, "chat_proposal");
+    assert_eq!(it.source.1, steve_types::ItemSourceKind::ChatProposal);
     let ses = k.db().store().sessions().of_item(&id).unwrap();
     assert_eq!(ses.len(), 1, "it runs now");
     let first =
@@ -411,7 +411,10 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     .await;
     let own = own.expect("your item");
     assert_ne!(own, id);
-    assert_eq!(k.db().item(&own).unwrap().unwrap().source.1, "chat");
+    assert_eq!(
+        k.db().item(&own).unwrap().unwrap().source.1,
+        steve_types::ItemSourceKind::Chat
+    );
     assert!(
         k.db()
             .store()
@@ -692,7 +695,11 @@ async fn an_answer_that_needs_tools_is_handed_to_an_item_once() {
     assert_eq!(ms[1].meta["origin"], json!(mid));
     assert_eq!(ms[1].meta["handoff"]["why"], "needs_tools");
     let it = k.db().item(&id).unwrap().unwrap();
-    assert_eq!(it.source.1, "chat", "yours: the work starts");
+    assert_eq!(
+        it.source.1,
+        steve_types::ItemSourceKind::Chat,
+        "yours: the work starts"
+    );
     assert_eq!(k.db().goal(&id).unwrap(), "看下我现在磁盘情况");
     let placement = k
         .db()

@@ -120,6 +120,7 @@ impl Git<'_> {
     fn out(&self, args: &[&str], cap: usize) -> ApiResult<(Vec<u8>, bool)> {
         self.c.read(self.dir, args, cap).map_err(|f| match f {
             Failed::Git(e) => invalid(e),
+            Failed::Forbidden(e) => Error::new(Code::Forbidden, e),
             Failed::Pipe(e) => Error::new(Code::Internal, e),
         })
     }
@@ -167,7 +168,10 @@ impl Git<'_> {
         let r = self
             .c
             .read_with(self.dir, args, env, input, cap, deadline)
-            .map_err(|f| Error::new(Code::Internal, String::from(f)))?;
+            .map_err(|f| match f {
+                Failed::Forbidden(e) => Error::new(Code::Forbidden, e),
+                other => Error::new(Code::Internal, String::from(other)),
+            })?;
         if r.code.is_none() {
             return Err(Error::new(Code::Internal, "git cancelled or timed out"));
         }
@@ -233,16 +237,10 @@ impl Git<'_> {
         Ok(self.may(&args)?.filter(|b| !b.is_empty()))
     }
     /// The tree the working directory would commit as, untracked files included, through a
-    /// throwaway index (the workspace's own index is never touched), and the own change in it.
+    /// throwaway index inside `<node_home>/staging/` (the workspace's own index is never touched),
+    /// and the own change in it.
     fn fingerprint(&self, head: &str) -> ApiResult<GitAnswer> {
-        let index = std::env::temp_dir().join(format!(
-            "steve-node-fingerprint-{}-{}",
-            std::process::id(),
-            FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let out = self.tree_with(&index);
-        let _ = std::fs::remove_file(&index);
-        let tree = out?;
+        let tree = self.c.fingerprint_tree(self.dir, READ_DEADLINE)?;
         let own = match self.base_of(head)? {
             Some(base) => {
                 let patch = self
@@ -256,29 +254,6 @@ impl Git<'_> {
             None => None,
         };
         Ok(GitAnswer::Fingerprint { tree, own })
-    }
-    fn tree_with(&self, index: &Path) -> ApiResult<String> {
-        let ix = index.to_string_lossy().to_string();
-        let env = [("GIT_INDEX_FILE", ix.as_str())];
-        let step = |args: &[&str]| -> ApiResult<String> {
-            let r = self.ran(args, &env, &[], 64 * 1024, READ_DEADLINE)?;
-            match r.code {
-                Some(0) => Ok(text(&r.stdout)),
-                _ => Err(invalid(r.stderr)),
-            }
-        };
-        // start from the workspace's index (its stat cache keeps this fast), then take in the tree
-        let real = self.may(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-        match real.filter(|r| Path::new(r).exists()) {
-            Some(r) => {
-                std::fs::copy(&r, index).map_err(|e| Error::new(Code::Internal, e.to_string()))?;
-            }
-            None => {
-                step(&["read-tree", "HEAD"])?;
-            }
-        }
-        step(&["add", "--all"])?;
-        step(&["write-tree"])
     }
     /// The commit on `up` that brought `head`'s change in (the Hub's `upstream::presence`).
     fn landed(&self, head: &str, up: &str) -> ApiResult<Option<String>> {
@@ -308,10 +283,13 @@ impl Git<'_> {
         let all = self.patch_ids(&["diff-tree", "-p", "--no-color", &mb, head])?;
         Ok(all.first().and_then(|(p, _)| find(p)))
     }
-    /// The working tree's changes, as `status --porcelain -z` lists them, plus whether git stdout
-    /// hit [`OUT_CAP`].
+    /// The working tree's changes, as `status --porcelain -z --ignore-submodules=all` lists them,
+    /// plus whether git stdout hit [`OUT_CAP`].
     fn status(&self) -> ApiResult<(Vec<StatusEntry>, bool)> {
-        let (out, more) = self.out(&["status", "--porcelain", "-z"], OUT_CAP)?;
+        let (out, more) = self.out(
+            &["status", "--porcelain", "-z", "--ignore-submodules=all"],
+            OUT_CAP,
+        )?;
         Ok((porcelain(&out), more))
     }
 
@@ -569,13 +547,9 @@ impl Git<'_> {
             }
             GitRead::RemoteTags { remote } => {
                 let remote = rev(remote)?;
-                let r = self.ran(
-                    &["ls-remote", "--tags", remote],
-                    &[],
-                    &[],
-                    OUT_CAP,
-                    NET_DEADLINE,
-                )?;
+                let r = self
+                    .c
+                    .ls_remote_tags(self.dir, remote, OUT_CAP, NET_DEADLINE)?;
                 if r.code != Some(0) {
                     return Err(invalid(r.stderr));
                 }
@@ -946,21 +920,31 @@ impl Git<'_> {
                 .collect();
         }
         // exit 0: it merges cleanly; 1: the conflicted paths follow the tree
-        let m = self.ran(
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "-z",
-                &a,
-                &b,
-            ],
-            &[],
-            &[],
-            OUT_CAP,
-            READ_DEADLINE,
-        )?;
+        let m = self
+            .c
+            .read_quarantined_objects(
+                self.dir,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    "--no-messages",
+                    "-z",
+                    &a,
+                    &b,
+                ],
+                &[],
+                &[],
+                OUT_CAP,
+                READ_DEADLINE,
+            )
+            .map_err(|f| match f {
+                Failed::Forbidden(e) => Error::new(Code::Forbidden, e),
+                other => Error::new(Code::Internal, String::from(other)),
+            })?;
+        if m.code.is_none() {
+            return Err(Error::new(Code::Internal, "git cancelled or timed out"));
+        }
         let conflicts = match m.code {
             Some(0) => vec![],
             Some(1) => {
@@ -989,8 +973,6 @@ fn not_found() -> GitAnswer {
         truncated: false,
     }
 }
-
-static FINGERPRINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `-z` names, as relative paths (one that is no valid relative path is left out).
 fn names(bytes: &[u8]) -> Vec<RelPath> {
@@ -1085,14 +1067,7 @@ pub(crate) fn authentication_error(stderr: &str) -> Option<Error> {
 pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFacts> {
     let g = Git { c, dir };
     if q.fetch {
-        let r = c
-            .write_with(
-                dir,
-                &["fetch", "--quiet", "--tags", "origin"],
-                &[],
-                NET_DEADLINE,
-            )
-            .map_err(|f| Error::new(Code::Internal, String::from(f)))?;
+        let r = c.fetch_remote(dir, "origin", true, NET_DEADLINE)?;
         match r.code {
             Some(0) => {}
             Some(_) => {
@@ -1528,7 +1503,10 @@ fn observe(
     // a preview reads no working tree: no untracked-file scan for it
     let (status, status_more) = match heads_only {
         true => (vec![], false),
-        false => g.out(&["status", "--porcelain", "-z"], OUT_CAP)?,
+        false => g.out(
+            &["status", "--porcelain", "-z", "--ignore-submodules=all"],
+            OUT_CAP,
+        )?,
     };
     let mut h = sha2::Sha256::new();
     h.update(head.as_bytes());
@@ -1576,8 +1554,15 @@ pub(crate) fn rebase(
         return Err(Error::new(Code::Stale, "changed since"));
     }
     let onto = g.must(onto)?;
-    let (tracked_bytes, tracked_more) =
-        g.out(&["status", "--porcelain", "--untracked-files=no"], OUT_CAP)?;
+    let (tracked_bytes, tracked_more) = g.out(
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+        ],
+        OUT_CAP,
+    )?;
     let tracked = text(&tracked_bytes);
     if !tracked.is_empty() || tracked_more {
         let lines: Vec<&str> = tracked.lines().take(10).collect();
@@ -1596,43 +1581,87 @@ pub(crate) fn rebase(
             .ok()
             .flatten()
             .and_then(|v| g.commit(&v).ok().flatten())
-            .map(|orig_sha| (key, orig_sha))
+            .map(|orig_sha| (br, orig_sha))
     });
-    let pipe = |f| Error::new(Code::Internal, String::from(f));
-    let r = c
-        .write_with(dir, &["rebase", &onto], &[], REBASE_DEADLINE)
-        .map_err(pipe)?;
+    let shadow = crate::workspace::AuditedShadowGitDir::build_for_repo_with_options(
+        dir,
+        c.host_git_homes(),
+        c.user_home(),
+        crate::workspace::ShadowBuildOptions {
+            include_user_identity: true,
+            ..Default::default()
+        },
+    )?;
+    let writable = vec![
+        shadow.work_tree.clone(),
+        shadow.real_gitdir.clone(),
+        shadow.common_dir.clone(),
+    ];
+    let r = c.write_audited_on_shadow(
+        dir,
+        &shadow,
+        writable.clone(),
+        &["rebase", &onto],
+        &[],
+        OUT_CAP,
+        REBASE_DEADLINE,
+    )?;
     if r.code == Some(0) {
+        crate::workspace::sync_regular_file_atomic(
+            &shadow.shadow_dir.join("HEAD"),
+            &shadow.real_gitdir.join("HEAD"),
+        )
+        .map_err(|e| Error::new(Code::Internal, e))?;
+        // Note: `AuditedShadowGitDir` links existing `sharedindex.<hash>` files read-only without
+        // enabling `core.splitIndex` and syncs back only `HEAD`, `index`, and `packed-refs`.
+        let shadow_index = shadow.shadow_dir.join("index");
+        if let Ok(m) = std::fs::symlink_metadata(&shadow_index)
+            && !m.file_type().is_symlink()
+            && m.is_file()
+        {
+            crate::workspace::sync_regular_file_atomic(
+                &shadow_index,
+                &shadow.real_gitdir.join("index"),
+            )
+            .map_err(|e| Error::new(Code::Internal, e))?;
+        }
+        crate::workspace::sync_shadow_packed_refs(&shadow)
+            .map_err(|e| Error::new(Code::Internal, e))?;
         let after = now(c, dir)?;
-        if let Some((key, orig_sha)) = base_before
+        if let Some((branch_name, orig_sha)) = base_before
             && orig_sha == before.head
             && after.head != before.head
-            && let Err(err) = c.git(dir, &["config", "--local", &key, &after.head])
+            && let Err(err) = c.set_branch_base_config(dir, branch_name, &after.head)
         {
             tracing::warn!(error = %err, "failed to advance branch cut-off base on fast-forward rebase");
         }
         return Ok(after);
     }
     let files = c
-        .write_with(
+        .write_audited_on_shadow(
             dir,
+            &shadow,
+            writable.clone(),
             &["diff", "--name-only", "--diff-filter=U"],
             &[],
+            OUT_CAP,
             READ_DEADLINE,
         )
         .map(|r| text(&r.stdout))
         .unwrap_or_default();
-    let abort = c
-        .write_with(dir, &["rebase", "--abort"], &[], READ_DEADLINE)
-        .map_err(pipe)?;
+    let abort = c.write_audited_on_shadow(
+        dir,
+        &shadow,
+        writable,
+        &["rebase", "--abort"],
+        &[],
+        OUT_CAP,
+        READ_DEADLINE,
+    )?;
+    let _ = crate::workspace::sync_shadow_packed_refs(&shadow);
     if abort.code != Some(0)
-        && g.may(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "rebase-merge",
-        ])?
-        .is_some_and(|p| Path::new(&p).exists())
+        && (shadow.dir().join("rebase-merge").exists()
+            || shadow.dir().join("rebase-apply").exists())
     {
         return Err(Error::new(
             Code::Internal,
@@ -1929,12 +1958,12 @@ pub(crate) fn check_push(c: &Commands, dir: &Path, apply: &GitApply) -> ApiResul
     if revision != apply.expected || head != apply.expected_head {
         return Err(Error::new(Code::Stale, "changed since"));
     }
-    let common = PathBuf::from(g.line(&["rev-parse", "--git-common-dir"])?);
-    let common = if common.is_absolute() {
-        common
-    } else {
-        dir.join(common)
-    };
+    let homes = c.host_git_homes();
+    let roots = c.inner.roots();
+    let repo_root = crate::workspace::discover_git_root_within(dir, Some(&roots), Some(homes))?
+        .ok_or_else(|| invalid("not a git repository"))?;
+    let (_, _, common) =
+        crate::workspace::resolve_audited_repo_dirs(&repo_root, homes, c.user_home())?;
     let to = remote_branch.clone().unwrap_or_else(|| branch.clone());
     Ok(PushPlan {
         url: url.clone(),
@@ -1991,11 +2020,23 @@ pub(crate) fn bare(home: &Path, op: &OperationId, plan: &PushPlan) -> Result<Bar
     let run = |args: &[&str]| -> Result<(), String> {
         let o = read(&b.0, args).map_err(|e| e.safe_detail)?;
         if o.code != Some(0) {
-            return Err(format!("git {}: {}", args[0], o.complaint()));
+            let cmd = if args.first().copied() == Some("-c") {
+                args.get(2).copied().unwrap_or("init")
+            } else {
+                args.first().copied().unwrap_or("git")
+            };
+            return Err(format!("git {cmd}: {}", o.complaint()));
         }
         Ok(())
     };
-    run(&["init", "--bare", "--quiet"])?;
+    run(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "init",
+        "--bare",
+        "--quiet",
+        "--template=",
+    ])?;
     std::fs::write(
         b.0.join("objects/info/alternates"),
         format!("{}\n", plan.objects.display()),

@@ -414,6 +414,8 @@ export default {
     waiting_other: "有 {{count}} 件等你决定",
     doing: { route: "正在理解", answer: "正在想", research: "正在查", item: "正在建事项", config: "正在起草改动", supplement: "正在转给事项", reply: "正在回复" },
     idle: "空闲",
+    heroStatus: "{{name}} · {{status}}",
+    msgBy: "{{author}}的消息",
     quote: "引用回复",
     quoteTo: "引用回复，送到 {{item}}",
     makeItem: "做成事项",
@@ -538,6 +540,8 @@ export default {
       doc: "记录",
       session: "会话",
       personal: "待办",
+      signal: "信号",
+      integration: "外部调用",
     },
   },
   /* an item's output shown as itself (outputs.tsx) */
@@ -671,7 +675,8 @@ export default {
     setupSaving: "正在登记项目…",
     setupInterrupted: "未收到最终结果；操作可能仍在 Hub 上进行。请先查看项目列表和目标目录，再决定是否重试。",
     cloneRemote: "Git 仓库地址",
-    cloneHint: "支持 HTTPS 和 SSH；请勿把密码或令牌写进地址。使用 Hub Node 已有的 Git 凭据，仅首次克隆，不自动拉取或推送。",
+    cloneHint:
+      "支持 HTTPS、HTTP、SSH、file:// 和本地绝对路径（禁止 ext::）；建议不要把密码或令牌写进地址。使用 Hub Node 已有的 Git 凭据，仅首次克隆，不自动拉取或推送。",
     cloneBranch: "分支（可选）",
     cloneDefault: "留空使用远端默认分支",
     cloneCreate: "克隆并新建",
@@ -939,6 +944,7 @@ export default {
     hideRail: "收起今天",
     showRail: "展开今天",
     openDetail: "打开完整事项详情",
+    openSessionDetail: "打开完整会话详情",
     clearSelection: "回到今天",
     tabListLabel: "事项详情视图",
     tabs: {
@@ -995,6 +1001,9 @@ export default {
     },
     todoMeta: "我的待办",
     decideMeta: "待我决定",
+    openInInbox: "待我决定",
+    openInInboxLabel: "在「待我决定」页打开",
+    decisionSettled: "已处理",
     today: {
       title: "今天",
       now: "现在",

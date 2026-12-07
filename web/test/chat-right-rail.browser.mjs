@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
 import { NOTICE_READ_DWELL_MS } from "../src/notify-cursor.ts"
+import { INITIAL_EAGER_DIFF_FILES } from "../src/thread/chat-right-model.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
   headless: true,
@@ -40,7 +41,7 @@ const baseDecisions = [
 ]
 
 const baseItems = [
-  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["dec_rate"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
+  { id: "ST-201", ws: "ws_c2", no: 201, title: "退款接口限流方案", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: ["decision"], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "steve", source: "chat", created: NOW - 40 * 60_000, updated: NOW - 3 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
   { id: "ST-205", ws: "ws_c2", no: 205, title: "修复对账任务凌晨超时", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "high", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 25 * 60_000, updated: NOW - 2 * 60_000, goals: 1, tags: [], plan_done: 3, plan_total: 5, detail_stamp: 0, has_branch: true },
   { id: "ST-207", ws: "ws_c2", no: 207, title: "Q4 OnCall 复盘要点", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_oh", bot_id: "steve", source: "chat", created: NOW - 15 * 60_000, updated: NOW - 6 * 60_000, goals: 1, tags: [], plan_done: 1, plan_total: 2, detail_stamp: 0, has_branch: false },
   { id: "ST-190", ws: "ws_c2", no: 190, title: "修复流水回调幂等键", state: { kind: "closed", outcome: "finished", by: "steve" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: at(0, 8, 20), updated: at(0, 10, 45), goals: 1, tags: [], plan_done: 2, plan_total: 2, detail_stamp: 0, has_branch: false },
@@ -470,6 +471,16 @@ try {
 
     await page.goto(`${base}/#/`)
     await page.locator('[data-chat-right-panel="today"]').waitFor()
+    const headerGeo1512 = await page.evaluate(() => {
+      const h = document.querySelector("[data-chat-header]")?.getBoundingClientRect()
+      const dot = document.querySelector("[data-hero-status-dot]")
+      const label = document.querySelector("[data-hero-label]")?.textContent?.trim() ?? ""
+      return { h: h?.height ?? 0, hasDot: Boolean(dot), state: dot?.getAttribute("data-hero-state") ?? "", label }
+    })
+    assert.ok(headerGeo1512.h > 0 && headerGeo1512.h <= 54, `desktop header must stay compact single row, got ${headerGeo1512.h}`)
+    assert.equal(headerGeo1512.hasDot, true, "hero avatar must render semantic status dot")
+    assert.equal(headerGeo1512.state, "idle", `expected idle hero state on quiet home, got ${headerGeo1512.state}`)
+    assert.ok(headerGeo1512.label.length > 0, "accessible hero status label must remain populated")
     await page.locator('[data-chat-right-now-line]').waitFor()
     const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
     assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)
@@ -762,7 +773,11 @@ try {
     const mountReg = async (page) => {
       const calls = []
       const regItems = [
-        ...baseItems,
+        ...baseItems.map((it) =>
+          it.id === "ST-205"
+            ? { ...it, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" } }
+            : it,
+        ),
         { id: "ST-MULTI", ws: "ws_c2", no: 208, title: "多 PR 与无起因事项", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 10 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: false },
         { id: "ST-8F", ws: "ws_c2", no: 209, title: "8 文件懒加载测试", state: { kind: "active" }, cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], op_blockers: [], priority: "medium", star: false, archived: false, design_gate: false, project_id: "proj_ba", bot_id: "bot_claude", source: "chat", created: NOW - 8 * 60_000, updated: NOW - 1 * 60_000, goals: 1, tags: [], plan_done: 0, plan_total: 0, detail_stamp: 0, has_branch: true },
       ]
@@ -808,7 +823,7 @@ try {
             goalsList: [{ version: 1, text: "修复对账任务凌晨超时", created: NOW - 25 * 60_000 }],
             planRounds: [], timeline: [],
             artifacts: [{ id: "art_pr_218", kind: "pr", title: "PR #218 · 并发拉取对账流水", location: "https://github.com/acme/billing-api/pull/218", created: NOW - 4 * 60_000, delivery_id: null }],
-            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
+            decisions: [{ id: "dec_rel_205", ws: "ws_c2", kind: "approve", subject_type: "release", subject_id: "rel_205", item_id: "ST-205", session_id: null, question: { kind: "raw", text: "发布合并 PR #218" }, draft: "", options: ["approve"], status: "resolved", result: { approved: true, outcome: "released", kind: "hub" }, release_status: { decision_id: "dec_rel_205", outcome: "released", target_kind: "hub" }, requested_by: "bot_claude", created: NOW - 4 * 60_000, resolved: NOW - 3 * 60_000, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 2 }],
             dependents: [], annotations: [], thread: { follow: true, origin_msg: "m_origin_205" },
           })
         }
@@ -944,6 +959,11 @@ try {
         await page.locator('[data-chat-todo-row="item:ST-MULTI"]').click()
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.waitForFunction(() => document.querySelector('[data-chat-right-section="outputs"]')?.textContent?.includes("Update docs"))
+        const git205Reload = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/items/ST-205/git"
+            && res.request().method() === "GET",
+        )
         await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
         await page.keyboard.press("Enter")
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
@@ -953,11 +973,12 @@ try {
         const resetVisible = Number(await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count"))
         assert.ok(resetVisible >= 2 && resetVisible < resetTotal && resetVisible <= 28, `item switch must reset expanded state, got ${resetVisible}/${resetTotal}`)
         assert.equal(await page.locator('[data-chat-right-actions-toggle]').count(), 1, "expand toggle must reappear after item switch collapse")
-        await page.waitForTimeout(100)
+        assert.equal((await git205Reload).status(), 200, "switching back to ST-205 must settle /git before M7")
       })
 
       await check("M7 no redundant /git fetch on tab switch & M6 1280 single-line summary", async () => {
         const before = calls.filter((c) => c.path === "/api/items/ST-205/git").length
+        assert.ok(before > 0, "expected /api/items/ST-205/git to be fetched before tab switching")
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-panel="changes"]').waitFor()
         await page.waitForTimeout(150)
@@ -1025,13 +1046,27 @@ try {
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-diff-files]').waitFor()
-        await page.waitForTimeout(300)
+        for (let i = 1; i <= INITIAL_EAGER_DIFF_FILES; i += 1) {
+          const fp = `src/f${i}.rs`
+          await page.waitForFunction(
+            (p) => document.querySelector(`[data-chat-right-diff-card="${p}"]`)?.textContent?.includes(`changed ${p}`),
+            fp,
+          )
+        }
         const summaryText = await page.locator('[data-chat-right-diff-summary]').innerText()
         assert.ok(summaryText.includes("12 个文件"), `expected git.total_files (12 个文件), got: ${summaryText}`)
         const initialDiffs = calls.filter((c) => c.path === "/api/items/ST-8F/git/diff")
-        assert.ok(initialDiffs.length > 0 && initialDiffs.length <= 3, `expected lazy initial diffs <= 3, got ${initialDiffs.length}`)
+        assert.ok(
+          initialDiffs.length > 0 && initialDiffs.length <= INITIAL_EAGER_DIFF_FILES,
+          `expected lazy initial diffs <= ${INITIAL_EAGER_DIFF_FILES}, got ${initialDiffs.length}`,
+        )
         assert.equal(initialDiffs.some((c) => c.search.includes("f8.rs")), false, "8th file diff should not be fetched upfront")
+        const f8DiffResponse = page.waitForResponse((res) => {
+          const u = new URL(res.url())
+          return u.pathname === "/api/items/ST-8F/git/diff" && u.searchParams.get("path") === "src/f8.rs"
+        })
         await page.locator('[data-chat-right-file-jump="src/f8.rs"]').click()
+        assert.equal((await f8DiffResponse).status(), 200, "jumping to src/f8.rs must fetch its lazy diff")
         await page.waitForFunction(() => document.querySelector('[data-chat-right-diff-card="src/f8.rs"]')?.textContent?.includes("changed src/f8.rs"))
       })
 
@@ -1078,7 +1113,7 @@ try {
       design_gate: false,
       project_id: "proj_ba",
       bot_id: "steve",
-      source: "GitHub",
+      source: "sig",
       created: at(0, h, m) - 60_000,
       updated: at(0, h, m),
       goals: 1,
@@ -1489,11 +1524,16 @@ try {
         await pNotices.goto(`${base}/#/`)
         await pNotices.reload()
         assert.equal(await pNotices.locator('[data-rail-notices]').count(), 0)
+        const firstReadNotice = pNotices.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/notifications/read"
+            && res.request().method() === "POST",
+        )
         await pNotices.locator('[data-notice-line] [data-notice-open]').click()
         await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
         assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
         assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
-        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal((await firstReadNotice).status(), 500, "initial readNotifications POST must receive simulated HTTP 500")
         assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, `requested notices must remain visible after ${NOTICE_READ_DWELL_MS}ms auto-read tick`)
         await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
         assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
@@ -1577,7 +1617,14 @@ try {
       const itemTitleState = await page.locator('[data-state-title]').innerText()
       assert.ok(itemTitleState.includes("评审报告已生成 · 未发到 GitHub"), `expected truthful item headline, got: ${itemTitleState}`)
       assert.equal(itemTitleState.includes("已完成"), false, `report item page must not say 已完成: ${itemTitleState}`)
+      const commentDraftResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/github/analysis/ST-410/comment-draft"
+          && res.request().method() === "POST",
+      )
       await page.locator('[data-analysis-prepare-comment]').click()
+      assert.equal((await commentDraftResponse).status(), 200, "Prepare GitHub Comment POST must succeed")
+      await page.locator('[data-analysis-report-prepared]').waitFor()
       assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
 
       // Items list (#/items): 最近完成 count excludes reports; reports live in [data-items-group="reports"]; ST-419 stays open

@@ -357,7 +357,7 @@ impl DraftTarget for RepoTarget {
             target_id: Some(r.id.clone()),
             revision: Some(r.revision),
             title: format!("仓库 {}", r.full_name),
-            href: format!("#/github/{}", r.id),
+            href: format!("#/settings/connections/github/{}", r.id),
             subject: format!("the GitHub repository \"{}\"", r.full_name),
             fields,
             ops: vec![OpSpec::new(

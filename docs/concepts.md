@@ -57,6 +57,8 @@ Every human action — reviews, approvals, agent questions, proposals, failures,
 
 ## Permissions
 
+Steve separates **Hub administration** (`users.role = "owner"`, checked uniformly for instance-wide Node management, built-in `local` Node maintenance, client/access oversight, and Hub upgrades) from **workspace ownership** (`workspace_members.role = "owner"`, scoped to settings, bots, and approvals inside a single workspace). Owning a workspace does not grant Hub admin authority, and being a Hub admin does not make an account the owner of workspaces it only belongs to as a member.
+
 Steve does not simulate automatic approvals or rewrite your harness configuration files. Each workspace has a three-level **Permissions** setting (`ApprovalMode`: `ask`, `auto`, `full_access`), controlled only by the workspace owner and defaulting to **Ask**.
 
 - **Ask (`ask`)**: Sessions use the harness's asking mode. Permission requests that reach Steve open a decision card for the owner.

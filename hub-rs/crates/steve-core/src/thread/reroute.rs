@@ -695,7 +695,7 @@ impl Core {
             required_specialties: Vec::new(),
             excluded_bots: Vec::new(),
             project: project_req,
-            source: Some(("对话".into(), "chat".into())),
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
             parent: None,
             tag_ids: tag_ids.clone(),
             deps: Vec::new(),

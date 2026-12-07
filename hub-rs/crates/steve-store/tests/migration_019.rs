@@ -140,7 +140,7 @@ fn sibling_spaces_merge_into_one_per_installation_and_chat() {
         ),
         ["spc_g1m acc_a", "spc_g1m acc_bot", "spc_g1m acc_me"]
     );
-    // settings you made win (g1: configured on the bot's copy; g2: muted on yours -> record-only after 180)
+    // settings you made win (g1: configured on the bot's copy; g2: muted on yours -> record-only after 183)
     assert_eq!(
         strings(
             &c,

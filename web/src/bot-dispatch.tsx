@@ -458,11 +458,12 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const projectSetup: PlacementRejection[] = ["project", "project_node_unbound"]
   const pickFix = (r: PlacementRejection): "bots" | "devices" | "projects" | undefined =>
     botSetup.includes(r) ? "bots" : deviceSetup.includes(r) ? "devices" : projectSetup.includes(r) ? "projects" : undefined
+  const FIX_HREF = { bots: "#/bots", devices: "#/settings/mydevices", projects: "#/projects" } as const
   const fix = pickFix(blocked.reason) ?? reasons.map(pickFix).find(Boolean)
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>
     {reasons.map(reason => <p key={reason} className="text-muted-foreground">{reasonLabel(t, reason)}</p>)}
-    {fix && <a href={`#/${fix}`} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
+    {fix && <a href={FIX_HREF[fix]} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
   </div>
 }
 

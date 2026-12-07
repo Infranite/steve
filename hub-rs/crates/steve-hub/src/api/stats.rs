@@ -658,7 +658,7 @@ fn is_workspace_owner(
     ws: &str,
     me: &str,
 ) -> steve_store::Result<bool> {
-    Ok(Members::new(db).role(ws, me)?.as_deref() == Some("owner"))
+    Members::new(db).is_owner(ws, me)
 }
 
 fn timezone_owner_only_err() -> ApiError {
@@ -867,7 +867,7 @@ async fn prices_put(
 /// `POST /stats/prices/sync`: instance admin only; syncs the Models.dev prices now and answers with
 /// the outcome (`409` while a sync is running). A failure keeps the prices of the last sync.
 async fn prices_sync(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&c) {
         ::metrics::counter!(
             "steve_security_refusals_total",
             "boundary" => "stats_prices",

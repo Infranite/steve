@@ -1,4 +1,4 @@
-//! 180: unify space participation/intake switches, backfill typed item origins + `item_proposals`,
+//! 183: unify space participation/intake switches, backfill typed item origins + `item_proposals`,
 //! strip `mode` from rules and non-schedule flows, clamp open inferred `item/propose` cards, and
 //! strip deleted `bot_notice_proposal` templates so historical rows remain readable.
 
@@ -10,13 +10,13 @@ const START: i64 = 1_700_000_000_000;
 const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
 
 #[test]
-fn migration_180_backfills_enforces_triggers_and_is_idempotent() {
+fn migration_183_backfills_enforces_triggers_and_is_idempotent() {
     let before = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("CREATE TABLE IF NOT EXISTS item_proposals"))
-        .expect("180.sql registered in MIGRATIONS");
+        .expect("183.sql registered in MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_180.sqlite3");
+    let path = dir.path().join("steve_183.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
     {
@@ -39,7 +39,7 @@ fn migration_180_backfills_enforces_triggers_and_is_idempotent() {
                ('sp_grp_bn', 'default', 'feishu', 'con_1', 'group', 'oc_grp_bn', 'Group With Old BN', 0, 1, 1),
                ('sp_active', 'default', 'feishu', 'con_1', 'group', 'oc_active', 'Active Group', 0, 1, 1);
              -- Seed 5 spaces in `space_settings`; deliberately omit `sp_dm_rec` from `space_settings`
-             -- so 180.sql must backfill a missing row from `space_prefs`.
+             -- so 183.sql must backfill a missing row from `space_prefs`.
              INSERT INTO space_settings (space_id, workspace_id, disclosure, muted, updated) VALUES
                ('sp_off', 'default', 'conclusion', 0, 10),
                ('sp_muted', 'default', 'reasoning', 1, 10),

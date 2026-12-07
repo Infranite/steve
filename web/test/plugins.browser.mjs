@@ -1,10 +1,10 @@
 // Vite-only fixture: 设置 · 插件 (web/src/plugins.tsx) in the real SettingsView and Hub-managed provider
-// plugin connection on #/integrations (web/src/integrations/index.tsx), every /api call answered here.
+// plugin connection on #/settings/connections (web/src/integrations/index.tsx), every /api call answered here.
 // Checks the 3-tab structure (已安装 / 商店 / 来源): attention notices first, installed plugins grouped by kind with
 // health, companion daemon status/enablement, version detail sheet, rollback, explicit uninstall impact (with
-// optional companion data purge), active connection links to #/integrations/connections/:id, NO connect button on
+// optional companion data purge), active connection links to #/settings/connections/connections/:id, NO connect button on
 // the plugins page, expanded Store browsing with search/kind filters & release notes, Sources with private-library
-// Bearer auth, theme registration and refusal, member permission gating, #/integrations companion prerequisite +
+// Bearer auth, theme registration and refusal, member permission gating, #/settings/connections companion prerequisite +
 // optional-field-blank connect flow, and overflow-free layout at 1280 and 390 in light and dark mode.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
@@ -307,24 +307,24 @@ try {
     assert.equal((await im.locator('[data-plugin-companion="example-gw"]').innerText()).includes("example-gw"), false)
     assert.equal(
       await page.locator('[data-plugin-down="i1"] [data-plugin-down-link]').getAttribute("data-plugin-down-link"),
-      "#/integrations/connections/c1",
-      "down connection notice routes to #/integrations/connections/:id",
+      "#/settings/connections/connections/c1",
+      "down connection notice routes to #/settings/connections/connections/:id",
     )
     assert.equal(
       await im.locator("[data-plugin-connection-open]").getAttribute("data-plugin-connection-href"),
-      "#/integrations/connections/c1",
-      "active connection row routes to #/integrations/connections/:id",
+      "#/settings/connections/connections/c1",
+      "active connection row routes to #/settings/connections/connections/:id",
     )
 
     assert.equal(
       await im.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/feishu",
+      "#/settings/connections/feishu",
     )
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
     assert.equal(await calendar.locator('[data-plugin-destination="integrations"]').count(), 1)
     assert.equal(
       await calendar.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/calendar",
+      "#/settings/connections/calendar",
     )
 
     /* B1 + S3-1 + S3-4: Detail sheet single companion CTA, directional version switch (install vs rollback), and single-overlay uninstall */
@@ -333,7 +333,7 @@ try {
     await sheet.waitFor()
     assert.equal(
       await sheet.locator('[data-plugin-detail-destination="integrations"]').getAttribute("data-plugin-detail-destination-href"),
-      "#/integrations/feishu",
+      "#/settings/connections/feishu",
     )
     assert.equal(await sheet.locator("[data-plugin-detail-enable-companion]").count(), 1)
     assert.equal(await sheet.locator('[data-plugin-detail-companion] button').count(), 0, "S3-1: no duplicate enable button inside companion panel")
@@ -535,13 +535,13 @@ try {
     )
     assert.equal(
       await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/calendar",
+      "#/settings/connections/calendar",
     )
     await page.locator('[data-plugins-tab="sources"]').click()
     assert.equal(await page.locator("[data-plugin-add], [data-store-refresh], [data-store-remove], [data-store-address]").count(), 0)
     await page.locator('[data-plugins-tab="installed"]').click()
     await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').click()
-    assert.equal(await page.evaluate(() => location.hash), "#/integrations/calendar")
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/connections/calendar")
     await page.close()
   }
 
@@ -565,7 +565,7 @@ try {
     await page.close()
   }
 
-  /* #/integrations: Hub-managed provider plugin shared-companion prerequisite + optional-blank connect */
+  /* #/settings/connections: Hub-managed provider plugin shared-companion prerequisite + optional-blank connect */
   const openIntegrations = async ({
     width = 1280,
     theme = "light",
@@ -811,7 +811,7 @@ try {
     })
 
     const q = theme === "dark" ? "?dark" : ""
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections`)
     await page.locator("[data-integrations-plugins]").waitFor()
     return { page, calls }
   }
@@ -828,7 +828,7 @@ try {
     await page.close()
   }
 
-  /* Owner enables zero-field shared companion directly from #/integrations row (auto-continues to connect) */
+  /* Owner enables zero-field shared companion directly from #/settings/connections row (auto-continues to connect) */
   {
     const { page, calls } = await openIntegrations({ owner: true, initialConfigured: false })
     assert.equal(
@@ -883,7 +883,7 @@ try {
     )
 
     /* Platform-specific provider route surfaces installed plugin for that platform */
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/example`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/settings/connections/example`)
     await page.locator('[data-provider-page="example"] [data-provider-plugins]').waitFor()
     assert.equal(await page.locator('[data-provider-plugins] [data-integrations-plugin="bridge-im"]').count(), 1)
     await page.close()

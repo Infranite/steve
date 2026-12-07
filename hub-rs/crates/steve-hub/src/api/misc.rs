@@ -350,7 +350,7 @@ async fn shell_with_build(
     build_commit: Option<&str>,
     build_channel: Option<&str>,
 ) -> ApiResult {
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let owner = super::is_hub_admin(&c);
     let update = update(&st, owner);
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
@@ -460,7 +460,7 @@ pub async fn summary(
     Extension(c): Extension<Ctx>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let owner = super::is_hub_admin(&c);
     let ws = c.ws;
     let snap = async {
         if let Some(projection) = st.projection.as_ref() {
@@ -1120,6 +1120,26 @@ fn decision_revision(body: &Value) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+fn attach_decision_release_status(out: &mut Obj) {
+    out.remove("release_status");
+    if out.get("kind").and_then(Value::as_str) != Some("approve")
+        || out.get("subject_type").and_then(Value::as_str) != Some("release")
+    {
+        return;
+    }
+    let Some(dec_id) = out.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(status) = out.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(rel) = steve_store::views::decode_release_status(dec_id, status, out.get("result"))
+        && let Ok(val) = serde_json::to_value(rel)
+    {
+        out.insert("release_status".into(), val);
+    }
+}
+
 async fn settle_decision(
     st: &AppState,
     c: &Ctx,
@@ -1135,6 +1155,7 @@ async fn settle_decision(
         .domain
         .settle_decision(caller, id, revision, command)
         .await?;
+    attach_decision_release_status(&mut out);
     super::slim::strip_decision_obj_fences(&mut out);
     Ok(out)
 }
@@ -1785,7 +1806,7 @@ fn instance_owner(c: &Ctx) -> Result<(), ApiError> {
 }
 
 pub(super) fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
-    if c.user.get("role").and_then(Value::as_str) == Some("owner") {
+    if super::is_hub_admin(c) {
         Ok(())
     } else {
         Err(ApiError::Json(403, why()))
@@ -2083,11 +2104,11 @@ pub struct Fresh {
 
 fn device_connected(st: &AppState) -> bool {
     st.node.as_ref().is_some_and(|node| {
-        node.connection_ready(
-            st.nodes
-                .as_ref()
-                .is_some_and(|s| s.registry.current("local").is_some()),
-        )
+        node.connection_ready(st.nodes.as_ref().is_some_and(|s| {
+            s.fleet
+                .link_snapshot(crate::wire::local_service::NODE_ID)
+                .linked()
+        }))
     })
 }
 
@@ -2131,7 +2152,7 @@ pub async fn devices(
 ) -> ApiResult {
     let local = st.node.is_some();
     let connected = device_connected(&st);
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let owner = super::is_hub_admin(&c);
     st.read(move |r| {
         conditional_json(
             &headers,
@@ -2202,7 +2223,7 @@ pub async fn device_patch(
     super::blocking(move || {
         store.write(|w| {
             // Check current ownership after taking the writer lock.
-            let owner = steve_store::UserRows(w).role(&c.me)?.as_deref() == Some("owner");
+            let owner = super::is_hub_admin_in_db(w, &c.me)?;
             if !owner {
                 return Err(ApiError::Json(403, "device_owner_required".into()));
             }

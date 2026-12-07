@@ -232,8 +232,7 @@ async fn by_id(
     let ws = c.ws.clone();
     let asked = ids.clone();
     let mut views = super::blocking(move || {
-        crate::projection::read_by_id(&store, &routes, k, &ws, &asked)
-            .map_err(|e| ApiError::internal(e.to_string()))
+        crate::projection::read_by_id(&store, &routes, k, &ws, &asked).map_err(view_store_error)
     })
     .await?;
     if k == ViewKind::Session {
@@ -253,6 +252,15 @@ async fn by_id(
         views,
         missing,
     })?))
+}
+
+fn view_store_error(e: steve_store::StoreError) -> ApiError {
+    match e {
+        steve_store::StoreError::InvalidItemSource(error) => {
+            ApiError::bad_request(error.to_string())
+        }
+        other => ApiError::internal(other.to_string()),
+    }
 }
 
 fn parse_ids(input: &str) -> Result<Vec<String>, ApiError> {
@@ -334,7 +342,7 @@ async fn page(
                     }
                 })
             })
-            .map_err(|e| ApiError::internal(e.to_string()))
+            .map_err(view_store_error)
     })
     .await?;
     for v in &mut views {

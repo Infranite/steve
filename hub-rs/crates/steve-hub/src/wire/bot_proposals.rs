@@ -12,7 +12,7 @@ use super::core::RoutedRuntime;
 use crate::error::ApiError;
 
 fn owns(r: &mut impl Read, ws: &str, actor: &str) -> steve_store::Result<bool> {
-    Ok(Members::new(r).role(ws, actor)?.as_deref() == Some("owner"))
+    Members::new(r).is_owner(ws, actor)
 }
 
 fn storage(error: StoreError) -> ApiError {

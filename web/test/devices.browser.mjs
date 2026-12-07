@@ -29,7 +29,7 @@ const vitals = { "fixture-remote": { sampling: { interval_ms: 60_000, stale_afte
 let nodes = [{ ...remote }, { ...remote }, { ...remote, node_id: "fixture-local", local: true }]
 let status = 200, release, reads = 0
 const held = new Promise(resolve => { release = resolve })
-let hold = true
+let hold = true, lastRateLimit = undefined
 const json = (route, body, code = 200) => route.fulfill({ status: code, contentType: "application/json", body: JSON.stringify(body) })
 await page.route("**/*", async route => {
   const request = route.request(), url = new URL(request.url())
@@ -43,6 +43,29 @@ await page.route("**/*", async route => {
     return json(route, { ok: true })
   }
   if (url.pathname === "/api/nodes/fixture-remote/upgrade/switch" && request.method() === "POST") return json(route, { operation: "nup_fixture" }, 202)
+  if (url.pathname === "/api/nodes/fixture-remote/upgrade/cancel" && request.method() === "POST") {
+    nodes = nodes.map(n => n.node_id === remote.node_id
+      ? {
+          ...n,
+          upgrade: {
+            ...n.upgrade,
+            can: true,
+            reason: "outdated",
+            transfer: null,
+            latest: n.upgrade.latest ? { ...n.upgrade.latest, phase: "abandoned", cancelled_from: n.upgrade.latest.phase, updated: Date.now() } : null,
+          },
+        }
+      : n)
+    return json(route, { operation: "nup_fixture_stage" })
+  }
+  if (url.pathname === "/api/nodes/fixture-remote/upgrade/rate-limit" && request.method() === "PUT") {
+    const { bytes_per_sec } = request.postDataJSON()
+    assert.ok(bytes_per_sec === null || (Number.isInteger(bytes_per_sec) && bytes_per_sec >= 65_536 && bytes_per_sec <= 1_073_741_824))
+    lastRateLimit = bytes_per_sec
+    nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, upgrade: { ...n.upgrade, rate_limit_bps: bytes_per_sec } } : n)
+    return json(route, { bytes_per_sec })
+  }
+  if (url.pathname === "/api/nodes/fixture-remote/upgrade" && request.method() === "POST") return json(route, { operation: "nup_retry" }, 202)
   if (url.pathname === "/api/nodes/fixture-remote/file-access" && request.method() === "POST") {
     const report = {
       status: "granted",
@@ -105,7 +128,7 @@ try {
   assert.equal(await row().locator("[data-node-alert]").count(), 0, "a Node with nothing to do shows no alert line")
 
   await row().click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/fixture-remote")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/fixture-remote")
   const detail = page.locator("[data-node-detail]")
   await page.locator("[data-node-sub]").getByText("经 tailcat 连到 Hub", { exact: true }).waitFor()
   assert.equal(await detail.locator("[data-running]").getAttribute("data-running"), "32")
@@ -179,19 +202,133 @@ try {
   for (let i = 0; i < 100 && writes.at(-1) !== "POST /api/nodes/fixture-remote/upgrade/switch"; i++) await page.waitForTimeout(50)
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/fixture-remote/upgrade/switch"])
   assert.ok(!writes.includes("POST /api/nodes/fixture-remote/upgrade"), "switch now does not start another upgrade")
-  nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, upgrade: remote.upgrade } : n)
+
+  // Per-Node upgrade download speed limit: preset and custom KB/s input
+  await detail.locator('[data-select="node-upgrade-rate-limit-select"]').click()
+  await page.getByRole("option", { name: "1.0 MB/s", exact: true }).click()
+  for (let i = 0; i < 100 && writes.at(-1) !== "PUT /api/nodes/fixture-remote/upgrade/rate-limit"; i++) await page.waitForTimeout(50)
+  assert.equal(lastRateLimit, 1024 * 1024)
+  await detail.locator('[data-node-upgrade-rate-limit="1048576"]').waitFor()
+
+  await detail.locator('[data-select="node-upgrade-rate-limit-select"]').click()
+  await page.getByRole("option", { name: "自定义…", exact: true }).click()
+  const rateInput = detail.locator("[data-node-upgrade-rate-limit-input]")
+  await rateInput.fill("768"); await rateInput.blur()
+  const writeCountBeforeCustom = writes.length
+  await detail.locator("[data-node-upgrade-rate-limit-save]").click()
+  for (let i = 0; i < 100 && writes.length === writeCountBeforeCustom; i++) await page.waitForTimeout(50)
+  assert.equal(writes.at(-1), "PUT /api/nodes/fixture-remote/upgrade/rate-limit")
+  assert.equal(lastRateLimit, 768 * 1024)
+  await detail.locator('[data-node-upgrade-rate-limit="786432"]').waitFor()
+
+  // Staging upgrade with rate cap shows cap badge and supports explicit owner cancellation
+  const staging = { operation_id: "nup_fixture_stage", version: "0.2.112", from_version: "0.2.111", phase: "staging", error: null, requested_by: "owner", force: false, created: Date.now() - 30_000, updated: Date.now() - 1000 }
+  const stageTransfer = { done: 41.2 * 1048576, total: 93 * 1048576, rate: 512 * 1024, last_byte_at: Date.now() - 1000, path: "http", restarts: 0 }
+  nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, node_version: "0.2.111", upgrade: { ...n.upgrade, rate_limit_bps: 768 * 1024, can: false, reason: "busy", transfer: stageTransfer, latest: staging } } : n)
+  await reread()
+  await detail.locator('[data-node-upgrade="running"] [data-upgrade-transfer-cap]').getByText(/限速 768 KB\/s/).waitFor()
+  await detail.locator("[data-node-upgrade-cancel]").click()
+  for (let i = 0; i < 100 && writes.at(-1) !== "POST /api/nodes/fixture-remote/upgrade/cancel"; i++) await page.waitForTimeout(50)
+  assert.equal(writes.at(-1), "POST /api/nodes/fixture-remote/upgrade/cancel")
+  await detail.locator('[data-node-upgrade="outdated"] [data-upgrade-cancelled-hint="resume"]').waitFor()
+  await detail.locator('[data-node-upgrade-start][data-node-upgrade-retry="true"]').waitFor()
+
+  // Cancelled during draining must NOT show resume wording.
+  nodes = nodes.map(n => n.node_id === remote.node_id ? {
+    ...n,
+    node_version: "0.2.111",
+    upgrade: { ...n.upgrade, can: true, reason: "outdated", transfer: null, latest: { ...staging, phase: "abandoned", cancelled_from: "draining", updated: Date.now() } },
+  } : n)
+  await reread()
+  const plainCancelHint = await detail.locator('[data-node-upgrade="outdated"] [data-upgrade-cancelled-hint="plain"]').textContent()
+  assert.ok(plainCancelHint && !/接着下|resume/i.test(plainCancelHint), `unexpected resume wording: ${plainCancelHint}`)
+
+  // Failed unpack must NOT show resume hint.
+  nodes = nodes.map(n => n.node_id === remote.node_id ? {
+    ...n,
+    node_version: "0.2.111",
+    upgrade: {
+      ...n.upgrade,
+      can: true,
+      reason: "outdated",
+      transfer: null,
+      latest: {
+        operation_id: "nup_fixture_unpack_fail",
+        version: "0.2.112",
+        from_version: "0.2.111",
+        phase: "failed",
+        error: "unpack failed",
+        failure: { step: "staging", code: "unpack_failed", switched: false },
+        requested_by: "owner",
+        force: false,
+        created: Date.now() - 60_000,
+        updated: Date.now() - 10_000,
+      },
+    },
+  } : n)
+  await reread()
+  await detail.locator('[data-node-upgrade="failed"]').waitFor()
+  assert.equal(await detail.locator('[data-node-upgrade="failed"] [data-upgrade-resume-hint]').count(), 0)
+
+  // Switching phase cannot be cancelled; failed staging transfer displays auto-retry & resume hints and supports explicit Retry
+  nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, node_version: "0.2.111", upgrade: { ...n.upgrade, can: false, reason: "busy", transfer: null, latest: { ...staging, phase: "switching" } } } : n)
+  await reread()
+  await detail.locator('[data-node-upgrade="running"]').waitFor()
+  assert.equal(await detail.locator("[data-node-upgrade-cancel]").count(), 0)
+
+  const failedStaging = {
+    operation_id: "nup_fixture_fail",
+    version: "0.2.112",
+    from_version: "0.2.111",
+    phase: "failed",
+    error: "served 41.2 MB of 93.0 MB via HTTP; no new progress for 10 min",
+    failure: { step: "staging", code: "stage_stall", switched: false, path: "http", done: 41.2 * 1048576, total: 93 * 1048576, duration_ms: 600_000 },
+    requested_by: "hub",
+    force: false,
+    created: Date.now() - 620_000,
+    updated: Date.now() - 10_000,
+  }
+  nodes = nodes.map(n => n.node_id === remote.node_id ? {
+    ...n,
+    node_version: "0.2.111",
+    upgrade: {
+      ...n.upgrade,
+      policy: "auto",
+      rate_limit_bps: 768 * 1024,
+      auto_retry: { attempts: 1, max_attempts: 3, will_retry: true },
+      can: true,
+      reason: "outdated",
+      transfer: null,
+      latest: failedStaging,
+    },
+  } : n)
+  await reread()
+  await detail.locator('[data-node-upgrade="failed"] [data-upgrade-retry-hint]').getByText(/第 2\/3 次尝试/).waitFor()
+  await detail.locator('[data-node-upgrade="failed"] [data-upgrade-resume-hint]').waitFor()
+  await detail.locator('[data-node-upgrade-start][data-node-upgrade-retry="true"]').click()
+  for (let i = 0; i < 100 && writes.at(-1) !== "POST /api/nodes/fixture-remote/upgrade"; i++) await page.waitForTimeout(50)
+  assert.equal(writes.at(-1), "POST /api/nodes/fixture-remote/upgrade")
+
+  // Clear custom rate limit back to unlimited and restore original node state
+  const writeCountBeforeClear = writes.length
+  await detail.locator('[data-select="node-upgrade-rate-limit-select"]').click()
+  await page.getByRole("option", { name: "不限速", exact: true }).click()
+  for (let i = 0; i < 100 && writes.length === writeCountBeforeClear; i++) await page.waitForTimeout(50)
+  assert.equal(lastRateLimit, null)
+
+  nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, node_version: undefined, upgrade: remote.upgrade } : n)
   await reread()
   await detail.locator('[data-node-upgrade="current"]').waitFor()
   await page.locator("[data-node-pause=active]").click()
   await page.locator("[data-node-pause=paused]").waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/fixture-remote/pause"], "stopping new work is the owner's explicit action")
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices")
   await row().locator("[data-node-status=paused]").getByText("已暂停接收", { exact: true }).waitFor()
 
   // Local macOS Node shows the same real FileAccessReport and recheck path instead of skipping with localNote
   await page.locator('[data-node-row="local"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/local")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/local")
   const localDetail = page.locator("[data-node-detail]")
   await localDetail.locator('[data-node-action="fileAccess"]').waitFor()
   await localDetail.locator('[data-node-tab="access"]').click()
@@ -203,7 +340,7 @@ try {
   await localDetail.locator('[data-node-file-access="granted"] [data-file-access-location="documents"]').getByText("已确认可访问", { exact: true }).waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/local/file-access"])
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices")
 
   for (const [change, kind, words] of [[{ state: "active", linked: false }, "offline", "离线 · 1 分钟前"], [{ state: "pending" }, "pending", "待确认指纹"], [{ state: "active", waiting: 0, linked: true }, "online", "在线"]]) {
     nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, ...change } : n)

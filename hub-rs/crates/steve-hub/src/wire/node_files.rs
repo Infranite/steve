@@ -199,8 +199,8 @@ impl HubFiles for NodeFiles {
                 id.clone(),
                 self.upgrade_transfers.clone(),
             );
-            return tokio::task::spawn_blocking(move || {
-                crate::nodes::upgrade::read_chunk(
+            let (chunk, rate_bps) = tokio::task::spawn_blocking(move || {
+                let chunk = crate::nodes::upgrade::read_chunk(
                     &store,
                     &dir,
                     &node,
@@ -209,10 +209,32 @@ impl HubFiles for NodeFiles {
                     offset,
                     max,
                     transfers.as_deref(),
-                )
+                )?;
+                let rate_bps = store
+                    .read(|r| steve_store::nodes::upgrade_rate_limit(r, node.as_str()))
+                    .map_err(internal)?;
+                Ok::<_, Error>((chunk, rate_bps))
             })
             .await
-            .map_err(internal)?;
+            .map_err(internal)??;
+            if let Some(board) = self.upgrade_transfers.as_ref() {
+                let limit = rate_bps
+                    .and_then(|b| u64::try_from(b).ok())
+                    .and_then(std::num::NonZeroU64::new);
+                board.sync_node_rate_limit(self.node.as_str(), limit);
+                if !chunk.bytes.is_empty()
+                    && let Some(wait) = board.pace_chunk(
+                        self.node.as_str(),
+                        steve_types::devices::NodeUpgradeTransferPath::Link,
+                        chunk.bytes.len() as u64,
+                        tokio::time::Instant::now(),
+                    )
+                    && !wait.is_zero()
+                {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            return Ok(chunk);
         }
         let exec = self.execution(access)?;
         let (workspace, prompt) = self.grant(&exec)?;

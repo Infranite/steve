@@ -173,7 +173,6 @@
   "channels.registration.verify_bot_unavailable_code": "The bot capability is not available on this app yet (code %{code}): enable the bot capability and publish a version in the developer console, then retry the connection check",
   "channels.registration.verify_brand_mismatch": "Feishu and Lark platform selection does not match this app: verify which platform hosts the app and start again",
   "channels.registration.verify_brand_mismatch_code": "Feishu and Lark platform selection does not match this app (code %{code}): verify which platform hosts the app and start again",
-  "channels.registration.verify_failed": "The app was created, but Steve couldn't connect to the platform with it; the credentials are saved and you can retry",
   "channels.registration.verify_missing_credentials": "The locally saved app credentials are incomplete; cancel and start again, or connect the app with “Use an existing app”",
   "channels.registration.verify_network": "Could not reach the platform while checking the bot connection; try retrying the connection check later",
   "channels.registration.verify_not_self_built": "This app is not a custom enterprise self-built app, which Steve requires: create a self-built app in the developer console and connect it",

@@ -7,6 +7,9 @@ use steve_types::{
 
 pub(super) enum Dirty<'a> {
     One(&'a str, ViewKind, &'a str),
+    /// A decision or session view changed alongside an optional parent item id whose summary flags
+    /// (`waits`, `project_pending_next_session`, `release_status`) depend on it.
+    WithItem(&'a str, ViewKind, &'a str, Option<&'a str>),
     /// The decisions about a conversation: a message in space `.1` of workspace `.0` (whether you
     /// spoke there since is part of their tier).
     Chat(&'a str, &'a str),
@@ -20,13 +23,25 @@ pub(super) enum Dirty<'a> {
 pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
     match e {
         DomainEvent::Work(e) => match e {
-            WorkEvent::Decision { id, ws, .. } => {
-                Dirty::One(ws.as_str(), ViewKind::Decision, id.as_str())
-            }
+            WorkEvent::Decision { id, ws, item_id } => Dirty::WithItem(
+                ws.as_str(),
+                ViewKind::Decision,
+                id.as_str(),
+                item_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|i| i.as_str()),
+            ),
             WorkEvent::Item { id, ws } => Dirty::One(ws.as_str(), ViewKind::Item, id.as_str()),
-            WorkEvent::Session { id, ws, .. } => {
-                Dirty::One(ws.as_str(), ViewKind::Session, id.as_str())
-            }
+            WorkEvent::Session { id, ws, item_id } => Dirty::WithItem(
+                ws.as_str(),
+                ViewKind::Session,
+                id.as_str(),
+                item_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|i| i.as_str()),
+            ),
             WorkEvent::Message { ws, id, space } if space == "steve" => {
                 Dirty::One(ws.as_str(), ViewKind::Message, id.as_str())
             }

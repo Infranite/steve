@@ -575,7 +575,10 @@ async fn r1_real_runs_ignore_and_create_items_linked_from_the_event() {
     .await;
     assert!(e.core.created().is_empty());
     let req = &e.core.candidates()[0];
-    assert_eq!(req.source, ("邮件".to_string(), "sig".to_string()));
+    assert_eq!(
+        req.source,
+        ("邮件".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert_eq!(req.bot, None);
     assert!(req.goal.contains("请在 11-05 前付款"));
     assert!(
@@ -970,7 +973,7 @@ async fn item_link_on_closed_item_ignores_or_falls_back_without_failing() {
             title: "Original work",
             bot: "steve",
             project: None,
-            source: &json!(["GitHub", "sig"]),
+            source: ("GitHub", steve_types::ItemSourceKind::Sig),
             requester: None,
             tag_ids: &[],
             propose: false,
@@ -1400,7 +1403,10 @@ async fn item_goals_quote_only_what_came_from_outside() {
     .await;
     assert!(e.core.created().is_empty());
     let req = e.core.candidates()[0].clone();
-    assert_eq!(req.source, ("手动".to_string(), "sig".to_string()));
+    assert_eq!(
+        req.source,
+        ("手动".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert_eq!(req.goal, "每天汇总后发到群里：销售");
     assert!(!req.goal.contains(UNTRUSTED_OPEN));
 

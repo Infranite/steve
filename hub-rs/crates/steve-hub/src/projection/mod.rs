@@ -467,7 +467,9 @@ mod tests {
             }
             let snapshot = f.p.snapshot(ws).await.unwrap();
             let snap = snapshot.views.item.unwrap();
-            let read = f.store.read(|r| r.item_views().hot()).unwrap();
+            let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+            assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+            let read = batch.views;
             assert_eq!(snap, read, "full read at sequence {sequence}");
 
             // The stream can still have older patches in flight when the snapshot is returned.
@@ -1296,7 +1298,9 @@ mod tests {
             })
             .unwrap();
         let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
-        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+        assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+        let hot = batch.views;
         assert_eq!(
             snap, hot,
             "snapshot after record_dispatch matches hot store"
@@ -1309,7 +1313,9 @@ mod tests {
                 .unwrap()
         );
         let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
-        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        let batch = f.store.read(|r| r.item_views().hot_isolated()).unwrap();
+        assert!(batch.skipped.is_empty(), "skipped: {:?}", batch.skipped);
+        let hot = batch.views;
         assert_eq!(snap, hot, "snapshot after unfollow matches hot store");
         assert_eq!(f.p.reconcile().await, Some(0));
 
@@ -1319,5 +1325,123 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(f.p.reconcile().await, Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn corrupt_item_source_does_not_stall_load_flush_or_reconcile() {
+        let f = fixture();
+        let ws = "default";
+        let bot = f
+            .store
+            .bots()
+            .create(
+                ws,
+                &steve_store::NewBot {
+                    name: "Projection isolate fixture".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        let tag = f.store.tags().kinds(ws).unwrap().remove(0).id;
+        let make_item = |title: &str| {
+            f.store
+                .items()
+                .create(
+                    ws,
+                    &steve_store::NewItem {
+                        title: title.into(),
+                        goal: title.into(),
+                        bot_id: bot.id.clone(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        tags: vec![tag.clone()],
+                        requested_by: Some("usr_dev".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_dev".into(),
+                            },
+                        },
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let good = make_item("good item");
+        let bad_unknown = make_item("bad unknown source");
+        let bad_json = make_item("bad json source");
+
+        let warm = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
+        assert_eq!(warm.len(), 3);
+
+        steve_store::testkit::hub::views::set_item_source_json(
+            &f.store,
+            &bad_unknown.id,
+            r#"["Unknown","mystery"]"#,
+        )
+        .unwrap();
+        steve_store::testkit::hub::views::set_item_source_json(&f.store, &bad_json.id, "not-json")
+            .unwrap();
+
+        // Trigger flushes covering both corrupt rows (via parent decision writes -> extra_item_ids)
+        // and new valid writes in the same workspace.
+        for (idx, bad_id) in [&bad_unknown.id, &bad_json.id].into_iter().enumerate() {
+            f.store
+                .decisions()
+                .create(&steve_store::NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "ask".into(),
+                    subject_type: "question".into(),
+                    subject_id: format!("isolate-{idx}"),
+                    item_id: Some(bad_id.clone()),
+                    question: "Ping corrupt item?".into(),
+                    requested_by: "steve".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .unwrap();
+        }
+        f.store
+            .items()
+            .patch(
+                &good.id,
+                &steve_store::ItemPatch {
+                    title: Some("good updated".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let good_after = make_item("good created after corruption");
+
+        let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
+        assert!(
+            snap.iter()
+                .any(|v| v.id.as_str() == good.id && v.title == "good updated"),
+            "valid item update must flush despite corrupt rows: {snap:?}"
+        );
+        assert!(
+            snap.iter().any(|v| v.id.as_str() == good_after.id),
+            "new valid item must flush despite corrupt rows: {snap:?}"
+        );
+        assert!(
+            !snap
+                .iter()
+                .any(|v| v.id.as_str() == bad_unknown.id || v.id.as_str() == bad_json.id),
+            "corrupt rows must be isolated from hot views: {snap:?}"
+        );
+        assert_eq!(f.p.reconcile().await, Some(0));
+
+        // Startup load on a fresh Projection over the same corrupted DB must not stall either.
+        let p_boot = Projection::new(f.store.clone(), f.bus.clone(), RuntimeRoutes::default());
+        let _boot_task = p_boot.start().unwrap();
+        let boot_snap = p_boot.snapshot(ws).await.unwrap().views.item.unwrap();
+        assert_eq!(boot_snap.len(), 2);
+        assert!(boot_snap.iter().any(|v| v.id.as_str() == good.id));
+        assert!(boot_snap.iter().any(|v| v.id.as_str() == good_after.id));
     }
 }

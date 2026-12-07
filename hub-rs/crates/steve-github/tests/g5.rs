@@ -291,7 +291,7 @@ async fn the_section_9_example_drafts_applies_and_undoes() {
     );
     assert!(prompt.contains("grant.add"), "{prompt}");
     assert_eq!(p.title, "仓库 steve-test/demo");
-    assert_eq!(p.href, format!("#/github/{}", h.repo));
+    assert_eq!(p.href, format!("#/settings/connections/github/{}", h.repo));
     assert_eq!(p.target, json!({"kind": "gh_repo", "id": h.repo}));
     // delete_branch is already 是: no line for an unchanged value
     assert_eq!(
@@ -573,7 +573,10 @@ async fn an_issue_becomes_an_item_once_with_a_from_link() {
     assert_eq!(r.title, "登录后跳回首页");
     assert_eq!(r.bot, None);
     assert_eq!(r.project.as_deref(), Some(PROJECT));
-    assert_eq!(r.source, ("GitHub".to_string(), "sig".to_string()));
+    assert_eq!(
+        r.source,
+        ("GitHub".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert!(!r.propose);
     assert!(
         r.goal.starts_with(&format!(
@@ -749,7 +752,7 @@ async fn repo_patch_op_enforces_connection_ownership_and_revoked_guards_on_apply
                     target_id: Some(pat_repo_id.clone()),
                     target_revision: Some(rev),
                     title: "disable repo".into(),
-                    href: format!("#/github/{pat_repo_id}"),
+                    href: format!("#/settings/connections/github/{pat_repo_id}"),
                     changes: vec![Change::new("启用", "是", "否")],
                     ops: vec![json!({
                         "op": steve_github::config::OP_PATCH,
@@ -787,7 +790,7 @@ async fn repo_patch_op_enforces_connection_ownership_and_revoked_guards_on_apply
                     target_id: Some(pat_repo_id.clone()),
                     target_revision: Some(row.revision),
                     title: "enable repo".into(),
-                    href: format!("#/github/{pat_repo_id}"),
+                    href: format!("#/settings/connections/github/{pat_repo_id}"),
                     changes: vec![Change::new("启用", "否", "是")],
                     ops: vec![json!({
                         "op": steve_github::config::OP_PATCH,

@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 import { useT } from "@/i18n"
 import { Card as UICard, CardAction, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
-import { st, WT, decide, getSession, sessionCards, closeRel, useItem, useNotices, useShellSelector, type Item } from "@/store"
+import { st, WT, decide, getSession, sessionCards, closeRel, useItem, useShellSelector, type Item } from "@/store"
 import { useSettledVersion, useViewGroup } from "@/data/sync"
 import { RelNote, StatusDot } from "@/ui"
 import { FLOW_SUBJECTS, isModuleCard, isPeopleDecision } from "@/decision-options"
@@ -49,7 +49,7 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
   else if (isChannelApproval(w)) return <ChannelApproval i={i} w={w} showItem={showItem} />
   else if (isPlainApproval(w)) return <PlainApproval i={i} w={w} showItem={showItem} />
   else { const m = mapDecision(i, w, "inline", showItem); return m ? <InlineDecision m={m} /> : null }
-  return <UICard size="sm" className="gap-0 py-0 anim-in" data-decision={w.type} data-decision-wrap={i.id || w.decision} aria-busy={busy}>{busy && <div role="status" className="px-4 py-2 type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}{body}</UICard>
+  return <UICard size="sm" className="gap-0 py-0 anim-in" data-decision={w.type} data-decision-wrap={i.id || w.decision} data-decision-id={w.decision} aria-busy={busy}>{busy && <div role="status" className="px-4 py-2 type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}{body}</UICard>
 }
 
 /** decisions the session waits on, answerable here like in 待处理 (also for sessions without an item) */
@@ -59,7 +59,6 @@ export function SessionCards({ k }: { k: string }) {
   const cards = sessionCards(k)
   /* after the release card is answered, what became of it stays under the conversation */
   const item = getSession(k)?.item, it = useItem(item), rel = it?.rel
-  useNotices(rel?.tone === "fail")
   if (!cards.length && !rel) return null
   return <div className="mt-6 flex flex-col gap-3" data-session-cards={k}>{rel && <RelNote rel={rel} box={rel.tone !== "ok"} onClose={rel.tone === "fail" && it ? () => closeRel(it) : undefined} />}{cards.map(({ i, w }) => <DecisionCard key={w.decision} i={i} w={w} showItem={!!i.id} />)}</div>
 }

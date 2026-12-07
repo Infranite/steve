@@ -108,8 +108,18 @@ pub struct Release {
     pub cmd: String,
 }
 
-pub(crate) fn default_source() -> (String, String) {
-    ("对话".into(), "chat".into())
+/// Parses a stored `items.source` JSON tuple `["label", "code"]` strictly into a typed `ItemSourceKind`.
+pub fn parse_item_source_json(
+    raw: &str,
+) -> std::result::Result<(String, steve_types::ItemSourceKind), crate::ItemSourceError> {
+    let (label, code): (String, String) =
+        serde_json::from_str(raw).map_err(|error| crate::ItemSourceError::InvalidJson {
+            message: error.to_string(),
+        })?;
+    let kind = code
+        .parse::<steve_types::ItemSourceKind>()
+        .map_err(|_| crate::ItemSourceError::UnknownKind { code })?;
+    Ok((label, kind))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -377,7 +387,7 @@ pub struct Item {
     pub star: bool,
     pub due: Option<String>,
     pub snooze: Option<Snooze>,
-    pub source: (String, String),
+    pub source: (String, steve_types::ItemSourceKind),
     pub parent: Option<Parent>,
     /// The design gate (migration 090): a delivery waits for the owner to confirm the design before
     /// any implementation. Off by default; written only by `Items::set_design_gate`.
@@ -435,7 +445,16 @@ impl Item {
             star: bool_col(r, "star")?,
             due: r.get("due")?,
             snooze: json_col(r, "snooze", None)?,
-            source: json_col(r, "source", default_source())?,
+            source: {
+                let raw: String = r.get("source")?;
+                parse_item_source_json(&raw).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        r.as_ref().column_index("source").unwrap_or_default(),
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+            },
             parent: json_col(r, "parent", None)?,
             design_gate: bool_col(r, "design_gate")?,
             phase: r.get::<_, String>("phase")?.parse().map_err(|error| {

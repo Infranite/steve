@@ -36,7 +36,7 @@ pub struct CreateItem {
     /// `None` → the bot's default project; `Some(None)` → explicitly no project.
     pub project: Option<Option<String>>,
     pub tag_ids: Vec<String>,
-    pub source: [String; 2],
+    pub source: (String, steve_types::ItemSourceKind),
     /// `start` or `propose`.
     pub mode: String,
     pub actor: String,
@@ -175,6 +175,10 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Store(steve_store::StoreError::TypedConflict(c)) => BackendError {
             status: 409,
             message: super::store::conflict_shown(&c),
+        },
+        CoreError::Store(steve_store::StoreError::InvalidItemSource(error)) => BackendError {
+            status: 400,
+            message: error.to_string(),
         },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
@@ -1504,7 +1508,7 @@ impl CoreDomain {
 
     pub async fn create_item(&self, p: CreateItem) -> Result<Obj, crate::error::ApiError> {
         let c = self.core.clone();
-        let [a, b] = p.source;
+        let (a, b) = p.source;
         let n = steve_core::CreateItem {
             ws: p.ws,
             goal: p.goal,
@@ -2780,8 +2784,15 @@ mod routed_tests {
             rt.node_offline("s1").as_deref(),
             Some("internal: control message hello is 69214 bytes, over the 65536 limit")
         );
-        assert_eq!(fleet.link_failure("local").map(|f| f.0), Some(5));
-        assert_eq!(fleet.link_failure("n2"), None, "nothing reported yet");
+        assert_eq!(
+            fleet.link_snapshot("local").link_failure.map(|f| f.at),
+            Some(5)
+        );
+        assert_eq!(
+            fleet.link_snapshot("n2").link_failure,
+            None,
+            "nothing reported yet"
+        );
         // a remote Node's reason arrives in its handshake report, and goes once it links
         let n2 = steve_node_api::NodeId::new("n2").unwrap();
         let attempt = fleet.begin_link_attempt();
@@ -2796,8 +2807,11 @@ mod routed_tests {
                 .is_ok()
         );
         assert_eq!(
-            fleet.link_failure("n2"),
-            Some((7, "invalid: a welcome whose signature does not hold".into()))
+            fleet.link_snapshot("n2").link_failure,
+            Some(crate::nodes::LinkFailure {
+                at: 7,
+                reason: "invalid: a welcome whose signature does not hold".into(),
+            })
         );
         assert_eq!(
             fleet.offline(&n2).as_deref(),
@@ -2820,9 +2834,10 @@ mod routed_tests {
             Default::default(),
         );
         assert!(fleet.attach_link(&n2, hub_conn.clone(), false, steve_node_api::PROTOCOL));
-        assert_eq!(fleet.link_failure("n2"), None);
+        let n2_snap = fleet.link_snapshot("n2");
+        assert_eq!(n2_snap.link_failure, None);
         assert_eq!(fleet.offline(&n2), None);
-        assert_eq!(fleet.protocol("n2"), Some(steve_node_api::PROTOCOL));
+        assert_eq!(n2_snap.protocol, Some(steve_node_api::PROTOCOL));
         hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
         node_conn.close(None, steve_node_wire::close::GOODBYE, "done");
     }

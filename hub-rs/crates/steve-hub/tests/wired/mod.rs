@@ -775,7 +775,7 @@ async fn a_channel_round_trip_on_the_fake_feishu() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        to.starts_with("/#/accounts/") && !to.contains("error"),
+        to.starts_with("/#/settings/connections/accounts/") && !to.contains("error"),
         "{to}"
     );
     let me: String = store_fixture::personal_feishu_connection(&e.db).expect("your connection");
