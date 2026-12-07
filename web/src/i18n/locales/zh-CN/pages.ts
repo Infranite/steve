@@ -944,6 +944,7 @@ export default {
     hideRail: "收起今天",
     showRail: "展开今天",
     openDetail: "打开完整事项详情",
+    openSessionDetail: "打开完整会话详情",
     clearSelection: "回到今天",
     tabListLabel: "事项详情视图",
     tabs: {
@@ -1000,6 +1001,9 @@ export default {
     },
     todoMeta: "我的待办",
     decideMeta: "待我决定",
+    openInInbox: "待我决定",
+    openInInboxLabel: "在「待我决定」页打开",
+    decisionSettled: "已处理",
     today: {
       title: "今天",
       now: "现在",

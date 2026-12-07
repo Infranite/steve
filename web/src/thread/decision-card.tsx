@@ -49,7 +49,7 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
   else if (isChannelApproval(w)) return <ChannelApproval i={i} w={w} showItem={showItem} />
   else if (isPlainApproval(w)) return <PlainApproval i={i} w={w} showItem={showItem} />
   else { const m = mapDecision(i, w, "inline", showItem); return m ? <InlineDecision m={m} /> : null }
-  return <UICard size="sm" className="gap-0 py-0 anim-in" data-decision={w.type} data-decision-wrap={i.id || w.decision} aria-busy={busy}>{busy && <div role="status" className="px-4 py-2 type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}{body}</UICard>
+  return <UICard size="sm" className="gap-0 py-0 anim-in" data-decision={w.type} data-decision-wrap={i.id || w.decision} data-decision-id={w.decision} aria-busy={busy}>{busy && <div role="status" className="px-4 py-2 type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}{body}</UICard>
 }
 
 /** decisions the session waits on, answerable here like in 待处理 (also for sessions without an item) */

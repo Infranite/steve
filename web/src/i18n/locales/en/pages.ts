@@ -980,6 +980,7 @@ export default {
     hideRail: "Hide Today",
     showRail: "Show Today",
     openDetail: "Open item details",
+    openSessionDetail: "Open session details",
     clearSelection: "Back to Today",
     tabListLabel: "Item detail view",
     tabs: {
@@ -1038,6 +1039,9 @@ export default {
     },
     todoMeta: "Personal todo",
     decideMeta: "Decision",
+    openInInbox: "Decisions",
+    openInInboxLabel: "Open in Decisions",
+    decisionSettled: "Decision handled",
     today: {
       title: "Today",
       now: "Now",
