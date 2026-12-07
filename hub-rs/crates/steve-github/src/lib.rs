@@ -82,8 +82,6 @@ pub mod adapters;
 pub mod after;
 pub mod api;
 pub mod auth;
-pub mod automation;
-pub(crate) mod automation_rules;
 pub mod ci_triage;
 pub mod comment;
 pub mod config;
@@ -210,8 +208,6 @@ struct Inner {
     sessions: RwLock<Option<Arc<dyn SessionSink>>>,
     /// Items' git on their Nodes ([`push::GitNodes`]); none: the Hub's own git.
     git_nodes: RwLock<Option<Arc<dyn push::GitNodes>>>,
-    /// Settle delay before running an Issue triage model call (default: [`automation::ISSUE_TRIAGE_SETTLE_DELAY`]).
-    issue_triage_settle_delay: RwLock<std::time::Duration>,
 }
 
 impl GitHub {
@@ -237,25 +233,7 @@ impl GitHub {
             effect_wake: Default::default(),
             sessions: RwLock::new(None),
             git_nodes: RwLock::new(None),
-            issue_triage_settle_delay: RwLock::new(automation::ISSUE_TRIAGE_SETTLE_DELAY),
         }))
-    }
-
-    /// Overrides the Issue triage settle delay (e.g. shorter or zero in tests).
-    pub fn set_issue_triage_settle_delay(&self, delay: std::time::Duration) {
-        *self
-            .0
-            .issue_triage_settle_delay
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = delay;
-    }
-
-    pub(crate) fn issue_triage_settle_delay(&self) -> std::time::Duration {
-        *self
-            .0
-            .issue_triage_settle_delay
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// steve-core for the wrap-up (finish, fail, progress). Default: [`NoCore`].

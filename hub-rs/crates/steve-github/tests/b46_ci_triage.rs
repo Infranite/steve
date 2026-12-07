@@ -116,7 +116,6 @@ async fn setup() -> H {
         Arc::new(steve_runtime::cache::Caches::new(Default::default())),
     );
     let flow_cx = setup
-        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
         .connections(conns.clone())
         .build(env.modules.clone(), Arc::new(GraphEngine));
     slot.expect("slot").bind(&gh);
@@ -2879,7 +2878,6 @@ async fn restart_pr_harness(h: &H) -> RestartedPrHarness {
         Arc::new(steve_runtime::cache::Caches::new(Default::default())),
     );
     let flow = setup2
-        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
         .connections(conns2)
         .build(modules2, Arc::new(GraphEngine));
     slot2.bind(&gh);

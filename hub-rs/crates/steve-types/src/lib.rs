@@ -98,14 +98,13 @@ pub use projects::{
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
-    AnalysisPublishState, AnalysisReportKind, ById, CiFailedCheck, CiFailureCategory,
-    CiFailureIdentity, CiFailureProposalData, CiFailureTarget, CiSuggestedAction, CloseKind,
-    ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason, GH_CI_RERUN,
-    ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze,
-    ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
-    OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome, ReleaseTargetKind,
-    Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind,
-    WfBudgetScope,
+    ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
+    CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
+    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
+    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
+    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome,
+    ReleaseTargetKind, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot,
+    SnapshotViews, View, ViewKind, WfBudgetScope,
 };
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
