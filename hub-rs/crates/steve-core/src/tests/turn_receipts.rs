@@ -11,7 +11,7 @@ fn started(k: &Kit) -> (String, Session) {
             ws: WS.into(),
             title: "Receipt ordering".into(),
             goal: "finish the work".into(),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     k.db()

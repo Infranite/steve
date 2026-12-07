@@ -390,8 +390,17 @@ mod tests {
                     title: "Repeated item changes".into(),
                     goal: "Verify projection".into(),
                     bot_id: bot.id,
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![f.store.tags().kinds(ws).unwrap().remove(0).id],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -596,9 +605,19 @@ mod tests {
                 ws,
                 &NewItem {
                     title: "Review".into(),
+                    goal: String::new(),
                     bot_id: bot.id.clone(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![f.store.tags().kinds(ws).unwrap().remove(0).id],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -720,8 +739,17 @@ mod tests {
                         title: format!("Item {n}"),
                         goal: "A goal".into(),
                         bot_id: bot.id.clone(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         tags: vec![kind.clone()],
-                        ..Default::default()
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "me".into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -889,7 +917,7 @@ mod tests {
                         membership_verified_conn: None,
                         has_external: false,
                         disclosure: "public",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("feishu"),
                         now,
                     },
@@ -1233,8 +1261,17 @@ mod tests {
                     title: "Flowback follow projection".into(),
                     goal: "Keep ItemView.detail_stamp aligned".into(),
                     bot_id: bot.id,
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![f.store.tags().kinds(ws).unwrap().remove(0).id],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -1317,8 +1354,19 @@ mod tests {
                         title: title.into(),
                         goal: title.into(),
                         bot_id: bot.id.clone(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         tags: vec![tag.clone()],
-                        ..Default::default()
+                        requested_by: Some("usr_dev".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_dev".into(),
+                            },
+                        },
                     },
                 )
                 .unwrap()

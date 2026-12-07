@@ -24,7 +24,7 @@ import { inboxDecisionHref } from "@/inbox-link"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
-import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
+import { ItemProposalDetail } from "@/thread/item-proposal"
 import { ProjectNodeAccessAlertDetail, ProjectNodeBindingProposalDetail } from "@/thread/project-node-decision"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, isWorkspaceOwnerRole, optionLabel, decideCards, GITHUB_CI_RERUN, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
@@ -80,7 +80,7 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("common:action.more")} className="text-muted-foreground" data-decision-more={i.id} />}><EllipsisIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
-        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={dismissBusy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : w.subject === "item" && w.type === "propose" ? "core:card.dismissPropose" : "core:card.dismiss")}</DropdownMenuItem>}
+        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={dismissBusy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : (w.subject === "item" || w.subject === "item_proposal") && w.type === "propose" ? "core:card.dismissPropose" : "core:card.dismiss")}</DropdownMenuItem>}
         {i.id && <><DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" disabled={busy} onClick={() => setConfirmDrop({ kind: "drop", itemId: i.id })} data-drop-item={i.id}><BanIcon />{t("core:card.dropItem")}</DropdownMenuItem></>}
       </DropdownMenuContent>
@@ -130,8 +130,8 @@ function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait;
     {/* the draft's headings are text: a "## 交付" never outranks the question above it */}
     {w.prompt?.code === "ci_failure_proposal"
       ? <CiFailureProposalDetail prompt={w.prompt} rawPayload={w.draft} />
-      : w.prompt?.code === "bot_notice_proposal"
-        ? <BotNoticeProposalDetail prompt={w.prompt} />
+      : w.prompt?.code === "item_proposal"
+        ? <ItemProposalDetail prompt={w.prompt} rawPayload={w.draft} />
         : w.prompt?.code === "project_node_binding_proposal"
           ? <ProjectNodeBindingProposalDetail prompt={w.prompt} />
           : w.prompt?.code === "project_node_access_alert"
@@ -339,6 +339,30 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     }
   }
   if (w.type === "propose") {
+    if (w.subject === "item_proposal" || w.prompt?.code === "item_proposal") {
+      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
+      const isOwner = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
+      const rows: DecisionOption[] = []
+      if (w.options.includes("create")) {
+        rows.push(opt("create", tr("views:decision.itemProposalCreate"), { "data-propose-create": "" }))
+      }
+      if (w.options.includes("dismiss")) {
+        rows.push(opt("dismiss", tr("core:card.notNeeded"), { "data-propose-dismiss": "" }))
+      }
+      const extras = w.prompt?.code === "item_proposal" ? (w.prompt.extra_options ?? []) : []
+      for (const o of extras) {
+        if (w.options.includes(o.id) && (!o.requires_owner || isOwner)) {
+          rows.push(opt(o.id, o.label, { "data-propose-extra": o.id }))
+        }
+      }
+      const allowed = new Set(rows.map((r) => r.id))
+      return {
+        d: { ...base, options: rows, own: false },
+        answer: (a) => {
+          if (typeof a === "object" && a.option && allowed.has(a.option)) act(a.option)
+        },
+      }
+    }
     const yesLabel = w.subject === GITHUB_CI_RERUN
       ? tr("views:decision.ciSuggestedAction.rerun_failed_jobs")
       : tr("core:card.start")
@@ -346,23 +370,11 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       opt("yes", yesLabel, { "data-propose-yes": "" }),
       opt("no", tr("core:card.notNeeded")),
     ]
-    if (w.prompt?.code === "bot_notice_proposal") {
-      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
-      const canChangeBotNotices = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
-      if (canChangeBotNotices && w.options.includes("set_record")) {
-        rows.push(opt("set_record", tr("views:decision.botNoticeSetRecord"), { "data-propose-set-record": "" }))
-      }
-      if (canChangeBotNotices && w.options.includes("set_item") && w.prompt.bot_notices !== "item") {
-        rows.push(opt("set_item", tr("views:decision.botNoticeSetItem"), { "data-propose-set-item": "" }))
-      }
-    }
     return {
       d: { ...base, options: rows, own: false },
       answer: (a) => pick(a, {
         yes: () => act("yes"),
         no: () => act("no"),
-        set_record: () => act("set_record"),
-        set_item: () => act("set_item"),
       }),
     }
   }

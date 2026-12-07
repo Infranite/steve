@@ -144,8 +144,19 @@ mod tests {
                 "default",
                 &NewItem {
                     title: "test item".into(),
+                    goal: String::new(),
+                    bot_id: String::new(),
                     project_id,
-                    ..Default::default()
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()

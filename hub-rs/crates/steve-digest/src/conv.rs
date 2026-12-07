@@ -78,9 +78,7 @@ pub struct ConvInfo {
     pub has_external: bool,
     /// The space's duty (its role, `space_settings.duty`); empty for mail.
     pub role: String,
-    /// 只记录 (`space_settings.muted`).
-    pub muted: bool,
-    /// `realtime|quiet|blocked` (`space_prefs`); blocked conversations are not digested.
+    /// `realtime|quiet|blocked` (`space_prefs`); blocked conversations stay record-only in digests.
     pub attention: String,
     pub active: bool,
 }
@@ -191,7 +189,6 @@ pub fn info(c: &mut impl Read, ws: &str, conv: &ConvRef) -> Result<Option<ConvIn
                 members: s.members,
                 has_external: s.external,
                 role: s.role,
-                muted: s.muted,
                 attention: s.attention,
                 active: s.active,
             }
@@ -211,7 +208,6 @@ pub fn info(c: &mut impl Read, ws: &str, conv: &ConvRef) -> Result<Option<ConvIn
                 members: t.members,
                 has_external: true,
                 role: String::new(),
-                muted: t.muted,
                 attention: if t.muted { "quiet" } else { "realtime" }.into(),
                 active: true,
             }

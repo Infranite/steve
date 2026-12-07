@@ -60,6 +60,7 @@
   "github.flow.pr_merged_ignored": "PR #%{number} is already merged; check failure ignored",
   "github.flow.pr_missing_ignored": "PR #%{number} is no longer in a linked repository; check failure ignored",
   "github.flow.pr_missing_no_number_ignored": "Pull request is no longer in a linked repository; check failure ignored",
+  "github.intake.option.repo_event_record_only": "Record only for this event type in this repo",
   "github.issue.create_failed": "Couldn't create the item: %{error}",
   "github.issue.no_main_bot": "There's no main bot",
   "github.issue.not_wired": "Couldn't create the item: item creation isn't set up yet",

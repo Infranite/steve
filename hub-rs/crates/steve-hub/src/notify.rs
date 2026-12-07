@@ -99,11 +99,10 @@ pub fn render_notice(code: Option<&str>, params: Option<&Value>, stored: &str) -
             days = param_str(params, "days"),
             ids = archived_ids(params)
         ),
-        Some("hub.notice.bot_notice_rate_limited") => steve_i18n::t!(
-            "hub.notice.bot_notice_rate_limited",
-            space = param_str(params, "space"),
+        Some("hub.notice.item_intake_rate_limited") => steve_i18n::t!(
+            "hub.notice.item_intake_rate_limited",
+            source = param_str(params, "source_label"),
             limit = param_num(params, "limit"),
-            suppressed = param_num(params, "suppressed"),
             latest = param_str(params, "latest")
         ),
         Some("hub.notice.not_released") => {

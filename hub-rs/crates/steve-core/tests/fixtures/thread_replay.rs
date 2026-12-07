@@ -626,7 +626,16 @@ async fn w34_thread_replay_core_submit_06_cross_ws_item_target_rejected() {
                 title: "异空间事项".into(),
                 goal: "秘密目标".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1823,13 +1832,12 @@ async fn w34_thread_replay_core_acl_05_guest_non_owner_item_stays_proposal() {
         .unwrap();
     settle_replies(&k, WS, "chan:sp_prop", &mid, 1).await;
     let items = k.db().items(WS).unwrap();
-    let is_propose = items.len() == 1
-        && items[0].phase == crate::cycle::READY
-        && k.db()
-            .decisions_open(WS)
-            .unwrap()
-            .iter()
-            .any(|d| d.item_id.as_deref() == Some(items[0].id.as_str()) && d.kind == "propose");
+    let is_propose = items.is_empty()
+        && k.db().decisions_open(WS).unwrap().iter().any(|d| {
+            d.item_id.is_none()
+                && d.kind == "propose"
+                && d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+        });
     let not_started = k.rt.st().prompts.is_empty();
     report.case(
         "core.acl.05_guest_non_owner_item_stays_proposal",
@@ -3461,9 +3469,31 @@ async fn w34_thread_replay_core_restart_14_boot_postback_no_unsolicited_message(
             ws: WS.into(),
             goal: "问题事项".into(),
             title: "问题".into(),
+            bot: None,
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: None,
             source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
+            parent: None,
+            tag_ids: Vec::new(),
+            deps: Vec::new(),
             propose: true,
-            ..Default::default()
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: Vec::new(),
+            actor: None,
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: crate::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: "me".into(),
+            }),
         })
         .unwrap()
         .id;

@@ -606,9 +606,8 @@ pub(crate) fn map_write_gate_denial(denial: outbound_v2::WriteGateDenial) -> Pro
         | WriteGateReason::WriteBlocked
         | WriteGateReason::SpaceAttentionBlocked
         | WriteGateReason::SpaceAttentionQuiet
-        | WriteGateReason::SpaceMuted
-        | WriteGateReason::ReplyAsYouOff
-        | WriteGateReason::ReplyAsYouRecord
+        | WriteGateReason::SpaceOff
+        | WriteGateReason::SpaceRecordOnly
         | WriteGateReason::LiveTurnNonPrivateAudience
         | WriteGateReason::DisclosureBlocked => ProviderError::Rejected(msg),
     }
@@ -3108,9 +3107,8 @@ mod tests {
                         | WriteGateReason::WriteBlocked
                         | WriteGateReason::SpaceAttentionBlocked
                         | WriteGateReason::SpaceAttentionQuiet
-                        | WriteGateReason::SpaceMuted
-                        | WriteGateReason::ReplyAsYouOff
-                        | WriteGateReason::ReplyAsYouRecord
+                        | WriteGateReason::SpaceOff
+                        | WriteGateReason::SpaceRecordOnly
                         | WriteGateReason::LiveTurnNonPrivateAudience
                         | WriteGateReason::DisclosureBlocked,
                         _,
@@ -3123,7 +3121,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen_labels.len(), 24);
+        assert_eq!(seen_labels.len(), 23);
         assert_eq!(
             ChannelError::write_forbidden().code,
             ChannelErrorCode::WriteForbidden

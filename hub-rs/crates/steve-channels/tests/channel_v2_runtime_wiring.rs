@@ -1443,7 +1443,7 @@ fn seed_verified_private_dm(
                     membership_verified_conn: Some(conn_id),
                     has_external: false,
                     disclosure: "private",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },

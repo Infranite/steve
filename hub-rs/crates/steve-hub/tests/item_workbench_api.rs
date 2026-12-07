@@ -222,6 +222,9 @@ fn seed_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 tags: vec![],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create item")
@@ -247,6 +250,9 @@ fn seed_task_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 tags: vec![tag],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create task item")
@@ -592,6 +598,9 @@ async fn item_git_and_diff_http_real_repo_cache_reuse_and_invalid_retry() {
                 tags: vec![],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create item")
