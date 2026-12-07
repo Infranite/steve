@@ -7,7 +7,8 @@ Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
   setItem: (k, v) => entries.set(k, v),
   removeItem: (k) => entries.delete(k),
 } })
-const { topicsOf, snippet, readPos, savePos, TOPIC_GAP } = await import("../src/thread/topics.ts")
+const { topicsOf, snippet, readPos, savePos, TOPIC_GAP, resolveQuote, QUOTE_CLIP_LEN } = await import("../src/thread/topics.ts")
+const i18n = await import("../src/i18n/index.ts")
 const at = (h, m = 0) => new Date(2026, 10, 4, h, m).getTime()
 
 test("a pause or a new day starts a topic, named by the first thing you said", () => {
@@ -57,4 +58,49 @@ test("the reading position survives as written and rejects anything else", () =>
   assert.equal(readPos("ws"), null)
   entries.set("steve:read:v1:ws", JSON.stringify({ id: 3 }))
   assert.equal(readPos("ws"), null)
+})
+
+test("resolveQuote prefers the matching offer title on Steve messages and formats both locales", async () => {
+  const offerMsg = {
+    k: "steve",
+    t: "你好，有什么可以帮你的？这是一条很长的通用回复文本",
+    offers: [
+      { id: "o1", title: "检查**线上告警**状态", item: "ST-90" },
+      { id: "o2", title: "非常非常长的批处理推荐标题一二三四五六七八九十甲乙", item: "ST-91" },
+    ],
+  }
+  const first = resolveQuote(offerMsg, "ST-90")
+  assert.deepEqual(first, { key: "thread:quote.offer", text: "检查线上告警状态" })
+  const second = resolveQuote(offerMsg, "ST-91")
+  assert.equal(second.key, "thread:quote.offer")
+  assert.equal(second.text.length, QUOTE_CLIP_LEN + 1)
+  assert.ok(second.text.endsWith("…"))
+
+  // Missing/unmatched itemId or blank offer title falls back to steve quote text.
+  assert.equal(resolveQuote(offerMsg).key, "thread:quote.steve")
+  assert.equal(resolveQuote(offerMsg, "ST-999").key, "thread:quote.steve")
+  assert.equal(
+    resolveQuote({ k: "steve", t: "普通回复内容", offers: [{ id: "o3", title: "   ", item: "ST-92" }] }, "ST-92").key,
+    "thread:quote.steve",
+  )
+
+  // Me messages ignore itemId and use quote.me.
+  assert.deepEqual(
+    resolveQuote({ k: "me", t: "直接修一下登录", offers: [{ id: "o4", title: "假推荐", item: "ST-90" }] }, "ST-90"),
+    { key: "thread:quote.me", text: "直接修一下登录" },
+  )
+
+  assert.equal(
+    i18n.t("thread:quote.offer", { time: "23:37", text: "检查线上告警" }),
+    "Steve 23:37 推荐的「检查线上告警」",
+  )
+  await i18n.default.changeLanguage("en")
+  try {
+    assert.equal(
+      i18n.t("thread:quote.offer", { time: "23:37", text: "Check prod alert" }),
+      "Steve recommended “Check prod alert” at 23:37",
+    )
+  } finally {
+    await i18n.default.changeLanguage("zh-CN")
+  }
 })
