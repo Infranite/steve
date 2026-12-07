@@ -25,7 +25,7 @@ use steve_store::knowledge::{
     NewMemoryEvidence, NewObservation, ObservationEvidenceRef, ObservationRow, Observations,
     OriginClass, SourceTrustTier,
 };
-use steve_store::{Contacts, Read, References, W, sha};
+use steve_store::{Contacts, Members, Read, References, W, sha};
 
 use crate::extract::Names;
 use crate::memory_file::{
@@ -80,6 +80,7 @@ pub enum IngestDropReason {
     InvalidShape,
     NoopNoFutureChange,
     BlockedExternal,
+    ExcludedSource,
     BlockedTombstone,
 }
 
@@ -89,6 +90,7 @@ impl IngestDropReason {
             Self::InvalidShape => "invalid_shape",
             Self::NoopNoFutureChange => "noop",
             Self::BlockedExternal => "blocked_external",
+            Self::ExcludedSource => "excluded_source",
             Self::BlockedTombstone => "blocked_tombstone",
         }
     }
@@ -194,6 +196,34 @@ pub fn ingest_in(
         metrics::counter!("steve_memory_writes_total", "mode" => "ingest", "result" => "blocked_external")
             .increment(1);
         return Ok(IngestOutcome::Dropped(IngestDropReason::BlockedExternal));
+    }
+
+    // Gate 2b: Honor per-source profile exclusions on personal (`me`) memories so disabled IM
+    // spaces, mail accounts, or Steve chat do not feed `me.md`.
+    if item.subject_type == "me" && !matches!(item.origin_kind.as_str(), "profile_ui" | "owner_file")
+    {
+        let target_user = if !item.created_by.trim().is_empty() {
+            Some(item.created_by.clone())
+        } else {
+            Members::new(tx).first(ws)?
+        };
+        if let Some(ref uid) = target_user
+            && crate::profile::is_origin_excluded_for_user(
+                tx,
+                ws,
+                uid,
+                &item.origin_kind,
+                &item.origin_id,
+            )?
+        {
+            metrics::counter!(
+                "steve_memory_writes_total",
+                "mode" => "ingest",
+                "result" => "excluded_source"
+            )
+            .increment(1);
+            return Ok(IngestOutcome::Dropped(IngestDropReason::ExcludedSource));
+        }
     }
 
     // Gate 3: Permanent tombstone check (0% recurrence after owner deletes/reverts).

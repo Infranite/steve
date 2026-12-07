@@ -399,6 +399,8 @@
   "hub.prices.sync_off": "价格同步已关闭（STEVE_PRICE_CATALOG_URL=off）",
   "hub.prices.sync_owner_only": "仅实例管理员可以手动同步价格表",
   "hub.prices.syncing": "正在同步，稍等",
+  "hub.profile.change_not_undoable": "这项改动已经撤销过，或者还没有可撤销的内容",
+  "hub.profile.memory_not_directly_writable": "这份记忆文件无法在此直接修改，请在原目录编辑或通过变更提议处理",
   "hub.project.access.auth_failed": "该 Node 无法访问仓库或目录（认证失败或权限不足）。",
   "hub.project.access.dir_missing": "该 Node 上不存在所配置的项目目录。",
   "hub.project.access.git_unavailable": "该 Node 缺少 Git 或无法核实仓库元数据。",

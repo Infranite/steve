@@ -61,6 +61,82 @@ function revisionStatusLabel(t: ReturnType<typeof useT>, status: string): { labe
   }
 }
 
+function sourceKindLabel(t: ReturnType<typeof useT>, kind: string): string {
+  switch (kind) {
+    case "chat":
+    case "steve_chat":
+      return t("manage:profile.evidenceSourceKindChat")
+    case "item":
+      return t("manage:profile.evidenceSourceKindItem")
+    case "mail":
+    case "mail_connection":
+      return t("manage:profile.evidenceSourceKindMail")
+    case "space":
+    case "channel_space":
+      return t("manage:profile.evidenceSourceKindSpace")
+    case "tool":
+      return t("manage:profile.evidenceSourceKindTool")
+    case "digest":
+      return t("manage:profile.evidenceSourceKindDigest")
+    case "profile_ui":
+      return t("manage:profile.evidenceSourceKindProfileUi")
+    case "owner_file":
+      return t("manage:profile.evidenceSourceKindOwnerFile")
+    default:
+      return kind
+  }
+}
+
+function revisionOpLabel(t: ReturnType<typeof useT>, op: string): string {
+  switch (op) {
+    case "add":
+      return t("manage:profile.revOpAdd")
+    case "update":
+      return t("manage:profile.revOpUpdate")
+    case "delete":
+      return t("manage:profile.revOpDelete")
+    case "overview_refresh":
+    case "synth":
+      return t("manage:profile.revOpOverviewRefresh")
+    case "propose":
+      return t("manage:profile.revOpPropose")
+    default:
+      return op
+  }
+}
+
+function revisionActorLabel(t: ReturnType<typeof useT>, actor: string): string {
+  switch (actor) {
+    case "steve":
+      return "Steve"
+    case "synthesis":
+      return t("manage:profile.revActorSynthesis")
+    case "owner":
+      return t("manage:profile.revActorOwner")
+    case "digest":
+      return t("manage:profile.evidenceSourceKindDigest")
+    case "tool":
+      return t("manage:profile.evidenceSourceKindTool")
+    default:
+      return t("manage:profile.revActorOwner")
+  }
+}
+
+function revisionReasonLabel(t: ReturnType<typeof useT>, reason: string): string {
+  switch (reason) {
+    case "owner_edited_via_api":
+      return t("manage:profile.revReasonOwnerEdited")
+    case "owner_deleted_via_api":
+      return t("manage:profile.revReasonOwnerDeleted")
+    case "migrate_split_rules_prefs":
+      return t("manage:profile.revReasonSplitMigrate")
+    case "owner_profile_write":
+      return t("manage:profile.evidenceSourceKindProfileUi")
+    default:
+      return reason
+  }
+}
+
 export function ProfileEvidencePopover({
   triggerId,
   source,
@@ -252,7 +328,7 @@ export function ProfileEvidencePopover({
                       {source.line.evidence.map((ev) => (
                         <li key={ev.id} className="rounded-md bg-muted/60 px-2.5 py-2">
                           <div className="flex flex-wrap items-center justify-between gap-1 text-muted-foreground">
-                            <span className="font-medium text-foreground">{ev.source_kind}</span>
+                            <span className="font-medium text-foreground">{sourceKindLabel(t, ev.source_kind)}</span>
                             <span>{monthDayShort(ev.observed_at)}</span>
                           </div>
                           <div className="truncate font-mono text-[11px] text-tertiary">{ev.source_ref}</div>
@@ -282,16 +358,16 @@ export function ProfileEvidencePopover({
                                   {st.label}
                                 </Badge>
                                 <span className="text-muted-foreground">
-                                  {rev.op} · {rev.actor}
+                                  {revisionOpLabel(t, rev.op)} · {revisionActorLabel(t, rev.actor)}
                                 </span>
                               </span>
                               <span className="text-tertiary">{monthDayTime(rev.created_at)}</span>
                             </div>
-                            {rev.reason && <p className="mt-1 text-muted-foreground">{rev.reason}</p>}
+                            {rev.reason && <p className="mt-1 text-muted-foreground">{revisionReasonLabel(t, rev.reason)}</p>}
                             {rev.after_block && (
                               <p className="mt-1 break-words text-foreground/90">{truncateExcerpt(rev.after_block, 100)}</p>
                             )}
-                            {source.canEditMemory && rev.status === "applied" && (
+                            {source.canEditMemory && rev.status === "applied" && rev.op === "add" && (
                               <div className="mt-1.5">
                                 <Button
                                   type="button"

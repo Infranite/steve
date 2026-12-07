@@ -1051,3 +1051,540 @@ fn all_four_profile_metrics_record_under_local_recorder() {
         );
     }
 }
+
+#[tokio::test]
+async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
+    use steve_store::Contacts;
+    use steve_store::digest::{Matters, TodoFields, TodoInput, Todos};
+    use steve_store::mail::{MessageRow, ThreadRow, insert_message, insert_thread};
+    use steve_store::{Items, LifecycleWrite, NewItem, lifecycle_write_in};
+    use steve_types::{ItemOrigin, ItemPhase, RequestedBy};
+
+    let env = start_env().await;
+    let now = env.modules.clock.now();
+    let member2_id = env
+        .store
+        .users()
+        .create("sub_m2", "Bob Member", Some("bob@acme.example"), "member")
+        .expect("create second member");
+    let (conn_id, _owner_acc, space_id) = ensure_owner_channel_and_space(
+        &env.store,
+        &env.owner_id,
+        "ext_sp_multi",
+        "Shared Team Chat",
+        now,
+    );
+
+    let today_utc = now.div_euclid(DAY_MS);
+    let mut weekday_ts = Vec::new();
+    let mut day_cursor = today_utc - 1;
+    while weekday_ts.len() < 20 {
+        if !is_utc_weekend(day_cursor) {
+            weekday_ts.push(day_cursor);
+        }
+        day_cursor -= 1;
+    }
+
+    let m2_party = env
+        .store
+        .read(|r| Contacts::new(r).user_party(WS, &member2_id))
+        .expect("member2 party query")
+        .expect("member2 party exists");
+
+    env.store
+        .write(|w| {
+            // Channel outbound messages sent in owner's space WITHOUT sender attribution (`sender_account_id: None`)
+            // must NOT be attributed to owner in a multi-member workspace.
+            for (idx, day) in weekday_ts.iter().enumerate() {
+                let ts = utc_day_ms(*day, 12, 0);
+                let content = MessageContent::plain("Shared team ping");
+                record_sent_v2(
+                    w,
+                    &SentOutboundV2 {
+                        id: &format!("anon_out_{idx}"),
+                        ws: WS,
+                        connection_id: &conn_id,
+                        space_id: &space_id,
+                        thread_key: None,
+                        reply_to_external: None,
+                        reply_to_message_id: None,
+                        sender_account_id: None,
+                        on_behalf: "proxy",
+                        content: &content,
+                        platform_id: Some(&format!("ext_anon_out_{idx}")),
+                        source_id: None,
+                        sent_at: ts,
+                    },
+                )?;
+            }
+
+            // Mail thread created by owner / using owner's connection, but individual outbound mail has
+            // explicit `from_party_id = m2_party`: must NOT be attributed to owner even in owner's thread.
+            insert_thread(
+                w,
+                &ThreadRow {
+                    id: "mt_multi_1".into(),
+                    workspace_id: WS.into(),
+                    connection_id: conn_id.clone(),
+                    thread_key: "tk_multi_1".into(),
+                    subject: "Shared mailbox".into(),
+                    last_at: now,
+                    count: 20,
+                    unread: 0,
+                    participants: vec![],
+                    state: "open".into(),
+                    visibility: "workspace".into(),
+                    created_by: env.owner_id.clone(),
+                },
+                now,
+            )?;
+            for (idx, day) in weekday_ts.iter().enumerate() {
+                let ts = utc_day_ms(*day, 15, 0);
+                insert_message(
+                    w,
+                    &MessageRow {
+                        id: format!("mm_out_{idx}"),
+                        workspace_id: WS.into(),
+                        connection_id: conn_id.clone(),
+                        thread_id: "mt_multi_1".into(),
+                        ext_id: format!("ext_mm_{idx}"),
+                        message_id: None,
+                        in_reply_to: None,
+                        refs: vec![],
+                        folders: vec!["SENT".into()],
+                        flags: vec!["seen".into()],
+                        direction: "out".into(),
+                        from_addr: "bob@acme.example".into(),
+                        from_name: "Bob Member".into(),
+                        from_account_id: None,
+                        from_party_id: Some(m2_party.clone()),
+                        reply_to: None,
+                        to_addrs: json!([]),
+                        cc_addrs: json!([]),
+                        subject: "Shared mailbox".into(),
+                        snippet: "Sent by Bob".into(),
+                        date: ts,
+                        size: 128,
+                        has_attachments: false,
+                        bulk: false,
+                        body_text: Some("Sent by Bob".into()),
+                        body_new: None,
+                        has_html: false,
+                        raw_path: None,
+                        purged: None,
+                        event_id: None,
+                        status: "sent".into(),
+                        created: ts,
+                    },
+                )?;
+            }
+
+            // Open & closed goals: owner's vs member2's.
+            let _owner_open_goal = Todos(w).insert(TodoInput {
+                ws: WS,
+                owner: &env.owner_id,
+                fields: &TodoFields {
+                    kind: "goal".into(),
+                    text: "Owner Active Goal".into(),
+                    ..Default::default()
+                },
+                source: "you",
+                writer: "you",
+                packet: None,
+                now,
+            })?;
+            let _m2_open_goal = Todos(w).insert(TodoInput {
+                ws: WS,
+                owner: &member2_id,
+                fields: &TodoFields {
+                    kind: "goal".into(),
+                    text: "Member2 Secret Open Goal".into(),
+                    ..Default::default()
+                },
+                source: "you",
+                writer: "you",
+                packet: None,
+                now,
+            })?;
+            let owner_done_goal = Todos(w).insert(TodoInput {
+                ws: WS,
+                owner: &env.owner_id,
+                fields: &TodoFields {
+                    kind: "goal".into(),
+                    text: "Owner Completed Goal".into(),
+                    ..Default::default()
+                },
+                source: "you",
+                writer: "you",
+                packet: None,
+                now,
+            })?;
+            Todos(w).set_state(WS, &owner_done_goal, "done", None, now)?;
+            let m2_done_goal = Todos(w).insert(TodoInput {
+                ws: WS,
+                owner: &member2_id,
+                fields: &TodoFields {
+                    kind: "goal".into(),
+                    text: "Member2 Secret Completed Goal".into(),
+                    ..Default::default()
+                },
+                source: "you",
+                writer: "you",
+                packet: None,
+                now,
+            })?;
+            Todos(w).set_state(WS, &m2_done_goal, "done", None, now)?;
+
+            // Completed items: owner's vs member2's.
+            let owner_item = Items::create_in(
+                w,
+                WS,
+                &NewItem {
+                    title: "Owner Completed Task".into(),
+                    goal: "Owner goal".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: Some(env.owner_id.clone()),
+                    title_fallback: false,
+                    origin: ItemOrigin::Requested {
+                        by: RequestedBy::Member {
+                            id: env.owner_id.clone(),
+                        },
+                    },
+                },
+            )?;
+            lifecycle_write_in(
+                w,
+                &owner_item.id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now),
+                    closed_reason: Some("done".into()),
+                },
+            )?;
+            let m2_item = Items::create_in(
+                w,
+                WS,
+                &NewItem {
+                    title: "Member2 Private Task".into(),
+                    goal: "Bob goal".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: Some(member2_id.clone()),
+                    title_fallback: false,
+                    origin: ItemOrigin::Requested {
+                        by: RequestedBy::Member {
+                            id: member2_id.clone(),
+                        },
+                    },
+                },
+            )?;
+            lifecycle_write_in(
+                w,
+                &m2_item.id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now),
+                    closed_reason: Some("done".into()),
+                },
+            )?;
+
+            // Open & done matters: owner's vs member2's.
+            let _owner_open_matter = Matters(w).create(WS, "Owner Active Matter", &env.owner_id, now)?;
+            let _m2_open_matter = Matters(w).create(WS, "Member2 Secret Matter", &member2_id, now)?;
+            let owner_done_matter = Matters(w).create(WS, "Owner Done Matter", &env.owner_id, now)?;
+            Matters(w).set_state(&owner_done_matter, "done", now)?;
+            let m2_done_matter = Matters(w).create(WS, "Member2 Secret Done Matter", &member2_id, now)?;
+            Matters(w).set_state(&m2_done_matter, "done", now)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed multi-member fixtures");
+
+    let (st, res) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(st, 200, "refresh: {res}");
+    let p = &res["profile"];
+
+    // Neither unattributed channel outbound nor Bob's explicit-from mail counts for owner.
+    assert_eq!(p["online_hours"]["status"], json!("not_enough_data"));
+    assert_eq!(p["online_hours"]["sample_days"], json!(0));
+
+    let focus_titles: Vec<&str> = p["current_focus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["title"].as_str())
+        .collect();
+    assert!(focus_titles.contains(&"Owner Active Goal"), "{focus_titles:?}");
+    assert!(focus_titles.contains(&"Owner Active Matter"), "{focus_titles:?}");
+    assert!(!focus_titles.contains(&"Member2 Secret Open Goal"), "{focus_titles:?}");
+    assert!(!focus_titles.contains(&"Member2 Secret Matter"), "{focus_titles:?}");
+
+    let result_titles: Vec<&str> = p["recent_results"]["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["title"].as_str())
+        .collect();
+    assert!(result_titles.contains(&"Owner Completed Goal"), "{result_titles:?}");
+    assert!(result_titles.contains(&"Owner Completed Task"), "{result_titles:?}");
+    assert!(result_titles.contains(&"Owner Done Matter"), "{result_titles:?}");
+    assert!(!result_titles.contains(&"Member2 Secret Completed Goal"), "{result_titles:?}");
+    assert!(!result_titles.contains(&"Member2 Private Task"), "{result_titles:?}");
+    assert!(!result_titles.contains(&"Member2 Secret Done Matter"), "{result_titles:?}");
+}
+
+#[tokio::test]
+async fn create_line_clears_tombstone_and_read_only_source_returns_4xx() {
+    use steve_store::base::{Level, Visibility};
+    use steve_store::knowledge::{Documents, SourceRole, WriteMode};
+
+    // Part A: delete -> recreate identical text succeeds (tombstone cleared by explicit owner add).
+    let env = start_env().await;
+    let rule_text = "Always include regression verification commands before delivery.";
+    let (st_add1, v1) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": rule_text })),
+        )
+        .await;
+    assert_eq!(st_add1, 200, "initial add: {v1}");
+    let line_id = v1["rules"][0]["id"].as_str().unwrap().to_owned();
+
+    let (st_del, v_del) = env
+        .call("DELETE", &format!("/api/me/profile/lines/{line_id}"), None)
+        .await;
+    assert_eq!(st_del, 200, "delete: {v_del}");
+    assert!(v_del["rules"].as_array().unwrap().is_empty());
+
+    let (st_add2, v2) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": rule_text })),
+        )
+        .await;
+    assert_eq!(st_add2, 200, "recreate after delete: {v2}");
+    assert_eq!(v2["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(v2["rules"][0]["text"], json!(rule_text));
+
+    // Part B: read-only memory source refuses POST /api/me/profile/lines with 4xx (not 200).
+    let ro_env = start_env().await;
+    let now = ro_env.modules.clock.now();
+    let ro_path = ro_env._home.path().join("ro-context");
+    std::fs::create_dir_all(&ro_path).expect("mkdir ro-context");
+    ro_env
+        .store
+        .write(|w| {
+            Documents(w).insert_source(
+                "ks_ro_only",
+                WS,
+                "folder",
+                "ReadOnly Memory Source",
+                &json!({ "path": ro_path.to_string_lossy() }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::ReadOnly,
+                &ro_env.owner_id,
+                now,
+            )
+        })
+        .expect("seed read-only memory source");
+
+    let (st_ro, v_ro) = ro_env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Cannot write into read-only folder." })),
+        )
+        .await;
+    assert!(
+        (400..500).contains(&st_ro),
+        "expected 4xx on read-only source, got {st_ro}: {v_ro}"
+    );
+}
+
+#[tokio::test]
+async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_languages() {
+    let env = start_env().await;
+    let now = env.modules.clock.now();
+    let (conn_id, acc_id, space_id) = ensure_owner_channel_and_space(
+        &env.store,
+        &env.owner_id,
+        "ext_sp_tz",
+        "TZ Chat",
+        now,
+    );
+
+    let today_utc = now.div_euclid(DAY_MS);
+    let mut events = Vec::new();
+    let mut weekdays_seeded = 0usize;
+    let mut day_cursor = today_utc - 1;
+    while weekdays_seeded < 20 {
+        if !is_utc_weekend(day_cursor) {
+            for hr in [1u32, 3, 5, 7, 9] {
+                events.push((utc_day_ms(day_cursor, hr, 0), "Checking UTC morning build logs."));
+            }
+            weekdays_seeded += 1;
+        }
+        day_cursor -= 1;
+    }
+    seed_proxy_messages(&env.store, &conn_id, &acc_id, &space_id, "tz", &events);
+
+    let (st_utc, _) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({ "timezone": "UTC" })),
+        )
+        .await;
+    assert_eq!(st_utc, 200);
+
+    let (st_ref, res_ref) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(st_ref, 200, "refresh: {res_ref}");
+    let utc_start = res_ref["profile"]["online_hours"]["value"]["weekdays"]["start_minute"]
+        .as_u64()
+        .expect("utc start_minute");
+    assert!(utc_start <= 300, "expected UTC start <= 300, got {utc_start}");
+    let initial_tz = res_ref["profile"]["time_zone"].as_str().unwrap().to_owned();
+    assert_eq!(initial_tz, "UTC");
+
+    // Case-insensitive duplicate `languages.code` alongside valid `timezone` must fail atomically (400).
+    let (st_bad, res_bad) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({
+                "timezone": "America/New_York",
+                "languages": {
+                    "value": [
+                        { "code": "en", "share_pct": 60, "message_count": 60 },
+                        { "code": "EN", "share_pct": 40, "message_count": 40 }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_bad, 400, "expected 400 for duplicate language codes: {res_bad}");
+
+    let (st_check, view_after_bad) = env.call("GET", "/api/me/profile", None).await;
+    assert_eq!(st_check, 200);
+    assert_eq!(
+        view_after_bad["time_zone"].as_str().unwrap(),
+        initial_tz,
+        "timezone must NOT persist when languages validation fails"
+    );
+
+    // Valid timezone change to Asia/Tokyo (UTC+9) recomputes `online_hours` immediately (+540 min).
+    let (st_ok, view_ok) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({ "timezone": "Asia/Tokyo" })),
+        )
+        .await;
+    assert_eq!(st_ok, 200, "timezone update: {view_ok}");
+    assert_eq!(view_ok["time_zone"], json!("Asia/Tokyo"));
+    let tokyo_start = view_ok["online_hours"]["value"]["weekdays"]["start_minute"]
+        .as_u64()
+        .expect("tokyo start_minute");
+    assert!(
+        tokyo_start >= 600,
+        "expected Tokyo (+9h) recomputed start >= 600, got {tokyo_start} (was {utc_start})"
+    );
+}
+
+#[tokio::test]
+async fn patch_line_text_and_confirm_preserves_owner_edited_and_revert_update_returns_409() {
+    let env = start_env().await;
+    let (st_add, _) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Keep status updates concise." })),
+        )
+        .await;
+    assert_eq!(st_add, 200);
+
+    let (st_ref, ref_res) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": true })),
+        )
+        .await;
+    assert_eq!(st_ref, 200, "refresh: {ref_res}");
+    let ov_id = ref_res["profile"]["who_i_am"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Editing `text` AND passing `confirm: true` together must keep `owner_edited`.
+    let (st_patch, edited) = env
+        .call(
+            "PATCH",
+            &format!("/api/me/profile/lines/{ov_id}"),
+            Some(json!({
+                "text": "Customized and confirmed overview.",
+                "confirm": true
+            })),
+        )
+        .await;
+    assert_eq!(st_patch, 200, "patch text+confirm: {edited}");
+    assert_eq!(edited["who_i_am"][0]["origin_class"], json!("owner_edited"));
+    assert_eq!(
+        edited["who_i_am"][0]["text"],
+        json!("Customized and confirmed overview.")
+    );
+
+    // Reverting a non-`add` (`update`) revision must return 409 Conflict instead of deleting the line.
+    let update_rev_id = edited["who_i_am"][0]["recent_revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rev| rev["op"] == json!("update"))
+        .and_then(|rev| rev["id"].as_str())
+        .expect("update revision id")
+        .to_owned();
+    let (st_rev, rev_err) = env
+        .call(
+            "POST",
+            &format!("/api/me/profile/revisions/{update_rev_id}/revert"),
+            None,
+        )
+        .await;
+    assert_eq!(st_rev, 409, "revert update revision must fail 409: {rev_err}");
+}

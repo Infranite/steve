@@ -61,10 +61,12 @@ export function synthesisStatusLabel(t: ReturnType<typeof useT>, status: Profile
 export function PrivateProfileHeaderCard({
   profile,
   refreshing,
+  busy = false,
   onRefresh,
 }: {
   profile: PrivateProfileView
   refreshing: boolean
+  busy?: boolean
   onRefresh: () => void
 }) {
   const t = useT()
@@ -90,7 +92,7 @@ export function PrivateProfileHeaderCard({
           type="button"
           size="sm"
           variant="outline"
-          disabled={refreshing}
+          disabled={refreshing || busy}
           onClick={onRefresh}
           data-profile-refresh-btn
         >
@@ -961,8 +963,9 @@ export function FocusAndResultsSection({ profile }: { profile: PrivateProfileVie
                     {item.kind === "goal" ? (
                       <button
                         type="button"
-                        onClick={() => go(`#/items/${encodeURIComponent(item.id)}`)}
+                        onClick={() => go(`#/todos/${encodeURIComponent(item.id)}`)}
                         className="truncate text-left text-foreground hover:underline"
+                        data-profile-focus-link={item.id}
                       >
                         {item.title}
                       </button>
@@ -1009,11 +1012,21 @@ export function FocusAndResultsSection({ profile }: { profile: PrivateProfileVie
                       <Badge size="sm" tone="success">
                         {resultKindLabel(item.kind)}
                       </Badge>
-                      {item.kind !== "matter" ? (
+                      {item.kind === "goal" ? (
+                        <button
+                          type="button"
+                          onClick={() => go(`#/todos/${encodeURIComponent(item.id)}`)}
+                          className="truncate text-left text-foreground hover:underline"
+                          data-profile-result-link={item.id}
+                        >
+                          {item.title}
+                        </button>
+                      ) : item.kind === "item" ? (
                         <button
                           type="button"
                           onClick={() => go(`#/items/${encodeURIComponent(item.id)}`)}
                           className="truncate text-left text-foreground hover:underline"
+                          data-profile-result-link={item.id}
                         >
                           {item.title}
                         </button>

@@ -283,6 +283,28 @@ pub fn matches_fingerprint(
 }
 
 /// Checks whether candidate text matches any permanent tombstone in `rejected_patterns`.
+fn tombstone_matches_row(
+    row: &steve_store::knowledge::RejectedPatternRow,
+    sha256: &str,
+    simhash: i64,
+    bg: &[u64],
+    subject_type: &str,
+    subject_id: &str,
+) -> bool {
+    ((row.subject_type == subject_type && row.subject_id == subject_id)
+        || row.content_sha256 == sha256)
+        && matches_fingerprint(
+            sha256,
+            simhash,
+            bg,
+            &row.content_sha256,
+            row.simhash,
+            &row.bigram_fingerprint,
+            TOMBSTONE_MATCH_MIN_SIMILARITY,
+        )
+}
+
+/// Checks whether a normalized text matches any recorded rejection tombstone.
 pub fn matches_tombstone(
     c: &mut impl Read,
     ws: &str,
@@ -295,23 +317,33 @@ pub fn matches_tombstone(
     let sh = compute_simhash(&bg);
     // Check both subject-scoped and workspace-wide tombstones (e.g. if a block moved files).
     for row in RejectedPatterns(c).list_ws(ws)? {
-        if (row.subject_type == subject_type && row.subject_id == subject_id)
-            || row.content_sha256 == sha256
-        {
-            if matches_fingerprint(
-                &sha256,
-                sh,
-                &bg,
-                &row.content_sha256,
-                row.simhash,
-                &row.bigram_fingerprint,
-                TOMBSTONE_MATCH_MIN_SIMILARITY,
-            ) {
-                return Ok(true);
-            }
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Removes matching rejection tombstones when the owner explicitly re-adds an entry in the UI.
+pub fn clear_matching_tombstones(
+    tx: &mut W<'_>,
+    ws: &str,
+    subject_type: &str,
+    subject_id: &str,
+    text: &str,
+) -> Result<usize> {
+    let sha256 = block_sha256(text);
+    let bg = bigram_hashes(text);
+    let sh = compute_simhash(&bg);
+    let mut cleared = 0usize;
+    for row in RejectedPatterns(tx).list_ws(ws)? {
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id)
+            && RejectedPatterns(tx).delete_by_id(&row.id)?
+        {
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
 }
 
 // ---------------------------------------------------------------- Markdown Parsing
@@ -2140,122 +2172,6 @@ pub fn apply_overview_refresh(
             Ok(Some(rev))
         }
     }
-}
-
-/// Applies or proposes a synthesized update to an existing synthesized line (e.g. a preference):
-/// checks `rejected_patterns` tombstones first, and proposes rather than overwriting when the line
-/// has `origin_class = owner_edited` or `pinned = 1`.
-pub fn apply_or_propose_entry_update(
-    tx: &mut W<'_>,
-    source: &SourceRow,
-    entry: &MemoryEntryRow,
-    new_text: &str,
-    reason: &str,
-    actor: &str,
-    now: i64,
-) -> ApiResult<Option<MemoryRevisionRow>> {
-    if source.role != SourceRole::Memory || entry.status != EntryStatus::Active {
-        return Ok(None);
-    }
-    let clean = new_text.trim().replace('\n', " ");
-    if clean.is_empty() {
-        return Ok(None);
-    }
-    if matches_tombstone(
-        tx,
-        &entry.workspace_id,
-        &entry.subject_type,
-        &entry.subject_id,
-        &clean,
-    )? {
-        return Ok(None);
-    }
-    let Some(raw_md) = read_memory_file_from_disk(source, &entry.rel_path)? else {
-        return Ok(None);
-    };
-    let parsed = parse_memory_file(&entry.rel_path, &raw_md);
-    let before = find_parsed_block(&parsed, entry)
-        .map(|b| b.text.clone())
-        .unwrap_or_default();
-    if before.trim() == clean {
-        return Ok(None);
-    }
-    let diff = make_diff_preview(&before, &clean);
-    let protected = entry.origin_class == OriginClass::OwnerEdited || entry.pinned;
-    if protected || source.write_mode == WriteMode::Propose {
-        if MemoryRevisions(tx).has_pending_update_proposal(
-            &source.id,
-            &entry.rel_path,
-            Some(&entry.id),
-            &clean,
-        )? {
-            return Ok(None);
-        }
-        let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
-            workspace_id: &entry.workspace_id,
-            source_id: &source.id,
-            rel_path: &entry.rel_path,
-            entry_id: Some(&entry.id),
-            op: RevisionOp::Update,
-            write_mode: WriteMode::Propose,
-            status: RevisionStatus::Proposed,
-            heading_path: &entry.heading_path,
-            before_block: &before,
-            after_block: &clean,
-            diff_preview: &diff,
-            reason,
-            origin_class: OriginClass::ImplicitPattern.code(),
-            actor,
-            now,
-            applied_at: None,
-        })?;
-        metrics::counter!(
-            "steve_profile_field_updates_total",
-            "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
-            "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
-        )
-        .increment(1);
-        crate::state::emit_change(tx, &entry.workspace_id, &rev.id);
-        return Ok(Some(rev));
-    }
-    if source.write_mode == WriteMode::ReadOnly {
-        return Ok(None);
-    }
-    let root = folder_root(source)
-        .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-    let updated_md = render_replace_entry_block(&entry.rel_path, &raw_md, entry, &clean)
-        .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
-    let (size, mtime) = atomic_write_file(&root, &entry.rel_path, &updated_md)?;
-    if let Some(doc) = Documents(tx).doc_by_ref(&source.id, &entry.rel_path)? {
-        Documents(tx).set_doc_seen(&doc.id, size, mtime, now)?;
-        let doc = Documents(tx).doc(&doc.id)?.unwrap_or(doc);
-        reconcile_memory_file(tx, &doc, source, &updated_md, now)?;
-    }
-    let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
-        workspace_id: &entry.workspace_id,
-        source_id: &source.id,
-        rel_path: &entry.rel_path,
-        entry_id: Some(&entry.id),
-        op: RevisionOp::Update,
-        write_mode: WriteMode::DirectWrite,
-        status: RevisionStatus::Applied,
-        heading_path: &entry.heading_path,
-        before_block: &before,
-        after_block: &clean,
-        diff_preview: &diff,
-        reason,
-        origin_class: OriginClass::ImplicitPattern.code(),
-        actor,
-        now,
-        applied_at: Some(now),
-    })?;
-    metrics::counter!(
-        "steve_profile_field_updates_total",
-        "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
-        "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
-    )
-    .increment(1);
-    Ok(Some(rev))
 }
 
 /// 1-click Undo/Revert of an applied silent write revision:

@@ -399,6 +399,8 @@
   "hub.prices.sync_off": "Price sync is off (STEVE_PRICE_CATALOG_URL=off)",
   "hub.prices.sync_owner_only": "Only the instance admin can sync the price catalog",
   "hub.prices.syncing": "Syncing, one moment",
+  "hub.profile.change_not_undoable": "This change was already undone, or has nothing to undo",
+  "hub.profile.memory_not_directly_writable": "This memory file can't be edited directly here; change it in the source folder or review its proposal",
   "hub.project.access.auth_failed": "Repository or directory access was denied on this Node (authentication or permission failed).",
   "hub.project.access.dir_missing": "The configured project directory does not exist on this Node.",
   "hub.project.access.git_unavailable": "Git is unavailable or repository metadata could not be verified on this Node.",

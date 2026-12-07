@@ -830,15 +830,19 @@ impl MemoryEntries<'_, W<'_>> {
     }
 
     pub fn confirm_owner(&mut self, id: &str, now: i64) -> Result<()> {
-        self.0.exec(
-            Query::update()
-                .table("memory_entries")
-                .value("confidence_tier", ConfidenceTier::Verified.code())
-                .value("verified_at", now)
-                .value("origin_class", OriginClass::OwnerExplicit.code())
-                .value("updated_at", now)
-                .and_where(Expr::col("id").eq(id)),
-        )?;
+        let existing_edited = self
+            .get(id)?
+            .is_some_and(|entry| entry.origin_class == OriginClass::OwnerEdited);
+        let mut q = Query::update();
+        q.table("memory_entries")
+            .value("confidence_tier", ConfidenceTier::Verified.code())
+            .value("verified_at", now)
+            .value("updated_at", now)
+            .and_where(Expr::col("id").eq(id));
+        if !existing_edited {
+            q.value("origin_class", OriginClass::OwnerExplicit.code());
+        }
+        self.0.exec(&q)?;
         Ok(())
     }
 
@@ -1412,6 +1416,15 @@ impl RejectedPatterns<'_, W<'_>> {
                         .do_nothing()
                         .to_owned(),
                 ),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_by_id(&mut self, id: &str) -> Result<bool> {
+        let n = self.0.exec(
+            Query::delete()
+                .from_table("rejected_patterns")
+                .and_where(Expr::col("id").eq(id)),
         )?;
         Ok(n > 0)
     }

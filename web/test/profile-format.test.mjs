@@ -30,14 +30,15 @@ test("minute-of-day formatting and parsing respect 00:00..23:59 boundaries", () 
   assert.equal(parseMinuteOfDay("bad"), null)
 })
 
-test("day-window validation and formatting require start < end inside a single local day", () => {
+test("day-window validation and formatting require start <= end inside a single local day", () => {
   assert.equal(isValidDayWindow(570, 1170), true)
-  assert.equal(isValidDayWindow(570, 570), false)
+  assert.equal(isValidDayWindow(570, 570), true)
   assert.equal(isValidDayWindow(1170, 570), false)
   assert.equal(isValidDayWindow(0, 1440), false)
   assert.equal(isValidDayWindow(null, 1000), false)
 
   assert.equal(formatDayWindow({ start_minute: 570, end_minute: 1170 }), "09:30–19:30")
+  assert.equal(formatDayWindow({ start_minute: 570, end_minute: 570 }), "09:30–09:30")
   assert.equal(formatDayWindow({ start_minute: 1170, end_minute: 570 }), null)
   assert.equal(formatDayWindow(null), null)
 })

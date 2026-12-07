@@ -57,7 +57,7 @@ export function isValidDayWindow(start: number | null, end: number | null): bool
     start < MINUTES_PER_DAY &&
     end >= 0 &&
     end < MINUTES_PER_DAY &&
-    start < end
+    start <= end
   )
 }
 

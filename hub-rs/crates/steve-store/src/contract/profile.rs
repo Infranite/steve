@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
+use sea_query::{Condition, Expr, ExprTrait, Func, JoinType, Order, Query};
 use steve_channel_api::{ChannelCapabilities, TenantKind};
 use steve_types::{
     ProfileArtifactRef, ProfileDataSourceView, ProfileFactOrigin, ProfileFocusItem,
@@ -16,6 +16,8 @@ use crate::{R, Read, Result, StoreError, W};
 
 /// Synthetic `source_id` used for Steve chat/usage in `profile_source_exclusions` and data-source lists.
 pub const STEVE_CHAT_SOURCE_ID: &str = "steve_chat";
+/// Chunk size for SQLite/Postgres `IN (...)` bound-parameter lists.
+const SQL_IN_BATCH_SIZE: usize = 500;
 
 const FACT_COLS: [&str; 8] = [
     "workspace_id",
@@ -453,16 +455,18 @@ fn load_owner_closure(r: &mut impl Read, ws: &str, user_id: &str) -> Result<Owne
     let party_ids: HashSet<String> = parties.iter().cloned().collect();
     let mut party_account_ids = HashSet::new();
     if !parties.is_empty() {
-        let acct_ids: Vec<String> = r.all(
-            Query::select()
-                .column("id")
-                .from("accounts")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("party_id").is_in(parties.iter().map(String::as_str)))
-                .and_where(Expr::col("status").eq("active")),
-            |row| row.get(0),
-        )?;
-        party_account_ids.extend(acct_ids);
+        for batch in parties.chunks(SQL_IN_BATCH_SIZE) {
+            let acct_ids: Vec<String> = r.all(
+                Query::select()
+                    .column("id")
+                    .from("accounts")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("party_id").is_in(batch.iter().map(String::as_str)))
+                    .and_where(Expr::col("status").eq("active")),
+                |row| row.get(0),
+            )?;
+            party_account_ids.extend(acct_ids);
+        }
     }
     let user_conn_ids: HashSet<String> = r
         .all(
@@ -588,10 +592,11 @@ fn collect_activity_events_all(
         } else if cr.direction == "out" {
             !matches!(cr.on_behalf.as_str(), "none" | "persona")
                 && (sender_matches
-                    || cr
-                        .space_conn
-                        .as_deref()
-                        .is_some_and(|c| closure.user_conn_ids.contains(c)))
+                    || (closure.member_count <= 1
+                        && cr
+                            .space_conn
+                            .as_deref()
+                            .is_some_and(|c| closure.user_conn_ids.contains(c))))
         } else {
             false
         };
@@ -670,16 +675,28 @@ fn collect_activity_events_all(
         },
     )?;
     for mr in mail_rows {
-        let owned = mr.thread_created_by == user_id
-            || closure.user_conn_ids.contains(&mr.conn_id)
+        let has_explicit_from = mr
+            .from_party
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
             || mr
-                .from_party
+                .from_acct
                 .as_deref()
-                .is_some_and(|p| closure.party_ids.contains(p))
+                .is_some_and(|s| !s.trim().is_empty());
+        let from_matches = mr
+            .from_party
+            .as_deref()
+            .is_some_and(|p| closure.party_ids.contains(p))
             || mr
                 .from_acct
                 .as_deref()
                 .is_some_and(|a| closure.party_account_ids.contains(a));
+        let owned = if has_explicit_from {
+            from_matches
+        } else {
+            mr.thread_created_by == user_id
+                || (closure.member_count <= 1 && closure.user_conn_ids.contains(&mr.conn_id))
+        };
         if !owned {
             continue;
         }
@@ -847,13 +864,13 @@ pub fn list_profile_data_sources(
         .map(|(_, id)| id.clone())
         .collect();
     let mut space_names: HashMap<String, String> = HashMap::new();
-    if !space_ids.is_empty() {
+    for batch in space_ids.chunks(SQL_IN_BATCH_SIZE) {
         for (id, name) in r.all(
             Query::select()
                 .columns(["id", "name"])
                 .from("spaces")
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").is_in(space_ids.iter().map(String::as_str))),
+                .and_where(Expr::col("id").is_in(batch.iter().map(String::as_str))),
             |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
         )? {
             space_names.insert(id, name);
@@ -866,7 +883,7 @@ pub fn list_profile_data_sources(
         .map(|(_, id)| id.clone())
         .collect();
     let mut conn_labels: HashMap<String, String> = HashMap::new();
-    if !conn_ids.is_empty() {
+    for batch in conn_ids.chunks(SQL_IN_BATCH_SIZE) {
         for (id, adapter, handle) in r.all(
             Query::select()
                 .column(("c", "id"))
@@ -880,7 +897,7 @@ pub fn list_profile_data_sources(
                     Expr::col(("a", "id")).equals(("c", "account_id")),
                 )
                 .and_where(Expr::col(("c", "workspace_id")).eq(ws))
-                .and_where(Expr::col(("c", "id")).is_in(conn_ids.iter().map(String::as_str))),
+                .and_where(Expr::col(("c", "id")).is_in(batch.iter().map(String::as_str))),
             |row| {
                 Ok((
                     row.get::<String>(0)?,
@@ -1092,6 +1109,119 @@ impl TenantKindCode for TenantKind {
     }
 }
 
+fn matter_belongs_to_user_expr(ws: &str, user_id: &str) -> Expr {
+    Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("matter_parties", "mp")
+            .join_as(
+                JoinType::InnerJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id")).equals(("mp", "party_id")),
+            )
+            .and_where(Expr::col(("mp", "matter_id")).equals(("m", "id")))
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "user_id")).eq(user_id))
+            .and_where(Expr::col(("p", "status")).eq("active"))
+            .take(),
+    )
+}
+
+fn apply_multi_member_matter_scope(
+    q: &mut sea_query::SelectStatement,
+    ws: &str,
+    user_id: &str,
+    is_owner: bool,
+) {
+    let mine = matter_belongs_to_user_expr(ws, user_id);
+    if !is_owner {
+        q.and_where(mine);
+        return;
+    }
+    let other_party = Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("matter_parties", "mp")
+            .join_as(
+                JoinType::InnerJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id")).equals(("mp", "party_id")),
+            )
+            .and_where(Expr::col(("mp", "matter_id")).equals(("m", "id")))
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "user_id")).is_not_null())
+            .and_where(Expr::col(("p", "user_id")).ne(""))
+            .and_where(Expr::col(("p", "user_id")).ne(user_id))
+            .and_where(Expr::col(("p", "status")).eq("active"))
+            .take(),
+    );
+    let other_item = Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("links", "l")
+            .join_as(
+                JoinType::InnerJoin,
+                "items",
+                "i",
+                Expr::col(("i", "id")).equals(("l", "object_id")),
+            )
+            .and_where(Expr::col(("l", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("l", "subject_type")).eq("matter"))
+            .and_where(Expr::col(("l", "subject_id")).equals(("m", "id")))
+            .and_where(Expr::col(("l", "predicate")).eq("about"))
+            .and_where(Expr::col(("l", "object_type")).eq("item"))
+            .and_where(Expr::col(("i", "requested_by")).is_not_null())
+            .and_where(Expr::col(("i", "requested_by")).ne(""))
+            .and_where(Expr::col(("i", "requested_by")).ne(user_id))
+            .take(),
+    );
+    let other_todo = Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("todos", "t")
+            .and_where(Expr::col(("t", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("t", "matter_id")).equals(("m", "id")))
+            .and_where(Expr::col(("t", "owner")).ne(""))
+            .and_where(Expr::col(("t", "owner")).ne(user_id))
+            .take(),
+    );
+    let other_creator = Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("workspace_members", "wm")
+            .and_where(Expr::col(("wm", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("wm", "user_id")).equals(("m", "created_by")))
+            .and_where(Expr::col(("wm", "user_id")).ne(user_id))
+            .take(),
+    );
+    q.and_where(
+        Condition::any().add(mine).add(
+            Condition::all()
+                .add(other_party.not())
+                .add(other_item.not())
+                .add(other_todo.not())
+                .add(other_creator.not()),
+        ),
+    );
+}
+
+pub fn mail_thread_connection_id(
+    r: &mut impl Read,
+    ws: &str,
+    thread_id: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("connection_id")
+            .from("mail_threads")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(thread_id)),
+        |row| row.get(0),
+    )
+}
+
 pub fn query_current_focus(
     r: &mut impl Read,
     ws: &str,
@@ -1104,12 +1234,6 @@ pub fn query_current_focus(
     }
     let member_count = workspace_member_count(r, ws)?;
     let is_owner = crate::Members::new(r).is_owner(ws, user_id)?;
-    let restrict_to_member = member_count > 1 && !is_owner;
-    let closure = if restrict_to_member {
-        Some(load_owner_closure(r, ws, user_id)?)
-    } else {
-        None
-    };
 
     let mut out = Vec::new();
     let goals: Vec<(String, String, i64, Option<String>)> = r.all(
@@ -1151,38 +1275,22 @@ pub fn query_current_focus(
         .and_where(Expr::from(matter_ts.clone()).gte(since_ms))
         .order_by_expr(Expr::from(matter_ts), Order::Desc)
         .limit(limit as u64);
-    let include_matters = match closure.as_ref() {
-        Some(c) if c.party_ids.is_empty() => false,
-        Some(c) => {
-            matter_q.and_where(Expr::exists(
-                Query::select()
-                    .expr(Expr::cust("1"))
-                    .from_as("matter_parties", "mp")
-                    .and_where(Expr::col(("mp", "matter_id")).equals(("m", "id")))
-                    .and_where(
-                        Expr::col(("mp", "party_id")).is_in(c.party_ids.iter().map(String::as_str)),
-                    )
-                    .take(),
-            ));
-            true
+    if member_count > 1 {
+        apply_multi_member_matter_scope(&mut matter_q, ws, user_id, is_owner);
+    }
+    let matters: Vec<(String, String, i64)> =
+        r.all(&matter_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    for (id, title, updated_at) in matters {
+        if title.trim().is_empty() {
+            continue;
         }
-        None => true,
-    };
-    if include_matters {
-        let matters: Vec<(String, String, i64)> =
-            r.all(&matter_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        for (id, title, updated_at) in matters {
-            if title.trim().is_empty() {
-                continue;
-            }
-            out.push(ProfileFocusItem {
-                kind: ProfileFocusKind::Matter,
-                id,
-                title,
-                updated_at,
-                target_date: None,
-            });
-        }
+        out.push(ProfileFocusItem {
+            kind: ProfileFocusKind::Matter,
+            id,
+            title,
+            updated_at,
+            target_date: None,
+        });
     }
 
     out.sort_by(|a, b| {
@@ -1206,12 +1314,7 @@ pub fn query_recent_results(
     }
     let member_count = workspace_member_count(r, ws)?;
     let is_owner = crate::Members::new(r).is_owner(ws, user_id)?;
-    let restrict_to_member = member_count > 1 && !is_owner;
-    let closure = if restrict_to_member {
-        Some(load_owner_closure(r, ws, user_id)?)
-    } else {
-        None
-    };
+    let multi_member = member_count > 1;
 
     let goal_ts = Func::coalesce([Expr::col("closed"), Expr::col("updated")]);
     let goals: Vec<(String, String, i64, Option<String>)> = r.all(
@@ -1244,8 +1347,17 @@ pub fn query_recent_results(
         .and_where(Expr::from(item_ts.clone()).gte(since_ms))
         .order_by_expr(Expr::from(item_ts), Order::Desc)
         .limit(limit as u64);
-    if restrict_to_member {
-        items_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
+    if multi_member {
+        if is_owner {
+            items_q.and_where(
+                Condition::any()
+                    .add(Expr::col(("i", "requested_by")).is_null())
+                    .add(Expr::col(("i", "requested_by")).eq(""))
+                    .add(Expr::col(("i", "requested_by")).eq(user_id)),
+            );
+        } else {
+            items_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
+        }
     }
     let items: Vec<(String, String, i64)> =
         r.all(&items_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
@@ -1261,27 +1373,11 @@ pub fn query_recent_results(
         .and_where(Expr::col(("m", "updated")).gte(since_ms))
         .order_by(("m", "updated"), Order::Desc)
         .limit(limit as u64);
-    let matters: Vec<(String, String, i64)> = match closure.as_ref() {
-        Some(c) if c.party_ids.is_empty() => Vec::new(),
-        Some(c) => {
-            matters_q.and_where(Expr::exists(
-                Query::select()
-                    .expr(Expr::cust("1"))
-                    .from_as("matter_parties", "mp")
-                    .and_where(Expr::col(("mp", "matter_id")).equals(("m", "id")))
-                    .and_where(
-                        Expr::col(("mp", "party_id")).is_in(c.party_ids.iter().map(String::as_str)),
-                    )
-                    .take(),
-            ));
-            r.all(&matters_q, |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-        }
-        None => r.all(&matters_q, |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?,
-    };
+    if multi_member {
+        apply_multi_member_matter_scope(&mut matters_q, ws, user_id, is_owner);
+    }
+    let matters: Vec<(String, String, i64)> =
+        r.all(&matters_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
 
     // Map each matter id to related item ids (via `links(about)` or `todos.matter_id -> item_id`).
     let matter_ids: Vec<&str> = matters.iter().map(|(id, _, _)| id.as_str()).collect();
@@ -1295,30 +1391,60 @@ pub fn query_recent_results(
             all_item_ids.insert(iid.clone());
         }
     }
-    if !matter_ids.is_empty() {
-        for (mid, iid) in r.all(
-            Query::select()
-                .columns(["subject_id", "object_id"])
-                .from("links")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("subject_type").eq("matter"))
-                .and_where(Expr::col("subject_id").is_in(matter_ids.iter().copied()))
-                .and_where(Expr::col("predicate").eq("about"))
-                .and_where(Expr::col("object_type").eq("item")),
-            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
-        )? {
+    for batch in matter_ids.chunks(SQL_IN_BATCH_SIZE) {
+        let mut links_q = Query::select();
+        links_q
+            .columns([("l", "subject_id"), ("l", "object_id")])
+            .from_as("links", "l")
+            .and_where(Expr::col(("l", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("l", "subject_type")).eq("matter"))
+            .and_where(Expr::col(("l", "subject_id")).is_in(batch.iter().copied()))
+            .and_where(Expr::col(("l", "predicate")).eq("about"))
+            .and_where(Expr::col(("l", "object_type")).eq("item"));
+        if multi_member {
+            links_q.join_as(
+                JoinType::InnerJoin,
+                "items",
+                "i",
+                Expr::col(("i", "id")).equals(("l", "object_id")),
+            );
+            if is_owner {
+                links_q.and_where(
+                    Condition::any()
+                        .add(Expr::col(("i", "requested_by")).is_null())
+                        .add(Expr::col(("i", "requested_by")).eq(""))
+                        .add(Expr::col(("i", "requested_by")).eq(user_id)),
+                );
+            } else {
+                links_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
+            }
+        }
+        for (mid, iid) in r.all(&links_q, |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)))? {
             all_item_ids.insert(iid.clone());
             matter_item_ids.entry(mid).or_default().push(iid);
         }
-        for (mid_opt, iid_opt) in r.all(
-            Query::select()
-                .columns(["matter_id", "item_id"])
-                .from("todos")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("matter_id").is_in(matter_ids.iter().copied()))
-                .and_where(Expr::col("item_id").is_not_null()),
-            |row| Ok((row.get::<Option<String>>(0)?, row.get::<Option<String>>(1)?)),
-        )? {
+
+        let mut todos_q = Query::select();
+        todos_q
+            .columns(["matter_id", "item_id"])
+            .from("todos")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("matter_id").is_in(batch.iter().copied()))
+            .and_where(Expr::col("item_id").is_not_null());
+        if multi_member {
+            if is_owner {
+                todos_q.and_where(
+                    Condition::any()
+                        .add(Expr::col("owner").eq(""))
+                        .add(Expr::col("owner").eq(user_id)),
+                );
+            } else {
+                todos_q.and_where(Expr::col("owner").eq(user_id));
+            }
+        }
+        for (mid_opt, iid_opt) in r.all(&todos_q, |row| {
+            Ok((row.get::<Option<String>>(0)?, row.get::<Option<String>>(1)?))
+        })? {
             if let (Some(mid), Some(iid)) = (mid_opt, iid_opt) {
                 all_item_ids.insert(iid.clone());
                 matter_item_ids.entry(mid).or_default().push(iid);
@@ -1329,7 +1455,7 @@ pub fn query_recent_results(
     let mut artifacts_by_item: HashMap<String, Vec<ProfileArtifactRef>> = HashMap::new();
     if !all_item_ids.is_empty() {
         let item_vec: Vec<String> = all_item_ids.into_iter().collect();
-        for batch in item_vec.chunks(500) {
+        for batch in item_vec.chunks(SQL_IN_BATCH_SIZE) {
             for (aid, iid, title, kind) in r.all(
                 Query::select()
                     .columns(["id", "item_id", "title", "kind"])

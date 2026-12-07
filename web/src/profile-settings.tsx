@@ -194,6 +194,7 @@ export function ProfileSettingsPane() {
   const [langBusy, setLangBusy] = useState(false)
   const [profileBusy, setProfileBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const busyRef = useRef(false)
 
   const prevTzRef = useRef<string | undefined>(tz?.effective)
   const reloadProfile = profileQuery.reload
@@ -221,13 +222,18 @@ export function ProfileSettingsPane() {
     run: () => Promise<PrivateProfileView>,
     successMsg?: string,
   ): Promise<boolean> => {
-    if (profileBusy) return false
+    if (busyRef.current) return false
+    busyRef.current = true
     setProfileBusy(true)
-    const next = await act(run(), successMsg)
-    setProfileBusy(false)
-    if (!next) return false
-    profileQuery.set(next)
-    return true
+    try {
+      const next = await act(run(), successMsg)
+      if (!next) return false
+      profileQuery.set(next)
+      return true
+    } finally {
+      busyRef.current = false
+      setProfileBusy(false)
+    }
   }
 
   const handlePatchFields = async (patch: ProfileFieldsPatch): Promise<boolean> => {
@@ -260,20 +266,25 @@ export function ProfileSettingsPane() {
   }
 
   const handleRefreshProfile = async () => {
-    if (refreshing || profileBusy) return
+    if (busyRef.current) return
+    busyRef.current = true
     setRefreshing(true)
     setProfileBusy(true)
-    const res = await act(profileApi.refresh({ include_synthesis: true }))
-    setProfileBusy(false)
-    setRefreshing(false)
-    if (!res) return
-    profileQuery.set(res.profile)
-    toast(
-      t("manage:profile.updatedToast", {
-        facts: res.facts_updated,
-        status: synthesisStatusLabel(t, res.synthesis_status),
-      }),
-    )
+    try {
+      const res = await act(profileApi.refresh({ include_synthesis: true }))
+      if (!res) return
+      profileQuery.set(res.profile)
+      toast(
+        t("manage:profile.updatedToast", {
+          facts: res.facts_updated,
+          status: synthesisStatusLabel(t, res.synthesis_status),
+        }),
+      )
+    } finally {
+      busyRef.current = false
+      setProfileBusy(false)
+      setRefreshing(false)
+    }
   }
 
   const wsName = st.workspace?.name
@@ -370,6 +381,7 @@ export function ProfileSettingsPane() {
           <PrivateProfileHeaderCard
             profile={profile}
             refreshing={refreshing}
+            busy={profileBusy}
             onRefresh={() => void handleRefreshProfile()}
           />
           <WorkIdentitySection

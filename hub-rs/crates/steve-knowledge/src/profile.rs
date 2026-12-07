@@ -23,8 +23,8 @@ use steve_store::knowledge::{
 };
 use steve_store::profile::{
     DirectoryIdentityRow, ProfileActivityEvent, ProfileFactKey, ProfileFactRow, ProfileFacts,
-    ProfileSourceExclusions, activity_events_since, list_profile_data_sources, query_current_focus,
-    query_directory_identity, query_recent_results,
+    ProfileSourceExclusions, activity_events_since, list_profile_data_sources,
+    mail_thread_connection_id, query_current_focus, query_directory_identity, query_recent_results,
 };
 use steve_store::{R, Read, Store};
 use steve_types::{
@@ -591,6 +591,52 @@ struct ResolvedFields {
     interests: Vec<String>,
 }
 
+pub(crate) fn is_origin_excluded(
+    r: &mut impl Read,
+    ws: &str,
+    exclusions: &HashSet<(ProfileSourceKind, String)>,
+    origin_kind: &str,
+    origin_id: &str,
+) -> ApiResult<bool> {
+    if exclusions.is_empty() {
+        return Ok(false);
+    }
+    match origin_kind {
+        "space" | "channel_space" => {
+            Ok(exclusions.contains(&(ProfileSourceKind::ChannelSpace, origin_id.to_owned())))
+        }
+        "chat" | "steve_chat" => Ok(exclusions.contains(&(
+            ProfileSourceKind::SteveChat,
+            steve_store::profile::STEVE_CHAT_SOURCE_ID.to_owned(),
+        ))),
+        "mail" | "mail_connection" => {
+            if exclusions.contains(&(ProfileSourceKind::MailConnection, origin_id.to_owned())) {
+                return Ok(true);
+            }
+            if let Some(conn_id) = mail_thread_connection_id(r, ws, origin_id)? {
+                return Ok(exclusions.contains(&(ProfileSourceKind::MailConnection, conn_id)));
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn is_origin_excluded_for_user(
+    r: &mut impl Read,
+    ws: &str,
+    user_id: &str,
+    origin_kind: &str,
+    origin_id: &str,
+) -> ApiResult<bool> {
+    let rows = ProfileSourceExclusions(r).list_for_user(ws, user_id)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let exclusions: HashSet<(ProfileSourceKind, String)> = rows.into_iter().collect();
+    is_origin_excluded(r, ws, &exclusions, origin_kind, origin_id)
+}
+
 fn parse_fact_json<T: serde::de::DeserializeOwned>(row: &ProfileFactRow) -> Option<T> {
     serde_json::from_str::<T>(&row.value_json).ok()
 }
@@ -612,10 +658,6 @@ fn resolve_fields(
     let zone = Zone::for_user(r, ws, Some(user_id))?;
     let rows = ProfileFacts(r).list_for_user(ws, user_id)?;
     let mut by_key: HashMap<ProfileFactKey, ProfileFactRow> = HashMap::new();
-    let has_any_owner_data = !rows.is_empty()
-        || identity.title.is_some()
-        || identity.works_at_dept.is_some()
-        || identity.reports_to_name.is_some();
     for row in rows {
         by_key.insert(row.field, row);
     }
@@ -786,6 +828,23 @@ fn resolve_fields(
         .get(&ProfileFactKey::OwnerInterests)
         .and_then(parse_fact_json::<Vec<String>>)
         .unwrap_or_default();
+
+    let has_any_owner_data = identity.title.is_some()
+        || identity.works_at_dept.is_some()
+        || identity.reports_to_name.is_some()
+        || name.overridden
+        || title.value.is_some()
+        || !department.chain.is_empty()
+        || manager.value.is_some()
+        || work_location
+            .value
+            .as_ref()
+            .is_some_and(|l| !l.is_empty())
+        || online_hours.status != ProfileOnlineHoursStatus::NotEnoughData
+        || !languages.shares.is_empty()
+        || !recent_results.items.is_empty()
+        || !help_with.is_empty()
+        || !interests.is_empty();
 
     Ok((
         ResolvedFields {
@@ -1024,6 +1083,23 @@ fn load_me_profile_lines(
             ProfileLineSection::Rule => rules.push(line),
         }
     }
+
+    let has_any_owner_data = identity.title.is_some()
+        || identity.works_at_dept.is_some()
+        || identity.reports_to_name.is_some()
+        || name.overridden
+        || title.value.is_some()
+        || !department.chain.is_empty()
+        || manager.value.is_some()
+        || work_location
+            .value
+            .as_ref()
+            .is_some_and(|l| !l.is_empty())
+        || online_hours.status != ProfileOnlineHoursStatus::NotEnoughData
+        || !languages.shares.is_empty()
+        || !recent_results.items.is_empty()
+        || !help_with.is_empty()
+        || !interests.is_empty();
 
     Ok((who_i_am, how_i_communicate, rules))
 }
@@ -1405,5 +1481,27 @@ mod tests {
         assert!(long_header.contains("Asia/Shanghai"));
         assert!(long_header.contains("local time 19:45"));
         assert!(long_header.contains("09:00\u{2013}19:00"));
+    }
+
+    #[test]
+    fn zero_activity_member_keeps_header_empty_after_facts_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite3"), steve_store::NoPublisher).unwrap();
+        let now = utc_ms(2026, 12, 1, 10, 0);
+        store
+            .write(|tx| {
+                steve_store::Workspaces(tx).insert("ws1", "WS", now)?;
+                steve_store::Users(tx).ensure("usr_zero", "Zero User", now)?;
+                steve_store::Members(tx).add("ws1", "usr_zero", "owner", now)?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+
+        let written = refresh_member_profile_facts(&store, "ws1", "usr_zero", now).unwrap();
+        assert_eq!(written, 3);
+        let header = store
+            .read(|r| build_prompt_header(r, "ws1", "usr_zero", now))
+            .unwrap();
+        assert_eq!(header, None);
     }
 }

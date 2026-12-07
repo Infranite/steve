@@ -129,13 +129,24 @@ function createDirectoryProfile() {
           {
             id: "rev_who_1",
             entry_id: "line_who_1",
-            op: "synth",
+            op: "add",
             status: "applied",
             actor: "synthesis",
             before_block: null,
             after_block: "负责 Acme Platform 平台稳定性与核心发布。",
             reason: "weekly refresh",
             created_at: NOW - 86_400_000,
+          },
+          {
+            id: "rev_who_update",
+            entry_id: "line_who_1",
+            op: "update",
+            status: "applied",
+            actor: "synthesis",
+            before_block: "旧文本",
+            after_block: "负责 Acme Platform 平台稳定性与核心发布。",
+            reason: "owner_edited_via_api",
+            created_at: NOW - 43_200_000,
           },
         ],
         updated_at: NOW - 86_400_000,
@@ -201,10 +212,17 @@ function createDirectoryProfile() {
     ],
     can_edit_memory: true,
     current_focus: [
-      { kind: "goal", id: "ST-1208", title: "交付私有画像界面", updated_at: NOW, target_date: "2026-12-10" },
+      { kind: "goal", id: "td_goal_1208", title: "交付私有画像界面", updated_at: NOW, target_date: "2026-12-10" },
     ],
     recent_results: {
       items: [
+        {
+          kind: "goal",
+          id: "td_goal_done_1",
+          title: "补齐私有画像契约",
+          completed_at: NOW - 43_200_000,
+          artifacts: [],
+        },
         {
           kind: "item",
           id: "ST-1216",
@@ -500,8 +518,11 @@ try {
     await page.locator('[data-profile-evidence="line:line_who_1"]').click()
     await page.locator('[data-profile-evidence-popover="line:line_who_1"]').waitFor()
     const linePopoverText = await page.locator('[data-profile-evidence-popover="line:line_who_1"]').innerText()
-    assert.match(linePopoverText, /每周|weekly refresh|合成|synth/)
+    assert.match(linePopoverText, /每周|weekly refresh/)
     assert.match(linePopoverText, /调度发布窗口与稳定性检查/)
+    // Revert button only shows for `op === "add"`, never for `op === "update"`.
+    assert.equal(await page.locator('[data-profile-revert="rev_who_1"]').count(), 1)
+    assert.equal(await page.locator('[data-profile-revert="rev_who_update"]').count(), 0)
     await page.keyboard.press("Escape")
 
     // Confirm provisional line -> no longer provisional
@@ -556,6 +577,26 @@ try {
     // Explicit Update now button
     await page.locator('[data-profile-refresh-btn]').click()
     assert.equal(calls.some((c) => c.method === "POST" && c.path === "/api/me/profile/refresh"), true)
+
+    // Focus & recent result links route goals to #/todos/:id and items to #/items/:id
+    await page.locator('[data-profile-focus-link="td_goal_1208"]').click()
+    assert.equal(await page.evaluate(() => location.hash), "#/todos/td_goal_1208")
+    await page.evaluate(() => {
+      location.hash = "#/profile"
+    })
+    await page.locator("[data-profile-overview-card]").waitFor()
+    await page.locator('[data-profile-result-link="td_goal_done_1"]').click()
+    assert.equal(await page.evaluate(() => location.hash), "#/todos/td_goal_done_1")
+    await page.evaluate(() => {
+      location.hash = "#/profile"
+    })
+    await page.locator("[data-profile-overview-card]").waitFor()
+    await page.locator('[data-profile-result-link="ST-1216"]').click()
+    assert.equal(await page.evaluate(() => location.hash), "#/items/ST-1216")
+    await page.evaluate(() => {
+      location.hash = "#/profile"
+    })
+    await page.locator("[data-profile-overview-card]").waitFor()
 
     if (shots) await page.screenshot({ path: `${shots}/private-profile-1440-light.png`, fullPage: true })
     assert.deepEqual(errors, [], `Scenario A errors: ${errors.join("; ")}`)
