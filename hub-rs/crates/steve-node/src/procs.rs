@@ -88,20 +88,42 @@ pub(crate) fn started_by(pgid: i64, started: Option<u64>) -> Vec<u32> {
         return Vec::new();
     }
     let out = match std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .args(["-A", "-o", "pid=,ppid=,pgid=,comm="])
         .output()
     {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => return Vec::new(),
     };
-    let v = started_in(&parse_ps(&out), pgid as u32);
+    let v = started_in_with_comm(&parse_ps_with_comm(&out), pgid as u32);
     if state(pgid, started) != Stopped::Alive {
         return Vec::new();
     }
     v
 }
 
-/// `(pid, ppid, pgid)` rows of `ps -A -o pid=,ppid=,pgid=` (bad lines skipped).
+/// `(pid, ppid, pgid, comm_basename)` rows of `ps -A -o pid=,ppid=,pgid=,comm=` (bad lines skipped).
+fn parse_ps_with_comm(out: &str) -> Vec<(u32, u32, u32, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let trimmed = l.trim();
+            let mut rest = trimmed;
+            let mut nums = [0u32; 3];
+            for slot in &mut nums {
+                let end = rest.find(char::is_whitespace)?;
+                *slot = rest[..end].parse::<u32>().ok()?;
+                rest = rest[end..].trim_start();
+            }
+            let comm = std::path::Path::new(rest)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(rest)
+                .to_string();
+            Some((nums[0], nums[1], nums[2], comm))
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn parse_ps(out: &str) -> Vec<(u32, u32, u32)> {
     out.lines()
         .filter_map(|l| {
@@ -111,15 +133,47 @@ fn parse_ps(out: &str) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
-/// Which processes started under `root` (its descendants), from a `(pid, ppid, pgid)` table.
+#[cfg(test)]
 fn started_in(table: &[(u32, u32, u32)], root: u32) -> Vec<u32> {
+    let rows: Vec<(u32, u32, u32, String)> = table
+        .iter()
+        .map(|&(p, pp, pg)| (p, pp, pg, String::new()))
+        .collect();
+    started_in_with_comm(&rows, root)
+}
+
+/// Which processes started under `root` (its descendants plus group members), excluding `root`
+/// itself as well as any leading `bwrap` confinement launcher(s) and the single direct wrapped
+/// harness adapter they exec.
+fn started_in_with_comm(table: &[(u32, u32, u32, String)], root: u32) -> Vec<u32> {
     use std::collections::{HashMap, HashSet};
     if root <= 1 {
         return Vec::new();
     }
     let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &(pid, ppid, _) in table {
-        kids.entry(ppid).or_default().push(pid);
+    let mut comms: HashMap<u32, &str> = HashMap::new();
+    for (pid, ppid, _, comm) in table {
+        kids.entry(*ppid).or_default().push(*pid);
+        comms.insert(*pid, comm.as_str());
+    }
+    let mut excluded: HashSet<u32> = HashSet::from([root]);
+    let mut queue = vec![root];
+    let mut visited_wrappers = HashSet::new();
+    while let Some(node) = queue.pop() {
+        if !visited_wrappers.insert(node) {
+            continue;
+        }
+        if comms.get(&node).is_some_and(|c| *c == "bwrap") {
+            excluded.insert(node);
+            if let Some(children) = kids.get(&node)
+                && let [only] = children.as_slice()
+            {
+                excluded.insert(*only);
+                if comms.get(only).is_some_and(|c| *c == "bwrap") {
+                    queue.push(*only);
+                }
+            }
+        }
     }
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack = vec![root];
@@ -130,12 +184,15 @@ fn started_in(table: &[(u32, u32, u32)], root: u32) -> Vec<u32> {
             }
         }
     }
-    for &(pid, _, pgid) in table {
-        if pgid == root && pid != root {
-            seen.insert(pid);
+    for (pid, _, pgid, _) in table {
+        if *pgid == root && !excluded.contains(pid) {
+            seen.insert(*pid);
         }
     }
-    let mut v: Vec<u32> = seen.into_iter().filter(|p| *p > 1).collect();
+    let mut v: Vec<u32> = seen
+        .into_iter()
+        .filter(|p| *p > 1 && !excluded.contains(p))
+        .collect();
     v.sort_unstable();
     v
 }
@@ -368,5 +425,13 @@ mod tests {
         assert_eq!(state(pid, started.map(|s| s + 1)), Stopped::Uncertain);
         assert_eq!(stop(pid, started).await, Stopped::Gone);
         assert_eq!(state(pid, started), Stopped::Gone);
+    }
+
+    #[test]
+    fn started_in_with_comm_skips_bwrap_wrapper_and_wrapped_adapter() {
+        let rows = parse_ps_with_comm(
+            "  100   1 100 /usr/bin/bwrap\n  101 100 100 bwrap\n  102 101 100 node\n  103 102 100 sleep\n  104 103 100 cat\n",
+        );
+        assert_eq!(started_in_with_comm(&rows, 100), vec![103, 104]);
     }
 }

@@ -7,6 +7,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdir } from "node:fs/promises"
 import { NOTICE_READ_DWELL_MS } from "../src/notify-cursor.ts"
+import { INITIAL_EAGER_DIFF_FILES } from "../src/thread/chat-right-model.ts"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({
   headless: true,
@@ -963,6 +964,11 @@ try {
         await page.locator('[data-chat-todo-row="item:ST-MULTI"]').click()
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.waitForFunction(() => document.querySelector('[data-chat-right-section="outputs"]')?.textContent?.includes("Update docs"))
+        const git205Reload = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/items/ST-205/git"
+            && res.request().method() === "GET",
+        )
         await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
         await page.keyboard.press("Enter")
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
@@ -972,11 +978,12 @@ try {
         const resetVisible = Number(await page.locator('[data-chat-right-actions-count]').getAttribute("data-chat-right-actions-count"))
         assert.ok(resetVisible >= 2 && resetVisible < resetTotal && resetVisible <= 28, `item switch must reset expanded state, got ${resetVisible}/${resetTotal}`)
         assert.equal(await page.locator('[data-chat-right-actions-toggle]').count(), 1, "expand toggle must reappear after item switch collapse")
-        await page.waitForTimeout(100)
+        assert.equal((await git205Reload).status(), 200, "switching back to ST-205 must settle /git before M7")
       })
 
       await check("M7 no redundant /git fetch on tab switch & M6 1280 single-line summary", async () => {
         const before = calls.filter((c) => c.path === "/api/items/ST-205/git").length
+        assert.ok(before > 0, "expected /api/items/ST-205/git to be fetched before tab switching")
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-panel="changes"]').waitFor()
         await page.waitForTimeout(150)
@@ -1044,13 +1051,27 @@ try {
         await page.locator('[data-chat-right-panel="overview"]').waitFor()
         await page.locator('[data-seg="changes"]').click()
         await page.locator('[data-chat-right-diff-files]').waitFor()
-        await page.waitForTimeout(300)
+        for (let i = 1; i <= INITIAL_EAGER_DIFF_FILES; i += 1) {
+          const fp = `src/f${i}.rs`
+          await page.waitForFunction(
+            (p) => document.querySelector(`[data-chat-right-diff-card="${p}"]`)?.textContent?.includes(`changed ${p}`),
+            fp,
+          )
+        }
         const summaryText = await page.locator('[data-chat-right-diff-summary]').innerText()
         assert.ok(summaryText.includes("12 个文件"), `expected git.total_files (12 个文件), got: ${summaryText}`)
         const initialDiffs = calls.filter((c) => c.path === "/api/items/ST-8F/git/diff")
-        assert.ok(initialDiffs.length > 0 && initialDiffs.length <= 3, `expected lazy initial diffs <= 3, got ${initialDiffs.length}`)
+        assert.ok(
+          initialDiffs.length > 0 && initialDiffs.length <= INITIAL_EAGER_DIFF_FILES,
+          `expected lazy initial diffs <= ${INITIAL_EAGER_DIFF_FILES}, got ${initialDiffs.length}`,
+        )
         assert.equal(initialDiffs.some((c) => c.search.includes("f8.rs")), false, "8th file diff should not be fetched upfront")
+        const f8DiffResponse = page.waitForResponse((res) => {
+          const u = new URL(res.url())
+          return u.pathname === "/api/items/ST-8F/git/diff" && u.searchParams.get("path") === "src/f8.rs"
+        })
         await page.locator('[data-chat-right-file-jump="src/f8.rs"]').click()
+        assert.equal((await f8DiffResponse).status(), 200, "jumping to src/f8.rs must fetch its lazy diff")
         await page.waitForFunction(() => document.querySelector('[data-chat-right-diff-card="src/f8.rs"]')?.textContent?.includes("changed src/f8.rs"))
       })
 
@@ -1521,12 +1542,17 @@ try {
         await pNotices.goto(`${base}/#/`)
         await pNotices.reload()
         assert.equal(await pNotices.locator('[data-rail-notices]').count(), 0)
+        const firstReadNotice = pNotices.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api/notifications/read"
+            && res.request().method() === "POST",
+        )
         await pNotices.locator('[data-notice-line="n_419"] [data-notice-open]').click()
         await pNotices.locator('[data-rail="aside"] [data-rail-notices]').waitFor()
         await pNotices.locator('[data-rail-row="notice-n_419"][data-notice-highlight="true"]').waitFor()
         assert.equal(await pNotices.locator('[data-rail="sheet"]').count(), 0, "wide screen showNotices must not open legacy Sheet")
         assert.equal(await pNotices.evaluate(() => localStorage.getItem("steve-chat-rail")), "0", "showNotices must not overwrite steve-chat-rail pref")
-        await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
+        assert.equal((await firstReadNotice).status(), 500, "initial readNotifications POST must receive simulated HTTP 500")
         assert.equal(await pNotices.locator('[data-rail="aside"] [data-rail-notices]').count(), 1, `requested notices must remain visible after ${NOTICE_READ_DWELL_MS}ms auto-read tick`)
         await pNotices.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
         assert.equal(readNoticeCalls, 1, `HTTP 500 on readNotifications must not retry every ${NOTICE_READ_DWELL_MS}ms`)
@@ -1643,7 +1669,14 @@ try {
       const itemTitleState = await page.locator('[data-state-title]').innerText()
       assert.ok(itemTitleState.includes("评审报告已生成 · 未发到 GitHub"), `expected truthful item headline, got: ${itemTitleState}`)
       assert.equal(itemTitleState.includes("已完成"), false, `report item page must not say 已完成: ${itemTitleState}`)
+      const commentDraftResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/github/analysis/ST-410/comment-draft"
+          && res.request().method() === "POST",
+      )
       await page.locator('[data-analysis-prepare-comment]').click()
+      assert.equal((await commentDraftResponse).status(), 200, "Prepare GitHub Comment POST must succeed")
+      await page.locator('[data-analysis-report-prepared]').waitFor()
       assert.deepEqual(commentDraftCalls, ["/api/github/analysis/ST-410/comment-draft"], "Prepare GitHub Comment must POST comment-draft")
 
       // Items list (#/items): 最近完成 count excludes reports; reports live in [data-items-group="reports"]; ST-419 stays open

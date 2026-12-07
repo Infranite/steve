@@ -1392,8 +1392,24 @@ impl crate::OneModel for ModelScript {
 }
 
 /// Test [`crate::workspace::NodeHousekeeping`] adapter delegating directly to
-/// `steve_node::housekeeping` so `steve-core` tests exercise the real Node housekeeping logic.
+/// `steve_node::housekeeping` under an isolated confined [`HousekeepingContext`].
 pub struct TestNodeHousekeeping;
+
+fn test_housekeeping_ctx() -> &'static steve_node::housekeeping::HousekeepingContext {
+    static CTX: std::sync::OnceLock<(
+        tempfile::TempDir,
+        steve_node::housekeeping::HousekeepingContext,
+    )> = std::sync::OnceLock::new();
+    &CTX.get_or_init(|| {
+        let td = tempfile::tempdir().expect("tempdir for TestNodeHousekeeping");
+        let steve_home = td.path().join("steve");
+        let node_home = steve_home.join("data/node");
+        let ctx = steve_node::housekeeping::HousekeepingContext::open(steve_home, node_home, None)
+            .expect("open HousekeepingContext");
+        (td, ctx)
+    })
+    .1
+}
 
 #[async_trait]
 impl crate::workspace::NodeHousekeeping for TestNodeHousekeeping {
@@ -1401,18 +1417,24 @@ impl crate::workspace::NodeHousekeeping for TestNodeHousekeeping {
         &self,
         req: steve_node_api::DiskInspectRequest,
     ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
-        tokio::task::spawn_blocking(move || steve_node::housekeeping::disk_inspect(&req))
-            .await
-            .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            let ctx = test_housekeeping_ctx();
+            steve_node::housekeeping::disk_inspect_in(&req, ctx.host_git_context())
+        })
+        .await
+        .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
     }
 
     async fn disk_reclaim(
         &self,
         req: steve_node_api::DiskReclaimRequest,
     ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
-        tokio::task::spawn_blocking(move || steve_node::housekeeping::disk_reclaim(&req))
-            .await
-            .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            let ctx = test_housekeeping_ctx();
+            steve_node::housekeeping::disk_reclaim_in(&req, ctx.host_git_context())
+        })
+        .await
+        .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
     }
 }
 
