@@ -5,6 +5,7 @@ import type { DecisionStatus } from "./DecisionStatus";
 import type { DecisionTier } from "./DecisionTier";
 import type { FoldReason } from "./FoldReason";
 import type { ItemId } from "./ItemId";
+import type { ItemReleaseStatus } from "./ItemReleaseStatus";
 import type { Millis } from "./Millis";
 import type { RawJson } from "./RawJson";
 import type { Said } from "./Said";
@@ -44,4 +45,8 @@ tier: DecisionTier,
 /**
  * Why it is folded away (`tier` = `folded`).
  */
-folded: FoldReason | null, revision: number, wait?: WaitContract, };
+folded: FoldReason | null, revision: number, wait?: WaitContract, 
+/**
+ * Canonical outcome of an approved `approve`/`release` decision, decoded by the Hub.
+ */
+release_status?: ItemReleaseStatus, };

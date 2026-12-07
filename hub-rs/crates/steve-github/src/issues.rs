@@ -123,7 +123,7 @@ impl GitHub {
                 node_tag: None,
                 project: r.project_id.clone(),
                 tag_ids: Vec::new(),
-                source: ("GitHub".into(), "sig".into()),
+                source: ("GitHub".into(), steve_types::ItemSourceKind::Sig),
                 propose,
                 proposal_prompt: None,
                 proposal_draft: propose.then_some(plain_goal),

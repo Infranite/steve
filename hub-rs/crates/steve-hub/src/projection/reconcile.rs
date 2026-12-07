@@ -209,7 +209,7 @@ impl Run {
                         by_kind.entry(*k).or_default().push(id.clone());
                     }
                     for (k, ids) in by_kind {
-                        for v in kinds::read_by_id(&store, &routes, k, ws, &ids)? {
+                        for v in kinds::read_by_id_isolated(&store, &routes, k, ws, &ids)? {
                             out.entry(ws.clone())
                                 .or_default()
                                 .insert((v.kind(), v.id().to_owned()), v);

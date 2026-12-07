@@ -253,8 +253,10 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .map(|undo| undo.0);
     let undo_until = crate::decision_repo::undo_until(status, resolved, undo.as_ref());
     let options: Option<Json<Vec<String>>> = r.get(9).ok();
+    let id: String = r.get(0)?;
     let (kind, subject_type): (String, String) = (r.get(2)?, r.get(3)?);
-    let parsed_result = (subject_type == ABOUT_CHAT_MESSAGE && kind == "approve")
+    let parsed_result = ((subject_type == ABOUT_CHAT_MESSAGE || subject_type == "release")
+        && kind == "approve")
         .then(|| {
             result
                 .as_deref()
@@ -269,10 +271,13 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .as_ref()
         .and_then(|r| r.get("escalated").and_then(serde_json::Value::as_bool))
         == Some(true);
+    let release_status = (subject_type == "release" && kind == "approve")
+        .then(|| super::items::decode_release_status(&id, status.as_str(), parsed_result.as_ref()))
+        .flatten();
     let wait =
         crate::wait_repo::decode_contract(r.get(21)?, r.get(22)?, r.get(23)?, r.get(24)?).ok();
     let view = DecisionView {
-        id: r.get::<String>(0)?.into(),
+        id: id.into(),
         revision: r.get(19)?,
         ws: r.get::<String>(1)?.into(),
         kind,
@@ -297,6 +302,7 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         tier: DecisionTier::Decide,
         folded: None,
         wait,
+        release_status,
     };
     Ok(Candidate {
         view,
@@ -492,6 +498,7 @@ mod tests {
             tier: DecisionTier::Decide,
             folded: None,
             wait: None,
+            release_status: None,
         }
     }
 

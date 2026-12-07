@@ -172,7 +172,7 @@ fn item_json_shape() {
         title: "派生".into(),
         goal: "g".into(),
         bot_id: "steve".into(),
-        source: Some(("派生".into(), "fork".into())),
+        source: Some(("派生".into(), steve_types::ItemSourceKind::Fork)),
         parent: Some(Parent {
             item: Some(None),
             session: Some(Some("ses_1".into())),
@@ -206,17 +206,24 @@ fn item_json_shape() {
                 r#"{"item":null,"session":"ses_1","at":12}"#
             )
         );
-        // TS fallbacks: bad JSON → defaults
-        c.execute(
-            "UPDATE items SET plan = 'oops', source = '', snooze = 'x'",
-            [],
-        )?;
+        // TS fallbacks: bad JSON on plan/snooze still defaults, while corrupt source fails strictly.
+        c.execute("UPDATE items SET plan = 'oops', snooze = 'x'", [])?;
         Ok(())
     })
     .unwrap();
     let i = s.items().get("ST-1").unwrap().unwrap();
     assert!(i.plan.is_empty() && i.snooze.is_none());
-    assert_eq!(i.source, ("对话".to_string(), "chat".to_string()));
+    assert_eq!(
+        i.source,
+        ("派生".to_string(), steve_types::ItemSourceKind::Fork)
+    );
+    steve_store::testkit::hub::views::set_item_source_json(s, "ST-1", "").unwrap();
+    assert!(matches!(
+        s.items().get("ST-1"),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -638,7 +645,7 @@ fn queued() {
     );
     s.queued().drop(&q[0].id).unwrap();
     s.queued().drop("q_missing").unwrap();
-    let ev = queue_session_changed(&ses.id, None);
+    let ev = queue_session_changed(&ses.id, Some(None));
     assert_eq!(t.events.take(), [ev.clone(), ev.clone(), ev.clone()]);
     assert_eq!(
         serde_json::to_string(&steve_types::BusEvent::Domain(
@@ -1562,4 +1569,116 @@ fn has_task_no_matches_only_workspace_tasks() {
         Ok::<_, StoreError>(())
     })
     .unwrap();
+}
+
+#[test]
+fn item_source_typing_strict_row_and_isolated_view_reads() {
+    let t = with_steve();
+    let s = &t.store;
+    let tags = common::task_tags(s, WS);
+
+    let proposal = s
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                tags: tags.clone(),
+                title: "chat proposal".into(),
+                goal: "propose".into(),
+                bot_id: "steve".into(),
+                source: Some((
+                    "对话里别人的提议".into(),
+                    steve_types::ItemSourceKind::ChatProposal,
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.source.1, steve_types::ItemSourceKind::ChatProposal);
+
+    let retired = s.items().create(
+        WS,
+        &NewItem {
+            tags: tags.clone(),
+            title: "retired workflow".into(),
+            goal: "g".into(),
+            bot_id: "steve".into(),
+            source: Some(("Workflow".into(), steve_types::ItemSourceKind::Workflow)),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        retired,
+        Err(StoreError::InvalidItemSource(ItemSourceError::RetiredKind { ref code }))
+            if code == "workflow"
+    ));
+
+    let valid = new_item(s, WS, "valid item");
+    let bad_unknown = new_item(s, WS, "bad unknown item");
+    let bad_json = new_item(s, WS, "bad json item");
+
+    steve_store::testkit::hub::views::set_item_source_json(
+        s,
+        &bad_unknown.id,
+        r#"["Unknown","mystery"]"#,
+    )
+    .unwrap();
+    steve_store::testkit::hub::views::set_item_source_json(s, &bad_json.id, "not-json").unwrap();
+
+    // Direct Item::from_row must fail strictly instead of falling back to "chat".
+    assert!(matches!(
+        s.items().get(&bad_unknown.id),
+        Err(StoreError::InvalidItemSource(ItemSourceError::UnknownKind { ref code }))
+            if code == "mystery"
+    ));
+    assert!(matches!(
+        s.items().get(&bad_json.id),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
+
+    // Direct strict ItemViews::of still rejects corrupt rows.
+    assert!(matches!(
+        s.read(|r| r.item_views().of(WS, std::slice::from_ref(&bad_json.id))),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
+
+    // Isolated reads keep every valid row and surface each bad row in `skipped`.
+    let hot_batch = s.read(|r| r.item_views().hot_isolated()).unwrap();
+    assert!(hot_batch.views.iter().any(|v| v.id.as_str() == valid.id));
+    assert!(hot_batch.views.iter().any(|v| v.id.as_str() == proposal.id));
+    assert!(
+        !hot_batch
+            .views
+            .iter()
+            .any(|v| v.id.as_str() == bad_unknown.id)
+    );
+    assert!(!hot_batch.views.iter().any(|v| v.id.as_str() == bad_json.id));
+    assert_eq!(hot_batch.skipped.len(), 2);
+    let mut reasons: std::collections::HashMap<String, &'static str> = hot_batch
+        .skipped
+        .iter()
+        .map(|row| (row.id.clone(), row.error.reason_code()))
+        .collect();
+    assert_eq!(reasons.remove(&bad_unknown.id), Some("unknown_source_kind"));
+    assert_eq!(reasons.remove(&bad_json.id), Some("invalid_source_json"));
+
+    let of_batch = s
+        .read(|r| {
+            r.item_views()
+                .of_isolated(WS, &[valid.id.clone(), bad_unknown.id.clone()])
+        })
+        .unwrap();
+    assert_eq!(of_batch.views.len(), 1);
+    assert_eq!(of_batch.views[0].id.as_str(), valid.id);
+    assert_eq!(of_batch.skipped.len(), 1);
+    assert_eq!(of_batch.skipped[0].id, bad_unknown.id);
+    assert_eq!(
+        of_batch.skipped[0].error.reason_code(),
+        "unknown_source_kind"
+    );
 }

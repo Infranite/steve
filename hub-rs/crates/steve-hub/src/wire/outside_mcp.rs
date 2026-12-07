@@ -342,7 +342,7 @@ async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> 
             team,
             deps,
             project,
-            source: Some((format!("MCP · {source}"), "mcp".into())),
+            source: Some((format!("MCP · {source}"), steve_types::ItemSourceKind::Mcp)),
             tag_ids,
             actor: Some(me),
             ..Default::default()

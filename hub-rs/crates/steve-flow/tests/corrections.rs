@@ -303,7 +303,10 @@ async fn to_item_makes_an_item_once() {
     assert!(v.get("changeset_id").is_none());
     assert_eq!(outcome(&e, &m1), "item");
     let req = &e.core.created()[0];
-    assert_eq!(req.source, ("邮件".to_string(), "sig".to_string()));
+    assert_eq!(
+        req.source,
+        ("邮件".to_string(), steve_types::ItemSourceKind::Sig)
+    );
     assert!(!req.propose);
     assert_eq!(req.bot, None);
     assert!(req.goal.contains("原文：Sarah"));
