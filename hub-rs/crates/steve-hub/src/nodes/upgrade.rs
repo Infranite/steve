@@ -5376,11 +5376,18 @@ mod tests {
         async fn upgrade_stage(&self, upgrade: NodeUpgrade) -> ApiResult<NodeUpgradeState> {
             let op = upgrade.operation.clone();
             let v = upgrade.build.version.clone();
+            let current_phase = {
+                let mut phase = self.phase.lock().unwrap();
+                if *phase == "abandoned" {
+                    *phase = "staging".into();
+                }
+                phase.clone()
+            };
             *self.staged_ask.lock().unwrap() = Some(upgrade);
             self.stage_calls.fetch_add(1, Ordering::SeqCst);
             Ok(NodeUpgradeState {
                 operation: op,
-                phase: self.phase.lock().unwrap().clone(),
+                phase: current_phase,
                 version: v,
                 previous: Some("1.0.0".into()),
                 error: self.outcome_error.lock().unwrap().clone(),
@@ -6969,7 +6976,6 @@ mod tests {
         struct ReconcileDiscovery {
             base: Arc<FakeNode>,
             node_phase: Mutex<String>,
-            running_turns: AtomicUsize,
             fail_next_abandon: AtomicBool,
             status_calls: AtomicUsize,
             abandon_calls: AtomicUsize,
@@ -7000,9 +7006,7 @@ mod tests {
                 self.base.probe(fresh).await
             }
             async fn probe_build(&self) -> ApiResult<upgrade_v1::ProbeBuildResponse> {
-                let mut res = self.base.probe_build().await?;
-                res.running = self.running_turns.load(Ordering::SeqCst) as u64;
-                Ok(res)
+                self.base.probe_build().await
             }
             async fn upgrade_stage(&self, upgrade: NodeUpgrade) -> ApiResult<NodeUpgradeState> {
                 let mut cur = self.node_phase.lock().unwrap();
@@ -7106,7 +7110,6 @@ mod tests {
         let disc = Arc::new(ReconcileDiscovery {
             base,
             node_phase: Mutex::new("staged".into()),
-            running_turns: AtomicUsize::new(0),
             fail_next_abandon: AtomicBool::new(true),
             status_calls: AtomicUsize::new(0),
             abandon_calls: AtomicUsize::new(0),
@@ -7181,20 +7184,32 @@ mod tests {
         // Starting a new upgrade now proceeds past stage without hitting a stuck `staged` state.
         up.look("n_a").await.unwrap();
         let next_op = up.start("n_a", "u", false).await.unwrap();
+        let next_wait = std::time::Instant::now();
+        while !up.row(&next_op).await.is_some_and(|r| r.phase == "staging") {
+            assert!(
+                next_wait.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {next_op} to enter staging"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         *disc.node_phase.lock().unwrap() = "staged".into();
         let next_done = loop {
             let r = up.row(&next_op).await.unwrap();
             if UPGRADE_DONE.contains(&r.phase.as_str()) {
                 break r;
             }
+            assert!(
+                next_wait.elapsed() < Duration::from_secs(10),
+                "timed out waiting for {next_op} to settle: {r:?}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(next_done.phase, "succeeded", "{:?}", next_done.error);
 
         // Case 2: Live `drain` timeout loses its initial abandon (`Unavailable`) and reconciles on sweep.
+        steve_store::testkit::hub::hub_fixtures::seed_node_commands(&store).unwrap();
         disc.base.set_build(Some(build("1.0.0", 'a')));
         *disc.node_phase.lock().unwrap() = "abandoned".into();
-        disc.running_turns.store(2, Ordering::SeqCst);
         disc.fail_next_abandon.store(true, Ordering::SeqCst);
         disc.status_calls.store(0, Ordering::SeqCst);
         disc.abandon_calls.store(0, Ordering::SeqCst);
@@ -7216,6 +7231,10 @@ mod tests {
             if UPGRADE_DONE.contains(&r.phase.as_str()) {
                 break r;
             }
+            assert!(
+                stage_wait.elapsed() < Duration::from_secs(10),
+                "timed out waiting for {drain_op} to settle: {r:?}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(drain_row.phase, "failed");
@@ -7227,6 +7246,7 @@ mod tests {
         assert_eq!(disc.node_phase.lock().unwrap().as_str(), "staged");
         assert_eq!(disc.abandon_calls.load(Ordering::SeqCst), 1);
 
+        disc.status_calls.store(0, Ordering::SeqCst);
         WithMetricsRecorder(Box::pin(up.sweep()), Arc::clone(&recorder)).await;
         assert_eq!(disc.node_phase.lock().unwrap().as_str(), "abandoned");
         assert_eq!(disc.status_calls.load(Ordering::SeqCst), 1);

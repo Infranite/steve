@@ -782,7 +782,7 @@ async fn range_requests_return_206_exact_bytes_etag_and_record_http_progress() {
         .read(|c| store_nodes::upgrade_get(c, op2))
         .unwrap()
         .unwrap();
-    let viewed = up.view(&node_row, "notify", Some(&op_row), None);
+    let viewed = up.view(&node_row, "notify", Some(&op_row), None, None);
     assert_eq!(viewed["transfer"]["path"], "http");
     assert_eq!(viewed["transfer"]["done"], payload.len() as u64);
     assert_eq!(viewed["transfer"]["restarts"], 1);
