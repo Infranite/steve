@@ -45,7 +45,7 @@ impl From<StoreError> for ApiError {
 }
 
 fn owner(c: &mut impl Read, actor: &str) -> Result<bool, ApiError> {
-    Ok(UserRows(c).role(actor)?.as_deref() == Some("owner"))
+    Ok(crate::api::is_hub_admin_in_db(c, actor)?)
 }
 
 fn read(c: &mut impl Read, id: &str) -> Result<Metadata, ApiError> {

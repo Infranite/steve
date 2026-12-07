@@ -91,7 +91,7 @@ fn record_workspace_bot_refusal(reason: &'static str) {
 fn is_bot_owner(owner: Option<&str>, caller: &Ctx) -> bool {
     match owner.filter(|s| !s.is_empty()) {
         Some(owner) => owner == caller.me,
-        None => caller.user.get("role").and_then(Value::as_str) == Some("owner"),
+        None => super::is_hub_admin(caller),
     }
 }
 

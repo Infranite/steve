@@ -411,7 +411,7 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             let default = steve_store::nodes::upgrade_default(c)?;
             let mut rows = steve_store::nodes::list_for_owner(c, &caller.me)?;
             if !rows.iter().any(|n| n.local)
-                && steve_store::UserRows(c).first_owner()?.as_deref() == Some(caller.me.as_str())
+                && crate::api::is_hub_admin_in_db(c, &caller.me)?
                 && let Some(local) =
                     steve_store::nodes::get(c, crate::wire::local_service::NODE_ID)?
                 && local.local
@@ -558,19 +558,20 @@ pub async fn recheck_file_access(
         return err(404, "Node not found");
     };
     let (store, id, me) = (svc.store.clone(), node.to_string(), caller.me.clone());
-    let allowed = blocking(move || {
-        store.read(|r| {
-            let Some(owner) = steve_store::node_directory::owner_if_connectable(r, &id)? else {
-                return Ok(false);
-            };
-            if owner == me {
-                return Ok(true);
-            }
-            Ok(id == crate::wire::local_service::NODE_ID
-                && steve_store::UserRows(r).first_owner()?.as_deref() == Some(me.as_str()))
+    let allowed =
+        blocking(move || {
+            store.read(|r| {
+                let Some(owner) = steve_store::node_directory::owner_if_connectable(r, &id)? else {
+                    return Ok(false);
+                };
+                if owner == me {
+                    return Ok(true);
+                }
+                Ok(id == crate::wire::local_service::NODE_ID
+                    && crate::api::is_hub_admin_in_db(r, &me)?)
+            })
         })
-    })
-    .await;
+        .await;
     match allowed {
         Ok(true) => {}
         Ok(false) => return err(404, "Node not found"),
@@ -694,6 +695,330 @@ pub async fn act(
             json_response(200, &json!({ "ok": true }))
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct AdminNodeView {
+    node_id: String,
+    name: String,
+    fingerprint: String,
+    local: bool,
+    owner: String,
+    owner_name: Option<String>,
+    owner_role: Option<String>,
+    is_mine: bool,
+    state: String,
+    linked: bool,
+    node_version: Option<String>,
+    last_seen: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_by_name: Option<String>,
+    max_sessions: i64,
+    running: i64,
+    waiting: i64,
+    created: i64,
+}
+
+#[derive(Clone, Copy)]
+enum AdminNodeAction {
+    Pause,
+    Resume,
+    Revoke,
+}
+
+impl AdminNodeAction {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    fn audit_action(self) -> &'static str {
+        match self {
+            Self::Pause => "node.pause",
+            Self::Resume => "node.resume",
+            Self::Revoke => "node.revoke",
+        }
+    }
+}
+
+enum AdminNodeOutcome {
+    Forbidden,
+    NotFound,
+    Conflict,
+    Applied,
+}
+
+fn resolve_display_name(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    cache: &mut std::collections::HashMap<String, Option<String>>,
+    user_id: &str,
+) -> steve_store::Result<Option<String>> {
+    if user_id.is_empty() || user_id == "system" {
+        return Ok(None);
+    }
+    if let Some(cached) = cache.get(user_id) {
+        return Ok(cached.clone());
+    }
+    let resolved = steve_store::UserRows(c)
+        .display_name(ws, user_id)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cache.insert(user_id.to_string(), resolved.clone());
+    Ok(resolved)
+}
+
+fn resolve_user_role(
+    c: &mut impl steve_store::Read,
+    cache: &mut std::collections::HashMap<String, Option<String>>,
+    user_id: &str,
+) -> steve_store::Result<Option<String>> {
+    if user_id.is_empty() || user_id == "system" {
+        return Ok(None);
+    }
+    if let Some(cached) = cache.get(user_id) {
+        return Ok(cached.clone());
+    }
+    let resolved = steve_store::UserRows(c).role(user_id)?;
+    cache.insert(user_id.to_string(), resolved.clone());
+    Ok(resolved)
+}
+
+pub async fn admin_list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Response {
+    let store = svc.store.clone();
+    let me = caller.me.clone();
+    let ws = caller.ws.clone();
+    let rows = match blocking(move || {
+        store.read(|c| {
+            if !crate::api::is_hub_admin_in_db(c, &me)? {
+                return Ok(None);
+            }
+            let rows = steve_store::nodes::list_all(c)?;
+            let mut name_cache = std::collections::HashMap::<String, Option<String>>::new();
+            let mut role_cache = std::collections::HashMap::<String, Option<String>>::new();
+            let mut out = Vec::with_capacity(rows.len());
+            for n in rows {
+                let owner_name = resolve_display_name(c, &ws, &mut name_cache, &n.owner)?;
+                let owner_role = resolve_user_role(c, &mut role_cache, &n.owner)?;
+                let revoked_by_name = match n.revoked_by.as_deref() {
+                    Some(by) => resolve_display_name(c, &ws, &mut name_cache, by)?,
+                    None => None,
+                };
+                let room = steve_store::runtime::session_room(c, &n.node_id)?;
+                out.push((n, owner_name, owner_role, revoked_by_name, room));
+            }
+            Ok(Some(out))
+        })
+    })
+    .await
+    {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return err(403, &steve_i18n::t!("hub.nodes.admin_only")),
+        Err(r) => return *r,
+    };
+
+    let up = svc.upgrades.get().cloned();
+    let current_hub_version = hub_version(up.as_deref());
+    let local_node_version =
+        crate::wire::local_service::running_version(&svc.fleet.data_dir().join("node"));
+    let items: Vec<AdminNodeView> = rows
+        .into_iter()
+        .map(|(n, owner_name, owner_role, revoked_by_name, room)| {
+            let linked = svc.registry.current(&n.node_id).is_some();
+            let fingerprint = <[u8; 32]>::try_from(n.pubkey.as_slice())
+                .map(|k| identity::fingerprint(&k))
+                .unwrap_or_else(|_| n.fingerprint.clone());
+            let node_version = if n.local {
+                local_node_version
+                    .clone()
+                    .or_else(|| Some(current_hub_version.clone()))
+            } else {
+                up.as_ref()
+                    .and_then(|u| u.seen(&n.node_id))
+                    .and_then(|s| s.build)
+                    .map(|b| b.version)
+            };
+            AdminNodeView {
+                is_mine: !n.local && n.owner == caller.me,
+                node_id: n.node_id,
+                name: n.name,
+                fingerprint,
+                local: n.local,
+                owner: n.owner,
+                owner_name,
+                owner_role,
+                state: n.state,
+                linked,
+                node_version,
+                last_seen: n.last_seen,
+                revoked_at: n.revoked_at,
+                revoked_by: n.revoked_by,
+                revoked_by_name,
+                max_sessions: room.max,
+                running: room.running,
+                waiting: room.waiting,
+                created: n.created,
+            }
+        })
+        .collect();
+
+    json_response(
+        200,
+        &json!({
+            "nodes": items,
+            "hub_version": current_hub_version,
+        }),
+    )
+}
+
+pub async fn admin_act(
+    State(svc): State<Arc<NodeService>>,
+    caller: Caller,
+    Path((id, action)): Path<(String, String)>,
+) -> Response {
+    let parsed_action = AdminNodeAction::parse(&action);
+    let (store, me, ws, node) = (
+        svc.store.clone(),
+        caller.me.clone(),
+        caller.ws.clone(),
+        id.clone(),
+    );
+    let done = blocking(move || {
+        store.write(|tx| {
+            if !crate::api::is_hub_admin_in_db(tx, &me)? {
+                return Ok(AdminNodeOutcome::Forbidden);
+            }
+            let Some(act) = parsed_action else {
+                return Ok(AdminNodeOutcome::NotFound);
+            };
+            let ts = now();
+            let prev = match act {
+                AdminNodeAction::Pause => {
+                    steve_store::nodes::set_state_admin(tx, &node, "active", "paused")?
+                }
+                AdminNodeAction::Resume => {
+                    steve_store::nodes::set_state_admin(tx, &node, "paused", "active")?
+                }
+                AdminNodeAction::Revoke => steve_store::nodes::revoke_admin(tx, &node, &me, ts)?,
+            };
+            let Some(prev) = prev else {
+                return Ok(AdminNodeOutcome::Conflict);
+            };
+            steve_store::nodes::audit(
+                tx,
+                Some(&node),
+                Some(&me),
+                &format!("admin_{}", act.as_str()),
+                Some(&prev.owner),
+                ts,
+            )?;
+            let audit_ws = if ws.is_empty() {
+                steve_store::WS
+            } else {
+                ws.as_str()
+            };
+            tx.audit(
+                audit_ws,
+                &me,
+                act.audit_action(),
+                &node,
+                &json!({
+                    "actor": me,
+                    "owner": prev.owner,
+                    "node_name": prev.name,
+                    "local": prev.local,
+                    "admin_action": true,
+                    "on_behalf_of_other": prev.owner != me,
+                }),
+            )?;
+            Ok(AdminNodeOutcome::Applied)
+        })
+    })
+    .await;
+
+    match done {
+        Err(r) => *r,
+        Ok(AdminNodeOutcome::Forbidden) => {
+            if let Some(act) = parsed_action {
+                metrics::counter!(
+                    "steve_hub_admin_node_actions_total",
+                    "action" => act.as_str(),
+                    "outcome" => "refused"
+                )
+                .increment(1);
+            }
+            err(403, &steve_i18n::t!("hub.nodes.admin_only"))
+        }
+        Ok(AdminNodeOutcome::NotFound) => err(404, "not found"),
+        Ok(AdminNodeOutcome::Conflict) => {
+            if let Some(act) = parsed_action {
+                metrics::counter!(
+                    "steve_hub_admin_node_actions_total",
+                    "action" => act.as_str(),
+                    "outcome" => "refused"
+                )
+                .increment(1);
+            }
+            err(409, "not possible")
+        }
+        Ok(AdminNodeOutcome::Applied) => {
+            let Some(act) = parsed_action else {
+                return err(404, "not found");
+            };
+            metrics::counter!(
+                "steve_hub_admin_node_actions_total",
+                "action" => act.as_str(),
+                "outcome" => "ok"
+            )
+            .increment(1);
+            match act {
+                AdminNodeAction::Revoke => {
+                    svc.revoked(&id).await;
+                }
+                AdminNodeAction::Pause | AdminNodeAction::Resume => {
+                    let paused = matches!(act, AdminNodeAction::Pause);
+                    let _g = svc.links.lock().await;
+                    if let Some(c) = svc.registry.conn(&id) {
+                        c.notify("paused", json!({ "paused": paused }));
+                    }
+                    if let Some(rt) = svc.fleet.runtime_for(&id) {
+                        rt.set_paused(paused);
+                    }
+                }
+            }
+            json_response(200, &json!({ "ok": true }))
+        }
+    }
+}
+
+pub async fn admin_off_list(axum::Extension(c): axum::Extension<crate::api::Ctx>) -> Response {
+    if !crate::api::is_hub_admin(&c) {
+        return err(403, &steve_i18n::t!("hub.nodes.admin_only"));
+    }
+    json_response(200, &json!({ "nodes": [], "off": true }))
+}
+
+pub async fn admin_off_act(axum::Extension(c): axum::Extension<crate::api::Ctx>) -> Response {
+    if !crate::api::is_hub_admin(&c) {
+        return err(403, &steve_i18n::t!("hub.nodes.admin_only"));
+    }
+    crate::error::ApiError::Json(409, steve_i18n::t!("hub.node.off")).into_response()
 }
 
 #[cfg(test)]

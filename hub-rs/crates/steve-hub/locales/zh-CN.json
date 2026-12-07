@@ -277,6 +277,7 @@
   "hub.node.what.resolve_permission": "授权回复",
   "hub.node.workspace_conflict": "工作区的准备方式已改变，旧目录和记录已保留。点“继续”将在当前项目创建新会话。",
   "hub.node.workspace_conflict_question": "开不了会话：工作区的准备方式已改变，旧目录和记录已保留。点“继续”将在当前项目创建新会话。",
+  "hub.nodes.admin_only": "仅 Hub 管理员可以管理全部 Node",
   "hub.nodes.install_bad_address": "这不是 tailcat 地址：请粘贴目标机器上 tailcat serve 输出的 tc… 地址",
   "hub.nodes.install_busy": "已有一个安装正在装到这台机器上，请等它结束",
   "hub.nodes.install_cancel_inactive": "只能取消尚未开始或已失败的安装，请刷新后查看当前状态",

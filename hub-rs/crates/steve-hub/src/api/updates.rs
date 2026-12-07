@@ -5,7 +5,6 @@ use axum::{
     extract::{Path, State},
 };
 use serde::Deserialize;
-use serde_json::Value;
 fn service(st: &AppState) -> Result<Updates, ApiError> {
     Updates::new(&st.cfg).map_err(err)
 }
@@ -13,7 +12,7 @@ fn err(e: impl std::fmt::Display) -> ApiError {
     ApiError::bad_request(e.to_string())
 }
 fn owner(cx: &Ctx) -> Result<(), ApiError> {
-    if crate::upgrades::is_instance_owner_role(cx.user.get("role").and_then(Value::as_str)) {
+    if crate::api::is_hub_admin(cx) {
         Ok(())
     } else {
         Err(ApiError::Json(

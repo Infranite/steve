@@ -632,7 +632,7 @@ fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
             .ok()
             .flatten()
             .as_deref()
-            .is_some_and(|role| crate::upgrades::is_instance_owner_role(Some(role))),
+            .is_some_and(|role| crate::api::is_hub_admin_role(Some(role))),
     }
 }
 

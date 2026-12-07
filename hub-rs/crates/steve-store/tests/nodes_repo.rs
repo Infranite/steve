@@ -212,3 +212,70 @@ fn multi_tag_node_matching_and_active_session_count() {
         .unwrap();
     assert_eq!(active, 1);
 }
+
+#[test]
+fn admin_node_operations_cover_all_owners_and_refuse_local_revoke() {
+    let t = fresh();
+    let s = &t.store;
+    let k1 = [1u8; 32];
+    let k2 = [2u8; 32];
+    let kl = [3u8; 32];
+    s.write::<_, StoreError>(|tx| {
+        steve_store::UserRows(tx).insert("u_admin", "default", "u_admin", "Admin", "owner", 1)?;
+        steve_store::UserRows(tx)
+            .insert("u_member", "default", "u_member", "Member", "member", 2)?;
+        assert!(steve_store::UserRows(tx).is_hub_admin("u_admin")?);
+        assert!(!steve_store::UserRows(tx).is_hub_admin("u_member")?);
+        assert!(!steve_store::UserRows(tx).is_hub_admin("missing")?);
+
+        steve_store::node_directory::register_local(
+            tx,
+            &NewNode {
+                node_id: "local",
+                name: "Hub Host",
+                pubkey: &kl,
+                fingerprint: "fpl",
+            },
+            "system",
+            1,
+        )?;
+        create_pairing_as(tx, "ha", "u_admin", 10, 200, true)?;
+        assert_eq!(
+            claim_pairing(tx, "ha", &node("n_admin", &k1, "fp1"), 11)?.as_deref(),
+            Some("u_admin")
+        );
+        create_pairing_as(tx, "hm", "u_member", 12, 200, true)?;
+        assert_eq!(
+            claim_pairing(tx, "hm", &node("n_mem", &k2, "fp2"), 13)?.as_deref(),
+            Some("u_member")
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let listed: Vec<String> = s
+        .read(list_all)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    assert_eq!(listed, vec!["local", "n_admin", "n_mem"]);
+
+    s.write::<_, StoreError>(|tx| {
+        assert!(revoke_admin(tx, "local", "u_admin", 20)?.is_none());
+        let paused = set_state_admin(tx, "n_mem", "active", "paused")?.expect("pause member node");
+        assert_eq!(paused.owner, "u_member");
+        let resumed =
+            set_state_admin(tx, "n_mem", "paused", "active")?.expect("resume member node");
+        assert_eq!(resumed.owner, "u_member");
+        let revoked = revoke_admin(tx, "n_mem", "u_admin", 30)?.expect("revoke member node");
+        assert_eq!(revoked.owner, "u_member");
+        assert!(revoke_admin(tx, "n_mem", "u_admin", 31)?.is_none());
+        let row = get(tx, "n_mem")?.unwrap();
+        assert_eq!(row.state, "revoked");
+        assert_eq!(row.owner, "u_member");
+        assert_eq!(row.revoked_by.as_deref(), Some("u_admin"));
+        Ok(())
+    })
+    .unwrap();
+}

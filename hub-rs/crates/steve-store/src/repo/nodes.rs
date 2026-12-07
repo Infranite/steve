@@ -174,6 +174,57 @@ pub fn revoke(tx: &mut W<'_>, node_id: &str, owner: &str, now: i64) -> Result<bo
     told(tx, node_id, n)
 }
 
+/// Hub administrator pause/resume transition for any paired or local Node regardless of owner.
+/// Returns the prior [`NodeRow`] and emits `DevicesEvent::Node` to its owner on update.
+pub fn set_state_admin(
+    tx: &mut W<'_>,
+    node_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<NodeRow>> {
+    let Some(row) = get_on(tx.conn, node_id)? else {
+        return Ok(None);
+    };
+    if row.state != from {
+        return Ok(None);
+    }
+    let n = tx.conn.execute(
+        "UPDATE nodes SET state=?3 WHERE node_id=?1 AND state=?2",
+        params![node_id, from, to],
+    )?;
+    if n == 1 {
+        changed(tx, node_id)?;
+        return Ok(Some(row));
+    }
+    Ok(None)
+}
+
+/// Hub administrator revocation of any remote (`local = 0`) Node regardless of owner; keeps
+/// `owner` intact, sets `revoked_by = actor`, bumps generation, and emits `DevicesEvent::Node`.
+pub fn revoke_admin(
+    tx: &mut W<'_>,
+    node_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Option<NodeRow>> {
+    let Some(row) = get_on(tx.conn, node_id)? else {
+        return Ok(None);
+    };
+    if row.local || row.state == "revoked" {
+        return Ok(None);
+    }
+    let n = tx.conn.execute(
+        "UPDATE nodes SET state='revoked', revoked_at=?3, revoked_by=?2, generation=generation+1
+         WHERE node_id=?1 AND local=0 AND state!='revoked'",
+        params![node_id, actor, now],
+    )?;
+    if n == 1 {
+        changed(tx, node_id)?;
+        return Ok(Some(row));
+    }
+    Ok(None)
+}
+
 pub fn rename(tx: &mut W<'_>, node_id: &str, owner: &str, name: &str) -> Result<bool> {
     let n = tx.conn.execute(
         "UPDATE nodes SET name=?3 WHERE node_id=?1 AND owner=?2",
@@ -746,6 +797,17 @@ pub(crate) fn list_for_owner_on(c: &Connection, owner: &str) -> Result<Vec<NodeR
     Ok(v)
 }
 
+/// Every Node registered on this Hub (local first, non-revoked before revoked).
+pub(crate) fn list_all_on(c: &Connection) -> Result<Vec<NodeRow>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {COLS} FROM nodes ORDER BY local DESC, CASE WHEN state='revoked' THEN 1 ELSE 0 END, created, node_id"
+    ))?;
+    let v = st
+        .query_map([], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
 /// Every Node that may connect (active or paused), for the fleet.
 pub(crate) fn list_live_on(c: &Connection) -> Result<Vec<NodeRow>> {
     let mut st = c.prepare(&format!(
@@ -920,6 +982,10 @@ pub fn set_item_tags(w: &mut crate::W<'_>, item_id: &str, tags: &[String]) -> Re
 
 pub fn list_for_owner(r: &mut impl crate::Read, owner: &str) -> Result<Vec<NodeRow>> {
     list_for_owner_on(r.connection(), owner)
+}
+
+pub fn list_all(r: &mut impl crate::Read) -> Result<Vec<NodeRow>> {
+    list_all_on(r.connection())
 }
 
 pub fn all_tags(

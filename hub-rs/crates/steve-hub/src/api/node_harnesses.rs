@@ -582,7 +582,7 @@ fn install_authorized(
     me: &str,
     node: &str,
 ) -> Result<bool, steve_store::StoreError> {
-    if UserRows(db).first_owner()?.as_deref() != Some(me) {
+    if !crate::api::is_hub_admin_in_db(db, me)? {
         return Ok(false);
     }
     if node == "local" {

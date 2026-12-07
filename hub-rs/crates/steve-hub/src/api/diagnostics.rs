@@ -19,7 +19,7 @@ use crate::{
 };
 
 fn owner(cx: &Ctx) -> bool {
-    cx.user.get("role").and_then(Value::as_str) == Some("owner")
+    super::is_hub_admin(cx)
 }
 
 fn store(st: &AppState) -> Result<Store, ApiError> {

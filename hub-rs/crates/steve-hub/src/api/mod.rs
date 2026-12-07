@@ -93,6 +93,27 @@ pub struct Inner {
     pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
 }
 
+pub fn is_hub_admin_role(role: Option<&str>) -> bool {
+    steve_store::is_hub_admin_role(role)
+}
+
+pub fn is_hub_admin(c: &Ctx) -> bool {
+    is_hub_admin_role(c.user.get("role").and_then(serde_json::Value::as_str))
+}
+
+pub fn is_hub_admin_in_db(r: &mut impl steve_store::Read, user: &str) -> steve_store::Result<bool> {
+    steve_store::UserRows(r).is_hub_admin(user)
+}
+
+pub async fn is_hub_admin_async(store: &steve_store::Store, user: &str) -> bool {
+    let store = store.clone();
+    let user = user.to_string();
+    matches!(
+        tokio::task::spawn_blocking(move || store.read(|r| is_hub_admin_in_db(r, &user))).await,
+        Ok(Ok(true))
+    )
+}
+
 fn runtime_routes(inner: &Inner) -> crate::projection::RuntimeRoutes {
     crate::projection::RuntimeRoutes {
         local: inner.node.as_ref().map(|n| n.node_id().to_string()),

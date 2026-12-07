@@ -280,7 +280,7 @@ fn report_view(report: &na::HarnessUpdateReport) -> HarnessUpdateReportView {
 }
 
 fn authorized(db: &mut impl Read, me: &str, node: &str, write: bool) -> Result<bool, StoreError> {
-    if UserRows(db).first_owner()?.as_deref() != Some(me) {
+    if !crate::api::is_hub_admin_in_db(db, me)? {
         return Ok(false);
     }
     if node == "local" {

@@ -152,7 +152,7 @@ pub(crate) use sqlite::Sqlite;
 pub use steward_rows::{Key as StewardKey, Steward, Stewards};
 pub use systems::{System, Systems, builtin_system_name, is_builtin_system};
 pub use team_rows::{Details as TeamDetails, MembershipRow, SyncedTeam, TeamRef, Teams};
-pub use user_rows::{AuthSessions, UserRows};
+pub use user_rows::{AuthSessions, HUB_ADMIN_ROLE, UserRows, is_hub_admin_role};
 pub use workspace_settings::{HTTP_ALLOW_PRIVATE, WorkspaceSettings};
 pub use workspaces::{Members, Workspaces};
 

@@ -289,6 +289,8 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
             delete(policy::cancel_request),
         )
         .route("/nodes/{id}/{action}", post(pairing::act))
+        .route("/admin/nodes", get(pairing::admin_list))
+        .route("/admin/nodes/{id}/{action}", post(pairing::admin_act))
         .with_state(svc)
 }
 
@@ -310,5 +312,10 @@ pub fn off_router() -> Router {
                     steve_i18n::t!("hub.node.off"),
                 ))
             }),
+        )
+        .route("/admin/nodes", get(pairing::admin_off_list))
+        .route(
+            "/admin/nodes/{*rest}",
+            axum::routing::any(pairing::admin_off_act),
         )
 }

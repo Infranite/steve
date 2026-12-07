@@ -483,7 +483,7 @@ pub async fn browse(
 }
 
 pub(super) fn require_fs_owner(c: &Ctx) -> Result<(), ApiError> {
-    if c.user.get("role").and_then(Value::as_str) == Some("owner") {
+    if super::is_hub_admin(c) {
         Ok(())
     } else {
         Err(ApiError::Json(

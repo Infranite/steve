@@ -280,7 +280,7 @@ pub async fn put(
     let Some(t) = svc.tailcat.get().cloned() else {
         return json_response(404, &json!({ "error": "not available" }));
     };
-    if !is_owner(&svc.store, &caller.me).await {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return json_response(
             403,
             &json!({ "error": steve_i18n::t!("hub.nodes.tailcat_owner_only") }),
@@ -293,15 +293,6 @@ pub async fn put(
         Ok(())
     };
     finish(&svc, &t, &caller, b.enabled, result).await
-}
-
-/// The instance's owner (`users.role`).
-pub async fn is_owner(store: &steve_store::Store, me: &str) -> bool {
-    let (store, me) = (store.clone(), me.to_string());
-    let owner =
-        tokio::task::spawn_blocking(move || store.read(|r| steve_store::UserRows(r).role(&me)))
-            .await;
-    matches!(owner, Ok(Ok(Some(ref r))) if r == "owner")
 }
 
 async fn finish(

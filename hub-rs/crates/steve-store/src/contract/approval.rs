@@ -39,14 +39,7 @@ pub fn release_owner(r: &mut impl Read, ws: &str, actor: &str) -> Result<bool> {
     if !owner(r, ws, actor)? {
         return Ok(false);
     }
-    let user_role: Option<String> = r.one(
-        Query::select()
-            .column("role")
-            .from("users")
-            .and_where(Expr::col("id").eq(actor)),
-        |row| row.get(0),
-    )?;
-    Ok(user_role.as_deref() == Some("owner"))
+    crate::UserRows(r).is_hub_admin(actor)
 }
 
 pub fn set(

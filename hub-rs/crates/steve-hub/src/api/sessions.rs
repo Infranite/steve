@@ -458,7 +458,7 @@ pub async fn resume(
 ) -> ApiResult {
     let s = own_session(&st, &c.ws, &id).await?;
     let homes = crate::resume::Homes::of(&st.cfg);
-    let is_owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let is_owner = super::is_hub_admin(&c);
     let session_state = if let Some(store) = st.modules.as_ref().map(|m| m.store.clone()) {
         let sid = id.clone();
         let data_dir = st.cfg.data_dir.clone();
@@ -501,7 +501,7 @@ pub async fn principal_state(
     Path(id): Path<String>,
 ) -> ApiResult {
     let s = own_session(&st, &c.ws, &id).await?;
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             "Only the instance owner can inspect principal state directories.".into(),
