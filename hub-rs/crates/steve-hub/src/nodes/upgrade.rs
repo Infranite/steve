@@ -5102,15 +5102,34 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_http_reconnects_without_new_bytes_fail_with_stage_stall() {
-        let (_dir, _store, _data, disc, up) =
-            staging_fixture(Duration::from_secs(600), Duration::from_secs(5));
+        const STALL_PATIENCE_SECS: u64 = 600;
+        const POLL_INTERVAL_SECS: u64 = 5;
+        const RECONNECT_INTERVAL_SECS: u64 = 60;
+        // 9 * 60 s = 540 s stays strictly inside STALL_PATIENCE (600 s) so the watchdog cannot
+        // settle the operation while the loop asserts open_http is still active.
+        const RECONNECTS_WITHIN_PATIENCE: u64 = 9;
+        // Cross the remaining 60 s of patience plus one full 5 s poll tick and 1 s margin
+        // (66 s << 600 s), so staging only stalls if none of the reconnects refreshed activity.
+        const POLL_MARGIN_SECS: u64 = 1;
+        const PAST_STALL_STEP_SECS: u64 = STALL_PATIENCE_SECS
+            - RECONNECT_INTERVAL_SECS * RECONNECTS_WITHIN_PATIENCE
+            + POLL_INTERVAL_SECS
+            + POLL_MARGIN_SECS;
+        // Real-time ceiling after resuming the clock for the spawned SQLite failure write to land.
+        const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+        const SETTLE_POLL: Duration = Duration::from_millis(10);
+
+        let (_dir, _store, _data, disc, up) = staging_fixture(
+            Duration::from_secs(STALL_PATIENCE_SECS),
+            Duration::from_secs(POLL_INTERVAL_SECS),
+        );
         up.look("n_a").await.unwrap();
         let op = up.start("n_a", "u", false).await.unwrap();
         let ask = loop {
             if let Some(a) = disc.staged_ask.lock().unwrap().clone() {
                 break a;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(SETTLE_POLL).await;
         };
         tokio::time::pause();
         let boards = up.transfers();
@@ -5118,10 +5137,15 @@ mod tests {
         assert!(boards.open_http(&op, 0).is_some());
         boards.record_chunk(&op, NodeUpgradeTransferPath::Http, 0, ask.size, ask.size);
         boards.record_node_received(&op, partial);
+        let initial_activity = boards
+            .staging_state(&op)
+            .expect("active staging entry")
+            .last_byte_instant;
 
-        // Node keeps reconnecting every 60 s for > 10 min without advancing received bytes.
-        for _ in 0..11 {
-            tokio::time::advance(Duration::from_secs(60)).await;
+        // Node keeps reconnecting every 60 s inside the 10-min patience window without advancing
+        // received bytes; the watchdog must stay armed with its original activity timestamp.
+        for _ in 0..RECONNECTS_WITHIN_PATIENCE {
+            tokio::time::advance(Duration::from_secs(RECONNECT_INTERVAL_SECS)).await;
             tokio::task::yield_now().await;
             assert!(boards.open_http(&op, partial).is_some());
             boards.record_chunk(
@@ -5131,15 +5155,31 @@ mod tests {
                 ask.size - partial,
                 ask.size,
             );
+            assert_eq!(
+                boards
+                    .staging_state(&op)
+                    .expect("active staging entry")
+                    .last_byte_instant,
+                initial_activity,
+                "reconnecting without advancing received bytes must not refresh stall activity"
+            );
         }
+
+        // Single step crosses stage_stall (540 s + 66 s = 606 s > 600 s + 5 s poll).
+        tokio::time::advance(Duration::from_secs(PAST_STALL_STEP_SECS)).await;
+        tokio::task::yield_now().await;
         tokio::time::resume();
-        let ended_row = loop {
-            let r = up.row(&op).await.unwrap();
-            if UPGRADE_DONE.contains(&r.phase.as_str()) {
-                break r;
+        let ended_row = tokio::time::timeout(SETTLE_TIMEOUT, async {
+            loop {
+                let r = up.row(&op).await.unwrap();
+                if UPGRADE_DONE.contains(&r.phase.as_str()) {
+                    break r;
+                }
+                tokio::time::sleep(SETTLE_POLL).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        })
+        .await
+        .expect("upgrade should settle to failed after crossing stage_stall");
         assert_eq!(ended_row.phase, "failed");
         let failure = ended_row.failure.expect("structured StageStall failure");
         assert_eq!(failure.code, NodeUpgradeFailureCode::StageStall);
