@@ -974,7 +974,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_hub_node_upgrade_http_rate_limited_total",
         Count,
-        "Node upgrade HTTP requests rejected with 429 by endpoint and rate-limit stage. Labels: endpoint (archive, progress), stage (pre_verify, verified_node).",
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_http_requests_total",

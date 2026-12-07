@@ -82,7 +82,7 @@ pub struct NodeService {
     pub registry: Arc<NodeRegistry>,
     pub fleet: Arc<NodeFleet>,
     pub limiter: pairing::Limiter,
-    pub upgrade_limiter: upgrade::UpgradeHttpLimiter,
+    pub(crate) upgrade_limiter: upgrade::UpgradeHttpLimiter,
     /// Taken while a link is checked against the store and installed, and while the owner's
     /// revoke/pause/resume acts on the live link: one cannot slip between the other's steps.
     pub(crate) links: tokio::sync::Mutex<()>,
@@ -190,13 +190,19 @@ impl NodeService {
         )
     }
 
-    pub fn with_upgrade_limiter(
+    pub fn with_upgrade_clock(
         store: Store,
         fleet: Arc<NodeFleet>,
         pin: Option<String>,
-        upgrade_limiter: upgrade::UpgradeHttpLimiter,
+        clock: Arc<dyn steve_runtime::Clock>,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::build(store, fleet, pin, Ingress::default(), upgrade_limiter)
+        Self::build(
+            store,
+            fleet,
+            pin,
+            Ingress::default(),
+            upgrade::UpgradeHttpLimiter::with_clock(clock),
+        )
     }
 
     fn with_ingress(
