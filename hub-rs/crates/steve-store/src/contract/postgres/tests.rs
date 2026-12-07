@@ -388,6 +388,7 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
         Ok(())
     })?;
     workflow_ledger_round_trip(f)?;
+    stat_rebuilds_and_foreign_bot_round_trip(f)?;
     Ok(())
 }
 
@@ -708,5 +709,217 @@ fn postgres_contract_backup_policy() -> Result<()> {
     };
     f.write(|w| set_daily(w, updated, "owner"))?;
     assert_eq!(f.read(|r| daily(r))?, updated);
+    Ok(())
+}
+
+const FOREIGN_BOT_AND_ADAPTER_SEED_SQL: &str = "
+    INSERT INTO parties (id, workspace_id, type, contact_kind) VALUES
+        ('p-human', 'w', 'person', NULL),
+        ('p-sender', 'w', 'person', NULL),
+        ('p-own-ok', 'w', 'person', NULL),
+        ('p-own-err', 'w', 'person', NULL),
+        ('p-ext-kind', 'w', 'person', NULL),
+        ('p-ext-contact', 'w', 'person', 'bot'),
+        ('p-ext-type', 'w', 'bot', NULL);
+    INSERT INTO accounts (id, workspace_id, party_id, kind) VALUES
+        ('a-human', 'w', 'p-human', 'personal'),
+        ('a-sender-bot', 'w', 'p-sender', 'app_bot'),
+        ('a-own-ok-bot', 'w', 'p-own-ok', 'app_bot'),
+        ('a-own-err-bot', 'w', 'p-own-err', 'bot'),
+        ('a-ext-kind', 'w', 'p-ext-kind', 'app_bot'),
+        ('a-ext-contact', 'w', 'p-ext-contact', 'other'),
+        ('a-ext-type', 'w', 'p-ext-type', 'other');
+    INSERT INTO connections (id, workspace_id, account_id, status, adapter) VALUES
+        ('conn-ok', 'w', 'a-own-ok-bot', 'ok', NULL),
+        ('conn-err', 'w', 'a-own-err-bot', 'error', NULL),
+        ('conn-gh-ok', 'w', NULL, 'ok', 'github'),
+        ('conn-mail-revoked', 'w', NULL, 'revoked', 'gmail');
+    INSERT INTO space_members (workspace_id, space_id, account_id, role, joined) VALUES
+        ('w', 'sp-clean', 'a-human', 'member', 1),
+        ('w', 'sp-clean', 'a-sender-bot', 'bot', 2),
+        ('w', 'sp-clean', 'a-own-ok-bot', 'bot', 3),
+        ('w', 'sp-err-conn', 'a-sender-bot', 'bot', 1),
+        ('w', 'sp-err-conn', 'a-own-err-bot', 'bot', 2),
+        ('w', 'sp-ext-kind', 'a-ext-kind', 'bot', 1),
+        ('w', 'sp-ext-contact', 'a-ext-contact', 'member', 1),
+        ('w', 'sp-ext-type', 'a-ext-type', 'member', 1);
+";
+
+fn stat_rebuilds_and_foreign_bot_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::channel_spaces::members;
+    use crate::statistics::StatRebuilds;
+
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change", 100))?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change_2", 200))?;
+    f.read(|r| {
+        assert!(StatRebuilds(r).is_pending("w")?);
+        assert_eq!(StatRebuilds(r).pending()?, vec!["w".to_string()]);
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).clear("w"))?;
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+
+    f.write(|w| w.db().batch(FOREIGN_BOT_AND_ADAPTER_SEED_SQL))?;
+    f.read(|r| {
+        assert!(!members::has_foreign_bot(
+            r,
+            "w",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        // Same members queried against another workspace do not match w's healthy connection.
+        assert!(members::has_foreign_bot(
+            r,
+            "w-other",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-err-conn",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-kind",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-contact",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-type",
+            "a-sender-bot"
+        )?);
+        let mut conns = super::super::connections::Connections::new(r);
+        assert!(!conns.has_active_adapter("w", &[])?);
+        assert!(conns.has_active_adapter("w", &["github"])?);
+        assert!(!conns.has_active_adapter("w", &["gmail"])?);
+        assert!(conns.has_active_adapter("w", &["gmail", "github"])?);
+        assert!(!conns.has_active_adapter("w-other", &["github"])?);
+        Ok(())
+    })
+}
+
+#[test]
+fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
+    use super::super::backend::Dialect;
+    use crate::statistics::StatRebuilds;
+
+    let (pending_sql, pending_values) =
+        Dialect::Postgres.render(&crate::statistics::is_pending_query("w"))?;
+    assert!(
+        pending_sql.contains(r#"SELECT 1 FROM "stat_rebuild_pending""#),
+        "expected literal 1 in StatRebuilds::is_pending SQL: {pending_sql}"
+    );
+    assert!(
+        !pending_sql.contains("SELECT $"),
+        "StatRebuilds::is_pending must not bind SELECT parameter on PG: {pending_sql}"
+    );
+    assert_eq!(pending_values.0.len(), 1);
+    assert!(matches!(pending_values.0[0], sea_query::Value::String(_)));
+    for value in &pending_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (bot_sql, bot_values) = Dialect::Postgres.render(
+        &crate::channel_spaces::members::has_foreign_bot_query("w", "sp", "a-sender"),
+    )?;
+    assert!(
+        bot_sql.contains(r#"EXISTS(SELECT 1 FROM "connections""#),
+        "expected literal 1 inside EXISTS subquery in has_foreign_bot SQL: {bot_sql}"
+    );
+    assert!(
+        !bot_sql.contains("SELECT $"),
+        "has_foreign_bot must not bind SELECT parameter on PG: {bot_sql}"
+    );
+    assert_eq!(bot_values.0.len(), 9);
+    assert_eq!(bot_values.0[8], sea_query::Value::BigInt(Some(1)));
+    for value in &bot_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (adapter_sql, adapter_values) = Dialect::Postgres.render(
+        &super::super::connections::has_active_adapter_query("w", &["github", "gmail"]),
+    )?;
+    assert!(
+        adapter_sql.contains(r#"SELECT 1 FROM "connections""#),
+        "expected literal 1 in Connections::has_active_adapter SQL: {adapter_sql}"
+    );
+    assert!(
+        !adapter_sql.contains("SELECT $"),
+        "Connections::has_active_adapter must not bind SELECT parameter on PG: {adapter_sql}"
+    );
+    assert_eq!(adapter_values.0.len(), 5);
+    assert_eq!(adapter_values.0[4], sea_query::Value::BigInt(Some(1)));
+    for value in &adapter_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
+    let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
+    store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).flag("w", "tz_change", 10))?;
+    assert!(store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).clear("w"))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
+
+    let check_conn =
+        Connection::open_in_memory().map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let schema_001 =
+        include_str!("001.sql").replace("BIGINT GENERATED BY DEFAULT AS IDENTITY", "INTEGER");
+    check_conn
+        .execute_batch(&schema_001)
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('w', 'Workspace', 1);
+             INSERT INTO connections (id, workspace_id) VALUES ('c', 'w');",
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch(FOREIGN_BOT_AND_ADAPTER_SEED_SQL)
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    for (table, expected) in [
+        ("parties", 7_i64),
+        ("accounts", 7_i64),
+        ("connections", 5_i64),
+        ("space_members", 8_i64),
+    ] {
+        let count: i64 = check_conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        assert_eq!(count, expected, "unexpected row count in {table}");
+    }
+    let ext_type_row: (String, String, Option<String>) = check_conn
+        .query_row(
+            "SELECT workspace_id, type, contact_kind FROM parties WHERE id = 'p-ext-type'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(ext_type_row, ("w".to_string(), "bot".to_string(), None));
     Ok(())
 }
