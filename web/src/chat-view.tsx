@@ -60,8 +60,14 @@ import { hubBase } from "@/hub"
 
 /** Maximum width of the central conversation column across Steve and IM views. */
 export const CHAT_COLUMN_MAX_W = "max-w-[840px]"
-/** Vertical gap between rows in the main conversation list, leaving room for hover actions/time. */
-const CHAT_ROW_GAP_PX = 28
+/** Rendered height of `MsgActions` (`28px` `.ui-mac__btn` + `2px` `pt-0.5`). */
+const MSG_ACTIONS_HEIGHT_PX = 30
+/** Extra vertical breathing room below an active hover bar so it clears the next row cleanly. */
+const MSG_ACTIONS_CLEARANCE_PX = 6
+/** Single source of truth for vertical gap between main conversation rows (`VirtualList` and outer flex wrapper). */
+const CHAT_ROW_GAP_PX = MSG_ACTIONS_HEIGHT_PX + MSG_ACTIONS_CLEARANCE_PX
+/** Minimum overflow below the viewport (px) to treat the list as scrollable when `scrollTop` is already clamped to `0`. */
+const SCROLLABLE_OVERFLOW_MIN_PX = 2
 
 /* ═════════ 对话 ═════════ */
 /* One compact bar (ST-50): who, Steve's status on avatar/tooltip, channel switcher tabs, and the way to history and Today. */
@@ -72,7 +78,7 @@ const cueLabel = (c: HeroCue): string | null => c === "wary" ? tr("pages:chat.wa
 const PHASES = ["route", "answer", "research", "item", "config", "supplement"] as const
 const doingLabel = (phase: string) => tr(`pages:chat.doing.${(PHASES as readonly string[]).includes(phase) ? phase as (typeof PHASES)[number] : "answer"}`)
 
-export function Hero() {
+function Hero() {
   const S = st.bots.steve
   const name = S?.n ?? "Steve"
   const t = useT()
@@ -317,11 +323,14 @@ const ME_BUBBLE_PADDING_Y_PX = 16
 const CHAT_LINE_HEIGHT_PX = 26
 const CHAT_BLANK_LINE_PX = 12
 const CHAT_MIN_ROW_HEIGHT_PX = 26
+/** Nominal character width budget per line for `estimateMessage` in the 840px column (narrower for 80%-capped owner bubbles). */
+const ME_ESTIMATE_COLUMNS = 60
+const STEVE_ESTIMATE_COLUMNS = 80
 const estimateMessage = ({ m }: { m: Msg }) => {
   // Count hard line breaks and block spacing too. Capping every reply at a
   // small estimate moves the history by whole viewports when a long row lands.
   let height = m.k === "me" ? ME_BUBBLE_PADDING_Y_PX : 0
-  const columns = m.k === "me" ? 60 : 80
+  const columns = m.k === "me" ? ME_ESTIMATE_COLUMNS : STEVE_ESTIMATE_COLUMNS
   for (const line of (m.t ?? "").split("\n")) {
     height += line.trim() ? Math.ceil(line.length / columns) * CHAT_LINE_HEIGHT_PX : CHAT_BLANK_LINE_PX
   }
@@ -598,7 +607,17 @@ export const ChatView = memo(function ChatView() {
     }
     // A scroll begun in the bounded process must never change the outer conversation's follow mode.
     const inProcess = (e: Event) => (e.target as HTMLElement)?.closest?.("[data-chat-process-scroll]")
-    const upward = () => { cancelRestore(); if (el.scrollTop > 0 || gap() >= SCROLL_DRIFT_TOLERANCE_PX) { towardLatest.current = false; leave() } }
+    // Handles every upward-scroll input (wheel, keyboard PageUp/ArrowUp/Home, touch swipe, scrollbar drag).
+    // Also leave follow mode when content overflows even if `scrollTop` is already clamped to 0 (e.g. a passive
+    // compositor wheel or Home key jumping straight to the top before this handler runs); short non-scrollable
+    // chats stay pinned because `gap()` is <= 0.
+    const upward = () => {
+      cancelRestore()
+      if (el.scrollTop > 0 || gap() >= SCROLLABLE_OVERFLOW_MIN_PX) {
+        towardLatest.current = false
+        leave()
+      }
+    }
     const downward = () => { cancelRestore(); towardLatest.current = true; if (!stuck.current && gap() < 40) bottom() }
     let y = 0
     const wheel = (e: WheelEvent) => { if (!inProcess(e)) { if (e.deltaY < 0) upward(); else if (e.deltaY > 0) downward() } }
@@ -734,8 +753,8 @@ export const ChatView = memo(function ChatView() {
       {/* the conversation never scrolls sideways: wide code and tables scroll in their own box, and a pixel too wide here
        * put a horizontal scrollbar line under the messages on every swipe */}
       <div className="relative flex min-h-0 flex-1 flex-col"><div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-none [overflow-anchor:none] outline-none" data-chat-scroll>
-        <div className={cn("mx-auto flex w-full flex-col gap-7 px-4 pb-10 pt-5 sm:px-6", CHAT_COLUMN_MAX_W)} data-chat-messages>
-          {list.length > 0 && <div ref={top} className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
+        <div className={cn("mx-auto flex w-full flex-col px-4 pb-10 pt-5 sm:px-6", CHAT_COLUMN_MAX_W)} style={{ gap: `${CHAT_ROW_GAP_PX}px` }} data-chat-messages>
+          {list.length > 0 && <div ref={top} className="-mb-5 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
             {loading ? <span className="flex items-center gap-2"><Spinner className="size-3.5" />{t("pages:chat.loadingOlder")}</span> : more ? <button type="button" className="hover:text-foreground" onClick={() => void loadOlder()}>{t("pages:chat.older")}</button> : ended && <span>{t("pages:chat.start")}</span>}
           </div>}
           {entries.length > 0 && <ReadingPosition rows={entries}
@@ -788,13 +807,24 @@ function ChatComposer(props: ComponentProps<typeof Composer>) {
 }
 
 const LiveTail = memo(function LiveTail({ memory }: { memory: ProcessMemory }) {
+  const t = useT()
   const mid = useChatLive((s) => s.draft?.mid)
   const working = useChatLive((s) => !!(s.draft || s.live || s.thinking))
   const sending = useChatLive((s) => s.sending)
+  const steveName = st.bots.steve?.n ?? "Steve"
   if (!working && !sending.some((m) => !m.held)) return null
   return <div className="flex flex-col gap-2" data-chat-draft={mid} aria-busy="true">
-    {sending.filter((m) => !m.held).map((m) => <Me key={m.clientId} t={m.t ?? ""} files={m.files} />)}
-    {working && <>{mid && <LiveReply key={mid} mid={mid} />}<LiveSteps memory={memory} /></>}
+    {sending.filter((m) => !m.held).map((m) => (
+      <div key={m.clientId} role="article" aria-label={t("pages:chat.msgBy", { author: t("thread:who.me") })} className="flex flex-col">
+        <Me t={m.t ?? ""} files={m.files} />
+      </div>
+    ))}
+    {working && (
+      <div role="article" aria-label={t("pages:chat.msgBy", { author: steveName })} className="flex min-w-0 flex-col gap-2">
+        {mid && <LiveReply key={mid} mid={mid} />}
+        <LiveSteps memory={memory} />
+      </div>
+    )}
   </div>
 })
 
@@ -832,10 +862,13 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
   const replyTo = m.replyTo && m.replyTo !== previous?.id ? m.replyTo : undefined
   /* an item's report is the card's delivery, folded there; not a second, full copy above it */
   const delivered = !!m.card && !m.cardOnly && !!m.t && m.card.delivery?.text === m.t
+  const steveName = st.bots.steve?.n ?? "Steve"
   if (m.k === "me") {
     return <>
       {dayLabel}
       <div tabIndex={-1}
+        role="article"
+        aria-label={t("pages:chat.msgBy", { author: t("thread:who.me") })}
         className={cn("group/me relative flex flex-col gap-1.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
         data-msg={id} data-flash={lit ? "" : undefined}>
         <QuoteHead id={replyTo} className="self-end" />
@@ -849,6 +882,8 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
   return <>
     {dayLabel}
     <div tabIndex={-1}
+      role="article"
+      aria-label={t("pages:chat.msgBy", { author: steveName })}
       className={cn("group/sm relative flex min-w-0 flex-col gap-2.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
       data-msg={id} data-attention-reply={m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
       <QuoteHead id={replyTo} />

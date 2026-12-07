@@ -415,6 +415,7 @@ export default {
     doing: { route: "正在理解", answer: "正在想", research: "正在查", item: "正在建事项", config: "正在起草改动", supplement: "正在转给事项", reply: "正在回复" },
     idle: "空闲",
     heroStatus: "{{name}} · {{status}}",
+    msgBy: "{{author}} 的消息",
     quote: "引用回复",
     quoteTo: "引用回复，送到 {{item}}",
     makeItem: "做成事项",

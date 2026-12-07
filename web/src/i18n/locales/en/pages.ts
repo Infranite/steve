@@ -415,6 +415,7 @@ export default {
     doing: { route: "Understanding", answer: "Thinking", research: "Looking it up", item: "Creating an item", config: "Drafting changes", supplement: "Passing it to the item", reply: "Replying" },
     idle: "Idle",
     heroStatus: "{{name}} · {{status}}",
+    msgBy: "Message from {{author}}",
     quote: "Quote reply",
     quoteTo: "Quote reply, sent to {{item}}",
     makeItem: "Make an item",

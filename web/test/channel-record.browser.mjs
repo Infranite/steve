@@ -22,6 +22,7 @@ const page1 = [
   chan("cm_short_out", now - 44 * min, "out", "值班小运", "在的，有什么事？", { turn: "s_short", out: { status: "sent", decision: null, error: null } }),
   chan("cm_in1", now - 40 * min, "in", "李雷", "部署挂了怎么办", { turn: "t1", handling: h("answered") }),
   chan("cm_out1", now - 39 * min, "out", "值班小运", "先看部署日志，再按回滚手册处理。", { turn: "s1", out: { status: "sent", decision: null, error: null } }),
+  chan("cm_out_persona", now - 38 * min, "out", "值班小运", "审批通过，已同步值班同学跟进。", { persona_id: "per_0123456789abcdef", on_behalf: "persona", out: { status: "sent", decision: null, error: null } }),
   chan("cm_q1", now - 35 * min, "in", "李雷", "接口超时怎么查", { turn: "tq1", handling: h("answered") }),
   chan("cm_q2", now - 34 * min, "in", "韩梅梅", "数据库连接池满了吗", { turn: "tq2", handling: h("answered") }),
   chan("cm_a1_out", now - 33 * min, "out", "值班小运", "先看网关和上游延迟。", { turn: "sa1", out: { status: "sent", decision: null, error: null } }),
@@ -266,9 +267,13 @@ try {
           headerRight: hr?.right ?? 0,
           tabsTop: tr?.top ?? 0,
           tabsBottom: tr?.bottom ?? 0,
+          tabsRight: tr?.right ?? 0,
           heroBottom: her?.bottom ?? 0,
           railTop: rr?.top ?? 0,
+          railLeft: rr?.left ?? 0,
           railW: rr?.width ?? 0,
+          railScrollW: railEl?.scrollWidth ?? 0,
+          railClientW: railEl?.clientWidth ?? 0,
           railRight: rr?.right ?? 0,
           hasDot: Boolean(dotEl),
         }
@@ -278,7 +283,8 @@ try {
       if (width >= 640) {
         assert.ok(headerGeo.headerH <= 54, `desktop merged header height=${headerGeo.headerH} > 54`)
         assert.ok(headerGeo.tabsTop >= headerGeo.headerTop - 1 && headerGeo.tabsBottom <= headerGeo.headerBottom + 1, `tabs must align inside desktop header: ${JSON.stringify(headerGeo)}`)
-        assert.ok(headerGeo.railW >= 56 && headerGeo.railRight <= headerGeo.headerRight + 1, `rail toggle must not be squeezed: ${JSON.stringify(headerGeo)}`)
+        assert.ok(headerGeo.railW > 0 && headerGeo.railScrollW <= headerGeo.railClientW + 1, `rail toggle must not clip: ${JSON.stringify(headerGeo)}`)
+        assert.ok(headerGeo.tabsRight <= headerGeo.railLeft + 1 && headerGeo.railRight <= headerGeo.headerRight + 1, `rail toggle must not overlap tabs or overflow header: ${JSON.stringify(headerGeo)}`)
         await tabs.locator('[data-channel="steve"]').focus()
         const tabStops = []
         for (let step = 0; step < 3; step += 1) {
@@ -294,17 +300,32 @@ try {
       // every message of the chat by time, each once, as the chat reads: no one here is you, so all on the left
       await page.locator('[data-record="in"][data-msg="cm_ai"]').waitFor()
       assert.equal(await page.locator("[data-im-timeline]").evaluate((el) => getComputedStyle(el).maxWidth), "840px")
-      // human speakers retain avatar and name; Steve's replies render as body text with no avatar/name/bubble
+      // human speakers retain avatar and name; Steve's live & persona replies render as full-width body text with a11y labels
+      assert.equal(await page.locator('[data-msg="cm_in1"]').getAttribute("role"), "article")
+      assert.match(await page.locator('[data-msg="cm_in1"]').getAttribute("aria-label") ?? "", /李雷/)
       assert.match(await page.locator('[data-msg="cm_in1"] [data-im-sender]').innerText(), /李雷/)
       assert.equal(await page.locator('[data-msg="cm_in1"] [data-actor-avatar]').count(), 1)
       assert.match(await page.locator('[data-msg="cm_q2"] [data-im-sender]').innerText(), /韩梅梅/)
       assert.equal(await page.locator('[data-msg="cm_q2"] [data-actor-avatar]').count(), 1)
-      const steveOut = page.locator('[data-msg="cm_out1"]')
-      assert.notEqual(await steveOut.getAttribute("data-im-steve"), null)
-      assert.equal(await steveOut.locator("[data-im-sender]").count(), 0)
-      assert.equal(await steveOut.locator("[data-actor-avatar]").count(), 0)
-      assert.equal(await steveOut.locator("[data-msg-time]").count(), 1)
-      assert.equal(await steveOut.locator("[data-im-bubble]").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)")
+      for (const id of ["cm_out1", "cm_out_persona"]) {
+        const steveRow = page.locator(`[data-msg="${id}"]`)
+        assert.notEqual(await steveRow.getAttribute("data-im-steve"), null)
+        assert.equal(await steveRow.getAttribute("role"), "article")
+        assert.match(await steveRow.getAttribute("aria-label") ?? "", /Steve/)
+        assert.equal(await steveRow.locator("[data-im-sender]").count(), 0)
+        assert.equal(await steveRow.locator("[data-actor-avatar]").count(), 0)
+        assert.equal(await steveRow.locator("[data-msg-time]").count(), 1)
+        assert.equal(await steveRow.locator("[data-im-bubble]").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)")
+      }
+      // Verify IM prose spans full column width without reserving width for the hidden hover strip
+      const imWidthBefore = await page.locator('[data-msg="cm_out1"]').evaluate((el) => {
+        const tl = el.closest("[data-im-timeline]")
+        const tlRect = tl.getBoundingClientRect()
+        const tlRight = tlRect.right - parseFloat(getComputedStyle(tl).paddingRight)
+        const bRect = el.querySelector("[data-im-bubble]").getBoundingClientRect()
+        return { bubbleRight: bRect.right, tlRight }
+      })
+      assert.ok(Math.abs(imWidthBefore.bubbleRight - imWidthBefore.tlRight) <= 2, `Steve IM body must use full column width: ${JSON.stringify(imWidthBefore)}`)
       // #4: cold opening #/c/chan:sp_ops never fires an unfiltered "" list request before badge.connection resolves
       assert.ok(!lists.includes(""), `unexpected unfiltered list request on cold open: ${JSON.stringify(lists)}`)
       // #2: short message's StepsBlock uses full row width instead of squishing to bubble width
@@ -319,7 +340,7 @@ try {
       assert.equal(await page.getByText("部署挂了怎么办", { exact: true }).count(), 1, "a message shows once")
       assert.equal(await page.getByText("先看部署日志，再按回滚手册处理。", { exact: true }).count(), 1, "Steve's answer once")
       const order = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
-      assert.deepEqual(order, ["cm_lunch", "cm_short", "cm_short_out", "cm_in1", "cm_out1", "cm_q1", "cm_q2", "cm_a1_out", "cm_a2_out", "cm_ai", "cm_skip_disc", "cm_item", "cm_wait", "cm_late"])
+      assert.deepEqual(order, ["cm_lunch", "cm_short", "cm_short_out", "cm_in1", "cm_out1", "cm_out_persona", "cm_q1", "cm_q2", "cm_a1_out", "cm_a2_out", "cm_ai", "cm_skip_disc", "cm_item", "cm_wait", "cm_late"])
       assert.deepEqual([...new Set(await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-im-side"))))], ["them"])
       // disclosure interception shows clear localized reason, expandable details (audience, spans, held draft), and deterministic draft action
       const skipLine = page.locator('[data-msg="cm_skip_disc"] [data-handling="skipped"]')
@@ -394,6 +415,20 @@ try {
       assert.equal(await page.locator("[data-record-older]").count(), 0)
       assert.ok(recordQueries.some((q) => q.includes("before_id=cm_lunch") && !q.includes("include_remote")), `expected local before page query: ${JSON.stringify(recordQueries)}`)
       assert.ok(recordQueries.some((q) => q.includes("include_remote=true") && q.includes(`remote_before=${page0[0].created}`)), `expected remote cursor query: ${JSON.stringify(recordQueries)}`)
+      // Hovering cm_out1 reveals [data-im-hover-meta] below the row without narrowing prose or overlapping cm_out_persona
+      await page.locator('[data-msg="cm_out1"]').hover()
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-msg="cm_out1"] [data-im-hover-meta]')).opacity === "1")
+      const imHoverGeo = await page.evaluate(() => {
+        const tl = document.querySelector("[data-im-timeline]")
+        const tlRight = tl.getBoundingClientRect().right - parseFloat(getComputedStyle(tl).paddingRight)
+        const bRect = document.querySelector('[data-msg="cm_out1"] [data-im-bubble]').getBoundingClientRect()
+        const hRect = document.querySelector('[data-msg="cm_out1"] [data-im-hover-meta]').getBoundingClientRect()
+        const nextRect = document.querySelector('[data-msg="cm_out_persona"]').getBoundingClientRect()
+        return { bubbleRight: bRect.right, tlRight, hoverBottom: hRect.bottom, nextTop: nextRect.top }
+      })
+      assert.ok(Math.abs(imHoverGeo.bubbleRight - imHoverGeo.tlRight) <= 2, `IM hover reveal must not narrow body text: ${JSON.stringify(imHoverGeo)}`)
+      assert.ok(imHoverGeo.hoverBottom <= imHoverGeo.nextTop + 1, `IM hover strip must clear next row: ${JSON.stringify(imHoverGeo)}`)
+      await page.mouse.move(0, 0)
       await page.locator('[data-msg="cm_item"] [data-handling-item="ST-12"]').click()
       await page.waitForFunction(() => location.hash === "#/items/ST-12")
       // the platform tab leads to its account's chats, every time; the identity switch to the other account's
@@ -560,7 +595,11 @@ try {
           scrollW: tabsEl.scrollWidth,
           clientW: tabsEl.clientWidth,
           more: tabsEl.getAttribute("data-more") ?? "",
+          tabsRight: tabsEl.getBoundingClientRect().right,
+          railLeft: rr.left,
           railW: rr.width,
+          railScrollW: railEl.scrollWidth,
+          railClientW: railEl.clientWidth,
           railRight: rr.right,
           headerRight: hr.right,
           docOverflow: document.documentElement.scrollWidth > window.innerWidth,
@@ -569,7 +608,8 @@ try {
       assert.ok(geo.headerH <= 54, `overflow header must stay single row, got ${geo.headerH}`)
       assert.ok(geo.scrollW > geo.clientW + 20, `overflow tabs must scroll horizontally: ${JSON.stringify(geo)}`)
       assert.ok(geo.more.includes("end"), `overflow tabs must mark data-more=end: ${JSON.stringify(geo)}`)
-      assert.ok(geo.railW >= 56 && geo.railRight <= geo.headerRight + 1, `overflow must not squeeze right rail toggle: ${JSON.stringify(geo)}`)
+      assert.ok(geo.railW > 0 && geo.railScrollW <= geo.railClientW + 1, `overflow must not clip right rail toggle: ${JSON.stringify(geo)}`)
+      assert.ok(geo.tabsRight <= geo.railLeft + 1 && geo.railRight <= geo.headerRight + 1, `overflow tabs must not squeeze or collide with rail toggle: ${JSON.stringify(geo)}`)
       assert.equal(geo.docOverflow, false, "overflow header must not cause document horizontal scroll")
       assert.deepEqual(errors, [])
       checks++

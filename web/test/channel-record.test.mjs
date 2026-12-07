@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imAuthor, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -37,6 +37,32 @@ test("yours on the right: what you wrote and what Steve sent as you; a bot's mes
   assert.equal(imMine({ direction: "out", on_behalf: "proxy", sender: { name: "李", party_id: null } }, ME), true)
   assert.equal(imMine({ direction: "out", on_behalf: "persona", sender: { name: "值班助手", party_id: null } }, ME), false)
   assert.equal(imMine(im("c", DAY, "me"), null), false, "without knowing who you are nothing is yours")
+})
+
+test("imAuthor and imTimeline classify live, persona, proxy, and incoming records per Hub semantics", () => {
+  const live = { id: "r_live", created: DAY, direction: "out", on_behalf: "none", persona_id: null, text: "live", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
+  const persona = { id: "r_persona", created: DAY + 60_000, direction: "out", on_behalf: "persona", persona_id: "per_0123456789abcdef", text: "drafted", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
+  const proxy = { id: "r_proxy", created: DAY + 120_000, direction: "out", on_behalf: "proxy", persona_id: null, status: "sent", text: "proxied", attachments: [], purged: null, sender: { name: "你", party_id: null } }
+  const incomingOther = im("r_in_other", DAY + 180_000, "ann")
+  const incomingMe = im("r_in_me", DAY + 240_000, "me")
+
+  assert.equal(imAuthor(live, ME), "steve")
+  assert.equal(imAuthor(persona, ME), "steve")
+  assert.equal(imAuthor(proxy, ME), "me")
+  assert.equal(imAuthor(incomingOther, ME), "other")
+  assert.equal(imAuthor(incomingMe, ME), "me")
+
+  const items = imTimeline([live, persona, proxy, incomingOther, incomingMe], ME).filter((x) => x.k === "msg")
+  assert.deepEqual(
+    items.map((x) => ({ id: x.r.id, author: x.author, mine: x.mine, head: x.head, asYou: x.asYou })),
+    [
+      { id: "r_live", author: "steve", mine: false, head: true, asYou: false },
+      { id: "r_persona", author: "steve", mine: false, head: false, asYou: false },
+      { id: "r_proxy", author: "me", mine: true, head: true, asYou: true },
+      { id: "r_in_other", author: "other", mine: false, head: true, asYou: false },
+      { id: "r_in_me", author: "me", mine: true, head: true, asYou: false },
+    ],
+  )
 })
 
 test("a run of one sender has one head; a new sender, a pause or a new day starts another", () => {

@@ -56,17 +56,19 @@ const rememberIdentity = (provider: string, connection: string) => {
 }
 
 const CHANNEL_SCROLL_FADE_PX = 24
+/** Bottom clearance for hover-revealed time/action metadata (`icon-xs` 24px + `pt-0.5` 2px + 2px breathing room) so it never overlaps the following row. */
+const IM_HOVER_META_CLEARANCE_CLS = "mb-7"
 const ACTIVE_CHANNEL_PILL_CLS =
   "bg-[var(--raised)] text-foreground shadow-xs ring-1 ring-inset ring-border/75 dark:ring-border/90"
 
 /** 对话's tabs (#706): Steve, then one per IM platform you see, named `platform · identity`, plus All channels. Links, not a selection:
  *  a tab always leads where it says. `current`: "steve", "all", or the channel account (connection) open now */
-export function ChannelTabs({ channels, current, className }: { channels?: readonly ChannelEntry[]; current: string; className?: string }) {
+export function ChannelTabs({ channels, current }: { channels?: readonly ChannelEntry[]; current: string }) {
   if (!channels?.length) return null
-  return <ChannelTabsTray channels={channels} current={current} className={className} />
+  return <ChannelTabsTray channels={channels} current={current} />
 }
 
-function ChannelTabsTray({ channels, current, className }: { channels: readonly ChannelEntry[]; current: string; className?: string }) {
+function ChannelTabsTray({ channels, current }: { channels: readonly ChannelEntry[]; current: string }) {
   const t = useT()
   const [scrollRef, more] = useScrollMore<HTMLElement>("x")
   useEffect(() => {
@@ -88,7 +90,7 @@ function ChannelTabsTray({ channels, current, className }: { channels: readonly 
     <nav
       ref={scrollRef}
       aria-label={t("thread:conv.channels")}
-      className={cn("flex min-w-0 max-w-full items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden", className)}
+      className="flex min-w-0 max-w-full items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
       data-channel-tabs
       data-more={more}
@@ -773,7 +775,7 @@ function ImConversation({ space, focusMessage, conversation, readingOlderRef, ba
       {closeError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6">{closeError}</p>}
       {stopError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6" data-stop-error>{stopError}</p>}
       <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain" data-chat-scroll>
-        <div className={cn("mx-auto flex w-full flex-col px-4 pb-8 pt-4 sm:px-6", CHAT_COLUMN_MAX_W)} data-im-timeline
+        <div className={cn("mx-auto flex w-full flex-col px-4 pb-10 pt-4 sm:px-6", CHAT_COLUMN_MAX_W)} data-im-timeline
           onClickCapture={(e) => {
             const toggle = (e.target as Element | null)?.closest?.("[data-steps-toggle]")
             if (toggle && toggle.getAttribute("aria-expanded") !== "true") hold()
@@ -840,21 +842,32 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       </div>
     )
   }
-  const { r, mine, head, asYou } = item
-  const isSteve = !mine && r.direction === "out" && !r.sender.party_id && (!r.persona_id || r.persona_id === "steve")
+  const { r, author, mine, head, asYou } = item
+  const isSteve = author === "steve"
   const name = r.sender.name || t("thread:who.someone")
+  const authorLabel = mine ? t("thread:who.me") : isSteve ? (st.bots.steve?.n ?? "Steve") : name
   const href = openable(r.open_url)
   const cardFrame = isStandaloneCardMessage(r)
   const showMeta = isSteve ? (focused || !!r.history) : mine ? (focused || !!r.history) : (head || focused)
+  const hasHoverBar = (isSteve || mine) && (!!href || !showMeta)
   const timeEl = (
     <time className="tabular-nums text-tertiary" dateTime={new Date(r.created).toISOString()} data-msg-time>
       {clock(r.created)}
     </time>
   )
   return (
-    <div className={cn("flex min-w-0 flex-col gap-1", head ? "mt-4" : isSteve ? "mt-2" : "mt-1", focused && "-mx-2.5 rounded-2xl bg-blue/[0.06] px-2.5 py-2 ring-1 ring-blue/35 transition-colors dark:bg-blue/[0.12] dark:ring-blue/45")}
+    <div
+      tabIndex={-1}
+      role="article"
+      aria-label={t("pages:chat.msgBy", { author: authorLabel })}
+      className={cn(
+        "group/im relative flex min-w-0 flex-col gap-1 outline-none",
+        head ? "mt-4" : isSteve ? "mt-2" : "mt-1",
+        hasHoverBar && IM_HOVER_META_CLEARANCE_CLS,
+        focused && "-mx-2.5 rounded-2xl bg-blue/[0.06] px-2.5 py-2 ring-1 ring-blue/35 transition-colors dark:bg-blue/[0.12] dark:ring-blue/45",
+      )}
       data-msg={r.id} data-record={r.direction} data-im-side={mine ? "me" : "them"} data-im-steve={isSteve ? "" : undefined} data-im-focused={focused ? "true" : undefined}>
-      <div tabIndex={-1} className={cn("group/im relative flex min-w-0 outline-none", mine ? "flex-row-reverse gap-2" : isSteve ? "flex-row gap-2" : "flex-row gap-2.5")}>
+      <div className={cn("flex min-w-0", mine ? "flex-row-reverse gap-2" : isSteve ? "flex-row gap-2" : "flex-row gap-2.5")}>
         {!mine && !isSteve && <div className="w-8 shrink-0">{head && <ActorAvatar actor={partyActor({ id: r.sender.party_id, name, avatar: sameOriginPartyAvatar(r.sender.avatar) })} size={32} />}</div>}
         <div className={cn(
           "flex min-w-0 flex-col gap-1",
@@ -886,18 +899,15 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
             <LongFold onExpand={onExpand}><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
           </div>
         </div>
-        {(href || (isSteve && !showMeta) || (mine && !showMeta)) && (
+        {!isSteve && !mine && href && (
           <div className={cn(
             "flex shrink-0 items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover/im:opacity-100 group-focus-within/im:opacity-100",
             last && "[@media(hover:none)]:opacity-100",
-            isSteve ? "self-start pt-1" : mine ? "self-end pb-1" : cn(head ? "mt-6" : "mt-1", "self-start"),
+            cn(head ? "mt-6" : "mt-1", "self-start"),
           )}>
-            {(isSteve || mine) && !showMeta && (
-              <span className="type-footnote">{timeEl}</span>
-            )}
-            {href && <Button variant="ghost" size="icon-xs" title={openInSourceAppLabel(r.open_provider ?? provider, href)} aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
+            <Button variant="ghost" size="icon-xs" title={openInSourceAppLabel(r.open_provider ?? provider, href)} aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
               className="text-tertiary"
-              onClick={() => openInApp(href)} data-open-in-app><ExternalLinkIcon /></Button>}
+              onClick={() => openInApp(href)} data-open-in-app><ExternalLinkIcon /></Button>
           </div>
         )}
       </div>
@@ -907,6 +917,25 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
           {!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} spaceId={spaceId} connectionId={connectionId} onReload={onReload} onStop={onStop ? () => onStop(r) : undefined} stopping={stopping} />}
           {r.out && <ImOutStatus out={r.out} side={mine ? "end" : "start"} />}
           {answer && <div className={cn("w-full min-w-0 pt-0.5", !isSteve && "max-w-[640px]")} data-im-process><StepsBlock m={answer} memory={memory} /></div>}
+        </div>
+      )}
+      {hasHoverBar && (
+        <div
+          className={cn(
+            "pointer-events-none absolute top-full right-0 flex items-center gap-1 pt-0.5 opacity-0 transition-opacity [&_button]:pointer-events-auto focus-within:opacity-100 group-hover/im:opacity-100 group-focus-within/im:opacity-100",
+            focused && "right-2.5",
+            last && "[@media(hover:none)]:opacity-100",
+          )}
+          data-im-hover-meta
+        >
+          {!showMeta && (
+            <span className="type-footnote">{timeEl}</span>
+          )}
+          {href && (
+            <Button variant="ghost" size="icon-xs" title={openInSourceAppLabel(r.open_provider ?? provider, href)} aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
+              className="text-tertiary"
+              onClick={() => openInApp(href)} data-open-in-app><ExternalLinkIcon /></Button>
+          )}
         </div>
       )}
     </div>
