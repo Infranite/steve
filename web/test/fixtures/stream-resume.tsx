@@ -1,5 +1,5 @@
 import { createElement } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { getTranscript, useTranscript } from "../../src/data/transcript"
 import { hubSubs, loadItem, start, useStore } from "../../src/store"
 
@@ -13,5 +13,5 @@ window.__transcript = () => getTranscript("s1")?.turns.flatMap((turn) => turn.ev
 function TranscriptWatcher() { useStore(); useTranscript("s1"); return null }
 window.__load = async () => {
   await loadItem("ST-1"); await loadItem("ST-2")
-  createRoot(document.getElementById("root")!).render(createElement(TranscriptWatcher))
+  await mountFixture(createElement(TranscriptWatcher))
 }

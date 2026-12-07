@@ -366,6 +366,53 @@ jobs:
             ~/.cargo/git
             hub-rs/target/debug
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  rust-lint:
+    name: rust-lint (ubuntu-22.04)
+    needs: changes
+    # Skip on release-notes-only changes (`skip=true`) or PRs that touch no Rust-affecting paths (`rust=false`).
+    # `main` pushes and `merge_group` always run it unless `skip=true`.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: 'symbols'
+      CARGO_PROFILE_TEST_STRIP: 'symbols'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-rust-toolchain
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      # Separate from `rust-deps-*` so `rust-build-linux` stays the single writer for that cache.
+      # `cargo clippy --all-targets` stores `.rmeta` and clippy stamps under `hub-rs/target/debug`.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: clippy-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-
+      - name: Always lint workspace packages from this checkout
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - name: Rust clippy (--workspace --all-targets --no-deps)
+        id: rust-clippy
+        run: cargo clippy --locked --manifest-path hub-rs/Cargo.toml --workspace --all-targets --no-deps
+      - name: Keep only dependency artifacts in the cache
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-clippy.outcome == 'success' && steps.clippy-cache.outputs.cache-hit != 'true' }}
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-clippy.outcome == 'success' && steps.clippy-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: ${{ steps.clippy-cache.outputs.cache-primary-key }}
   rust-build-macos:
     name: rust-build (macos-15)
     needs: [changes, rust-plan]
@@ -1073,7 +1120,7 @@ jobs:
     # Always runs, so a cancelled run reports a failed gate: branch rules take a skipped required check
     # as passed. A superseded run's failure stays on its own commit and never touches the newer one's.
     if: ${{ always() }}
-    needs: [changes, scripts, web-build, web, browser-extended, rust-plan, rust-build-linux, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos, apple, postgres-contract, release-check]
+    needs: [changes, scripts, web-build, web, browser-extended, rust-plan, rust-build-linux, rust-lint, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos, apple, postgres-contract, release-check]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1088,7 +1135,7 @@ jobs:
           results = json.loads(os.environ['RESULTS'])
           expected = {
               'changes', 'scripts', 'web-build', 'web', 'browser-extended', 'rust-plan',
-              'rust-build-linux', 'rust-build-macos',
+              'rust-build-linux', 'rust-lint', 'rust-build-macos',
               'rust-test-linux', 'rust-test-macos',
               'rust-linux', 'rust-macos',
               'apple', 'postgres-contract', 'release-check',
@@ -1105,7 +1152,7 @@ jobs:
                   assert results.pop(job)['result'] in ('success', 'skipped'), results
           # Release-notes-only changes after a passed base push run may skip all heavy jobs (including `web-build` and `web`).
           if changes['result'] == 'success' and outputs.get('skip') == 'true':
-              for job in ('web-build', 'web', 'browser-extended', 'rust-build-linux', 'rust-build-macos',
+              for job in ('web-build', 'web', 'browser-extended', 'rust-build-linux', 'rust-lint', 'rust-build-macos',
                           'rust-test-linux', 'rust-test-macos', 'rust-linux', 'rust-macos',
                           'apple', 'postgres-contract', 'release-check'):
                   if job in results:
@@ -1115,7 +1162,7 @@ jobs:
               # `main` pushes and `merge_group` always require full Rust, PostgreSQL, Apple, release-check, `web-build`, and `web`.
               if event_name == 'pull_request' and changes['result'] == 'success':
                   if outputs.get('rust') == 'false':
-                      for job in ('rust-build-linux', 'rust-test-linux', 'rust-linux'):
+                      for job in ('rust-build-linux', 'rust-lint', 'rust-test-linux', 'rust-linux'):
                           assert results.pop(job)['result'] in ('success', 'skipped'), results
                   if outputs.get('postgres') == 'false':
                       assert results.pop('postgres-contract')['result'] in ('success', 'skipped'), results

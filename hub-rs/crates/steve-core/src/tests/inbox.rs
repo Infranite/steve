@@ -195,7 +195,16 @@ async fn promoting_a_message_from_another_workspace_is_refused() {
             .to_string(),
         "这条消息不能转成事项"
     );
-    let plain = k.db().message_add(WS, "steve", "x", None, None).unwrap();
+    let plain = k
+        .db()
+        .message_add(
+            WS,
+            "steve",
+            "x",
+            None,
+            Some(&json!({"notice": {"kind": "system", "level": "info", "ref": "ntc_test"}})),
+        )
+        .unwrap();
     assert!(k.core.promote(WS, &plain, None).await.is_err());
 }
 

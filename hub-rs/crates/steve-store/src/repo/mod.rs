@@ -8,7 +8,7 @@ mod bots;
 mod catalog;
 mod core;
 mod decisions;
-pub(crate) use decisions::message_statement;
+pub(crate) use decisions::{message_statement, validate_message_insert};
 mod dependency_waits;
 pub mod feed;
 mod files;

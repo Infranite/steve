@@ -1,5 +1,5 @@
 import { fixtureItemDetail, fixtureRawBot, fixtureShell, seedItems, seedSessions } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api, type REvent, type RItemDetail, type Shell } from "../../src/api"
@@ -52,4 +52,4 @@ seedSessions(Object.fromEntries(sessions.map((s) => [s.id, { item: s.item_id ?? 
 seedItems([{ id: "ST-7", t: "推送分支并发布", st: done ? "wait" : "run", b: "dev", src: ["对话", "thread"], plan: [["推送", 0]], created: m(0), updated: m(20) }])
 void refresh()
 function Fixture() { useStore(); return <TooltipProvider><SidebarProvider><main className="w-full"><ItemView id="ST-7" /></main><Toaster /></SidebarProvider></TooltipProvider> }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

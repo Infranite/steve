@@ -1,5 +1,5 @@
 import { StrictMode, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { Composer } from "../../src/composer"
@@ -39,4 +39,4 @@ function Fixture() {
     </TooltipProvider>
   )
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

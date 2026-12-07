@@ -90,9 +90,6 @@ impl Core for NoopCore {
     async fn resume_item(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn post_steve_message(&self, _ws: &str, _text: &str, _meta: Value) -> Result<(), String> {
-        Ok(())
-    }
     async fn digest_text(&self, _ws: &str) -> Result<String, String> {
         Ok(String::new())
     }
