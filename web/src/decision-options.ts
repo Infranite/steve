@@ -6,6 +6,8 @@
 export const OPTION_IDS = {
   chan_message: ["send_draft", "instruct", "verbatim", "to_item", "done", "yes", "no", "rewrite", "retry", "discard", "sent"],
   wf_run: ["retry", "revise", "cancel", "single_session", "add_budget"],
+  project_node_access_alert: ["recheck", "unbind"],
+  project_node_binding_proposal: ["confirm", "reject"],
 } as const satisfies Record<string, readonly string[]>
 
 /** the subject's options are ids with labels of their own */

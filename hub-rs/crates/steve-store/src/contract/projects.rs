@@ -404,6 +404,155 @@ pub fn remove_binding(w: &mut W<'_>, ws: &str, project_id: &str, node_id: &str) 
     }
 }
 
+/// Binding + project metadata due for periodic background repository access verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueProjectBindingCheck {
+    pub binding: ProjectNodeBinding,
+    pub project_name: String,
+    pub project_kind: String,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
+}
+
+/// Access verification facts persisted after one Node `check_repo_access` probe.
+#[derive(Debug, Clone)]
+pub struct UpdateProjectNodeBindingAccess<'a> {
+    pub workspace_id: &'a str,
+    pub project_id: &'a str,
+    pub node_id: &'a str,
+    pub status: ProjectNodeBindingStatus,
+    pub path: Option<&'a str>,
+    pub access_status: ProjectNodeAccessStatus,
+    pub access_reason: Option<ProjectNodeAccessReason>,
+    pub access_detail: Option<&'a str>,
+    pub verified_at: Option<i64>,
+    pub next_check_at: Option<i64>,
+    pub decision_id: Option<&'a str>,
+}
+
+/// Earliest `next_check_at` timestamp (ms) among non-archived `active` or `invalid` bindings.
+/// Returns `Some(0)` when any eligible binding has never been scheduled (`next_check_at IS NULL`).
+pub fn next_due_check_at(c: &mut impl Read) -> Result<Option<i64>> {
+    let mut active_or_invalid = Query::select();
+    active_or_invalid
+        .expr(Expr::cust("MIN(COALESCE(b.next_check_at, 0))"))
+        .from_as("project_node_bindings", "b")
+        .join_as(
+            JoinType::InnerJoin,
+            "projects",
+            "p",
+            Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+        )
+        .and_where(Expr::col(("p", "archived")).eq(0_i64))
+        .and_where(Expr::col(("b", "status")).is_in([
+            ProjectNodeBindingStatus::Active.as_str(),
+            ProjectNodeBindingStatus::Invalid.as_str(),
+        ]));
+    c.one(&active_or_invalid, |r| r.get::<Option<i64>>(0))
+        .map(Option::flatten)
+}
+
+/// Up to `limit` non-archived `active`/`invalid` bindings whose `next_check_at` is `NULL` or
+/// `<= now_ms`, ordered oldest-due first.
+pub fn due_bindings_for_check(
+    c: &mut impl Read,
+    now_ms: i64,
+    limit: u64,
+) -> Result<Vec<DueProjectBindingCheck>> {
+    let mut select = Query::select();
+    for col in BINDING_COLUMNS {
+        select.column(("b", col));
+    }
+    select
+        .columns([
+            ("p", "name"),
+            ("p", "kind"),
+            ("p", "remote_url"),
+            ("p", "default_branch"),
+        ])
+        .from_as("project_node_bindings", "b")
+        .join_as(
+            JoinType::InnerJoin,
+            "projects",
+            "p",
+            Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+        )
+        .and_where(Expr::col(("p", "archived")).eq(0_i64))
+        .and_where(Expr::col(("b", "status")).is_in([
+            ProjectNodeBindingStatus::Active.as_str(),
+            ProjectNodeBindingStatus::Invalid.as_str(),
+        ]))
+        .and_where(
+            Expr::col(("b", "next_check_at"))
+                .is_null()
+                .or(Expr::col(("b", "next_check_at")).lte(now_ms)),
+        )
+        .order_by_expr(Expr::cust("COALESCE(b.next_check_at, 0)"), Order::Asc)
+        .order_by(("b", "project_id"), Order::Asc)
+        .order_by(("b", "node_id"), Order::Asc)
+        .limit(limit);
+    c.all(&select, |r| {
+        Ok(DueProjectBindingCheck {
+            binding: binding_from_row(r)?,
+            project_name: r.get(16)?,
+            project_kind: r.get(17)?,
+            remote_url: r.get(18)?,
+            default_branch: r.get(19)?,
+        })
+    })
+}
+
+/// Look up one binding in `ws` linked to `decision_id`.
+pub fn binding_by_decision(
+    c: &mut impl Read,
+    ws: &str,
+    decision_id: &str,
+) -> Result<Option<ProjectNodeBinding>> {
+    c.one(
+        Query::select()
+            .columns(BINDING_COLUMNS)
+            .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("decision_id").eq(decision_id)),
+        binding_from_row,
+    )
+}
+
+/// Update deterministic access verification facts on an existing binding and emit
+/// `ConfigEvent::Project`. Returns `None` if the binding row was removed concurrently.
+pub fn update_binding_access(
+    w: &mut W<'_>,
+    input: &UpdateProjectNodeBindingAccess<'_>,
+) -> Result<Option<ProjectNodeBinding>> {
+    let ts = now();
+    let mut update = Query::update();
+    update
+        .table("project_node_bindings")
+        .value("status", input.status.as_str())
+        .value("access_status", input.access_status.as_str())
+        .value("access_reason", input.access_reason.map(|r| r.as_str()))
+        .value("access_detail", input.access_detail)
+        .value("verified_at", input.verified_at)
+        .value("next_check_at", input.next_check_at)
+        .value("decision_id", input.decision_id)
+        .value("updated", ts)
+        .and_where(Expr::col("workspace_id").eq(input.workspace_id))
+        .and_where(Expr::col("project_id").eq(input.project_id))
+        .and_where(Expr::col("node_id").eq(input.node_id));
+    if let Some(path) = input.path {
+        update.value("path", path);
+    }
+    let changed = w.exec(&update)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    w.emit(ConfigEvent::Project {
+        ws: input.workspace_id.into(),
+        id: input.project_id.into(),
+    });
+    binding(w, input.workspace_id, input.project_id, input.node_id)
+}
+
 /// The columns of a project this module reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectBrief {
@@ -413,6 +562,7 @@ pub struct ProjectBrief {
     pub archived: bool,
     pub device_id: String,
     pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 /// A project in a workspace.
@@ -426,6 +576,7 @@ pub fn project(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<ProjectBr
                 "archived",
                 "device_id",
                 "remote_url",
+                "default_branch",
             ])
             .from("projects")
             .and_where(Expr::col("id").eq(id))
@@ -438,6 +589,7 @@ pub fn project(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<ProjectBr
                 archived: r.get::<i64>(3)? != 0,
                 device_id: r.get(4)?,
                 remote_url: r.get(5)?,
+                default_branch: r.get(6)?,
             })
         },
     )

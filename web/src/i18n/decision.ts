@@ -100,6 +100,15 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "project_node_access_alert": return t("views:decision.projectNodeAccessAlert", {
+      project: prompt.project_name,
+      node: prompt.node_name,
+      reason: prompt.reason,
+    })
+    case "project_node_binding_proposal": return t("views:decision.projectNodeBindingProposal", {
+      project: prompt.project_name,
+      node: prompt.node_name,
+    })
     case "health_alert": {
       const d = prompt.detail
       switch (d.kind) {

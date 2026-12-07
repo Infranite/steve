@@ -47,6 +47,8 @@ export default {
   option: {
     chan_message: { send_draft: "Send this draft", instruct: "Tell it how to reply", verbatim: "Send as written", to_item: "Make it an item", done: "Leave it", yes: "Approve and send", no: "Don't send", rewrite: "Rewrite, then show me", retry: "Send again", discard: "Don't send it", sent: "It went out" },
     wf_run: { retry: "Retry this step", revise: "Revise script", cancel: "Cancel workflow", single_session: "Run as single session", add_budget: "Add budget" },
+    project_node_access_alert: { recheck: "Re-verify access", unbind: "Unbind Node" },
+    project_node_binding_proposal: { confirm: "Verify and bind", reject: "Reject" },
   },
   rel: {
     releasing: "Approved, releasing now. You'll be notified when it's done",
@@ -111,6 +113,8 @@ export default {
     health_alert: { reclaim_disk: "Reclaimed idle build caches", recheck: "Re-checked system health", dismiss: "Dismissed for now; will alert again if it worsens or recurs" },
     chan_message: { yes: "Approved, will be sent shortly", no: "Not sent, this one is closed", rewrite: "Rewriting it; you'll see it again", send_draft: "Checked first; sent shortly if nothing may leak, otherwise shown to you again", instruct: "OK, drafting it your way; you'll see it first", verbatim: "Approved, your words go out shortly", to_item: "Making it an item", done: "OK, leaving this one", retry: "Sending it again", discard: "Not sent, this one is closed", sent: "Marked as sent" },
     wf_run: { retry: "Retrying workflow step", revise: "Waiting for a revised script", cancel: "Workflow cancelled", single_session: "Switched to single-session execution", add_budget: "Added workflow budget and resumed" },
+    project_node_access_alert: { recheck: "Access verified, binding restored", unbind: "Unbound this Node" },
+    project_node_binding_proposal: { confirm: "Binding verified and activated", reject: "Binding proposal rejected" },
     any: { wait: "Waiting for quota recovery", pass: "Accepted, item done", rework: "Sent back for rework", yes: "Confirmed", no: "Handled", continue: "Let it continue", delivered: "Delivery confirmed and accepted", look: "Paused, waiting for you", tosteve: "Handed to Steve", drop: "Dropped", deny: "Denied" },
     confirmYes: "Confirmed",
     confirmNo: "Noted: not right",

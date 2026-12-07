@@ -1537,6 +1537,8 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
+  project_node_access_alert: OPTION_IDS.project_node_access_alert,
+  project_node_binding_proposal: OPTION_IDS.project_node_binding_proposal,
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {

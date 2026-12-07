@@ -20,7 +20,7 @@ import { ChannelConversationLinks } from "@/channels/open-in-app"
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
-import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
+import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
 import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
@@ -325,6 +325,13 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       answer: (a) => pick(a, { yes: () => act("yes"), rewrite: () => act("rewrite") }, (x) => act("no", x || undefined)),
     }
   }
+  if (w.type === "propose" && hasOptionIds(w.subject)) {
+    const opts = w.options.filter((o) => optionKey(w.subject, o))
+    return {
+      d: { ...base, options: opts.map((o) => opt(o, optionLabel(w.subject, o), { "data-option": o })), own: false },
+      answer: (a) => typeof a === "object" && a.option && opts.includes(a.option) && act(a.option),
+    }
+  }
   if (w.type === "propose") {
     const yesLabel = w.subject === GITHUB_CI_RERUN
       ? tr("views:decision.ciSuggestedAction.rerun_failed_jobs")
@@ -359,10 +366,13 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       options: w.options.filter((o) => o !== "rewrite").map((o) => opt(o, o === "retry" && w.options.includes("rewrite") ? tr("core:sendRecovery.retry") : optionLabel(w.subject, o), { "data-fail": o })), own: false },
     answer: (a) => typeof a === "object" && a.option && w.options.includes(a.option) && a.option !== "rewrite" && act(a.option),
   }
-  if (w.type === "fail" && hasOptionIds(w.subject)) return {
-    /* a module's failure card (a reply that didn't go out): its own options, in the Hub's order, each by its label */
-    d: { ...base, options: w.options.map((o) => opt(o, optionLabel(w.subject, o), { "data-fail": o })), own: false },
-    answer: (a) => typeof a === "object" && a.option && act(a.option),
+  if (w.type === "fail" && hasOptionIds(w.subject)) {
+    /* a module/domain failure card with declared option ids: render each recognized option id by its label */
+    const opts = w.options.filter((o) => optionKey(w.subject, o))
+    return {
+      d: { ...base, options: opts.map((o) => opt(o, optionLabel(w.subject, o), { "data-fail": o })), own: false },
+      answer: (a) => typeof a === "object" && a.option && opts.includes(a.option) && act(a.option),
+    }
   }
   if (w.type === "fail") {
     const botOpts = w.options.filter((o) => o.startsWith("bot:"))

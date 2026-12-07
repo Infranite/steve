@@ -703,6 +703,8 @@ impl Core {
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
                 | crate::workflow_run::WF_RUN_SUBJECT
+                | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+                | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
             .store()
             .store()
@@ -730,6 +732,16 @@ impl Core {
             .filter(|d| d.workspace_id == caller.ws)
             .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
         self.check_decision_caller_permission(caller, &d)?;
+        if matches!(
+            d.subject_type.as_str(),
+            steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+                | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
+        ) {
+            return Err(CoreError::Status(
+                409,
+                "project node binding decisions require live hub access verification".into(),
+            ));
+        }
         let revision = revision.unwrap_or(d.revision);
         if d.revision != revision {
             return Err(CoreError::Status(

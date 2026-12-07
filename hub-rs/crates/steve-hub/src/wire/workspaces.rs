@@ -293,6 +293,16 @@ impl Workspaces {
         self.local.as_ref().map(|l| l.node.node())
     }
 
+    /// Underlying store handle for workspace-scoped services.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Remote Node fleet handle, when enabled.
+    pub fn fleet(&self) -> Option<&Arc<NodeFleet>> {
+        self.fleet.as_ref()
+    }
+
     /// The local Node's roots as the Hub configures them now (what [`Workspaces::refresh_roots`]
     /// gives it). [`PlacementError::LocalOff`] without a local Node.
     pub fn local_roots(&self) -> Result<Vec<HostRoot>, PlacementError> {

@@ -73,6 +73,8 @@ export default {
     workflowBudgetExhausted: "Workflow cycle budget exhausted ({{scope}}: {{used}}/{{limit}}). Choose whether to add budget, cancel, or take over in a single session.",
     workflowReviewBlocked: "Workflow did not pass independent final review ({{reason}}). Run an independent review or decide how to proceed.",
     workflowSingleSessionOverride: "Confirm skipping the workflow and switching to single-session delivery?",
+    projectNodeAccessAlert: "Node {{node}} lost repository access to project {{project}} ({{reason}}). Recheck after fixing permissions or unbind the Node.",
+    projectNodeBindingProposal: "Bind project {{project}} to Node {{node}}? Steve will verify repository access before activating.",
     healthAlert: {
       localHost: "This machine",
       ageSecs: "{{count}}s",

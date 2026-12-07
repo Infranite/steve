@@ -84,3 +84,31 @@ test("every WfDecisionChoice in workflow_run.rs has a label in zh-CN and en", ()
     }
   }
 })
+
+test("every project node alert and proposal option in steve-types has a label in zh-CN and en", () => {
+  const src = readFileSync(new URL("../../hub-rs/crates/steve-types/src/projects.rs", import.meta.url), "utf8")
+  for (const [constName, subject] of [
+    ["PROJECT_NODE_ACCESS_ALERT_OPTIONS", "project_node_access_alert"],
+    ["PROJECT_NODE_BINDING_PROPOSAL_OPTIONS", "project_node_binding_proposal"],
+  ]) {
+    const m = new RegExp(`pub const ${constName}: \\[&str; \\d+\\] = \\[([^\\]]*)\\];`).exec(src)
+    assert.ok(m, `found ${constName} in steve-types/src/projects.rs`)
+    const ids = m[1].split(",").map((x) => x.trim().replace(/^"|"$/g, "")).filter(Boolean)
+    assert.ok(ids.length >= 2, `${constName} options: ${ids}`)
+    assert.equal(hasOptionIds(subject), true, `${subject} is registered in OPTION_IDS`)
+    assert.deepEqual([...OPTION_IDS[subject]], ids, `${subject} OPTION_IDS matches Rust constants`)
+    for (const id of ids) {
+      const key = optionKey(subject, id)
+      assert.ok(key, `${subject} option "${id}" is listed in decision-options.ts`)
+      for (const [lang, l] of [["zh-CN", zh], ["en", en]]) {
+        const s = label(l, key)
+        assert.equal(typeof s, "string", `${lang} ${key}`)
+        assert.ok(s.trim() && s !== id, `${lang} ${key} is words, not the id: ${s}`)
+        const decidedKey = `core:decided.${subject}.${id}`
+        const decidedStr = label(l, decidedKey)
+        assert.equal(typeof decidedStr, "string", `${lang} ${decidedKey}`)
+        assert.ok(decidedStr.trim(), `${lang} ${decidedKey}`)
+      }
+    }
+  }
+})

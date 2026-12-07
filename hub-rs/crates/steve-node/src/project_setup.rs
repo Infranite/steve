@@ -241,14 +241,24 @@ impl DirBoundary {
         }
     }
 
-    fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
+    pub(crate) fn nearest_existing_canonical_with_tail(path: &Path) -> Option<(PathBuf, PathBuf)> {
         let mut cur = path;
+        let mut tail = Vec::new();
         loop {
             if let Ok(canon) = cur.canonicalize() {
-                return Some(canon);
+                let mut effective = canon.clone();
+                for seg in tail.iter().rev() {
+                    effective.push(seg);
+                }
+                return Some((canon, effective));
             }
+            tail.push(cur.file_name()?.to_os_string());
             cur = cur.parent()?;
         }
+    }
+
+    pub(crate) fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
+        Self::nearest_existing_canonical_with_tail(path).map(|(anc, _)| anc)
     }
 }
 

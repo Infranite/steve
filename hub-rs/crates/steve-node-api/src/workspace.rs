@@ -1145,6 +1145,151 @@ pub struct McpStdioSweepRequest {
     pub live: Vec<(String, i64)>,
 }
 
+/// Target verified by [`crate::WorkspaceExecutor::check_repo_access`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RepoAccessTarget {
+    /// Existing checkout directory on the Node; must stay inside allowed read-write roots and
+    /// never point at sensitive host directories or symlinked `.git`.
+    Directory {
+        path: String,
+        /// When true, also verify the directory is a readable Git repository.
+        #[serde(default)]
+        require_git: bool,
+    },
+    /// Remote Git repository verified with read-only, non-interactive `git ls-remote` from this
+    /// Node's authentication context.
+    RemoteGit {
+        remote_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+
+/// Request payload for `workspace.check_repo_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRepoAccessRequest {
+    pub target: RepoAccessTarget,
+}
+
+/// Deterministic access verification verdict returned by a Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoAccessOutcome {
+    Verified,
+    Denied,
+    Error,
+}
+
+impl RepoAccessOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Denied => "denied",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Machine-readable reason returned when `workspace.check_repo_access` does not verify access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoAccessFailureCode {
+    AuthFailed,
+    RepoNotFound,
+    DirMissing,
+    OutsideRoots,
+    NodeExecDisabled,
+    GitUnavailable,
+    NetworkError,
+    Timeout,
+    InvalidTarget,
+    Unknown,
+}
+
+impl RepoAccessFailureCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthFailed => "auth_failed",
+            Self::RepoNotFound => "repo_not_found",
+            Self::DirMissing => "dir_missing",
+            Self::OutsideRoots => "outside_roots",
+            Self::NodeExecDisabled => "node_exec_disabled",
+            Self::GitUnavailable => "git_unavailable",
+            Self::NetworkError => "network_error",
+            Self::Timeout => "timeout",
+            Self::InvalidTarget => "invalid_target",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Deterministic access verification fact returned by `workspace.check_repo_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRepoAccessResponse {
+    pub outcome: RepoAccessOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RepoAccessFailureCode>,
+    /// Static, credential-free diagnostic detail safe to store and display to operators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Canonicalized directory path on this Node (populated for verified `Directory` targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// True when the verified target is a readable Git repository.
+    #[serde(default)]
+    pub is_git: bool,
+    /// Verified branch or remote default branch name when discovered (`ls-remote --symref`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+impl CheckRepoAccessResponse {
+    pub fn verified_dir(resolved_path: String, is_git: bool) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Verified,
+            reason: None,
+            detail: None,
+            resolved_path: Some(resolved_path),
+            is_git,
+            default_branch: None,
+        }
+    }
+
+    pub fn verified_remote(default_branch: Option<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Verified,
+            reason: None,
+            detail: None,
+            resolved_path: None,
+            is_git: true,
+            default_branch,
+        }
+    }
+
+    pub fn denied(reason: RepoAccessFailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Denied,
+            reason: Some(reason),
+            detail: Some(detail.into()),
+            resolved_path: None,
+            is_git: false,
+            default_branch: None,
+        }
+    }
+
+    pub fn error(reason: RepoAccessFailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Error,
+            reason: Some(reason),
+            detail: Some(detail.into()),
+            resolved_path: None,
+            is_git: false,
+            default_branch: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
