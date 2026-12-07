@@ -372,8 +372,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/178.sql"),
     // 179: record whether a pending attempt cancellation waits until session/prompt is written.
     include_str!("../migrations/179.sql"),
-    // 180: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    // 180: per-Node Hub-enforced upgrade download rate limit and cancelled pre-switch phase.
     include_str!("../migrations/180.sql"),
+    // 181: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    include_str!("../migrations/181.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -48,7 +48,7 @@ pub struct InstallDraft {
 
 fn refused_message(err: &Refused) -> String {
     match err {
-        Refused::NotFound(m) | Refused::Rule(_, m) => m.clone(),
+        Refused::NotFound(m) | Refused::Rule(_, m) | Refused::Coded(_, _, m) => m.clone(),
         Refused::Connection(e) => e.to_string(),
     }
 }

@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use steve_store::{Store, StoreError};
 
 pub use fleet::{LinkAttempt, LinkFailure, LinkFailureDiscardReason, LinkSnapshot, NodeFleet};
@@ -317,6 +317,11 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
             get(upgrade::get_default).put(upgrade::put_default),
         )
         .route("/nodes/{id}/upgrade", post(upgrade::start))
+        .route("/nodes/{id}/upgrade/cancel", post(upgrade::cancel))
+        .route(
+            "/nodes/{id}/upgrade/rate-limit",
+            put(upgrade::put_rate_limit),
+        )
         .route("/nodes/{id}/upgrade/switch", post(upgrade::switch_now))
         .route("/nodes/{id}/remove", post(removal::start))
         .route(

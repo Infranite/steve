@@ -1,17 +1,17 @@
-//! 180: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+//! 181: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
 
 use rusqlite::{Connection, params};
 use steve_store::{NoPublisher, Store, approval, db};
 
 #[test]
-fn migration_180_adds_preauth_defaults_and_plugin_install_effects_table() {
-    let migration_sql = include_str!("../migrations/180.sql");
+fn migration_181_adds_preauth_defaults_and_plugin_install_effects_table() {
+    let migration_sql = include_str!("../migrations/181.sql");
     let before = db::MIGRATIONS
         .iter()
         .position(|sql| *sql == migration_sql)
-        .expect("180.sql registered in db::MIGRATIONS");
+        .expect("181.sql registered in db::MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_180.sqlite3");
+    let path = dir.path().join("steve_181.sqlite3");
     db::testkit::migrate_to(&path, before).unwrap();
 
     {
@@ -89,8 +89,6 @@ fn migration_180_adds_preauth_defaults_and_plugin_install_effects_table() {
     // Reopening Store is idempotent and preserves existing data.
     let reopened = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
-    let reopened_policy = reopened
-        .read(|r| approval::policy(r, "default"))
-        .unwrap();
+    let reopened_policy = reopened.read(|r| approval::policy(r, "default")).unwrap();
     assert_eq!(reopened_policy, default_policy);
 }
