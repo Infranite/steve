@@ -51,7 +51,7 @@ const NEW_TABLES: [(&str, i64); 42] = [
     ("task_channel_bindings", 164),
     ("channel_proactive_outbox", 164),
     ("member_settings", 172),
-    ("item_proposals", 183),
+    ("item_proposals", 184),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -295,7 +295,7 @@ fn rerunning_the_module_migrations_changes_nothing() {
     // Historical module migrations are directly repeatable, except:
     // - 012 (index 11) rebuilds `spaces` to its v12 column list, which would drop columns added by
     //   later migrations (e.g. 160, 161, 162);
-    // - 019 (index 18) runs DML referencing `space_settings.muted`, which migration 183 retired
+    // - 019 (index 18) runs DML referencing `space_settings.muted`, which migration 184 retired
     //   (019's merge behavior is verified at its historical schema version by `tests/migration_019.rs`);
     // - 034 (index 33) contains one-shot ALTERs.
     // Their replay protection is the runner's schema_version transaction, exercised below.

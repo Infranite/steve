@@ -17,6 +17,10 @@ use steve_modules::contacts::{self, PartyHooks};
 use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, call, caller};
 use steve_modules::{ApiError, Caller};
 use steve_store::testkit::modules::accounts as fixtures;
+use steve_types::{
+    AvatarRef, DecisionPrompt, DecisionStatus, MergePartyCard, MergeProposalReason,
+    PartyMergePrompt,
+};
 
 struct TestGmailProvider;
 
@@ -417,27 +421,24 @@ async fn same_name_and_signature_org_gives_a_proposal() {
     let mp = got.proposal.clone().expect("proposal");
 
     let proposal = fixtures::proposal(t.store(), &mp).unwrap();
-    let (from, into, acc, reason, conf, status, dec) = (
+    let (from, into, reason, conf, status, dec) = (
         proposal.from_id,
         proposal.into_id,
-        proposal.account.unwrap(),
         proposal.reason,
         proposal.confidence,
         proposal.status,
         proposal.decision.unwrap(),
     );
     assert_eq!(
-        (from.as_str(), into.as_str(), acc.as_str()),
-        (
-            got.party_id.as_str(),
-            a.sarah.as_str(),
-            got.account_id.as_str()
-        )
+        (from.as_str(), into.as_str()),
+        (got.party_id.as_str(), a.sarah.as_str())
     );
-    assert_eq!(
-        reason,
-        "邮件签名写着 Sarah Chen · Acme，和 Sarah Chen 同名同组织"
-    );
+    let expected_reason = MergeProposalReason::SignatureSameOrg {
+        display_name: "Sarah Chen".into(),
+        signature_org: "Acme".into(),
+        contact_name: "Sarah Chen".into(),
+    };
+    assert_eq!(reason, expected_reason);
     assert_eq!((conf, status.as_str()), (0.6, "open"));
 
     let d = t
@@ -448,7 +449,43 @@ async fn same_name_and_signature_org_gives_a_proposal() {
     assert_eq!(d.kind, "propose");
     assert_eq!(d.subject_type, "party_merge");
     assert_eq!(d.subject_id, mp);
-    assert_eq!(d.question, "sarah.c.design@gmail.com 可能是 Sarah Chen");
+    assert!(d.question.is_empty(), "expected empty raw question");
+    assert!(
+        d.draft.is_empty(),
+        "party_merge must not stuff reason JSON into draft"
+    );
+    assert_eq!(
+        d.question_template,
+        Some(DecisionPrompt::PartyMerge(Box::new(PartyMergePrompt {
+            handle: "sarah.c.design@gmail.com".into(),
+            into_name: "Sarah Chen".into(),
+            reason: expected_reason,
+            from: MergePartyCard {
+                party_id: got.party_id.clone(),
+                name: "Sarah Chen".into(),
+                org: None,
+                dept: None,
+                title: None,
+                email: Some("sarah.c.design@gmail.com".into()),
+                handle: Some("sarah.c.design@gmail.com".into()),
+                system_name: Some("邮件".into()),
+                handle_opaque: false,
+                avatar: AvatarRef::default(),
+            },
+            into: MergePartyCard {
+                party_id: a.sarah.clone(),
+                name: "Sarah Chen".into(),
+                org: Some("Acme".into()),
+                dept: None,
+                title: Some("产品经理".into()),
+                email: Some("sarah@acme.com".into()),
+                handle: Some("sarah@acme.com".into()),
+                system_name: Some("邮件".into()),
+                handle_opaque: false,
+                avatar: AvatarRef::default(),
+            },
+        })))
+    );
     assert_eq!(d.options, vec!["merge".to_string(), "not_same".to_string()]);
     assert_eq!(d.status, steve_types::DecisionStatus::Open);
     assert!(d.item_id.is_none());
@@ -502,12 +539,16 @@ async fn same_name_by_alias_and_domain_org() {
     // the prefix differs, the domain is Acme's, the display name is an alias
     let got = ident(&t, "mail", "s.chen@acme.io", &named("sarah")).unwrap();
     assert!(got.proposal.is_some());
-    let reason: String = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
+    let reason = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
         .unwrap()
         .reason;
     assert_eq!(
         reason,
-        "sarah 的邮箱域名属于 Acme，和 Sarah Chen 同名同组织"
+        MergeProposalReason::SameNameSameOrg {
+            display_name: "sarah".into(),
+            org_name: "Acme".into(),
+            contact_name: "Sarah Chen".into(),
+        }
     );
     let into: String = fixtures::proposal(t.store(), got.proposal.as_deref().unwrap())
         .unwrap()
@@ -2119,7 +2160,9 @@ async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_i
                 from: &short_party,
                 into: &confirmed,
                 account: &short_acc.id,
-                reason: "同群出现",
+                reason: &MergeProposalReason::ExternalHandleMatch {
+                    name: "Confirmed".into(),
+                },
                 confidence: 0.7,
             })?;
 
@@ -2238,8 +2281,11 @@ async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_i
         .iter()
         .find(|p| p["id"] == "mp_short")
         .expect("merge proposal");
-    assert_eq!(proposal["from_nameless"], true);
     assert_eq!(proposal["from_label"], "未知飞书用户");
+    assert_eq!(proposal["from_card"]["system_name"], "飞书");
+    assert_eq!(proposal["from_card"]["handle_opaque"], true);
+    assert!(proposal.get("from_nameless").is_none());
+    assert!(proposal.get("account").is_none());
 }
 
 #[tokio::test]
@@ -2534,4 +2580,280 @@ async fn account_config_events_follow_explicit_mutations_not_background_enrichme
     let del_evs = t.take_events();
     assert!(has_account(&del_evs, &cfg_id));
     assert_eq!(count_account_config(&del_evs), 1, "{del_evs:?}");
+}
+
+#[tokio::test]
+async fn duplicate_name_across_different_orgs_suppresses_all_name_proposals() {
+    let t = env();
+    let r = app(&t);
+    let a = acme(&r).await;
+    // A second confirmed contact named "Sarah Chen" in another org makes the name ambiguous.
+    let globex = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Globex", "kind": "customer", "domains": ["globex.com"] }),
+    )
+    .await);
+    id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "Sarah Chen", "org_id": globex, "title": "设计师" }),
+    )
+    .await);
+
+    // SameNameSameOrg (domain belongs to Acme) must NOT propose when two contacts share the name.
+    let by_domain = ident(&t, "mail", "sarah.new@acme.io", &named("Sarah Chen")).unwrap();
+    assert!(by_domain.created);
+    assert!(by_domain.proposal.is_none());
+    assert_ne!(by_domain.party_id, a.sarah);
+
+    // SignatureSameOrg must NOT propose either.
+    let by_sig = ident(
+        &t,
+        "mail",
+        "sarah.sig@gmail.com",
+        &Hints {
+            display_name: Some("Sarah Chen".into()),
+            signature_org: Some("Acme".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(by_sig.created);
+    assert!(by_sig.proposal.is_none());
+    assert_eq!(fixtures::proposal_count(t.store()).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn sequential_namesakes_second_suppresses_and_expires_first_name_proposal() {
+    let t = TestEnv::new(|r| {
+        accounts::register(r);
+        contacts::merge::register(r, &accounts::ports());
+    });
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Future", "domains": ["future.io"] }),
+    )
+    .await);
+    let known = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "林北", "org_id": org, "title": "架构师" }),
+    )
+    .await);
+
+    // Incoming #1 with unique confirmed "林北" opens a name-based proposal.
+    let first = ident(&t, "mail", "lin1@future.io", &named("林北")).unwrap();
+    let mp1 = first.proposal.clone().expect("first proposal");
+    let dec1 = fixtures::proposal(t.store(), &mp1)
+        .unwrap()
+        .decision
+        .unwrap();
+    let pending_before = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        pending_before["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp1),
+        "unique namesake proposal must appear in GET /merges: {pending_before}"
+    );
+
+    // Incoming #2 with the same name sees >=2 active humans named "林北":
+    // no proposal for #2, distinct contacts, #1 vanishes from GET /merges, and confirming #1 expires it.
+    let second = ident(&t, "mail", "lin2@future.io", &named("林北")).unwrap();
+    assert!(second.proposal.is_none());
+    assert_ne!(second.party_id, first.party_id);
+    assert_ne!(second.party_id, known);
+
+    let pending_after = ok(&r, "GET", "/merges", Value::Null).await;
+    assert!(
+        !pending_after["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == mp1),
+        "ambiguous proposal must not be listed in GET /merges: {pending_after}"
+    );
+
+    let settled = steve_modules::decisions::dispatch(&t.modules, &me(), &dec1, "merge", "")
+        .expect("registered")
+        .unwrap();
+    assert_eq!(settled.status, DecisionStatus::Expired);
+    assert_eq!(
+        fixtures::proposal(t.store(), &mp1).unwrap().status,
+        "expired"
+    );
+    assert_eq!(party(&t, &first.party_id).status, "active");
+    assert_eq!(party(&t, &known).status, "active");
+}
+
+#[tokio::test]
+async fn two_namesake_strangers_never_merge_or_propose() {
+    let t = env();
+    let r = app(&t);
+    ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.io"] }),
+    )
+    .await;
+
+    let first = ident(&t, "mail", "zhang1@acme.io", &named("张伟")).unwrap();
+    let second = ident(&t, "mail", "zhang2@acme.io", &named("张伟")).unwrap();
+    assert_ne!(first.party_id, second.party_id);
+    assert!(first.proposal.is_none());
+    assert!(second.proposal.is_none());
+    assert_eq!(fixtures::proposal_count(t.store()).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn me_party_with_same_name_and_org_never_receives_fuzzy_name_proposal() {
+    let t = env();
+    let r = app(&t);
+    let me_party = ok(&r, "GET", "/me/contact", Value::Null).await;
+    let me_id = id(&me_party);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.io"] }),
+    )
+    .await);
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}"),
+        json!({ "name": "林北" }),
+    )
+    .await;
+    ok(
+        &r,
+        "POST",
+        &format!("/contacts/{me_id}/jobs"),
+        json!({ "org_id": org, "title": "负责人" }),
+    )
+    .await;
+
+    let got = ident(&t, "mail", "lin.other@acme.io", &named("林北")).unwrap();
+    assert!(got.created);
+    assert_ne!(got.party_id, me_id);
+    assert!(got.proposal.is_none(), "never fuzzy-propose into me");
+    assert_eq!(fixtures::proposal_count(t.store()).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn prefix_rule_skips_me_party_while_unique_non_me_still_matches() {
+    let t = env();
+    let r = app(&t);
+    let me_party = ok(&r, "GET", "/me/contact", Value::Null).await;
+    let me_id = id(&me_party);
+    let a = acme(&r).await;
+    ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "mail", "party_id": me_id, "kind": "work_email", "handle": "lee@acme.com" }),
+    )
+    .await;
+
+    // Prefix match onto "me" must be refused so "我" only links via verified unique IDs.
+    let lee = ident(&t, "mail", "lee@acme.io", &Hints::default()).unwrap();
+    assert!(lee.created);
+    assert_ne!(lee.party_id, me_id);
+    assert!(!lee.is_ours);
+
+    // Unique non-"me" prefix match still attaches normally.
+    let sarah = ident(&t, "mail", "sarah@acme.io", &Hints::default()).unwrap();
+    assert_eq!(sarah.party_id, a.sarah);
+}
+
+#[tokio::test]
+async fn fuzzy_proposal_populates_distinguishing_card_with_dept_title_email_handle_and_avatar() {
+    let t = env();
+    let r = app(&t);
+    let org = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "StarMap", "domains": ["starmap.example"] }),
+    )
+    .await);
+    let target = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "周海", "org_id": org, "title": "架构师" }),
+    )
+    .await);
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{target}/jobs/{org}"),
+        json!({ "dept": "基础平台", "title": "首席架构师" }),
+    )
+    .await;
+    ok(
+        &r,
+        "POST",
+        "/accounts",
+        json!({ "system_id": "mail", "party_id": target, "kind": "work_email", "handle": "zhouhai@starmap.example" }),
+    )
+    .await;
+    t.store()
+        .write(|tx| {
+            tx.contacts().set_avatar(
+                &target,
+                &json!({ "url": "/api/parties/avatar_zhouhai/avatar" }),
+            )
+        })
+        .unwrap();
+
+    let got = ident(
+        &t,
+        "mail",
+        "zhou.hai.ext@gmail.com",
+        &Hints {
+            display_name: Some("周海".into()),
+            signature_org: Some("StarMap".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mp = got.proposal.clone().expect("proposal");
+    let dec_id = fixtures::proposal(t.store(), &mp)
+        .unwrap()
+        .decision
+        .unwrap();
+    let d = t
+        .store()
+        .read(|r| steve_store::DecisionRows(r).get(&dec_id))
+        .unwrap()
+        .unwrap();
+    match d.question_template {
+        Some(DecisionPrompt::PartyMerge(prompt)) => {
+            assert_eq!(prompt.from.party_id, got.party_id);
+            assert_eq!(prompt.from.email.as_deref(), Some("zhou.hai.ext@gmail.com"));
+            assert_eq!(prompt.into.party_id, target);
+            assert_eq!(prompt.into.org.as_deref(), Some("StarMap"));
+            assert_eq!(prompt.into.dept.as_deref(), Some("基础平台"));
+            assert_eq!(prompt.into.title.as_deref(), Some("首席架构师"));
+            assert_eq!(
+                prompt.into.email.as_deref(),
+                Some("zhouhai@starmap.example")
+            );
+            assert_eq!(
+                prompt.into.avatar.url.as_deref(),
+                Some("/api/parties/avatar_zhouhai/avatar")
+            );
+        }
+        other => panic!("expected PartyMerge prompt, got {other:?}"),
+    }
 }

@@ -7,7 +7,6 @@ import {
   isOpaqueAccount,
   looksLikeOpaqueHandle,
   matchesRawHandle,
-  proposalFromDisplay,
   readableAccountText,
 } from "../src/people/identities.ts"
 
@@ -348,40 +347,5 @@ test("accountRowDisplay preserves user-edited display_name on non-opaque account
       "7308551234",
     ),
     { title: "", subtitleHandle: null },
-  )
-})
-
-test("proposalFromDisplay never leaks opaque tails, raw Slack IDs, or short handles", () => {
-  assert.deepEqual(
-    proposalFromDisplay({
-      from: { name: "7308551234" },
-      account: { handle: "lark-1:id:7308551234", opaque: true, system_name: "飞书" },
-    }),
-    { text: "", mono: false, nameless: true },
-  )
-  assert.deepEqual(
-    proposalFromDisplay({
-      from: { name: "U0123ABCD" },
-      account: { handle: "U0123ABCD", opaque: true, system_name: "Slack" },
-    }),
-    { text: "", mono: false, nameless: true },
-  )
-  assert.deepEqual(
-    proposalFromDisplay({
-      from: { name: "cli_b81" },
-      from_nameless: true,
-      from_label: "未知飞书用户",
-      account: { handle: "on_57d81faa093cd4bd", opaque: true, system_name: "飞书" },
-    }),
-    { text: "未知飞书用户", mono: false, nameless: true },
-  )
-  assert.deepEqual(
-    proposalFromDisplay({
-      from: { name: "alice@acme.example" },
-      from_nameless: true,
-      from_label: "未知邮件用户",
-      account: { handle: "alice@acme.example", opaque: false, system_name: "邮件" },
-    }),
-    { text: "alice@acme.example", mono: true, nameless: true },
   )
 })

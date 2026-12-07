@@ -11,7 +11,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { st, toast } from "@/store"
 import { Unauthenticated } from "@/api"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
+import { go, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { HoverCard } from "@/components/affect/hover-card-clean"
 import { Select } from "@/view-shared"
@@ -84,11 +84,11 @@ function takeQuery() {
   go(base || "#/settings/connections/github")
 }
 
-export function GitHubView({ repo, embedded = false }: { repo?: string; embedded?: boolean }) {
+export function GitHubView({ repo }: { repo?: string }) {
   const q = !repo && location.hash.includes("?")
   useLayoutEffect(() => { if (q) takeQuery() }, [q])
   if (q) return null
-  return repo ? <RepoView id={repo} embedded={embedded} /> : <IndexView embedded={embedded} />
+  return repo ? <RepoView id={repo} /> : <IndexView />
 }
 
 /** Compact linked repositories & suggestions section embedded under 代码托管 in 设置 · 连接与账号 (settings-conn-1512-full.png). */
@@ -168,7 +168,7 @@ export function GitHubReposSection() {
 }
 
 /* ── #/settings/connections/github ── */
-function IndexView({ embedded = false }: { embedded?: boolean }) {
+function IndexView() {
   const t = useT()
   const [ov, load] = useOverview()
   const [note] = useState(() => flash)
@@ -255,9 +255,7 @@ function IndexView({ embedded = false }: { embedded?: boolean }) {
       {adding && v && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go(repoBase + r.id) }} />}
     </>
   )
-  return embedded
-    ? <SettingsFrame title="GitHub" sub={t("github:index.sub")} back={["#/settings/connections", t("manage:settings.catConnections")]} actions={actionsNode} wide paneId="connections">{body}</SettingsFrame>
-    : <Page title="GitHub" sub={t("github:index.sub")} max={720} actions={actionsNode}>{body}</Page>
+  return <SettingsFrame title="GitHub" sub={t("github:index.sub")} back={["#/settings/connections", t("manage:settings.catConnections")]} actions={actionsNode} wide paneId="connections">{body}</SettingsFrame>
 }
 
 function CreateAppDialog({ forOrg, onClose }: { forOrg?: boolean; onClose: () => void }) {

@@ -954,8 +954,8 @@ async function runDataPlaneQuietAndConfigRefresh() {
   ]
 
   try {
-    // 1. Embedded overview (#/settings/connections?embedded): integrations + GitHubReposSection + AccountsSummarySection
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html?embedded#/settings/connections`)
+    // 1. Settings overview (#/settings/connections?sections): integrations + GitHubReposSection + AccountsSummarySection
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html?sections#/settings/connections`)
     await page.locator('[data-domain-section="im"]').waitFor()
     await page.locator("[data-gh-repos-embed]").waitFor()
     await page.locator("[data-accounts-embed]").waitFor()
@@ -990,7 +990,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(counts["/accounts?scope=mine"] ?? 0, 0, "gh_config must not refresh /accounts?scope=mine")
 
     // 2. Provider view (#/settings/connections/feishu): integrations + channelsApi.accounts() + Leftovers + CalendarSection
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html?embedded#/settings/connections/feishu`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html?sections#/settings/connections/feishu`)
     await page.locator('[data-provider-page="feishu"]').waitFor()
     await page.locator('[data-installation="con_29eaf"]').waitFor()
     await page.locator("[data-leftovers]").waitFor()

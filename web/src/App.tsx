@@ -301,7 +301,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="mine"
         baseHref="#/settings/myconn"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         wsScope={wsName}
@@ -315,8 +314,8 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
     )
   }
   if (cat === "connections") {
-    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} embedded />
-    if (seg1 === "github") return <GitHubView repo={seg2} embedded />
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
+    if (seg1 === "github") return <GitHubView repo={seg2} />
     return (
       // Pass raw `c`/`d` so IntegrationsRoute preserves query parameters such as `?focus=calendar`.
       <IntegrationsRoute
@@ -324,7 +323,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="shared"
         baseHref="#/settings/connections"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         paneId="connections"
@@ -343,16 +341,16 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
   if (cat === "caps") {
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="caps">
-        <CapabilitiesView tab={seg1} embedded />
+        <CapabilitiesView tab={seg1} />
       </SettingsFrame>
     )
   }
   if (cat === "vault") {
     const itemId = seg1 && seg1 !== "items" ? seg1 : undefined
-    if (itemId) return <VaultRoute id={itemId} embedded />
+    if (itemId) return <VaultRoute id={itemId} />
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="vault">
-        <VaultRoute embedded />
+        <VaultRoute />
       </SettingsFrame>
     )
   }

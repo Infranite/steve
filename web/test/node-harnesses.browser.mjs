@@ -39,6 +39,8 @@ await page.route("**/*", async route => {
   if (url.pathname === "/api/nodes/upgrade-default") return json(route, { policy: "notify" })
   if (url.pathname === "/api/node-context") return json(route, { owner_context: "off" })
   if (url.pathname === "/api/access") return json(route, { tokens: [], clients: [] })
+  if (url.pathname === "/api/vault/status") return json(route, { initialized: false })
+  if (url.pathname === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "0.2.112", web_version: "0.2.112" })
   return json(route, {}, 404)
 })
 const reread = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))

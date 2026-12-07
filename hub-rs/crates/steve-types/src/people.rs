@@ -6,6 +6,75 @@ use serde::{Deserialize, Serialize};
 
 pub const REASONS: &[ReasonSet] = &[];
 
+/// Structured reason attached to a `party_merge` proposal so user-facing copy is localized at
+/// the UI edge instead of hardcoded in Hub business logic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum MergeProposalReason {
+    /// A `claims_self` connection verified an account identifier already held by another contact.
+    VerifiedSelfHandle { handle: String },
+    /// An external account matched an identifier belonging to owner `"me"` during enrichment.
+    ExternalHandleMatch { name: String },
+    /// Sender display name matched a contact whose active org owns the sender's email domain.
+    SameNameSameOrg {
+        display_name: String,
+        org_name: String,
+        contact_name: String,
+    },
+    /// Sender email signature listed the same organization as a contact with the same name.
+    SignatureSameOrg {
+        display_name: String,
+        signature_org: String,
+        contact_name: String,
+    },
+    /// Contact's email matched an email previously associated with owner `"me"`.
+    MeEmail { email: String, me_name: String },
+}
+
+/// Distinguishing details shown on both sides of a `party_merge` confirmation card so a user
+/// can tell apart contacts who happen to share a name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct MergePartyCard {
+    pub party_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dept: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub system_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handle_opaque: bool,
+    #[serde(default, skip_serializing_if = "AvatarRef::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<AvatarRef>", optional))]
+    pub avatar: AvatarRef,
+}
+
+/// Structured prompt payload carried by `DecisionPrompt::PartyMerge`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PartyMergePrompt {
+    pub handle: String,
+    pub into_name: String,
+    pub reason: MergeProposalReason,
+    pub from: MergePartyCard,
+    pub into: MergePartyCard,
+}
+
 /// A person's picture reference: uploaded Hub file (`file`) or external provider URL (`url`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

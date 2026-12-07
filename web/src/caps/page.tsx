@@ -3,7 +3,7 @@
  * client outside Steve connects to it; then the servers you add. 技能 is the skills; A2A the remote agents, with
  * Steve's own Agent Card below them. */
 import { useT } from "@/i18n"
-import { Page, Segmented, Section, go } from "@/ui"
+import { Segmented, Section, go } from "@/ui"
 import { McpLibrary } from "./mcp"
 import { SkillsLibrary } from "./skills"
 import { A2aLibrary, SteveAgent } from "./a2a"
@@ -12,11 +12,11 @@ import { OutsideConnect, SteveServerCard } from "./steve"
 const TABS = ["mcp", "skills", "a2a"] as const
 type Tab = (typeof TABS)[number]
 
-export function CapabilitiesView({ tab, embedded = false }: { tab?: string; embedded?: boolean }) {
+export function CapabilitiesView({ tab }: { tab?: string }) {
   const t = useT()
   const cur: Tab = (TABS as readonly string[]).includes(tab ?? "") ? (tab as Tab) : "mcp"
   const base = "#/settings/caps"
-  const body = (
+  return (
     <div className="flex flex-col gap-8" data-caps-page={cur}>
       <Segmented className="self-start" value={cur} onChange={(v) => go(v === "mcp" ? base : `${base}/${v}`)} label={t("caps:page.title")}
         options={TABS.map((v) => [v, t(`caps:page.tab_${v}`)] as const)} />
@@ -30,11 +30,5 @@ export function CapabilitiesView({ tab, embedded = false }: { tab?: string; embe
         {cur === "a2a" && <><A2aLibrary /><SteveAgent /></>}
       </div>
     </div>
-  )
-  if (embedded) return body
-  return (
-    <Page title={t("caps:page.title")} sub={t("caps:page.sub")} max={760}>
-      {body}
-    </Page>
   )
 }

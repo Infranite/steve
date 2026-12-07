@@ -1876,14 +1876,6 @@ pub(super) async fn authorize_cached_tool(
         else {
             return false;
         };
-        if audit.iter().any(|a| {
-            a.via_registry
-                && a.tool == super::diagnostics::TOOL
-                && a.outcome != CallOutcomeKind::Refused.as_str()
-                && a.outcome != CallOutcomeKind::Error.as_str()
-        }) {
-            return false;
-        }
         let audited_connectors: Vec<String> = audit
             .into_iter()
             .filter(|a| a.via_registry && a.source == "connector")

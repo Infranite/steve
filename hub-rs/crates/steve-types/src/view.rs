@@ -802,6 +802,9 @@ pub enum DecisionPrompt {
     /// Inferred item approval proposal (`subject_type = "item_proposal"`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     ItemProposal(Box<crate::ItemProposalPrompt>),
+    /// Contact merge proposal prompt carrying its structured reason and distinguishing party cards
+    /// instead of stuffing JSON in `draft`. Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
+    PartyMerge(Box<crate::people::PartyMergePrompt>),
 }
 
 /// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).

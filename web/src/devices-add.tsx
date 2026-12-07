@@ -1,5 +1,5 @@
-/* Add a device: one dialog for both kinds, opened from the Devices page, the Hub switcher, the map's "Add a computer"
- * card, the Clients page, ⌘K, #/hub/pair and the overview's "Confirm" line (`openSheet("addDevice", { kind, node, ask })`).
+/* Add a device: one dialog for both kinds, opened from Settings → My devices, the Hub switcher, the Clients panel,
+ * ⌘K, #/hub/pair, and a pending Node's detail page (`openSheet("addDevice", { kind, node, ask })`).
  * A stepper (affectUI Stepper Form):
  *   - a Node (a computer that runs sessions): how it reaches the Hub, then the command to run there with a pairing
  *     code, then, once it has claimed the code, its fingerprint checked and the Node confirmed or rejected; or, without

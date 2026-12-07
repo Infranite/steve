@@ -2241,6 +2241,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled).",
     ),
+    MetricSpec::counter(
+        "steve_tool_journal_resets_total",
+        Count,
+        "Host tool journals dropped and recreated because their on-disk user_version was incompatible.",
+    ),
     MetricSpec::histogram(
         "steve_transcript_page_events",
         Count,

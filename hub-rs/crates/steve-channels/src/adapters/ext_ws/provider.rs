@@ -1307,14 +1307,6 @@ impl ConnectionProvider for ExtWs {
         driver.close();
 
         let has_messaging = hello_has_messaging(&hello);
-        let display = hello
-            .self_principal
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| hello.self_principal.id.as_str())
-            .to_owned();
         let platform = {
             let p = hello.platform_code.as_str().trim();
             if p.is_empty() || p == SYSTEM {
@@ -1337,27 +1329,7 @@ impl ConnectionProvider for ExtWs {
             cfg[WRITE_POLICY] = Value::from(write_policy_name(hello.write_policy));
             cfg[WRITE_POLICY_AT] = cx.connections().modules().clock.now().into();
         }
-        let mut info = AccountInfo::new(account_handle(&hello), display).config(cfg);
-        info.strict_identity_owner = true;
-        if self.identity == Identity::Bot {
-            info = info.owner(Owner::Bot).kind("app_bot");
-        }
-        for key in &hello.self_principal.cross_app_keys {
-            match key.kind {
-                IdentityKeyKind::Email => {
-                    info = info.alias("mail", &key.value.to_lowercase());
-                }
-                IdentityKeyKind::UnionId
-                | IdentityKeyKind::GlobalHandle
-                | IdentityKeyKind::TenantUserId => {
-                    info = info.alias(
-                        SYSTEM,
-                        &format!("{}:stable:{}", hello.realm.as_str(), key.value),
-                    );
-                }
-            }
-        }
-        Ok(info)
+        Ok(self.self_identity(&hello).config(cfg))
     }
 
     async fn health(&self, cx: &ConnCx) -> Health {
@@ -1488,6 +1460,46 @@ impl ConnectionProvider for ExtWs {
 }
 
 impl ExtWs {
+    /// Builds the structured [`AccountInfo`] asserted by `hello.self_principal`.
+    ///
+    /// Shared between initial/reauth [`ConnectionProvider::verify`] and reconnect handshakes in
+    /// [`super::feed::ExtWsHook`] so self-reclamation always uses identical structured keys.
+    pub(super) fn self_identity(&self, hello: &ChannelHello) -> AccountInfo {
+        let display = hello
+            .self_principal
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| hello.self_principal.id.as_str())
+            .to_owned();
+        let mut info = AccountInfo::new(account_handle(hello), display);
+        info.strict_identity_owner = true;
+        if self.identity == Identity::Bot {
+            info = info.owner(Owner::Bot).kind("app_bot");
+        }
+        for key in &hello.self_principal.cross_app_keys {
+            let value = key.value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match key.kind {
+                IdentityKeyKind::Email => {
+                    info = info.alias("mail", &value.to_lowercase());
+                }
+                IdentityKeyKind::UnionId
+                | IdentityKeyKind::GlobalHandle
+                | IdentityKeyKind::TenantUserId => {
+                    info = info.alias(
+                        SYSTEM,
+                        &format!("{}:stable:{}", hello.realm.as_str(), value),
+                    );
+                }
+            }
+        }
+        info
+    }
+
     async fn send_message_inner(
         &self,
         cx: &ConnCx,
@@ -3361,5 +3373,49 @@ mod tests {
             crate::outbound::missing_permission(&en_cap),
             "en MissingCap should match missing_permission: {en_cap}"
         );
+    }
+
+    #[tokio::test]
+    async fn self_identity_projects_structured_keys_for_self_and_bot() {
+        use steve_channel_api::{IdentityKey, IdentityKeyKind, RealmId};
+
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+
+        let self_driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        self_driver.set_realm(RealmId::from("lark-t42"));
+        self_driver.set_self_principal(
+            PrincipalRef::human("ou_self_1", "  ")
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_u_1"))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::GlobalHandle, "g_1"))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::TenantUserId, "tu_1"))
+                .with_cross_app_key(IdentityKey::new(
+                    IdentityKeyKind::Email,
+                    "Owner.Name@Example.COM",
+                ))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "   ")),
+        );
+        let hello = self_driver.hello().await.expect("self hello");
+        let self_info = ExtWs::new().self_identity(&hello);
+        assert_eq!(self_info.handle, "lark-t42:id:ou_self_1");
+        assert_eq!(self_info.display_name, "ou_self_1");
+        assert_eq!(self_info.owner, Owner::Me);
+        assert_eq!(self_info.kind, "personal");
+        assert!(self_info.strict_identity_owner);
+        assert_eq!(
+            self_info.aliases,
+            vec![
+                (SYSTEM.to_string(), "lark-t42:stable:on_u_1".to_string()),
+                (SYSTEM.to_string(), "lark-t42:stable:g_1".to_string()),
+                (SYSTEM.to_string(), "lark-t42:stable:tu_1".to_string()),
+                ("mail".to_string(), "owner.name@example.com".to_string()),
+            ]
+        );
+
+        let bot_driver = FakeChannelDriver::new(CapabilityProfile::FullBot);
+        let bot_hello = bot_driver.hello().await.expect("bot hello");
+        let bot_info = ExtWs::bot().self_identity(&bot_hello);
+        assert_eq!(bot_info.owner, Owner::Bot);
+        assert_eq!(bot_info.kind, "app_bot");
+        assert!(bot_info.strict_identity_owner);
     }
 }

@@ -100,6 +100,8 @@ await page.route("**/*", async route => {
   if (url.pathname === "/api/nodes/upgrade-default") return json(route, { policy: "notify", hub: { version: "0.2.112", commit: "abc", target: "x" }, drain_secs: 1800, health_secs: 180 })
   if (url.pathname === "/api/node-context") return json(route, { owner_context: "off" })
   if (url.pathname === "/api/access") return json(route, { tokens: [], clients: [{ id: "c1", kind: "web", name: "This browser", platform: "macOS", version: "x", origin: null, created: 0, last_seen: Date.now(), last_route: "lan", last_ip: null, revoked: null }], current: "c1", route: "lan", hub: { version: "0.2.112" } })
+  if (url.pathname === "/api/vault/status") return json(route, { initialized: false })
+  if (url.pathname === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "0.2.112", web_version: "0.2.112" })
   // OwnerChip's contacts probe and the device rows are deliberately not wired in this fixture.
   return json(route, {}, 404)
 })
@@ -107,15 +109,13 @@ const row = () => page.locator('[data-node-row="fixture-remote"]')
 /* the page reads again at once when it becomes visible, instead of waiting for its 10-second poll */
 const reread = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
 try {
-  await page.goto(base + "/test/fixtures/devices.html?legacy#/devices/nodes")
+  await page.goto(base + "/test/fixtures/devices.html?legacy#/settings/mydevices")
   await page.locator("[data-nodes]").waitFor()
   assert.equal(await page.locator("[data-node-row]").count(), 0, "loading is not an empty inventory")
   hold = false; release()
   await row().waitFor()
   assert.deepEqual(await page.locator("[data-node-row]").evaluateAll(xs => xs.map(x => x.getAttribute("data-node-row"))), ["local", "fixture-remote"], "the Hub's own Node first; duplicate identities are not extra Nodes")
   assert.equal(await page.getByText("Legacy duplicate", { exact: true }).count(), 0, "exact legacy identity is deduplicated")
-  await page.locator('[data-seg="nodes"] .ui-segc__count').getByText("2", { exact: true }).waitFor()
-  await page.locator('[data-seg="nodes"][data-warn]').waitFor()
   await row().locator("[data-node-status=queued]").getByText("排队 2", { exact: true }).waitFor()
   assert.equal(await page.getByText("全部在 Hub", { exact: true }).count(), 0)
   // a card: its machine as the Node reported it, CPU load over its cores, network throughput and session token counts
@@ -359,23 +359,15 @@ try {
   await page.locator("[data-node-error]").waitFor({ state: "detached", timeout: 13_000 })
   assert.ok(reads > beforePoll, "visible inventory refreshes without a page reload")
 
-  await page.goto(base + "/test/fixtures/devices.html#/devices")
-  await page.locator("[data-devices-overview]").waitFor()
-  await page.locator('[data-attention-row="offline"], [data-stat="nodes"]').first().waitFor()
-  await page.locator('[data-stat="sessions"]').getByText("4 个在排队", { exact: true }).waitFor()
   nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, linked: false, offline: {
     reason: "unreachable", since: Date.now() - 3 * 3_600_000, duration_ms: 3 * 3_600_000,
   } } : n)
-  await reread()
-  const attention = page.locator('[data-attention-row="fixture-remote"]')
-  await attention.getByText(/已离线 3 小时/).waitFor()
-  await attention.getByText(/Hub 未收到在线连接/).waitFor()
-  await attention.locator("[data-attention-open]").click()
+  await page.goto(base + "/test/fixtures/devices.html#/settings/mydevices/nodes/fixture-remote")
   await page.locator('[data-node-offline-reason="unreachable"]').getByText(/Hub 未收到在线连接/).waitFor()
   await page.locator("[data-node-offline]").getByText(/已离线 3 小时/).waitFor()
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "mobile has no horizontal overflow")
   if (process.env.STEVE_TEST_SHOTS) await page.screenshot({ path: process.env.STEVE_TEST_SHOTS + "/devices-mobile.png", fullPage: true, animations: "disabled" })
   assert.deepEqual(errors, [])
-  process.stdout.write("Devices: Node list, one status per Node, loading/failure, refresh, deduplication, the Node's page, its limit and pause, overview and mobile passed\n")
+  process.stdout.write("Devices: Node list, one status per Node, loading/failure, refresh, deduplication, the Node's page, its limit, pause, offline detail and mobile passed\n")
 } finally { await browser.close() }

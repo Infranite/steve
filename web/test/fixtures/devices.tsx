@@ -2,12 +2,12 @@ import { mountFixture } from "./mount"
 import { StrictMode } from "react"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
-import { DevicesRoute, HealthSettingsPane, HubDevicesSettingsPane, MyDeviceNodeSettingsView, MyDevicesSettingsPane } from "../../src/devices"
+import { HealthSettingsPane, HubDevicesSettingsPane, MyDeviceNodeSettingsView, MyDevicesSettingsPane } from "../../src/devices"
 import { setPageWorkspace } from "../../src/api"
-import { st } from "../../src/store"
+import { st, useStore } from "../../src/store"
 import { getSheet, useRoute } from "../../src/ui"
-import { useStore } from "../../src/store"
 import { AddDeviceDialog } from "../../src/devices-add"
+import { SettingsFallback } from "../../src/settings-shell"
 
 setPageWorkspace("fixture-workspace")
 st.owner = !location.search.includes("member")
@@ -17,18 +17,20 @@ if (updateOwner === "true" || updateOwner === "false") {
   st.update = { version: "0.4.13", owner: updateOwner === "true" }
 }
 if (!location.hash) location.hash = "#/settings/mydevices"
-/* the devices panes under their Settings routes, as App.tsx mounts them (a route change remounts the page);
- * `#/devices…` mounts the tabbed Devices page, which the app no longer routes to */
+/* Mount only the Settings panes on their canonical `#/settings/*` routes. */
 function Routed() {
   const [a, b, c, d, e] = useRoute()
   const seg = (s?: string) => s?.split("?")[0]
   if (a === "settings" && b === "mydevices") {
-    if (seg(c) === "nodes" && d) return <MyDeviceNodeSettingsView key={seg(d)} id={seg(d)!} tab={seg(e)} />
+    if (seg(c) === "nodes" && d) return <MyDeviceNodeSettingsView key={seg(d)!} id={seg(d)!} tab={seg(e)} />
     return <MyDevicesSettingsPane focus={seg(c) === "clients" && d ? decodeURIComponent(seg(d)!) : undefined} />
   }
   if (a === "settings" && b === "devices") return <HubDevicesSettingsPane />
-  if (a === "settings" && b === "health") return <HealthSettingsPane />
-  return <DevicesRoute key={`${b}/${c}`} b={b} c={c} d={d} />
+  if (a === "settings" && b === "health") {
+    if (!st.owner) return <SettingsFallback kind="forbidden" name="运行状况" isDesktop />
+    return <HealthSettingsPane />
+  }
+  return <SettingsFallback kind="unknown" name={[a, b, c].filter(Boolean).join("/")} isDesktop />
 }
 /* the Add device dialog, as the app opens it from a sheet */
 function Sheet() {

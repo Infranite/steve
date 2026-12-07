@@ -212,6 +212,45 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 );
             }
         }
+        DecisionPrompt::PartyMerge(prompt) => {
+            clean(&mut prompt.handle);
+            clean(&mut prompt.into_name);
+            match &mut prompt.reason {
+                steve_types::MergeProposalReason::VerifiedSelfHandle { handle } => clean(handle),
+                steve_types::MergeProposalReason::ExternalHandleMatch { name } => clean(name),
+                steve_types::MergeProposalReason::SameNameSameOrg {
+                    display_name,
+                    org_name,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(org_name);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::SignatureSameOrg {
+                    display_name,
+                    signature_org,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(signature_org);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::MeEmail { email, me_name } => {
+                    clean(email);
+                    clean(me_name);
+                }
+            }
+            for card in [&mut prompt.from, &mut prompt.into] {
+                clean(&mut card.name);
+                clean_opt(&mut card.org);
+                clean_opt(&mut card.dept);
+                clean_opt(&mut card.title);
+                clean_opt(&mut card.email);
+                clean_opt(&mut card.handle);
+                clean_opt(&mut card.system_name);
+            }
+        }
         _ => {}
     }
 }

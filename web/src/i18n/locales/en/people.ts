@@ -368,6 +368,8 @@ export default {
     ignoredOne: "Ignored {{name}}",
     ignore: "Ignore",
     mergedSplit: "Merged into {{name}}. You can split it back from {{name}}'s page",
+    expiredAmbiguous: "Another person with the same name appeared, so this suggestion was expired",
+    expiredGeneric: "This merge suggestion has expired",
     maybe: "might be",
     notedNotSame: "Noted: not the same person",
   },
@@ -376,6 +378,13 @@ export default {
     title: "Merge {{name}} into…",
     desc: "Details, accounts, memories, teams and item links all move to the contact you pick. You can split them back later.",
     into: "Merge into",
+  },
+  mergeReason: {
+    verifiedSelfHandle: "Verified account identifier ({{handle}}) matches this contact; confirm whether it is the same person",
+    externalHandleMatch: "External account shares an identifier with {{name}}; confirm whether it is the same person",
+    sameNameSameOrg: "{{displayName}}'s email domain belongs to {{orgName}}, matching {{contactName}}'s name and organization",
+    signatureSameOrg: "Email signature lists {{displayName}} · {{signatureOrg}}, matching {{contactName}}'s name and organization",
+    meEmail: "Email {{email}} was previously used by {{meName}}",
   },
   decision: {
     party_merge: "Two contacts may be the same person. Merging combines their details, accounts and memories, and can be split back.",

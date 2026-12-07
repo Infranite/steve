@@ -1927,7 +1927,6 @@ impl InboundWrite<'_> {
             ws,
             facts,
             msg,
-            sender_name,
             mode,
             ..
         } = *self;
@@ -1964,7 +1963,7 @@ impl InboundWrite<'_> {
             && !msg.sender.is_bot
         {
             // a new contact that looks like you: a merge proposal into “我”, never a merge
-            suggest_me(w, ws, facts, s, sender_name, &msg.sender)?;
+            suggest_me(w, ws, facts, s, &msg.sender)?;
         }
         Ok((sender_is_ours, from_owner, own))
     }
@@ -2103,7 +2102,6 @@ fn suggest_me(
     ws: &str,
     facts: &ConnFacts,
     s: &Identified,
-    name: Option<&str>,
     sender: &Sender,
 ) -> ChannelResult<()> {
     let user = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
@@ -2122,7 +2120,6 @@ fn suggest_me(
             &me.id,
             &s.party_id,
             &s.account_id,
-            name,
             &handles,
         )
     }) {
@@ -2132,7 +2129,6 @@ fn suggest_me(
 }
 
 /// `systems.id` of the connection's account (the space's `system_id`).
-
 pub(crate) fn facts_system(r: &mut impl Read, account: &str) -> ChannelResult<String> {
     let system = steve_store::accounts::system_handle(r, account)?;
     system
