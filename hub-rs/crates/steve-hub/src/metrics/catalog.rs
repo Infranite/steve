@@ -977,6 +977,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Harness upgrades finished on Nodes. Labels: trigger (manual, auto), outcome (succeeded, failed).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_cancel_requested_total",
+        Count,
+        "Turn cancellations recorded by the Hub NodeRuntime and item close. Label: mode (after_prompt, immediate).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_cancel_upgrade_dispatched_total",
+        Count,
+        "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
         Count,
         "Hub HTTP policy-request RPCs forwarded to paired remote Nodes. Labels: action (create, cancel), outcome (ok, error, timeout).",
@@ -1496,6 +1506,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_selection_total",
         Count,
         "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi).",
+    ),
+    MetricSpec::counter(
+        "steve_node_session_cancel_sent_total",
+        Count,
+        "ACP session/cancel notifications emitted by a Node session actor. Label: phase (after_prompt, prompting).",
     ),
     MetricSpec::counter(
         "steve_node_snapshot_limit_halvings_total",

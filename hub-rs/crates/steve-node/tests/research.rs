@@ -665,6 +665,7 @@ async fn acp_research_cancellation_keeps_the_partial_reply() {
         Cancel {
             target: OperationId::new("acp_cancel").unwrap(),
             reason: "stop".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -1152,6 +1153,7 @@ async fn steves_tools_count_for_the_job_until_a_cancel_stops_it() {
         Cancel {
             target: OperationId::new("op_j").unwrap(),
             reason: "stop".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -1698,6 +1700,7 @@ async fn a_stalled_attachment_fetch_yields_to_cancel_shutdown_and_deadline() {
         Cancel {
             target: OperationId::new("op_j").unwrap(),
             reason: "stop".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await

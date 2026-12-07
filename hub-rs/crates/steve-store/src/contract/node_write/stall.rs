@@ -26,7 +26,7 @@ const ACTIVE: &str = "
  FROM runtime_turns t
  JOIN runtime_attempts a ON a.attempt_id=t.active_attempt AND a.turn_id=t.turn_id
  JOIN runtime_sessions s ON s.session_id=t.session_id AND s.active_attempt=a.attempt_id
- WHERE t.state='running' AND a.state='running' AND a.cancel_requested=0 AND a.node_id=?1";
+ WHERE t.state='running' AND a.state='running' AND NOT (a.cancel_requested=1 AND a.cancel_after_prompt=0) AND a.node_id=?1";
 
 fn active(row: &rusqlite::Row<'_>) -> rusqlite::Result<Active> {
     Ok(Active {
