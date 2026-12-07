@@ -1491,7 +1491,11 @@ pub struct Remote(String);
 
 impl Remote {
     pub fn new(raw: String) -> Result<Self, SetupError> {
-        steve_node_api::validate_git_remote(&raw).map(Self)
+        let validated = steve_node_api::validate_git_remote(&raw)?;
+        if steve_node_api::is_relative_local_git_remote(&validated) {
+            return Err(SetupError::Remote);
+        }
+        Ok(Self(validated))
     }
 }
 
@@ -1556,6 +1560,27 @@ impl Staging {
     /// context. Do not run hooks, repository-local config, recursive submodule clones, or external
     /// transport helpers. No command output is returned or logged, even on failure.
     pub async fn clone_repo(
+        &self,
+        remote: Remote,
+        branch: Option<Branch>,
+        progress: impl FnMut(&'static str, u8),
+    ) -> Result<(), SetupError> {
+        let started = std::time::Instant::now();
+        let res = self.clone_repo_inner(remote, branch, progress).await;
+        crate::workspace::record_host_git_metrics(
+            "project_clone",
+            if res.is_ok() {
+                crate::workspace::HostGitOutcome::Ok
+            } else {
+                crate::workspace::HostGitOutcome::Error
+            },
+            crate::workspace::HostGitConfine::None,
+            started,
+        );
+        res
+    }
+
+    async fn clone_repo_inner(
         &self,
         remote: Remote,
         branch: Option<Branch>,
@@ -1973,7 +1998,6 @@ mod tests {
             "git@ssh-alias:repo.git",
             "file:///repo",
             "/tmp/repo.git",
-            "../repo",
         ] {
             assert!(Remote::new(url.into()).is_ok(), "{url}");
         }
@@ -1985,6 +2009,9 @@ mod tests {
             "  EXT::sh -c id  ",
             "ext://helper",
             "https://example.org/\nrepo",
+            "../repo",
+            "./repo",
+            "relative/repo.git",
         ] {
             assert!(
                 matches!(Remote::new(url.into()), Err(SetupError::Remote)),

@@ -94,9 +94,10 @@ pub use view::{
     BotNotices, ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget,
     CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier,
     DecisionView, FoldReason, GH_CI_RERUN, ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase,
-    ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
-    OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, Said, SessionLiveVitals,
-    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
+    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome,
+    ReleaseTargetKind, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot,
+    SnapshotViews, View, ViewKind, WfBudgetScope,
 };
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
@@ -104,8 +105,9 @@ pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction}
 mod r#gen;
 
 pub use automation::{
-    AutomationEvent, BlockedSignalGroup, CalendarReason, FlowSignalCounts, SignalBlockKind,
-    SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason, SignalStats,
+    AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,
+    SignalBlockKind, SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason,
+    SignalStats,
 };
 pub use autonomy::{
     ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,

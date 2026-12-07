@@ -1120,6 +1120,26 @@ fn decision_revision(body: &Value) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+fn attach_decision_release_status(out: &mut Obj) {
+    out.remove("release_status");
+    if out.get("kind").and_then(Value::as_str) != Some("approve")
+        || out.get("subject_type").and_then(Value::as_str) != Some("release")
+    {
+        return;
+    }
+    let Some(dec_id) = out.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(status) = out.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(rel) = steve_store::views::decode_release_status(dec_id, status, out.get("result"))
+        && let Ok(val) = serde_json::to_value(rel)
+    {
+        out.insert("release_status".into(), val);
+    }
+}
+
 async fn settle_decision(
     st: &AppState,
     c: &Ctx,
@@ -1145,6 +1165,7 @@ async fn settle_decision(
         .domain
         .settle_decision(caller, id, revision, command)
         .await?;
+    attach_decision_release_status(&mut out);
     super::slim::strip_decision_obj_fences(&mut out);
     Ok(out)
 }

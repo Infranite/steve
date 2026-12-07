@@ -49,17 +49,26 @@ export function analysisReportShortKey(state: AnalysisPublishState): AnalysisRep
   return `views:analysisReport.short.${state}`
 }
 
+export const ANALYSIS_REPORT_UNREADABLE_KEY = "views:analysisReport.unreadable" as const
+
+export type ClosedAnalysisReportDisplay<
+  T extends Pick<ItemAnalysisReport, "kind" | "state"> = ItemAnalysisReport,
+> =
+  | { kind: "report"; report: T }
+  | { kind: "unreadable" }
+
 /**
- * Only show structured report publish status once the item lifecycle itself is completed (`done`)
- * and the Hub classifies the item as an analysis report. Open / reopened items keep their live
- * active lifecycle status so restarting a cycle stays honest.
+ * Only show structured report status once the item lifecycle itself is completed (`done`) and
+ * the Hub classifies the item as an analysis report. When report metadata is missing on such a
+ * completed item, return `{ kind: "unreadable" }` instead of falling back to an ordinary completed row.
  */
-export function closedAnalysisReport<T extends Pick<ItemAnalysisReport, "kind" | "state">>(
+export function closedAnalysisReportDisplay<T extends Pick<ItemAnalysisReport, "kind" | "state">>(
   stateKind: StateKind,
   isAnalysisReport: boolean,
   report?: T,
-): T | undefined {
-  return stateKind === "done" && isAnalysisReport ? report : undefined
+): ClosedAnalysisReportDisplay<T> | undefined {
+  if (!isClosedAnalysisReport(stateKind, isAnalysisReport)) return undefined
+  return report ? { kind: "report", report } : { kind: "unreadable" }
 }
 
 export function isClosedAnalysisReport(

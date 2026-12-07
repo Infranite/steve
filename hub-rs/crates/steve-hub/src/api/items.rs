@@ -300,7 +300,10 @@ async fn create_now(
             deps,
             project,
             tag_ids,
-            source: [steve_i18n::t!("hub.item.source_manual"), "manual".into()],
+            source: (
+                steve_i18n::t!("hub.item.source_manual"),
+                steve_types::ItemSourceKind::Manual,
+            ),
             mode,
             actor: c.me.clone(),
             opening: None,
@@ -329,12 +332,12 @@ pub async fn get_one(
             .and_then(Value::as_array)
             .and_then(|arr| arr.get(1))
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .and_then(|code| code.parse::<steve_types::ItemSourceKind>().ok());
         let mut out = summary(r, i)?;
         let mut text = r
             .item_text(&c.ws, &id)?
             .ok_or_else(|| ApiError::not_found(Noun::Item.missing()))?;
-        super::slim::sanitize_item_text_for_display(&mut text, source_kind.as_deref());
+        super::slim::sanitize_item_text_for_display(&mut text, source_kind);
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);

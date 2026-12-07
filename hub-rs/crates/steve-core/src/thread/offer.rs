@@ -995,9 +995,12 @@ impl Core {
                     placement_why: n.placement_why,
                     project: n.project,
                     source: Some(if n.start {
-                        ("对话".into(), "chat".into())
+                        ("对话".into(), steve_types::ItemSourceKind::Chat)
                     } else {
-                        ("对话里别人的提议".into(), "chat_proposal".into())
+                        (
+                            "对话里别人的提议".into(),
+                            steve_types::ItemSourceKind::ChatProposal,
+                        )
                     }),
                     tag_ids: n.tags,
                     deps: n.deps,

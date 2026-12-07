@@ -690,7 +690,7 @@ impl Core {
             title_fallback,
             bot,
             project: project_req,
-            source: Some(("对话".into(), "chat".into())),
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
             tag_ids: tag_ids.clone(),
             opening,
             files: files_of(&m, "chatFiles"),

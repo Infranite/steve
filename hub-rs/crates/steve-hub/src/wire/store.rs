@@ -109,6 +109,10 @@ fn err(e: s::StoreError) -> BackendError {
             status: 409,
             message: conflict_shown(&c),
         },
+        s::StoreError::InvalidItemSource(error) => BackendError {
+            status: 400,
+            message: error.to_string(),
+        },
         e => BackendError::msg(e.to_string()),
     }
 }

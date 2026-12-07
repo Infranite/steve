@@ -297,6 +297,7 @@ export default {
       closed: "发送已关闭",
       stale: "旧报告 · 未发送",
     },
+    unreadable: "报告信息不可读",
   },
   /* the items board (affectUI Agent Inbox): four columns from each item's one state – whose move it is */
   board: {

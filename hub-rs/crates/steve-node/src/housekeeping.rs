@@ -20,10 +20,11 @@ use steve_toolchains::ITEM_BUILD_DIR;
 use crate::space;
 pub use crate::workspace::HostGitContext;
 use crate::workspace::{
-    AuditedShadowGitDir, HOST_GIT_STRIP_ENV, LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval,
-    ShadowBuildOptions, common_git_dir, ensure_protected_node_subdir, record_host_git_metrics,
-    record_host_git_security_refusal, run_untrusted_readonly_git_raw, sync_shadow_packed_refs,
-    verify_and_remove_linked_worktree, warn_if_host_git_unconfined,
+    AuditedShadowGitDir, HOST_GIT_STRIP_ENV, HostGitConfine, HostGitOutcome,
+    LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval, ShadowBuildOptions, common_git_dir,
+    ensure_protected_node_subdir, record_host_git_metrics, record_host_git_security_refusal,
+    run_untrusted_readonly_git_raw, sync_shadow_packed_refs, verify_and_remove_linked_worktree,
+    warn_if_host_git_unconfined,
 };
 
 /// Confined host context for standalone/test callers of [`cache_dirs_in`],
@@ -920,7 +921,7 @@ fn run_confined_git_write(
         None,
     )
     .map_err(|e| {
-        record_host_git_metrics(OP, "error", "none", started);
+        record_host_git_metrics(OP, HostGitOutcome::Error, HostGitConfine::None, started);
         format!("resolve git: {e}")
     })?;
     let mut full_args: Vec<std::ffi::OsString> = LOCAL_ISOLATED_SAFE_CONFIG
@@ -942,7 +943,12 @@ fn run_confined_git_write(
     ) {
         Ok(w) => w,
         Err(e) => {
-            record_host_git_metrics(OP, "refused", "confined", started);
+            record_host_git_metrics(
+                OP,
+                HostGitOutcome::Refused,
+                HostGitConfine::Confined,
+                started,
+            );
             return Err(record_host_git_security_refusal(&e).to_string());
         }
     };
@@ -954,7 +960,7 @@ fn run_confined_git_write(
         None,
     )
     .map_err(|e| {
-        record_host_git_metrics(OP, "error", confine_label, started);
+        record_host_git_metrics(OP, HostGitOutcome::Error, confine_label, started);
         format!("resolve sandbox program: {e}")
     })?;
     let mut cmd = Command::new(&program);
@@ -988,8 +994,8 @@ fn run_confined_git_write(
         other => other.to_string(),
     });
     let outcome = match &res {
-        Ok(out) if out.status.success() => "ok",
-        _ => "error",
+        Ok(out) => HostGitOutcome::from_exit_status(out.status),
+        Err(_) => HostGitOutcome::Error,
     };
     record_host_git_metrics(OP, outcome, confine_label, started);
     res

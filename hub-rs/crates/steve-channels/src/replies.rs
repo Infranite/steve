@@ -870,7 +870,7 @@ fn prepare_item_request(
             node_tag: None,
             project: d["project_id"].as_str().map(String::from),
             tag_ids: compose::str_list(&d["tags"]),
-            source: (space_name, LINK_SOURCE.into()),
+            source: (space_name, steve_types::ItemSourceKind::Chan),
             propose: mode == ItemMode::Propose,
             proposal_prompt,
             proposal_draft,

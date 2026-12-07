@@ -97,7 +97,7 @@ const ALL_STATE_CASES = [
   },
   {
     kind: "queued",
-    input: { st: "run", queued: 1 },
+    input: { st: "run", hasQueued: true },
     running: false,
     tone: "run",
     move: "agents",
@@ -138,13 +138,13 @@ const ALL_STATE_CASES = [
 ]
 
 test("a card for you comes before anything running; running comes before paused or idle", () => {
-  assert.equal(itemState({ st: "run", waits: [{ q: "批准吗？" }] }, true).kind, "asking")
+  assert.equal(itemState({ st: "run", awaitingDecision: true, waits: [{ q: "批准吗？" }] }, true).kind, "asking")
   assert.equal(itemState({ st: "run", progress: "写代码" }, true).kind, "working")
-  assert.equal(itemState({ st: "run", q: [{}] }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", hasQueued: true }, false).kind, "queued")
   assert.equal(itemState({ st: "run", waitingSubtasks: true, progress: "旧进展" }, false).kind, "waitingSubtasks")
-  assert.equal(itemState({ st: "run", q: [{}], waitingSubtasks: true }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", hasQueued: true, waitingSubtasks: true }, false).kind, "queued")
   assert.equal(itemState({ st: "run", waitingSubtasks: true }, true).kind, "working")
-  assert.equal(itemDisplayStatusOf(itemState({ st: "run", waits: [{ q: "批准吗？" }] }, true)), "wait")
+  assert.equal(itemDisplayStatusOf(itemState({ st: "run", awaitingDecision: true, waits: [{ q: "批准吗？" }] }, true)), "wait")
 })
 
 test("lifecycle states", () => {
@@ -152,7 +152,8 @@ test("lifecycle states", () => {
   assert.equal(itemState({ st: "fail", progress: "构建失败" }, false).detail, "构建失败")
   assert.equal(itemState({ st: "pause" }, false).kind, "paused")
   assert.equal(itemState({ st: "block" }, false).kind, "blocked")
-  assert.equal(itemState({ st: "run", q: [{}] }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", hasQueued: true }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", q: [{}] }, false).kind, "idle", "client queue array alone does not classify queued")
   assert.equal(itemState({ st: "run", progress: "等它继续" }, false).kind, "idle")
 })
 

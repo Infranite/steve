@@ -853,6 +853,18 @@ pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
     Ok(trimmed.to_string())
 }
 
+/// True when `target` (already trimmed) names a relative local filesystem path rather than an
+/// absolute path, a `scheme://` URL, a `<helper>::` transport address, or an SCP `host:path`
+/// address (where no `/` precedes the first `:`).
+pub fn is_relative_local_git_remote(target: &str) -> bool {
+    !target.starts_with('/')
+        && !target.contains("://")
+        && !target.contains("::")
+        && target
+            .split_once(':')
+            .is_none_or(|(before, _)| before.contains('/'))
+}
+
 /// Validate a literal Git branch name (never a revision expression, flag, wildcard, or `HEAD`).
 pub fn validate_git_branch(raw: &str) -> Result<String, ProjectSetupError> {
     if raw.is_empty()
@@ -1346,6 +1358,32 @@ mod tests {
             assert!(
                 matches!(validate_git_remote(bad), Err(ProjectSetupError::Remote)),
                 "{bad:?} must fail"
+            );
+        }
+        for rel in [
+            "../repo.git",
+            "./repo.git",
+            "repo.git",
+            "dir/repo.git",
+            "./a:b.git",
+        ] {
+            assert!(
+                is_relative_local_git_remote(rel),
+                "{rel} should count as relative local path"
+            );
+        }
+        for non_rel in [
+            "/tmp/repo.git",
+            "file:///tmp/repo.git",
+            "file:/tmp/repo.git",
+            "git@github.com:org/repo.git",
+            "ssh-alias:repo.git",
+            "https://github.com/org/repo.git",
+            "ext::cmd",
+        ] {
+            assert!(
+                !is_relative_local_git_remote(non_rel),
+                "{non_rel} must not count as relative local path"
             );
         }
     }
