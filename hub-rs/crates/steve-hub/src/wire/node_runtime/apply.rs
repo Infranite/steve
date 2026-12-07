@@ -8,7 +8,7 @@ use steve_store::node_sessions::observations;
 use steve_store::{EventSource, KeptFacts};
 
 /// Retries of a turn after a passing gateway failure or a provider stream interruption.
-const RETRY_DELAYS_MS: [i64; 3] = [20_000, 60_000, 120_000];
+pub(super) const RETRY_DELAYS_MS: [i64; 3] = [20_000, 60_000, 120_000];
 
 /// How many message roles the coordinator keeps in memory before it starts over.
 const ROLES_KEPT: usize = 4096;
@@ -748,25 +748,22 @@ impl NodeRuntime {
                     .ok_or_else(|| conflict("missing start command"))?;
                 let terminal = matches!(terminal.as_str(), "finished" | "rejected");
                 if !terminal {
-                    cancel_upgraded |= self
-                        .receipt_in(
-                            w,
-                            &Receipt {
-                                operation: idv(op)?,
-                                state: Observed::Finished {
-                                    outcome: effective.outcome,
-                                    result: Some(OperationResult::Execution(effective.clone())),
-                                    error: effective.error.clone(),
-                                },
+                    let _ = self.receipt_in(
+                        w,
+                        &Receipt {
+                            operation: idv(op)?,
+                            state: Observed::Finished {
+                                outcome: effective.outcome,
+                                result: Some(OperationResult::Execution(effective.clone())),
+                                error: effective.error.clone(),
                             },
-                        )?
-                        .cancel_upgraded;
+                        },
+                    )?;
                 }
                 self.store_event_in(w, &s, ev)?;
-                end = self.after_attempt_in(w, &s, &turn, &effective)?;
                 return Ok(ReceiptOutcome {
-                    end,
-                    cancel_upgraded,
+                    end: self.after_attempt_in(w, &s, &turn, &effective)?,
+                    cancel_upgraded: false,
                 });
             }
             EventBody::Diagnostic { code, .. } if code == STEVE_TOOLS_MISSING => {

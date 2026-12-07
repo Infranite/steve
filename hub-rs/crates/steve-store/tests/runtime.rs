@@ -733,12 +733,43 @@ fn after_prompt_attempt_inserts_cleanly_stays_stall_visible_and_expedites_retry(
                 None,
                 "expedite_start_turn must make future retry immediately due"
             );
+            let updated_after: i64 = steve_store::testkit::sqlite_writer(tx)
+                .query_row(
+                    "SELECT updated FROM node_commands WHERE operation_id='op'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(updated_after, 200);
             steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 999)?;
             assert_eq!(
                 steve_store::node_commands::dispatch::next_retry(tx, "n", 150)?,
                 Some(200),
                 "expedite_start_turn must not push an already-due retry_at forward"
             );
+
+            // Send-level backoff after leasing (`lease_generation > 0`) must stay intact.
+            steve_store::testkit::sqlite_writer(tx)
+                .execute(
+                    "UPDATE node_commands SET lease_generation = 1 WHERE operation_id = 'op'",
+                    [],
+                )
+                .unwrap();
+            steve_store::node_commands::dispatch::postpone(tx, "op", 60_000, 250)?;
+            steve_store::node_commands::dispatch::expedite_start_turn(tx, "op", 300)?;
+            assert_eq!(
+                steve_store::node_commands::dispatch::next_retry(tx, "n", 300)?,
+                Some(60_000),
+                "expedite_start_turn must not override Node-requested send backoff"
+            );
+            let (retry_after, updated_leased): (i64, i64) = steve_store::testkit::sqlite_writer(tx)
+                .query_row(
+                    "SELECT retry_at, updated FROM node_commands WHERE operation_id='op'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((retry_after, updated_leased), (60_000, 250));
             Ok(())
         })
         .unwrap();

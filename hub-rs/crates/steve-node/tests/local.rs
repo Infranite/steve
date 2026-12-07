@@ -2313,6 +2313,62 @@ async fn cancel_after_prompt_transient_rpc_error_ends_as_cancelled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_prompt_non_transient_rpc_error_ends_as_cancelled_preserving_error() {
+    assert!(!steve_acp::is_transient("prompt is too long"));
+    let t = T::new(&[]);
+    let n = LocalNode::open(t.config()).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    n.connect(
+        t.sink.clone(),
+        Some(Arc::new(Gated {
+            started: started.clone(),
+            release: release.clone(),
+        })),
+    );
+    ready(&n, "s_1").await;
+    let mut tr = turn("s_1", "t_1", "a_1", "@fail 1 prompt is too long");
+    tr.run.prompt.push(Part::File {
+        artifact: ArtifactRef {
+            id: ArtifactId::new("f_1").unwrap(),
+            sha256: Digest::sha256(b"x"),
+            size: 1,
+            mime: "text/plain".into(),
+        },
+        name: "a.txt".into(),
+    });
+    n.start_turn(now_cmd("op_t", tr)).await.unwrap();
+    started.notified().await;
+
+    n.cancel(now_cmd(
+        "op_c",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(t.sent("session/prompt"), 0);
+    assert!(t.ended().is_empty());
+
+    release.notify_one();
+    t.wait_for("cancelled end", |t| !t.ended().is_empty()).await;
+    let ended = &t.ended()[0];
+    assert_eq!(ended.outcome, Outcome::Cancelled);
+    assert_eq!(ended.stop_reason, "cancelled");
+    assert!(!ended.transient);
+    let err = ended.error.as_ref().expect("non-transient error preserved");
+    assert_eq!(err.code, Code::Internal);
+    assert_eq!(err.retry, Retry::Never);
+    assert!(err.safe_detail.contains("prompt is too long"), "{err:?}");
+    assert_eq!(t.sent("session/prompt"), 1);
+    assert_eq!(t.sent("session/cancel"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_frees_the_home() {
     let t = T::new(&[]);
     let n = t.node();

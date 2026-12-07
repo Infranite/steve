@@ -2175,7 +2175,24 @@ impl Actor {
                 }
                 match stopped {
                     Some((outcome, err)) => failure(outcome, err, acted),
-                    None if cancel_sent => cancelled_with_acted(acted),
+                    None if cancel_sent => {
+                        if !gone && steve_acp::is_transient(&e.message) {
+                            cancelled_with_acted(acted)
+                        } else {
+                            Completion {
+                                outcome: Outcome::Cancelled,
+                                stop_reason: "cancelled".into(),
+                                error: Some(
+                                    Error::new(Code::Internal, e.message).retry(Retry::Never),
+                                ),
+                                result: vec![],
+                                continuation: None,
+                                transient: false,
+                                acted,
+                                job: None,
+                            }
+                        }
+                    }
                     None => {
                         let transient = !gone && !acted && steve_acp::is_transient(&e.message);
                         Completion {
