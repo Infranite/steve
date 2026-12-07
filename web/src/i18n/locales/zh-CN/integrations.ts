@@ -147,7 +147,6 @@ export default {
       verify_upsert_rejected: "应用凭据已保存，但未能绑定到当前工作空间。",
       verify_missing_credentials: "本地保存的应用凭据不完整，无法继续检查。",
       verify_vault_unavailable: "本机保险箱暂时不可用，暂时无法读取已保存的应用凭据。",
-      verify_failed: "应用已经创建，但 Steve 用它连{{brand}}没有成功；凭据已保存，可以重试。",
     },
     verifyHint: {
       verify_token_rejected: "如果是刚确认创建的应用，凭据可能还在生效中；如果仍失败，请到{{brand}}开放平台核对应用是否已启用或密钥是否被重置，然后回来点击“重试连接检查”。",
@@ -161,7 +160,6 @@ export default {
       verify_upsert_rejected: "请检查工作空间里是否已有同名或归属冲突的接入记录，清理后再点击“重试连接检查”。",
       verify_missing_credentials: "请取消本次连接并重新开始；如果官方后台已经创建好应用，也可以重置密钥后用“使用已有应用”接入。",
       verify_vault_unavailable: "已保存的应用凭据仍留在本地，请勿取消本次连接。请先解锁保险箱、恢复密钥、允许系统钥匙串访问，或等待密钥轮换完成后，再点击“重试连接检查”。",
-      verify_failed: "凭据已安全保存。点击“重试连接检查”可以重新检查并查看具体原因。",
     },
   },
   /* 飞书 / Lark (integrations/feishu.tsx) */

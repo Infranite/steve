@@ -20,7 +20,7 @@ import { DCard, DRow } from "@/devices-ui"
 import { REMOVE_STEPS, removeSteps, removeView, type RemoveView } from "@/devices-remove"
 import { cn } from "cn"
 
-const BACK = "#/devices/nodes"
+const BACK = "#/settings/mydevices"
 
 /** the two rows on the Node's page, each saying what it does to the machine */
 export function LeaveCard({ onUnpair, onRemove }: { onUnpair: () => void; onRemove: () => void }) {

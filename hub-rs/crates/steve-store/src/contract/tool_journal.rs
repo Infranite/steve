@@ -10,6 +10,9 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use steve_node_api::{ApiResult, Code, Digest, Error, NodeId, OperationId, Revision, ToolResult};
 
+/// Indirect capability dispatcher name; must match `steve_modules::caps::tools::CALL`.
+pub const INDIRECT_TOOL_NAME: &str = "steve_tool_call";
+
 pub struct Journal {
     db: Mutex<Connection>,
     _lock: File,
@@ -56,7 +59,7 @@ impl Journal {
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(internal)?;
-        if version > 2 {
+        if version > 3 {
             return Err(Error::new(Code::Unsupported, "newer tool journal"));
         }
         tx.execute_batch(
@@ -65,7 +68,7 @@ impl Journal {
                 catalog TEXT NOT NULL, deadline INTEGER NOT NULL, created INTEGER NOT NULL,
                 updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0);
              UPDATE calls SET state='unknown' WHERE state='running';
-             PRAGMA user_version=2;",
+             PRAGMA user_version=3;",
         ).map_err(internal)?;
         if version == 1 {
             tx.execute_batch(
@@ -92,6 +95,16 @@ impl Journal {
                    'safe_detail',COALESCE(json_extract(result,'$.error.safe_detail'),'')))
                  WHERE json_extract(result,'$.status')='failed'
                    AND json_type(result,'$.error.retry')='text';",
+            )
+            .map_err(internal)?;
+        }
+        if version < 3 {
+            // `steve_debug` diagnostics run only as a direct call; through `steve_tool_call` they are
+            // refused. Completed indirect-call receipts whose deadline has elapsed carry no
+            // audience check on replay, so prune them by structured columns on v2->v3 open (#1120).
+            tx.execute(
+                "DELETE FROM calls WHERE name = ?1 AND state = 'done' AND deadline < ?2",
+                params![INDIRECT_TOOL_NAME, crate::now()],
             )
             .map_err(internal)?;
         }
@@ -343,14 +356,114 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         drop(db);
 
-        // Reopening at v2 is idempotent and preserves migrated errors.
+        // Reopening at v3 is idempotent and preserves migrated errors.
         let journal2 = Journal::open(dir.path()).unwrap();
         assert_eq!(
             journal2.read("k_offline", None).unwrap().unwrap().result,
             offline
         );
+    }
+
+    #[test]
+    fn opening_v2_prunes_expired_indirect_tool_calls_by_structured_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-tools.sqlite3");
+        drop(Journal::open(dir.path()).unwrap());
+        let now = crate::now();
+        let past_deadline = now - 10_000;
+        let future_deadline = now + 60_000;
+        let payload = serde_json::json!({"status":"completed","end_turn":false,
+            "parts":[{"type":"text","text":"{\"rows\":[]}"}]})
+        .to_string();
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA user_version=2;").unwrap();
+            let digest = Digest::sha256(b"d").to_string();
+            let cases = [
+                (
+                    "k_expired_indirect",
+                    INDIRECT_TOOL_NAME,
+                    "done",
+                    past_deadline,
+                    Some(payload.as_str()),
+                ),
+                (
+                    "k_unexpired_indirect",
+                    INDIRECT_TOOL_NAME,
+                    "done",
+                    future_deadline,
+                    Some(payload.as_str()),
+                ),
+                (
+                    "k_non_done_indirect",
+                    INDIRECT_TOOL_NAME,
+                    "unknown",
+                    past_deadline,
+                    None,
+                ),
+                (
+                    "k_direct_expired",
+                    "steve_debug",
+                    "done",
+                    past_deadline,
+                    Some(payload.as_str()),
+                ),
+            ];
+            for (k, name, state, deadline, res) in cases {
+                db.execute(
+                    "INSERT INTO calls(key,digest,operation,node,session,workspace,name,catalog,deadline,created,updated,state,result)
+                     VALUES (?1,?2,'op','n1','s1','default',?3,'cat_1',?4,1,1,?5,?6)",
+                    params![k, digest, name, deadline, state, res],
+                )
+                .unwrap();
+            }
+        }
+        let journal = Journal::open(dir.path()).unwrap();
+        assert!(
+            journal.read("k_expired_indirect", None).unwrap().is_none(),
+            "expired completed indirect call should be pruned on v2->v3 open"
+        );
+        for kept in [
+            "k_unexpired_indirect",
+            "k_non_done_indirect",
+            "k_direct_expired",
+        ] {
+            assert!(
+                journal.read(kept, None).unwrap().is_some(),
+                "{kept} should be kept"
+            );
+        }
+        drop(journal);
+
+        // Reopening at v3 must be idempotent and not re-run the v2->v3 prune.
+        {
+            let db = Connection::open(&path).unwrap();
+            let version: i64 = db
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 3);
+            let digest = Digest::sha256(b"d").to_string();
+            db.execute(
+                "INSERT INTO calls(key,digest,operation,node,session,workspace,name,catalog,deadline,created,updated,state,result)
+                 VALUES ('k_v3_inserted',?1,'op','n1','s1','default',?2,'cat_1',?3,1,1,'done',?4)",
+                params![digest, INDIRECT_TOOL_NAME, past_deadline, payload.as_str()],
+            )
+            .unwrap();
+        }
+        let journal2 = Journal::open(dir.path()).unwrap();
+        for kept in [
+            "k_unexpired_indirect",
+            "k_non_done_indirect",
+            "k_direct_expired",
+            "k_v3_inserted",
+        ] {
+            assert!(
+                journal2.read(kept, None).unwrap().is_some(),
+                "{kept} should remain after reopening v3 journal"
+            );
+        }
     }
 }

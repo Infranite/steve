@@ -171,7 +171,7 @@ const routeApi = async (route) => {
 
 try {
   await page.route("**/*", routeApi)
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/n-macbook/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/access`)
 
   const section = page.locator('[data-node-execution-policy="denied"]')
   await section.waitFor()
@@ -238,7 +238,7 @@ try {
   assert.match(await allowedSection.locator('[data-policy-cli="exec"]').innerText(), /steve node policy set exec=off/)
 
   // Offline Node: clear offline banner + online request disabled + local single-line CLI still available.
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/n-offline/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-offline/access`)
   const offlineSection = page.locator('[data-node-execution-policy="denied"]')
   await offlineSection.waitFor()
   await offlineSection.locator('[data-policy-banner="offline"]').waitFor()
@@ -246,7 +246,7 @@ try {
   assert.match(await offlineSection.locator('[data-policy-cli="exec"]').innerText(), /steve node policy set exec=on/)
 
   // Reload error Node: parse error surfaced cleanly while keeping previous ceiling.
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/n-broken/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-broken/access`)
   const brokenSection = page.locator('[data-node-execution-policy="allowed"]')
   await brokenSection.waitFor()
   const reloadBanner = brokenSection.locator('[data-policy-banner="reload_error"]')
@@ -258,7 +258,7 @@ try {
   enPage.setDefaultTimeout(12_000)
   enPage.on("pageerror", (e) => errors.push(e.message))
   await enPage.route("**/*", routeApi)
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/n-macbook/access`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/access`)
   const enSection = enPage.locator('[data-node-execution-policy="allowed"]')
   await enSection.getByText("Execution policy").waitFor()
   await enSection.getByText("Request disable").first().waitFor()

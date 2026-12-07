@@ -41,8 +41,6 @@ pub enum Kind {
     Expired,
     Network,
     Provider,
-    /// Decode-only legacy classification kept for pre-existing database rows; never written for new failures.
-    VerifyFailed,
     VerifyTokenRejected,
     VerifyTokenNetwork,
     VerifyBotUnavailable,
@@ -107,7 +105,6 @@ impl Kind {
             Self::Expired => "expired",
             Self::Network => "network",
             Self::Provider => "provider",
-            Self::VerifyFailed => "verify_failed",
             Self::VerifyTokenRejected => "verify_token_rejected",
             Self::VerifyTokenNetwork => "verify_token_network",
             Self::VerifyBotUnavailable => "verify_bot_unavailable",
@@ -132,7 +129,6 @@ impl Kind {
             Self::Expired,
             Self::Network,
             Self::Provider,
-            Self::VerifyFailed,
             Self::VerifyTokenRejected,
             Self::VerifyTokenNetwork,
             Self::VerifyBotUnavailable,
@@ -159,7 +155,6 @@ impl Kind {
             Self::Expired => steve_i18n::t!("channels.registration.expired"),
             Self::Network => steve_i18n::t!("channels.registration.network"),
             Self::Provider => steve_i18n::t!("channels.registration.provider"),
-            Self::VerifyFailed => steve_i18n::t!("channels.registration.verify_failed"),
             Self::VerifyTokenRejected => {
                 steve_i18n::t!("channels.registration.verify_token_rejected")
             }
@@ -244,9 +239,6 @@ impl Kind {
             Self::Expired => "确认码已经过期，请重新开始",
             Self::Network => "暂时连不上飞书，稍后再试",
             Self::Provider => "飞书没有完成这次创建，请重新开始",
-            Self::VerifyFailed => {
-                "应用已经创建，但 Steve 用它连接平台没有成功；凭据已保存，可以重试"
-            }
             Self::VerifyTokenRejected => {
                 "平台拒绝了这组应用凭据（可能是刚创建尚未生效、被停用或密钥不匹配），请稍等片刻再重试连接检查"
             }
@@ -1421,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn temporary_vault_states_and_vault_errors_avoid_missing_credentials_and_verify_failed() {
+    fn temporary_vault_states_and_vault_errors_avoid_missing_credentials() {
         let secret_cases: Vec<(SecretError, Kind)> = vec![
             (SecretError::NoCredential, Kind::VerifyMissingCredentials),
             (SecretError::MissingItem, Kind::VerifyMissingCredentials),
@@ -1522,7 +1514,6 @@ mod tests {
                 "unexpected secret classification: {:?}",
                 f.kind
             );
-            assert_ne!(f.kind, Kind::VerifyFailed);
         }
 
         let vault_cases: Vec<(VaultError, Kind)> = vec![
@@ -1586,7 +1577,6 @@ mod tests {
                 "unexpected vault classification: {:?}",
                 f.kind
             );
-            assert_ne!(f.kind, Kind::VerifyFailed);
         }
     }
 }

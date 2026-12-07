@@ -683,8 +683,8 @@ async fn drop_draft_requires_drafter_or_workspace_owner() {
         "dropped"
     );
 
-    // 4. Legacy/system sentinel creators fail closed and require workspace owner.
-    for sentinel in ["", "me", "steve", "Steve"] {
+    // 4. Unattributed and system creators fail closed and require workspace owner.
+    for sentinel in ["", "steve", "Steve"] {
         let sentinel_caller = caller(WS, sentinel);
         let ps = changes::store_plan(
             &t.modules,

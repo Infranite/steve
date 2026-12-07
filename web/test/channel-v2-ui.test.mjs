@@ -426,7 +426,7 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.doesNotMatch(untitledSysNotice, /Feishu system notice/)
   assert.doesNotMatch(untitledSysNotice, /data-v2-unsupported/)
 
-  const legacySysMsg = renderToStaticMarkup(
+  const untitledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
       message: {
         id: "cm_msg_sys_unsup",
@@ -451,10 +451,9 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
       },
     }),
   )
-  assert.match(legacySysMsg, /data-message-system-notice/)
-  assert.match(legacySysMsg, /channels:body\.unsupportedCategory\.system/)
-  assert.doesNotMatch(legacySysMsg, /Feishu system message/)
-  assert.doesNotMatch(legacySysMsg, /data-v2-unsupported/)
+  // A message is never promoted to a notice by its content: plugins send system notices as `system_notice`.
+  assert.match(untitledSysMsg, /data-v2-unsupported="system"/)
+  assert.doesNotMatch(untitledSysMsg, /data-message-system-notice/)
 
   const titledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
@@ -505,7 +504,7 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.match(finMsg, /data-v2-unsupported="hongbao"/)
   assert.doesNotMatch(finMsg, /data-message-system-notice/)
 
-  const recalledLegacySys = renderToStaticMarkup(
+  const recalledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
       message: {
         id: "cm_msg_sys_recalled",
@@ -521,8 +520,8 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
       },
     }),
   )
-  assert.match(recalledLegacySys, /data-message-recalled/)
-  assert.doesNotMatch(recalledLegacySys, /data-message-system-notice/)
+  assert.match(recalledSysMsg, /data-message-recalled/)
+  assert.doesNotMatch(recalledSysMsg, /data-message-system-notice/)
 })
 
 test("ReactionPills counts unnamed reactors separately and deduplicates duplicate entries per actor", () => {

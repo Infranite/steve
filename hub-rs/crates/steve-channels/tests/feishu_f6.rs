@@ -169,7 +169,7 @@ async fn authorize_me(h: &H, app_con: &str) -> (String, String) {
     )
     .await;
     let acc = loc
-        .strip_prefix("/#/accounts/")
+        .strip_prefix("/#/settings/connections/accounts/")
         .unwrap_or_else(|| panic!("not a success: {loc}"))
         .to_string();
     let con = s(&inspect::connections::connection_id_by_account(h.env.store(), &acc).unwrap()[0]);
@@ -349,7 +349,10 @@ async fn a_contact_the_names_run_made_real_is_still_merged_but_not_one_you_confi
         json!({"app_connection": bot}),
     )
     .await;
-    assert!(loc.starts_with("/#/accounts?error="), "{loc}");
+    assert!(
+        loc.starts_with("/#/settings/connections/accounts?error="),
+        "{loc}"
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "active"
@@ -404,7 +407,10 @@ async fn the_generic_start_route_merges_too_but_never_a_confirmed_contact() {
         json!({"adapter": "feishu_user", "config": {"app_connection": bot}}),
     )
     .await;
-    assert_eq!(loc, format!("/#/accounts/{}", first.account_id));
+    assert_eq!(
+        loc,
+        format!("/#/settings/connections/accounts/{}", first.account_id)
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "merged"
@@ -428,7 +434,10 @@ async fn the_generic_start_route_merges_too_but_never_a_confirmed_contact() {
         json!({"app_connection": bot}),
     )
     .await;
-    assert!(loc.starts_with("/#/accounts?error="), "{loc}");
+    assert!(
+        loc.starts_with("/#/settings/connections/accounts?error="),
+        "{loc}"
+    );
     assert_eq!(
         s(&inspect::people::party_status(h.env.store(), &first.party_id).unwrap()[0]),
         "active"
@@ -819,7 +828,7 @@ async fn dead_refresh_token_means_reauth_with_a_decision_and_reauthorizing_settl
         let (_, _, hd) = send(&h.cb, &caller(WS, ME), "GET", &p, None).await;
         hd[header::LOCATION].to_str().expect("loc").to_string()
     };
-    assert_eq!(loc, format!("/#/accounts/{acc}"));
+    assert_eq!(loc, format!("/#/settings/connections/accounts/{acc}"));
     assert_eq!(
         s(&inspect::connections::connection_status(h.env.store(), &ucon).unwrap()[0]),
         "ok"

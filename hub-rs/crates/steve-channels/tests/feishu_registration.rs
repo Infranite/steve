@@ -1737,7 +1737,7 @@ async fn verify_failure_scrubs_app_secret_and_tenant_token_from_logs_and_respons
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
+async fn verify_error_translates_to_en_and_retry_reclassifies() {
     let mut w = World::sample();
     w.app.self_built = false;
     let h = setup_with(w, Duration::from_secs(30)).await;
@@ -1753,19 +1753,7 @@ async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
         "expected English message with scene_type: {en_got}"
     );
 
-    // Pre-existing legacy plain-text verify_failed row still renders brand-neutrally and
-    // is overwritten cleanly by either another failure or a subsequent retry success.
-    fixtures::set_legacy_verify_failed(h.env.store(), &id, "旧版失败提示").expect("legacy");
-    let en_legacy =
-        steve_i18n::with(steve_i18n::EN, || h.regs.get(&me(), &id)).expect("legacy get");
-    assert_eq!(en_legacy["error_kind"], "verify_failed");
-    assert!(en_legacy["scene_type"].is_null(), "{en_legacy}");
-    assert!(
-        s(&en_legacy["error"]).contains("couldn't connect to the platform"),
-        "{en_legacy}"
-    );
-
-    // Retry while app is still non-self-built: new structured error_kind overwrites verify_failed.
+    // Retry while app is still non-self-built: the same structured error_kind is recorded again.
     retry_and_check(&h, &id).await;
     let (got_fail, row_fail) = assert_current_and_get(&h, &id).await;
     assert_eq!(got_fail["state"], "credentials_saved", "{got_fail}");
@@ -1777,7 +1765,6 @@ async fn verify_error_translates_to_en_and_handles_legacy_verify_failed_rows() {
         row_fail.error_kind.as_deref(),
         Some("verify_not_self_built")
     );
-    assert_ne!(row_fail.error.as_deref(), Some("旧版失败提示"));
 
     h.fake.world(|w| w.app.self_built = true);
     send(

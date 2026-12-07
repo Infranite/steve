@@ -705,6 +705,14 @@ fn new_bot_title(name: &str) -> String {
 /// The choice of a purpose that has no override.
 const FOLLOW: &str = "跟随 Steve";
 
+/// The web Settings page of a settings category (the `data` category lives on the Retention page).
+fn settings_route(cat: &str) -> &str {
+    match cat {
+        "data" => "retention",
+        other => other,
+    }
+}
+
 /// A settings category's name, in the request's language.
 fn cat_title(cat: &str) -> String {
     match cat {
@@ -1409,7 +1417,7 @@ impl Core {
                     .collect();
                 (
                     steve_i18n::t!("core.draft.title.settings", cat = cat_title(&cat)),
-                    format!("#/settings/{cat}"),
+                    format!("#/settings/{}", settings_route(&cat)),
                     cur,
                 )
             }
@@ -3118,6 +3126,9 @@ mod tests {
             .map(|(k, _)| k)
             .collect();
         assert_eq!(keys, ["general", "items", "myconn", "look", "data"]);
+        // each category's draft links an existing web Settings page
+        let routes: Vec<&str> = keys.iter().map(|k| settings_route(k)).collect();
+        assert_eq!(routes, ["general", "items", "myconn", "look", "retention"]);
     }
 
     #[test]

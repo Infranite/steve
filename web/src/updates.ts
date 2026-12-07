@@ -4,9 +4,9 @@ import { modReq } from "@/api"
 import type { CapabilityReasonCode, Health, Install } from "@/upgrade-guide"
 import { t } from "@/i18n"
 
-import { formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, readableVersion, shortVersion, BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels } from "@/version-label"
+import { formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels } from "@/version-label"
 
-export { BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, readableVersion, shortVersion, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels }
+export { BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels }
 
 export type UpdatePhase = "awaiting_approval" | "staging" | "ready" | "draining" | "stopping" | "backing_up" | "restarting" | "verifying" | "committed" | "succeeded" | "rolling_back" | "rolled_back_pending_health" | "rolled_back" | "failed"
 export type UpdateErrorCode = "committed_startup_failed" | "database_recovery_required" | "rollback_failed"

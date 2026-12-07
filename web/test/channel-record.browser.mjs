@@ -191,7 +191,7 @@ try {
             records: [
               chan("cm_off_sys", now - 2 * min, "in", "系统消息", "[system] Feishu system message", {
                 space_id: "sp_off",
-                kind: "message",
+                kind: "system_notice",
                 content_v2: {
                   blocks: [
                     {

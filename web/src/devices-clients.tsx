@@ -1,4 +1,4 @@
-/* Devices · Clients (#/devices/clients, formerly 设置 · 访问与客户端): this client, the other clients signed in to the
+/* Devices · Clients (#/settings/mydevices/clients, formerly 设置 · 访问与客户端): this client, the other clients signed in to the
  * Hub (the instance owner sees every member's) with the route each last came by, the signed-out ones folded away,
  * and the access tokens command lines and scripts sign in with. A token's text is shown once, when it is made. */
 import { useEffect, useState, type ReactNode } from "react"

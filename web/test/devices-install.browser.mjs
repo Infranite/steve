@@ -60,7 +60,7 @@ const shot = async (name) => {
   await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true, animations: "disabled" })
 }
 try {
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
   await open()
   await page.locator("[data-install-failed]").getByText(/exit status: 255/).waitFor()
   assert.equal(await page.locator("[data-install-address]").inputValue(), first.address)

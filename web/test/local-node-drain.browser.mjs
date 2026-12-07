@@ -1,4 +1,4 @@
-// Browser E2E test for colocated local Node drain & switch-now on #/devices/nodes/local/version,
+// Browser E2E test for colocated local Node drain & switch-now on #/settings/mydevices/nodes/local/version,
 // Overview/NodeDetail action parity, owner-only button visibility, and non-draining useNow(false) clock updates.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
@@ -109,12 +109,12 @@ async function shot(page, name) {
 }
 
 try {
-  // 1. Owner lands directly on #/devices/nodes/local/version (from banner link) and sees "立即切换" button
+  // 1. Owner lands directly on #/settings/mydevices/nodes/local/version (from banner link) and sees "立即切换" button
   const ownerPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 960 } })
   ownerPage.setDefaultTimeout(12_000)
   await wireRoutes(ownerPage)
 
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local/version")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local/version")
   await ownerPage.locator('[data-node-panel="version"]').waitFor()
   await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').waitFor()
   await ownerPage.locator('[data-upgrade-drain]').waitFor()
@@ -130,27 +130,27 @@ try {
   await shot(ownerPage, "local-version-owner-switching.png")
 
   // Forced switching on NodeDetail Overview shows truthful recovery semantics
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在强制把本机 Node 切换到 ${HUB}。排队中的新工作会在重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。`, { exact: true }).waitFor()
   await shot(ownerPage, "local-overview-forced-switching.png")
 
   // Natural drained switching (running == 0) never claims sessions were forcibly interrupted
   localUpdating = { ...localUpdating, running: 0, switching: true }
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local/version")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local/version")
   await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').getByText("正在切换到新版本。排队中的新工作会在 Node 重启后继续。", { exact: true }).waitFor()
   assert.equal(await ownerPage.locator('[data-node-upgrade-switch]').count(), 0)
   const naturalVersionText = await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').innerText()
   assert.ok(!naturalVersionText.includes("被强制中断") && !naturalVersionText.includes("结果未知"), `natural drained switching must not show interruption copy: ${naturalVersionText}`)
   await shot(ownerPage, "local-version-natural-switching.png")
 
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在把本机 Node 切换到 ${HUB}，排队中的新工作会在重启后继续。`, { exact: true }).waitFor()
   const naturalOverviewText = await ownerPage.locator('[data-node-action="upgradeRunning"]').innerText()
   assert.ok(!naturalOverviewText.includes("被强制中断") && !naturalOverviewText.includes("结果未知"), `natural drained overview must not show interruption copy: ${naturalOverviewText}`)
 
   // 2. Owner also sees switch action on Overview and NodeDetail Overview while draining
   localUpdating = { ...localUpdating, running: 2, switching: false }
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"] [data-node-action-run="switchUpgradeNow"]').waitFor()
   await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
   await ownerPage.locator('[data-attention-switch-local]').waitFor()
@@ -161,13 +161,13 @@ try {
   memberPage.setDefaultTimeout(12_000)
   await wireRoutes(memberPage)
 
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/nodes/local/version")
+  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices/nodes/local/version")
   await memberPage.locator('[data-node-panel="version"]').waitFor()
   await memberPage.locator('[data-node-upgrade="builtInUpdating"]').waitFor()
   assert.equal(await memberPage.locator('[data-node-upgrade-switch]').count(), 0, "member must not see switch-now button on Version tab")
   await shot(memberPage, "local-version-member-draining.png")
 
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/nodes/local")
+  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices/nodes/local")
   await memberPage.locator('[data-node-action="upgradeRunning"]').waitFor()
   assert.equal(await memberPage.locator('[data-node-action-run="switchUpgradeNow"]').count(), 0, "member must not see switchUpgradeNow action")
 

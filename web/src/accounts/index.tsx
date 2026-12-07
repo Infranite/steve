@@ -181,12 +181,12 @@ function BySystem({ xs, empty, showOwner }: { xs: RAccount[]; empty: string; sho
   return <div className="flex flex-col gap-3">{groups.map(([n, g]) => <div key={n} data-system-group={n}><div className="mb-1.5 px-1 type-footnote text-muted-foreground">{n}</div><Panel>{g.map((a) => <AcctRow key={a.id} a={a} showOwner={showOwner} />)}</Panel></div>)}</div>
 }
 
-/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth` (and redirected `#/settings/connections/accounts*`); `?error=…` is the OAuth callback's failure */
+/** `#/settings/connections/accounts`, `…/accounts/:id`, `…/accounts/:id/reauth`; `?error=…` is the OAuth callback's failure */
 export function AccountsRoute({ route, id, sub, embedded = false }: { route: string; id?: string; sub?: string; embedded?: boolean }) {
   useEffect(() => {
     const m = /\?(.*)$/.exec(location.hash); if (!m || !route.includes("?")) return
     const err = new URLSearchParams(m[1]).get("error"); if (err) toast(err)
-    const base = location.hash.split("?")[0] || (embedded ? "#/settings/connections/accounts" : "#/accounts")
+    const base = location.hash.split("?")[0] || "#/settings/connections/accounts"
     history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
   }, [route, embedded])
@@ -194,7 +194,7 @@ export function AccountsRoute({ route, id, sub, embedded = false }: { route: str
   useEffect(() => {
     if (!id || sub !== "reauth") return
     reauthFor = id
-    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || ((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id)
+    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || "#/settings/connections/accounts/" + id
     history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
   }, [id, sub, embedded])
@@ -226,7 +226,7 @@ function AccountsView({ embedded = false }: { embedded?: boolean }) {
       </DropdownMenuContent></DropdownMenu></>
   const content = (
     <>
-      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id) }} />}
+      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go("#/settings/connections/accounts/" + id) }} />}
       {dlg?.k === "connect" && <ConnectDialog adapter={dlg.a} onClose={() => setDlg(null)} />}
       <div className="flex flex-col gap-8">
         {/* no accounts at all: one line on where they come from, not three empty boxes with a note each */}
@@ -276,7 +276,7 @@ function MatchRules({ rules, onChange }: { rules: RMatchRule[]; onChange: () => 
 /* ═════════ 账号详情 ═════════ */
 function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolean }) {
   const t = useT()
-  const accountsListHref = embedded ? "#/settings/connections/accounts" : "#/accounts"
+  const accountsListHref = "#/settings/connections/accounts"
   const connIdRef = useRef<string | null | undefined>(undefined)
   const L = useHubQuery(["accounts", "detail", id], async () => {
     const a = await accountsApi.account(id)
