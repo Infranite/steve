@@ -1,5 +1,5 @@
 import { getItem, st } from "@/store"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { hasMoreSettled, loadMoreSettled, useSettledVersion } from "@/data/sync"
 import { ChevronRightIcon, RotateCcwIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -44,9 +44,13 @@ function Outcome({ d, who, actor, extra, line }: { d: Done; who: Who; actor: Act
   )
 }
 
-function ItemDay({ id, xs }: { id: string; xs: Entry[] }) {
+function ItemDay({ id, xs, focusDecisionId }: { id: string; xs: Entry[]; focusDecisionId?: string | null }) {
   const t = useT()
-  const [open, setOpen] = useState(false)
+  const hasFocus = !!focusDecisionId && xs.some((x) => x.d.decision === focusDecisionId)
+  const [open, setOpen] = useState(hasFocus)
+  useEffect(() => {
+    if (hasFocus) setOpen(true)
+  }, [hasFocus])
   const last = xs[0], item = getItem(id)
   const title = item?.t ?? clip(permissionQuestion(last.d.q), 60)
   const more = xs.length - 1
@@ -65,8 +69,18 @@ function ItemDay({ id, xs }: { id: string; xs: Entry[] }) {
         <span className="mt-0.5 shrink-0 type-footnote tabular-nums text-tertiary">{last.d.at ? hm(last.d.at) : last.d.tm}</span>
       </button>
       {open && <div className="anim-in mb-2 ml-[1.625rem] flex flex-col gap-3 border-l border-border pl-4 pt-1">
-        {xs.map(({ d, who, actor, extra }) => (
-          <div key={d.decision} className="flex min-w-0 items-start gap-3">
+        {xs.map(({ d, who, actor, extra }) => {
+          const focused = focusDecisionId === d.decision
+          return (
+          <div
+            key={d.decision}
+            data-decision-id={d.decision}
+            data-decision-focused={focused ? "true" : undefined}
+            className={cn(
+              "flex min-w-0 items-start gap-3 scroll-mt-6 rounded-md transition-shadow duration-300",
+              focused && "-mx-2 px-2 py-1 ring-2 ring-blue/70 ring-offset-2 ring-offset-background",
+            )}
+          >
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
               <div className="type-callout text-foreground/85 [overflow-wrap:anywhere] line-clamp-3">{permissionQuestion(d.q)}</div>
               <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 type-footnote text-muted-foreground">
@@ -76,19 +90,22 @@ function ItemDay({ id, xs }: { id: string; xs: Entry[] }) {
               </div>
             </div>
             {d.canUndo && <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => undoDecision(d.decision)} data-undo-decision><RotateCcwIcon />{t("views:inbox.undo")}</Button>}
-          </div>))}
+          </div>
+          )
+        })}
         {item && <Button size="xs" variant="ghost" className="-ml-2 w-fit text-muted-foreground" onClick={() => go("#/items/" + id)}>{t("views:inbox.openItem")}<ChevronRightIcon /></Button>}
       </div>}
     </div>
   )
 }
 
-export function InboxDone() {
+export function InboxDone({ focusDecisionId = null }: { focusDecisionId?: string | null }) {
   useSettledVersion()
   useShellStore()
   const t = useT()
   const [, f] = useState(0)
   const [loading, setLoading] = useState(false)
+  const appliedFocusRef = useRef<string | null>(null)
   const raw = done().sort((a, b) => b.at - a.at)
   const sysName = t("common:actor.kind.system")
   const ctx = { me: st.me, members: st.members, bots: st.bots, systemName: sysName, delegatedApprovalName: t("common:actor.delegatedApproval") }
@@ -103,6 +120,19 @@ export function InboxDone() {
     ...resolved.map(({ actor }) => ({ key: actor.id ?? actor.name, name: actor.name, subtitle: actor.subtitle, fallbackId: actor.id })),
   ])
   const all: Entry[] = resolved.map((x) => ({ ...x, extra: disambig.get(x.actor.id ?? x.actor.name) }))
+  const hasFocus = !!focusDecisionId && all.some((x) => x.d.decision === focusDecisionId)
+  useEffect(() => {
+    if (!focusDecisionId) {
+      appliedFocusRef.current = null
+      return
+    }
+    if (!hasFocus || appliedFocusRef.current === focusDecisionId) return
+    appliedFocusRef.current = focusDecisionId
+    if (filter !== "all") {
+      filter = "all"
+      f((n) => n + 1)
+    }
+  }, [focusDecisionId, hasFocus])
   if (!all.length) return <Empty title={t("views:inbox.doneEmpty")} />
   async function more() {
     setLoading(true)
@@ -130,7 +160,7 @@ export function InboxDone() {
       {days.map(([day, items]) => (
         <section key={day} className="anim-in">
           {day && <SectionLabel className="mb-1 text-tertiary">{day}</SectionLabel>}
-          <Group>{[...items].map(([id, g]) => <ItemDay key={id} id={g[0].d.id} xs={g} />)}</Group>
+          <Group>{[...items].map(([id, g]) => <ItemDay key={id} id={g[0].d.id} xs={g} focusDecisionId={focusDecisionId} />)}</Group>
         </section>))}
     </div>
     {hasMoreSettled() && <Button className="mt-4" variant="outline" disabled={loading} onClick={() => void more()}>{t("views:inbox.loadMore")}</Button>}

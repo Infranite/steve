@@ -1035,6 +1035,9 @@ export default {
     },
     todoMeta: "Personal todo",
     decideMeta: "Decision",
+    openInInbox: "Decisions",
+    openInInboxLabel: "Open in Decisions",
+    decisionSettled: "Decision handled",
     today: {
       title: "Today",
       now: "Now",

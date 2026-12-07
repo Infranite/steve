@@ -1,5 +1,6 @@
 import {
   ArrowUpRightIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
   ExternalLinkIcon,
   FileCodeIcon,
@@ -35,10 +36,10 @@ import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { SubSteps } from "@/components/work-trail"
 import { useTranscripts } from "@/data/transcript"
 import type { Transcript } from "@/data/transcript-model"
-import { itemView, openDecisions, useViewKinds } from "@/data/sync"
+import { decisionView, itemView, useOpenDecisions, useViewKinds } from "@/data/sync"
 import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { lang, useT } from "@/i18n"
-import { decisionText } from "@/i18n/decision"
+import { inboxDecisionHref } from "@/inbox-link"
 import {
   aggregateSessionFiles,
   getSessionFilePatch,
@@ -50,7 +51,9 @@ import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import {
   botName,
+  decisionCard,
   getSession,
+  itemDecisionCards,
   itemDisplayState,
   itemDisplayStatus,
   st,
@@ -63,6 +66,7 @@ import {
   type Rel,
   type Sess,
 } from "@/store"
+import { DecisionCard } from "@/thread/decision-card"
 import { useMinute, useTodos } from "@/todos/data"
 import type { Todo } from "@/todos/model"
 import {
@@ -144,6 +148,7 @@ function detailHrefOf(target: SelectedChatTarget): string {
   if (target.itemId) return `#/items/${target.itemId}`
   if (target.entityKind === "item") return `#/items/${target.entityId}`
   if (target.entityKind === "todo") return `#/todos/${target.entityId}`
+  if (target.entityKind === "decision") return inboxDecisionHref(target.entityId)
   if (target.entityKind === "session") return `#/sessions/${target.entityId}`
   return "#/inbox"
 }
@@ -290,29 +295,39 @@ function MatterRightHeader({
   onSelectTab,
   onClearTarget,
   diffSummary,
+  decisionHref,
 }: {
   target: SelectedChatTarget
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
   diffSummary?: { added: number; removed: number } | null
+  decisionHref?: string | null
 }) {
   const t = useT()
+  const isStandaloneDecision =
+    target.entityKind === "decision" && !target.itemId && !target.sessionId
   return (
     <div
       className="flex h-13 shrink-0 items-center gap-2 border-b border-sidebar-border px-4"
       data-chat-right-header
     >
-      <Segmented
-        size="sm"
-        value={target.tab}
-        onChange={onSelectTab}
-        label={t("pages:chatRight.tabListLabel")}
-        options={[
-          ["overview", t("pages:chatRight.tabs.overview")],
-          ["changes", t("pages:chatRight.tabs.changes")],
-        ]}
-      />
-      {diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
+      {isStandaloneDecision ? (
+        <span className="min-w-0 truncate type-callout font-medium text-foreground">
+          {t("pages:chatRight.decideMeta")}
+        </span>
+      ) : (
+        <Segmented
+          size="sm"
+          value={target.tab}
+          onChange={onSelectTab}
+          label={t("pages:chatRight.tabListLabel")}
+          options={[
+            ["overview", t("pages:chatRight.tabs.overview")],
+            ["changes", t("pages:chatRight.tabs.changes")],
+          ]}
+        />
+      )}
+      {!isStandaloneDecision && diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
         <DiffCounts
           added={diffSummary.added}
           removed={diffSummary.removed}
@@ -320,17 +335,33 @@ function MatterRightHeader({
           className="shrink-0 type-footnote"
         />
       )}
-      <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="text-muted-foreground hover:text-foreground"
-          aria-label={t("pages:chatRight.openDetail")}
-          onClick={() => go(detailHrefOf(target))}
-          data-chat-right-open-detail
-        >
-          <ArrowUpRightIcon />
-        </Button>
+      <div className="ml-auto flex min-w-0 shrink items-center gap-1">
+        {decisionHref && (
+          <a
+            href={decisionHref}
+            data-chat-right-open-inbox
+            aria-label={t("pages:chatRight.openInInboxLabel")}
+            title={t("pages:chatRight.openInInboxLabel")}
+            className="inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-1 type-footnote text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="truncate">
+              {t(isStandaloneDecision ? "pages:chatRight.openInInboxLabel" : "pages:chatRight.openInInbox")}
+            </span>
+            <ArrowUpRightIcon className="size-3.5 shrink-0" aria-hidden />
+          </a>
+        )}
+        {!isStandaloneDecision && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="text-muted-foreground hover:text-foreground"
+            aria-label={t("pages:chatRight.openDetail")}
+            onClick={() => go(detailHrefOf(target))}
+            data-chat-right-open-detail
+          >
+            <ArrowUpRightIcon />
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="icon-sm"
@@ -610,15 +641,12 @@ function ItemOverviewView({
     [evGroups, timelineEntries],
   )
 
-  const decision =
-    target.entityKind === "decision"
-      ? openDecisions().find((d) => d.id === target.entityId) ?? item.wait
-      : item.wait
-  const decisionQuestion = decision
-    ? "q" in decision
-      ? decision.q
-      : decisionText(decision.question)
-    : ""
+  const openDecs = useOpenDecisions()
+  const preferredDecisionId = target.entityKind === "decision" ? target.entityId : null
+  const decisionCards = itemDecisionCards(item, openDecs, preferredDecisionId)
+  const targetedDecisionSettled =
+    preferredDecisionId !== null &&
+    !decisionCards.some((c) => c.w.decision === preferredDecisionId)
 
   const metaParts = [item.id, projectName, botLabel, modelName].filter(Boolean)
   const originAuthor = origin?.author
@@ -673,10 +701,29 @@ function ItemOverviewView({
           {closedReport && (
             <AnalysisReportActions itemId={item.id} report={closedReport} compact />
           )}
-          {decisionQuestion && (
-            <div className="mt-1 border-l-2 border-attention bg-attention/8 px-2.5 py-1.5 type-footnote text-foreground">
-              <div className="font-medium text-attention">{t("pages:chatRight.decideMeta")}</div>
-              <div className="mt-0.5 break-words">{decisionQuestion}</div>
+          {decisionCards.length > 0 && (
+            <div className="mt-2 flex min-w-0 flex-col gap-2.5" data-chat-right-decision>
+              {decisionCards.map(({ i, w }) => (
+                <DecisionCard key={w.decision} i={i} w={w} showItem={false} />
+              ))}
+            </div>
+          )}
+          {targetedDecisionSettled && (
+            <div
+              role="status"
+              data-chat-right-decision-settled={preferredDecisionId}
+              className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 type-footnote text-muted-foreground"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <CheckCircle2Icon className="size-3.5 shrink-0 text-success" aria-hidden />
+                <span className="truncate">{t("pages:chatRight.decisionSettled")}</span>
+              </span>
+              <a
+                href={inboxDecisionHref(preferredDecisionId)}
+                className="shrink-0 text-muted-foreground transition-colors hover:text-foreground hover:underline"
+              >
+                {t("pages:chatRight.openInInbox")}
+              </a>
             </div>
           )}
         </div>
@@ -813,7 +860,7 @@ function ItemOverviewView({
           actions={recentActions}
           scrollEl={scrollEl}
           resetKey={item.id}
-          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${prs.length}:${totalFiles}:${nonPrOutputs.length}:${Boolean(decisionQuestion)}`}
+          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${prs.length}:${totalFiles}:${nonPrOutputs.length}:${decisionCards.length}:${targetedDecisionSettled}`}
         />
       </div>
     </ScrollPane>
@@ -830,15 +877,17 @@ function SessionOrTodoFallbackOverview({
   const t = useT()
   useStore()
   useViewKinds(["decision", "session"])
+  const openDecs = useOpenDecisions()
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
 
   const session = target.entityKind === "session" ? getSession(target.entityId) : undefined
   const todo =
     target.entityKind === "todo" ? todos?.find((x) => x.id === target.entityId) : undefined
-  const orphanDecision =
+  const standaloneDecision =
     target.entityKind === "decision"
-      ? openDecisions().find((d) => d.id === target.entityId)
+      ? openDecs.find((d) => d.id === target.entityId)
       : undefined
+  const standaloneCard = standaloneDecision ? decisionCard(standaloneDecision) : null
   const sessionList = useMemo(() => (session ? [session.id] : []), [session?.id])
   const transcripts = useTranscripts(sessionList, sessionList)
   const evGroups = useMemo(
@@ -879,31 +928,36 @@ function SessionOrTodoFallbackOverview({
     )
   }
 
-  if (orphanDecision) {
-    const q = decisionText(orphanDecision.question)
+  if (standaloneCard) {
     return (
       <ScrollPane testAttr={{ "data-chat-right-panel": "overview" }}>
-        <div className="flex flex-col gap-4 px-4 pb-6 pt-4">
-          <div className="flex flex-col gap-1.5" data-chat-right-summary>
-            <div className="flex items-start justify-between gap-2">
-              <h2 className="min-w-0 flex-1 type-headline break-words text-foreground">
-                {q || orphanDecision.id}
-              </h2>
-              <Badge tone="warning" size="sm">
-                {t("pages:chatRight.decideMeta")}
-              </Badge>
-            </div>
-            {orphanDecision.draft && (
-              <section className="mt-2">
-                <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-                <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
-                  {orphanDecision.draft}
-                </div>
-              </section>
-            )}
-          </div>
+        <div className="flex min-w-0 flex-col gap-3 px-4 pb-6 pt-3.5" data-chat-right-decision>
+          <DecisionCard key={standaloneCard.w.decision} i={standaloneCard.i} w={standaloneCard.w} />
         </div>
       </ScrollPane>
+    )
+  }
+
+  if (target.entityKind === "decision" && decisionView(target.entityId)?.status !== "open") {
+    return (
+      <div className="p-4">
+        <div
+          role="status"
+          data-chat-right-decision-settled={target.entityId}
+          className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2.5 type-footnote text-muted-foreground"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+            <CheckCircle2Icon className="size-3.5 shrink-0 text-success" aria-hidden />
+            <span className="truncate">{t("pages:chatRight.decisionSettled")}</span>
+          </span>
+          <a
+            href={inboxDecisionHref(target.entityId)}
+            className="shrink-0 text-muted-foreground transition-colors hover:text-foreground hover:underline"
+          >
+            {t("pages:chatRight.openInInbox")}
+          </a>
+        </div>
+      </div>
     )
   }
 
@@ -1695,6 +1749,7 @@ function SelectedMatterBody({
   onClearTarget: () => void
 }) {
   const t = useT()
+  const openDecs = useOpenDecisions()
   const itemId = target.itemId ?? (target.entityKind === "item" ? target.entityId : "")
   const detailItem = useItemDetail(itemId, !!itemId)
   const itemKnown = itemId ? !!itemView(itemId) : false
@@ -1716,6 +1771,15 @@ function SelectedMatterBody({
     return null
   }, [git])
 
+  const isStandaloneDecision =
+    target.entityKind === "decision" && !target.itemId && !target.sessionId
+  const decisionIdForHeader =
+    target.entityKind === "decision"
+      ? target.entityId
+      : detailItem
+        ? itemDecisionCards(detailItem, openDecs)[0]?.w.decision ?? null
+        : null
+
   return (
     <>
       {target.entityKind === "todo" && <WorkspaceTodosReader onTodos={setWsTodos} />}
@@ -1724,13 +1788,14 @@ function SelectedMatterBody({
         onSelectTab={onSelectTab}
         onClearTarget={onClearTarget}
         diffSummary={diffSummary}
+        decisionHref={decisionIdForHeader ? inboxDecisionHref(decisionIdForHeader) : null}
       />
       {itemId && !detailItem && itemKnown ? (
         <div className="flex flex-1 items-center justify-center p-6 type-callout text-muted-foreground">
           <Spinner className="mr-2 size-4" />
           <span>{t("pages:chatRight.loadingItem")}</span>
         </div>
-      ) : target.tab === "changes" ? (
+      ) : !isStandaloneDecision && target.tab === "changes" ? (
         <ItemChangesView
           key={detailItem?.id ?? target.key}
           item={detailItem ?? null}

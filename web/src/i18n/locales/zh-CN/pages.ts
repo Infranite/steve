@@ -997,6 +997,9 @@ export default {
     },
     todoMeta: "我的待办",
     decideMeta: "待我决定",
+    openInInbox: "待我决定",
+    openInInboxLabel: "在「待我决定」页打开",
+    decisionSettled: "已处理",
     today: {
       title: "今天",
       now: "现在",

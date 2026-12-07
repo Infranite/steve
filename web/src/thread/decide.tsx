@@ -68,7 +68,7 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
   const t = useT(), busy = busyOf(w), dismissBusy = submittingOf(w)
   const [confirmDrop, setConfirmDrop] = useState<ItemConfirmAction | null>(null)
   return <span className="flex min-w-0 items-center gap-0.5 type-footnote text-muted-foreground">
-    <span className="mr-1 max-w-48 truncate max-sm:hidden">{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
+    <span className="mr-1 max-w-48 truncate max-sm:hidden" data-card-waited>{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
     {i.id && <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("core:card.snooze")} className="text-muted-foreground" data-snooze={i.id} />}><AlarmClockIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-40">
@@ -507,7 +507,7 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
       ? <div className="w-full min-w-0"><GithubIssueApproval key={w.decision} i={i} w={w} /></div>
       : <div className="flex w-full min-w-0 flex-col gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Input className="min-w-40 flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
+          <Input className="min-w-[min(10rem,100%)] flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
             onChange={(e) => setReason(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("no", reason.trim() || undefined) } }}
             data-reject-reason />
