@@ -469,7 +469,7 @@ pub(crate) fn is_registered_on(c: &Connection, id: &str) -> Result<bool> {
 /// Removes consumer `id` with everything it owed and its receipts: a consumer the Hub no longer
 /// runs, whose backlog would otherwise be kept forever. Registering it again starts it afresh.
 pub fn unregister(store: &Store, id: &str) -> Result<()> {
-    store.write(|w| leases::unregister(w, id))
+    store.write(|w| leases::unregister(w, id, crate::now()))
 }
 
 pub(crate) fn latest_sequence(r: &mut impl crate::Read) -> Result<i64> {
