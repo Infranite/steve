@@ -115,6 +115,7 @@ impl GitHub {
             .core
             .create_item(ItemRequest {
                 requester: None,
+                requested_by: steve_types::RequestedBy::Member { id: who.me.clone() },
                 ws: ws.clone(),
                 title: cut(i.title.trim(), TITLE_MAX),
                 // the issue is somebody else's text: the agent reads it as data

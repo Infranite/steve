@@ -89,7 +89,16 @@ async fn live_accounting_is_the_same_on_session_item_and_summary_http_apis() {
                 title: "live accounting".into(),
                 goal: "g".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1608,7 +1617,16 @@ async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
                     title: "real completed work".into(),
                     goal: "ship fix".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -1622,7 +1640,16 @@ async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
                     title: "PR #123 analysis report".into(),
                     goal: "analyze PR".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -1797,7 +1824,16 @@ async fn item_view_is_analysis_report_matches_stats_exclusion() {
                         title: title.into(),
                         goal: format!("{title} goal"),
                         bot_id: "steve".into(),
-                        ..Default::default()
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "me".into() },
+                        },
                     },
                 )
                 .unwrap()

@@ -84,7 +84,7 @@ fn new_item(k: &Kit, goal: &str) -> Item {
             ws: WS.into(),
             goal: goal.into(),
             title: "标题".into(),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap()
 }
@@ -131,7 +131,7 @@ async fn a_proposal_declined_is_a_drop() {
             goal: "g".into(),
             title: "t".into(),
             propose: true,
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let d = k.db().decisions_of_item(&i.id).unwrap().remove(0);
@@ -290,7 +290,7 @@ fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() 
                 goal: "执行工作流子任务 A".into(),
                 title: "子任务 A".into(),
                 source: Some(("workflow".into(), "script".into())),
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             },
             |w, child, _placement, _blocked, _dispatching| {
                 let mut repo = steve_store::workflow_runs::WorkflowRuns(w);
@@ -410,7 +410,7 @@ fn declarative_append_system_context_routes_user_context_natively_or_to_protocol
             goal: "g1".into(),
             title: "t1".into(),
             bot: Some(native_bot.id),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let s_native = k.db().sessions_of_item(&item_native.id).unwrap().remove(0);
@@ -455,7 +455,7 @@ fn declarative_append_system_context_routes_user_context_natively_or_to_protocol
             goal: "g2".into(),
             title: "t2".into(),
             bot: Some(fallback_bot.id),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let s_fallback = k

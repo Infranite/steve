@@ -1740,7 +1740,7 @@ async fn plugin_accounts_resolve_real_platform_and_hide_opaque_handles_in_labels
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now: 10,
                 },

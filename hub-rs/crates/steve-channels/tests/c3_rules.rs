@@ -221,7 +221,7 @@ async fn setup_with_groups(preseed_bot_groups: bool) -> H {
         json!([
             {"when": {"kind": "mention_or_dm"}, "act": "reply"},
             {"when": {"kind": "keyword", "words": ["告警", "部署"]}, "act": "reply"},
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"}
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"}
         ]),
     );
     set_rules(
@@ -229,7 +229,7 @@ async fn setup_with_groups(preseed_bot_groups: bool) -> H {
         &h.pm.clone(),
         json!([
             {"when": {"kind": "mention"}, "act": "reply"},
-            {"when": {"kind": "intent", "text": "是需求"}, "act": "create_item", "mode": "propose"}
+            {"when": {"kind": "intent", "text": "是需求"}, "act": "create_item"}
         ]),
     );
     set_rules(
@@ -262,7 +262,7 @@ async fn setup_with_groups(preseed_bot_groups: bool) -> H {
                             bot_count: None,
                             membership_verified_conn: None,
                             has_external: external,
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             now,
                             platform: Some(FakeChannel::SYSTEM),
                         },
@@ -525,7 +525,7 @@ async fn oncall_replies_on_mention_and_records_the_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pm_handoff_reaches_the_inbox_while_muted() {
+async fn pm_handoff_respects_participation_mode() {
     let h = setup().await;
     let c = h.pm.clone();
 
@@ -547,8 +547,8 @@ async fn pm_handoff_reaches_the_inbox_while_muted() {
     let i = push(&h, &c, msg("C_REQ", "p2", "uwang", "哈哈今天好热", false)).await;
     unaddressed(&h, &i, n);
 
-    // Acme 客户群: muted, its own rules: 被 @ → 转给你, 全部消息 → 只记录 (the prototype lists the
-    // two the other way round, where first-match would never reach the handoff)
+    // Acme 客户群: participation_mode = record suppresses all rules (handoff & reply) with zero
+    // intent calls and no ack.
     let i = push(&h, &c, msg("C_ACME", "p3", "usarah", "hello", false)).await;
     let space = i.space_id.clone();
     let (s, v) = call(
@@ -556,16 +556,18 @@ async fn pm_handoff_reaches_the_inbox_while_muted() {
         Some(&caller(WS, ME)),
         "PATCH",
         &format!("/spaces/{space}"),
-        Some(&json!({"muted": true, "rules": [
+        Some(&json!({"participation_mode": "record", "rules": [
             {"when": {"kind": "mention"}, "act": "handoff"},
             {"when": {"kind": "all"}, "act": "record"}
         ]})),
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_eq!(v["participation_mode"], json!("record"));
     assert_eq!(v["rules"][0]["act"], json!("handoff"));
     assert_eq!(v["effective_rules"], v["rules"]);
 
+    let n = calls(&h);
     let i = push(
         &h,
         &c,
@@ -578,32 +580,22 @@ async fn pm_handoff_reaches_the_inbox_while_muted() {
         ),
     )
     .await;
-    let r = expect(&i, Some(0), Act::Handoff);
-    assert!(!r.muted, "a handoff is not muted");
-    let d = decision(&h, r.decision_id.as_deref().expect("decision"));
-    assert_eq!(d[0], json!("ask"));
-    // the card: who and what (the message itself, no model ran), why, then the lines with it marked
-    let q = d[2].as_str().unwrap();
+    let r = expect(&i, None, Act::Record);
+    assert_eq!(r.label, steve_channels::inbound::LABEL_REPLY_RECORD);
+    assert!(r.decision_id.is_none());
+    assert_eq!(calls(&h), n, "record mode evaluates no intent/rules");
     assert!(
-        q.starts_with("「Acme 客户群」里 Sarah 找你：@需求官 Can we get the report today?\n为什么要你：这里的规则把消息转给你（@了你）"),
-        "{q}"
+        h.rec.acks.lock().unwrap().is_empty(),
+        "record: says nothing"
     );
-    assert!(
-        q.ends_with("→ Sarah：@需求官 Can we get the report today?"),
-        "{q}"
-    );
-    assert_eq!(
-        inspect::messages::message_decision_id_by_id(h.env.store(), &i.message_id).unwrap()[0][0],
-        json!(r.decision_id)
-    );
-    assert!(h.rec.acks.lock().unwrap().is_empty(), "muted: says nothing");
 
-    // plain messages there: recorded
+    // plain messages in a record-only space: recorded without running intent/rules
     let n = calls(&h);
     let i = push(&h, &c, msg("C_ACME", "p5", "usarah", "thanks", false)).await;
-    unaddressed(&h, &i, n);
+    let r = expect(&i, None, Act::Record);
+    assert_eq!(r.label, steve_channels::inbound::LABEL_REPLY_RECORD);
+    assert_eq!(calls(&h), n, "record mode evaluates no intent/rules");
 
-    // muted turns a reply into record
     let (s, _) = call(
         &h.api,
         Some(&caller(WS, ME)),
@@ -614,21 +606,28 @@ async fn pm_handoff_reaches_the_inbox_while_muted() {
     .await;
     assert_eq!(s, 200);
     let i = push(&h, &c, msg("C_ACME", "p6", "usarah", "@需求官 ping", true)).await;
-    let r = expect(&i, Some(0), Act::Record);
-    assert!(r.muted);
+    let r = expect(&i, None, Act::Record);
+    assert_eq!(r.label, steve_channels::inbound::LABEL_REPLY_RECORD);
 
-    // not muted: the handoff asks the responder to say “我请 … 来看。”
-    let (s, _) = call(
+    // active: handoff opens ask card and sends “我请 … 来看。”
+    let (s, v) = call(
         &h.api,
         Some(&caller(WS, ME)),
         "PATCH",
         &format!("/spaces/{space}"),
-        Some(&json!({"muted": false, "rules": [{"when": {"kind": "mention"}, "act": "handoff"}]})),
+        Some(&json!({"participation_mode": "active", "rules": [{"when": {"kind": "mention"}, "act": "handoff"}]})),
     )
     .await;
-    assert_eq!(s, 200);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["participation_mode"], json!("active"));
     let i = push(&h, &c, msg("C_ACME", "p7", "usarah", "@需求官 again", true)).await;
-    expect(&i, Some(0), Act::Handoff);
+    let r = expect(&i, Some(0), Act::Handoff);
+    let d = decision(&h, r.decision_id.as_deref().expect("decision"));
+    assert_eq!(d[0], json!("ask"));
+    assert_eq!(
+        inspect::messages::message_decision_id_by_id(h.env.store(), &i.message_id).unwrap()[0][0],
+        json!(r.decision_id)
+    );
     let acks = h.rec.acks.lock().unwrap().clone();
     assert_eq!(acks.len(), 1);
     assert!(
@@ -647,7 +646,8 @@ async fn pm_handoff_reaches_the_inbox_while_muted() {
     .await;
     assert_eq!(s, 200);
     assert_eq!(v["rules"], Value::Null);
-    assert_eq!(v["effective_rules"][1]["mode"], json!("propose"));
+    assert_eq!(v["effective_rules"][1]["act"], json!("create_item"));
+    assert!(v["effective_rules"][1].get("mode").is_none());
     nothing_sent(&h);
 }
 
@@ -785,6 +785,10 @@ async fn replies_to_the_bot_and_rule_validation_over_rest() {
         ),
         (
             json!({"rules": [{"when": {"kind": "all"}, "act": "create_item", "mode": "later"}]}),
+            "参数不对：rules.0.mode",
+        ),
+        (
+            json!({"rules": [{"when": {"kind": "all"}, "act": "create_item", "mode": "start"}]}),
             "参数不对：rules.0.mode",
         ),
         (json!({"rules": "all"}), "参数不对：rules"),

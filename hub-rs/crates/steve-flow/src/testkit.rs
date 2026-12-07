@@ -21,26 +21,30 @@ use crate::adapter::{
     AdapterError, Batch, EventAdapter, EventTypeDef, IngestMode, PushRequest, RawEvent, ScopeDef,
 };
 use crate::nodes::{Grant, NodeOutcome, RunCx};
-use crate::ports::{Core, ItemRequest};
+use crate::ports::{Core, ItemCandidateRequest, ItemRequest};
 use crate::{Action, FlowCx, FlowSetup, GraphEngine, NodeKind};
 
 /// One call to [`FakeCore`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoreCall {
     Create(ItemRequest),
+    SubmitCandidate(ItemCandidateRequest),
     Pause(String),
     Resume(String),
     Supplement { item: String, text: String },
 }
 
 /// steve-core stand-in: `create_item` inserts an `items` row `ST-<n>` (with `accept_mode`, `source`,
-/// `bot_id`, `project_id`, tags); pause/resume set `status`.
+/// `bot_id`, `project_id`, tags); `submit_item_candidate` opens an `item_proposal` decision by
+/// default or creates the item directly when `direct_intake` is enabled.
 #[derive(Default)]
 pub struct FakeCore {
     pub calls: Mutex<Vec<CoreCall>>,
     pub store: Mutex<Option<steve_store::Store>>,
     /// [`Core::can_run`] refuses every Bot with this reason (#222).
     pub blocked: Mutex<Option<String>>,
+    /// When `true`, `submit_item_candidate` creates items immediately (`Direct` mode).
+    pub direct_intake: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -60,6 +64,20 @@ impl FakeCore {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn candidates(&self) -> Vec<ItemCandidateRequest> {
+        self.calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                CoreCall::SubmitCandidate(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_direct_intake(&self, direct: bool) {
+        *lock(&self.direct_intake) = direct;
     }
 
     fn with_store<T>(
@@ -121,7 +139,7 @@ impl Core for FakeCore {
                 let mut clean_prompt = prompt.clone();
                 steve_modules::outbound::strip_decision_prompt_fences(&mut clean_prompt);
                 let options = match &clean_prompt {
-                    steve_types::DecisionPrompt::BotNoticeProposal(p) => p.decision_options(),
+                    steve_types::DecisionPrompt::ItemProposal(p) => p.decision_options(),
                     _ => vec!["yes".into(), "no".into()],
                 };
                 s.write::<_, steve_store::StoreError>(|w| {
@@ -143,6 +161,154 @@ impl Core for FakeCore {
                 .map_err(|e| e.to_string())?;
             }
             Ok(item_id)
+        })
+    }
+
+    async fn submit_item_candidate(
+        &self,
+        req: ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        lock(&self.calls).push(CoreCall::SubmitCandidate(req.clone()));
+        let direct = *lock(&self.direct_intake);
+        self.with_store(|s| {
+            if direct {
+                let bot = match req.bot.as_deref() {
+                    Some(bot) => bot.to_owned(),
+                    None => {
+                        s.bots()
+                            .list(Some(&req.ws))
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|bot| bot.enabled)
+                            .ok_or("fixture has no enabled Bot")?
+                            .id
+                    }
+                };
+                let item_id = flow_store::create_item(
+                    s,
+                    flow_store::FixtureItem {
+                        ws: &req.ws,
+                        title: &req.title,
+                        bot: &bot,
+                        project: req.project.as_deref(),
+                        source: &json!([req.source.0, req.source.1]),
+                        requester: None,
+                        tag_ids: &req.tag_ids,
+                        propose: false,
+                        accept_auto: req.accept_auto,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                s.write::<_, steve_store::StoreError>(|w| {
+                    for spec in &req.links {
+                        steve_store::base::links::Links(w).add(
+                            &req.ws,
+                            &steve_store::base::links::NewLink {
+                                subject: steve_store::base::ObjRef::new("item", &item_id),
+                                predicate: spec.predicate.clone(),
+                                object: steve_store::base::ObjRef::new(
+                                    &spec.object_kind,
+                                    &spec.object_id,
+                                ),
+                                props: spec.props.clone(),
+                                source: spec.source.clone(),
+                                confidence: spec.confidence,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                return Ok(steve_types::IntakeOutcome::Created { item_id });
+            }
+            let now = steve_store::now();
+            let fold_key = req
+                .fold_key_override
+                .clone()
+                .unwrap_or_else(|| req.source_ref.fold_key());
+            let scope_key = req.source_ref.scope_key();
+            let incoming_prompt = steve_types::ItemProposalPrompt {
+                path: req.path,
+                source_ref: req.source_ref.clone(),
+                source_label: req.source_label.clone(),
+                sender_name: req.sender_name.clone(),
+                space_id: req.space_id.clone(),
+                title: req.title.clone(),
+                summary: req.summary.clone(),
+                link_host: req.link_host.clone(),
+                recent: req.sample.clone().into_iter().collect(),
+                total_count: 1,
+                first_at: now,
+                last_at: now,
+                tier_decide: req.tier_decide.unwrap_or(false),
+                extra_options: vec![],
+                ci_failure: req.ci_failure.clone(),
+            };
+            let mut clean_prompt =
+                steve_types::DecisionPrompt::ItemProposal(Box::new(incoming_prompt));
+            steve_modules::outbound::strip_decision_prompt_fences(&mut clean_prompt);
+            let prompt_struct = clean_prompt
+                .item_proposal()
+                .cloned()
+                .expect("item proposal prompt");
+            let draft = prompt_struct.render_draft();
+            let options = prompt_struct.decision_options();
+            let stored_candidate = steve_store::StoredProposalCandidate {
+                title: req.title.clone(),
+                goal: req.goal.clone(),
+                bot_id: req.bot.clone(),
+                project_id: req.project.clone(),
+                explicit_no_project: false,
+                node: None,
+                node_tags: Vec::new(),
+                placement_reason: None,
+                placement_why: None,
+                accept_auto: req.accept_auto,
+                requester: None,
+                deps: Vec::new(),
+                opening: None,
+                files: Vec::new(),
+                chat_origin: None,
+                kind: None,
+                tags: req.tag_ids.clone(),
+                source: req.source.clone(),
+                title_fallback: req.title_fallback,
+                links: req.links.clone(),
+            };
+            let outcome = s
+                .write::<_, steve_store::StoreError>(|w| {
+                    let proposal_id = steve_store::uid("prp");
+                    let d = steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws.clone(),
+                        kind: "propose".into(),
+                        subject_type: steve_types::ITEM_PROPOSAL_SUBJECT_TYPE.into(),
+                        subject_id: proposal_id.clone(),
+                        item_id: None,
+                        question: String::new(),
+                        question_template: Some(clean_prompt),
+                        draft: Some(draft),
+                        options: Some(options),
+                        requested_by: "steve".into(),
+                        ..Default::default()
+                    })?;
+                    steve_store::item_proposal_repo::insert(
+                        w,
+                        &steve_store::NewItemProposal {
+                            id: &proposal_id,
+                            workspace_id: &req.ws,
+                            fold_key: &fold_key,
+                            scope_key: &scope_key,
+                            source_ref: &req.source_ref,
+                            path: req.path,
+                            decision_id: &d.id,
+                            candidate: &stored_candidate,
+                            at: now,
+                        },
+                    )?;
+                    Ok(steve_types::IntakeOutcome::Proposed { decision_id: d.id })
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(outcome)
         })
     }
 

@@ -414,6 +414,7 @@ pub fn validate(v: &Value, reg: &NodeRegistry) -> Result<Graph, String> {
             ));
         }
     }
+    let is_schedule_trigger = g.trigger().and_then(|t| t.config["source"].as_str()) == Some("time");
     for n in &g.nodes {
         let Some(k) = reg.get(&n.kind) else {
             return Err(steve_i18n::t!("flow.graph.unknown_kind", kind = n.kind));
@@ -423,6 +424,20 @@ pub fn validate(v: &Value, reg: &NodeRegistry) -> Result<Graph, String> {
         }
         k.validate(&n.config)
             .map_err(|e| steve_i18n::t!("flow.graph.node_error", node = n.name(), error = e))?;
+        if !is_schedule_trigger
+            && n.kind == "action"
+            && matches!(
+                n.config["action"].as_str(),
+                Some("item.create") | Some("item.link")
+            )
+            && n.config.get("mode").is_some_and(|v| !v.is_null())
+        {
+            return Err(steve_i18n::t!(
+                "flow.graph.node_error",
+                node = n.name(),
+                error = steve_i18n::t!("flow.node.item_mode_removed")
+            ));
+        }
         if let Some(f) = &n.on_fail {
             let ok = f == "stop"
                 || f == "continue"

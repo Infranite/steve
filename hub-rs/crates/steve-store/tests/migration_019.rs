@@ -140,13 +140,13 @@ fn sibling_spaces_merge_into_one_per_installation_and_chat() {
         ),
         ["spc_g1m acc_a", "spc_g1m acc_bot", "spc_g1m acc_me"]
     );
-    // settings you made win (g1: configured on the bot's copy; g2: muted on yours)
+    // settings you made win (g1: configured on the bot's copy; g2: muted on yours -> record-only after 180)
     assert_eq!(
         strings(
             &c,
-            "SELECT space_id || ' ' || configured || ' ' || muted FROM space_settings WHERE space_id IN ('spc_g1m', 'spc_g2b') ORDER BY 1"
+            "SELECT space_id || ' ' || configured || ' ' || participation_mode FROM space_settings WHERE space_id IN ('spc_g1m', 'spc_g2b') ORDER BY 1"
         ),
-        ["spc_g1m 1 0", "spc_g2b 0 1"]
+        ["spc_g1m 1 active", "spc_g2b 0 record"]
     );
     assert_eq!(count(&c, "SELECT count(*) FROM space_settings"), 7);
     assert_eq!(strings(&c, "SELECT subject_id FROM decisions"), ["spc_g2b"]);

@@ -772,9 +772,18 @@ mod session_identity_tests {
                                 .id,
                         ],
                         title: "Digest fixture".into(),
+                        goal: String::new(),
                         bot_id: "steve".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         requested_by: user.map(str::to_string),
-                        ..Default::default()
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: ME.into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -882,8 +891,18 @@ mod devices_tests {
                 &steve_store::NewItem {
                     tags: vec![feat_tag],
                     title: "Device tag test".into(),
+                    goal: String::new(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: ME.into() },
+                    },
                 },
             )
             .unwrap()

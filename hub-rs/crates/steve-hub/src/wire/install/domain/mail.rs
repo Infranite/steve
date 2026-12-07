@@ -7,6 +7,7 @@ install! { prepare(reg, _cx) [mut registry] => [draft_link, mail_hooks, registry
     let mail_hooks = steve_mail::nodes::MailHooks::new();
     registry.item_hooks(mail_hooks.boxed());
     registry.item_panel(Box::new(steve_mail::items::MailPanel));
+    registry.item_source(Box::new(steve_mail::item_source::MailItemSourceProvider));
 }}
 
 install! { targets(reg, _cx) [mut registry] => [registry] {

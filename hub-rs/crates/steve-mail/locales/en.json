@@ -32,6 +32,7 @@
   "mail.draft.no_recipients": "No recipients yet",
   "mail.draft.not_waiting": "This email isn't waiting to be sent",
   "mail.draft.outlook_limit": "Outlook accounts can send at most 3 MB of attachments at a time",
+  "mail.intake.option.thread_mute": "Mute this email thread",
   "mail.item.create_failed": "Couldn't create the item: %{error}",
   "mail.item.no_main_bot": "There's no main bot",
   "mail.list_sep": ", ",

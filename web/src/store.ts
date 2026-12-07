@@ -485,7 +485,7 @@ function choiceLabel(d: DecisionView) {
   if (r.dismissed) return t("core:choice.dismissed")
   if (d.status === "expired") return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
-  if (d.subject_type === "space") return (r.choice ?? r.answer) === "mute" ? t("core:choice.mute") : t("core:choice.setup")
+  if (d.subject_type === "space") return (r.choice ?? r.answer) === "record_only" ? t("channels:ruleSuggestion.recordOnly") : t("channels:ruleSuggestion.keep")
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
@@ -496,8 +496,15 @@ function choiceLabel(d: DecisionView) {
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.kind === "confirm") return r.choice === "yes" ? t("core:choice.confirmYes") : t("core:choice.confirmNo")
   if (d.kind === "propose") {
-    if (r.choice === "set_record") return t("core:choice.botNoticeSetRecord")
-    if (r.choice === "set_item") return t("core:choice.botNoticeSetItem")
+    if (d.subject_type === "item_proposal") {
+      if (r.choice === "create") return t("core:choice.itemProposalCreate")
+      if (r.choice === "dismiss") return t("core:choice.proposeNo")
+      const extras = d.question.kind === "key" && d.question.template.code === "item_proposal"
+        ? d.question.template.extra_options
+        : undefined
+      const matched = extras?.find((o) => o.id === r.choice)
+      return matched ? matched.label : String(r.choice ?? t("core:choice.handled"))
+    }
     return r.choice === "yes" ? t("core:choice.proposeYes") : t("core:choice.proposeNo")
   }
   if (MODULE_CHOICE_SUBJECTS.has(d.subject_type)) return MODULE_CHOICE[r.choice] ?? String(r.choice ?? t("core:choice.handled"))
@@ -1523,7 +1530,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   flow_run: ["retry", "drop", "continue_once", "stop"],
   secret_use: ["once", "grant_1h", "grant_8h", "grant_24h", "deny"],
   connection: ["pause"],
-  space: ["open", "mute"],
+  space: ["record_only", "keep"],
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
@@ -1534,6 +1541,13 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {
+  if (w.subject === "item_proposal") {
+    if (c === "create") return t("core:decided.itemProposalCreate")
+    if (c === "dismiss") return t("core:decided.any.no")
+    const extras = w.prompt?.code === "item_proposal" ? w.prompt.extra_options : undefined
+    const matched = extras?.find((o) => o.id === c)
+    return matched ? matched.label : t("core:decided.handled")
+  }
   const m = DECIDED_BY_SUBJECT[w.subject]
   if (typeof m === "function") return m(c)
   if (m?.includes(c)) return t(`core:decided.${w.subject}.${c}` as "core:decided.signal.done")

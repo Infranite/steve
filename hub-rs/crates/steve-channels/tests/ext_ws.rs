@@ -1240,7 +1240,7 @@ async fn inbound_v2_empty_space_backfill_cas_timeout_failures_and_metrics() {
                         bot_count: None,
                         has_external: false,
                         membership_verified_conn: None,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: Some("feishu"),
                     },
@@ -3376,16 +3376,17 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         );
     };
 
-    // 1. Under `reply_as_you = off`:
-    //    (a) Automated/non-trigger Outbox send fails with `reply_as_you_off` (NOT `-32006`),
+    // 1. Under `participation_mode = off`:
+    //    (a) Automated/non-trigger Outbox send fails with `space_off` (NOT `-32006`),
     //        increments `steve_channel_v2_write_gate_total`, and writes no `chan_write_blocks`.
     store
         .write(|w| {
-            space_prefs::set(
+            space_prefs::set_participation_mode(
                 w,
-                WS,
                 &group_space_id,
-                Preference::ReplyAsYou("off"),
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
                 now + 1,
             )
         })
@@ -3394,7 +3395,7 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
     let before_off = metric_count(
         counts,
         "steve_channel_v2_write_gate_total",
-        &[("path", "send_intent"), ("result", "reply_as_you_off")],
+        &[("path", "send_intent"), ("result", "space_off")],
     );
     let d_off = h
         .outbox
@@ -3446,11 +3447,11 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         .into_iter()
         .find(|r| r.id == d_off.message_id)
         .and_then(|r| r.decision)
-        .expect("fail decision for reply_as_you_off")
+        .expect("fail decision for space_off")
         .question;
     assert!(
-        err_off.contains("[hub_write_gate reply_as_you_off]"),
-        "expected reply_as_you_off tag in delivery_error, got: {err_off}"
+        err_off.contains("[hub_write_gate space_off]"),
+        "expected space_off tag in delivery_error, got: {err_off}"
     );
     assert!(!err_off.contains("只读：渠道服务不允许发送"));
     assert!(!err_off.contains("-32006"));
@@ -3458,13 +3459,13 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         metric_count(
             counts,
             "steve_channel_v2_write_gate_total",
-            &[("path", "send_intent"), ("result", "reply_as_you_off")],
+            &[("path", "send_intent"), ("result", "space_off")],
         ) - before_off,
         1
     );
-    assert_no_conn_block("reply_as_you_off");
+    assert_no_conn_block("space_off");
 
-    //    (b) Owner `/a` (`Auth::Trigger`) succeeds under `reply_as_you = off`.
+    //    (b) Owner `/a` (`Auth::Trigger`) succeeds under `participation_mode = off`.
     fake.inject_message(
         RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
         PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
@@ -3473,13 +3474,14 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         None,
         None,
     );
-    eventually("owner /a reply sent while reply_as_you=off", || async {
-        fake.sent_messages().len() == 1
-    })
+    eventually(
+        "owner /a reply sent while participation_mode=off",
+        || async { fake.sent_messages().len() == 1 },
+    )
     .await;
 
     //    (c) Retrying a failed owner `/a` (`Auth::Decision` with `on_behalf = "proxy"`) ALSO
-    //        succeeds while `reply_as_you = off`.
+    //        succeeds while `participation_mode = off`.
     fake.fail_next_send_with(ChannelError::simple(
         ChannelErrorCode::UnsupportedContent,
         RetryDirective::Never,
@@ -3526,12 +3528,12 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         .status;
     assert_eq!(retried_status, "sent");
 
-    //    (d) Peer `/a` under `reply_as_you = off` is NOT an owner command -> blocked locally with
-    //        `reply_as_you_off` and writes no `chan_write_blocks`.
+    //    (d) Peer `/a` under `participation_mode = off` is NOT an owner command -> blocked locally with
+    //        `space_off` and writes no `chan_write_blocks`.
     let before_peer_off = metric_count(
         counts,
         "steve_channel_v2_write_gate_total",
-        &[("path", "send_intent"), ("result", "reply_as_you_off")],
+        &[("path", "send_intent"), ("result", "space_off")],
     );
     fake.inject_message(
         RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
@@ -3541,25 +3543,26 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
         None,
         None,
     );
-    eventually("peer /a refused by reply_as_you_off", || async {
+    eventually("peer /a refused by space_off", || async {
         metric_count(
             counts,
             "steve_channel_v2_write_gate_total",
-            &[("path", "send_intent"), ("result", "reply_as_you_off")],
+            &[("path", "send_intent"), ("result", "space_off")],
         ) > before_peer_off
     })
     .await;
     assert_eq!(fake.sent_messages().len(), 2);
-    assert_no_conn_block("peer /a reply_as_you_off");
+    assert_no_conn_block("peer /a space_off");
 
-    // Restore `reply_as_you = draft` for the remaining local refusal checks.
+    // Restore `participation_mode = active` for the remaining local refusal checks.
     store
         .write(|w| {
-            space_prefs::set(
+            space_prefs::set_participation_mode(
                 w,
-                WS,
                 &group_space_id,
-                Preference::ReplyAsYou("draft"),
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
                 now + 2,
             )
         })
@@ -3643,7 +3646,7 @@ async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_e
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now: now + 3,
                 },
@@ -4078,7 +4081,7 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
     use steve_channels::outbound::{FAIL_OPTIONS, LATE_MS, QueueDue};
     use steve_modules::accounts::connections::BlockScope;
     use steve_runtime::due::DueSource;
-    use steve_store::channel_spaces::preferences::{self as space_prefs, Preference};
+    use steve_store::channel_spaces::preferences as space_prefs;
     use steve_store::testkit::channels as tk_ch;
 
     let h = OutboxTestEnv::with_stub(None);
@@ -4331,7 +4334,7 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
             .is_none()
     );
 
-    // 2. Degraded -> recovers to Ready while ReplyAsYou::Off: fails immediately (NOT unknown).
+    // 2. Degraded -> recovers to Ready while ParticipationMode::Off: fails immediately (NOT unknown).
     fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
     eventually("driver ready for m2 setup", || async {
         h.channels
@@ -4340,7 +4343,7 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
             .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
     })
     .await;
-    let m2 = approve_and_make_due("k_deg_rec_local", "msg recovers into reply_off").await;
+    let m2 = approve_and_make_due("k_deg_rec_local", "msg recovers into space_off").await;
     fake.set_auth_and_write_policy(
         AuthState::Degraded,
         WritePolicy::Allowed,
@@ -4367,11 +4370,12 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
 
     store
         .write(|w| {
-            space_prefs::set(
+            space_prefs::set_participation_mode(
                 w,
-                WS,
                 &group_space_id,
-                Preference::ReplyAsYou("off"),
+                steve_types::ParticipationMode::Off,
+                true,
+                3,
                 t_m2 + 1,
             )
         })
@@ -4397,8 +4401,8 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
     assert!(
         res2.decision
             .as_ref()
-            .is_some_and(|d| d.question.contains("[hub_write_gate reply_as_you_off]")),
-        "expected reply_as_you_off card: {:?}",
+            .is_some_and(|d| d.question.contains("[hub_write_gate space_off]")),
+        "expected space_off card: {:?}",
         res2.decision
     );
     assert!(
@@ -4417,11 +4421,12 @@ async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expi
     //    becomes failed AND records 24h connection write block (NOT swallowed into unknown).
     store
         .write(|w| {
-            space_prefs::set(
+            space_prefs::set_participation_mode(
                 w,
-                WS,
                 &group_space_id,
-                Preference::ReplyAsYou("draft"),
+                steve_types::ParticipationMode::Active,
+                true,
+                4,
                 h.channels.now() + 1,
             )
         })
@@ -4676,7 +4681,7 @@ async fn ext_ws_e2e_settle_unknown_applies_backoff_during_dedup_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sources() {
-    use steve_store::channel_spaces::preferences::{self as space_prefs, Preference};
+    use steve_store::channel_spaces::preferences as space_prefs;
     use steve_store::testkit::channels as tk_ch;
 
     let h = OutboxTestEnv::with_stub(None);
@@ -4762,11 +4767,12 @@ async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sour
 
     store
         .write(|w| {
-            space_prefs::set(
+            space_prefs::set_participation_mode(
                 w,
-                WS,
                 &group_space_id,
-                Preference::ReplyAsYou("off"),
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
                 now + 1,
             )
         })
@@ -4869,7 +4875,7 @@ async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sour
         "sent"
     );
 
-    // 3. Multi-source bound row containing ANY non-owner source MUST fail closed as `reply_as_you_off`.
+    // 3. Multi-source bound row containing ANY non-owner source MUST fail closed as `space_off`.
     fake.inject_message(
         RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
         PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
@@ -4921,8 +4927,8 @@ async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sour
         .expect("fail card for mixed sources")
         .question;
     assert!(
-        mixed_err.contains("[hub_write_gate reply_as_you_off]"),
-        "mixed source must fail closed as reply_as_you_off, got: {mixed_err}"
+        mixed_err.contains("[hub_write_gate space_off]"),
+        "mixed source must fail closed as space_off, got: {mixed_err}"
     );
     assert_eq!(fake.sent_messages().len(), 2);
 }

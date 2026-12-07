@@ -1425,6 +1425,9 @@ async fn report_retry_recovers_canonical_result_before_model_or_digest_and_nodes
         dry_run: false,
         sender: Value::Null,
         effects: Effects::default(),
+        pending_links: Vec::new(),
+        source_ref_override: None,
+        path_override: None,
     };
     Report
         .run(

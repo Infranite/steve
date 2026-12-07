@@ -335,10 +335,41 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     assert_eq!(ms[1].meta["offers"][0]["title"], "修告警脚本");
     assert_eq!(ms[1].meta["steps"]["route"]["guard"], "guest");
 
-    // an internal space: the item is made, its origin and announcement are in this conversation
+    // an internal space with a non-owner sender: opens an item-less proposal card first, with zero pre-created items
     let mid = turn(&k, "把告警脚本修一下", guest(true, true));
     let ms = settle(&k, SPACE, 4).await;
-    let id = ms[3].item_id.clone().expect("an item");
+    assert_eq!(
+        ms[3].item_id, None,
+        "non-owner chat proposal must not pre-create item"
+    );
+    assert_eq!(k.db().items(WS).unwrap().len(), before);
+    let open: Vec<_> = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .filter(|d| {
+            d.kind == "propose"
+                && d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+                && d.item_id.is_none()
+        })
+        .collect();
+    assert_eq!(
+        open.len(),
+        1,
+        "one item-less item_proposal card asks you first"
+    );
+    // your approval, however much was said since, creates & starts it with the conversation it came from
+    for n in 0..210 {
+        k.db()
+            .message_add_in(WS, SPACE, "me", &format!("闲聊 {n}"), None, &json!({}))
+            .unwrap();
+    }
+    let resolved = k.core.resolve(&open[0].id, "create", "", "me").unwrap();
+    let id = resolved.result["item_id"]
+        .as_str()
+        .expect("approved chat proposal must record created item_id")
+        .to_owned();
     let ti = k
         .db()
         .store()
@@ -346,31 +377,9 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
         .unwrap()
         .unwrap();
     assert_eq!(ti.origin_message_id, mid);
-    // someone else asked: a proposal that waits for you, from a source Steve doesn't take for yours
     let it = k.db().item(&id).unwrap().unwrap();
+    assert_eq!(it.origin, "inferred");
     assert_eq!(it.source.1, "chat_proposal");
-    assert!(
-        k.db().store().sessions().of_item(&id).unwrap().is_empty(),
-        "nothing runs"
-    );
-    let open: Vec<_> = k
-        .db()
-        .store()
-        .decisions()
-        .of_item(&id)
-        .unwrap()
-        .into_iter()
-        .filter(|d| d.kind == "propose" && d.status == steve_types::DecisionStatus::Open)
-        .collect();
-    assert_eq!(open.len(), 1, "a card asks you first");
-    // your yes, however much was said since, starts it with what it would have started with: the
-    // conversation it came from
-    for n in 0..210 {
-        k.db()
-            .message_add_in(WS, SPACE, "me", &format!("闲聊 {n}"), None, &json!({}))
-            .unwrap();
-    }
-    k.core.resolve(&open[0].id, "yes", "", "me").unwrap();
     let ses = k.db().store().sessions().of_item(&id).unwrap();
     assert_eq!(ses.len(), 1, "it runs now");
     let first =
@@ -421,10 +430,23 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
             .origin_message_id,
         mine
     );
-    assert_eq!(ti.reply_message_id.as_deref(), Some(ms[3].id.as_str()));
-    host.wait_said(SPACE, &ms[3].id).await;
+    let announce_msg = k
+        .db()
+        .messages_in(WS, SPACE, 200)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.item_id.as_deref() == Some(id.as_str()) && m.meta["origin"] == json!(mid))
+        .expect("approved proposal announcement message in SPACE");
+    assert_eq!(
+        ti.reply_message_id.as_deref(),
+        Some(announce_msg.id.as_str())
+    );
+    host.wait_said(SPACE, &announce_msg.id).await;
     let said = host.said.lock().unwrap().clone();
-    assert!(said.iter().any(|(s, m)| s == SPACE && *m == ms[3].id));
+    assert!(
+        said.iter()
+            .any(|(s, m)| s == SPACE && *m == announce_msg.id)
+    );
     // flow-back goes to the chat's conversation, not the web's
     crate::thread::flowback::flow(
         k.db(),

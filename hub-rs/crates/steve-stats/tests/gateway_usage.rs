@@ -44,7 +44,16 @@ fn setup() -> (tempfile::TempDir, Store, String) {
                 title: "bill".into(),
                 goal: "bill".into(),
                 bot_id: "bill".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

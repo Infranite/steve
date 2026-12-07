@@ -2320,9 +2320,19 @@ mod tests {
                 ws,
                 &steve_store::NewItem {
                     title: "Active task".into(),
+                    goal: String::new(),
                     bot_id: "dev".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![kind_tag.clone()],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -2334,9 +2344,19 @@ mod tests {
                     ws,
                     &steve_store::NewItem {
                         title: format!("Closed #{i}"),
+                        goal: String::new(),
                         bot_id: "dev".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         tags: vec![kind_tag.clone()],
-                        ..Default::default()
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "me".into() },
+                        },
                     },
                 )
                 .unwrap()

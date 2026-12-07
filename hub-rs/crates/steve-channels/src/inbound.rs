@@ -8,10 +8,10 @@
 //!    page has it;
 //! 3. loop guard: a message from the connection's own account is not processed (a self account's
 //!    trigger words are C6's to check), one from another bot is only recorded unless the space has
-//!    `collab`. Nothing here mutes a space by itself: a space is muted only when you set it so. A
-//!    message from you (the owner's “我”, a contact merged into it, or one of its handles or aliases:
-//!    [`crate::arbiter::from_owner`]) received on your own account is yours too, whatever the adapter
-//!    made of its sender.
+//!    `collab`. Nothing here sets `participation_mode = record`: that only happens when set
+//!    explicitly or on new bot groups. A message from you (the owner's “我”, a contact merged into
+//!    it, or one of its handles or aliases: [`crate::arbiter::from_owner`]) received on your own
+//!    account is yours too, whatever the adapter made of its sender.
 //!
 //! The watermark ([`history_of`]) comes before all of that: a message written before the
 //! connection was (last) turned on, or arriving more than the connection's lateness after it was
@@ -24,8 +24,8 @@
 //! 4. your own account's trigger words come first (handed to the responder, C6);
 //! 5. a space with a live `flow_id` belongs to that flow: its `message` trigger took the event in
 //!    step 2, so nothing more happens here;
-//! 6. otherwise the space's rules (or the account's) decide ([`crate::rules`]); muted, everything but
-//!    `handoff` becomes `record`;
+//! 6. otherwise the space's rules (or the account's) decide ([`crate::rules`]); under `record` or
+//!    `off` no rule or intent judgement runs;
 //! 7. the action is carried out without sending anything ([`crate::respond`]).
 //!
 //! A chat is one space per installation whichever identities see it (`space_identities`), so the
@@ -63,8 +63,8 @@ pub const LABEL_BOT_ANSWERED: &str = "已经回应过这个机器人，等有人
 pub const LABEL_ELSEWHERE: &str = "已从另一个连接收到";
 /// `outcome_label` of Steve's own outbound message read back in.
 pub const LABEL_ECHO: &str = "Steve 发出的消息";
-/// The space is set not to reply for you (`reply_as_you = record`): recorded, no rule or flow runs.
-pub const LABEL_REPLY_RECORD: &str = "这里设为只记录：不替你回复";
+/// The space is set to record only (`participation_mode = record`): recorded, no rule or flow runs.
+pub const LABEL_REPLY_RECORD: &str = "这里设为只记录：不自动处理";
 /// … `off`: stored only.
 pub const LABEL_REPLY_OFF: &str = "这里设为不处理：只保存";
 /// `outcome_label` of a message in a space set to 不提醒.
@@ -952,20 +952,22 @@ impl Channels {
     ) -> ChannelResult<RawEvent> {
         let store = self.store();
         // What the rules look at; the event carries it too, for flows converted from rules.
-        let (rf, addressed, reply_as_you) = store.read(|r| -> ChannelResult<_> {
+        let (rf, addressed, participation_mode) = store.read(|r| -> ChannelResult<_> {
             let rf = rule_facts(r, ws, facts, inbound, msg)?;
             // the gate holds for flows too: a message addressed to none of Steve's identities here starts no flow
             // (a flow already waiting for an answer in this conversation is still woken: it asked)
             let addressed = addressed(r, ws, conn, &inbound.space_id, &inbound.message_id, &rf)?;
-            // `reply_as_you` other than `draft` on your own account: no flow starts or wakes on someone
-            // else's message here (decided in code, before anything reads it); under `off` nothing else
-            // acts on it either, under `record` only an item's thread still takes it (crate::respond)
-            let reply_as_you = if inbound.next == Next::Handle {
-                spaces::reply_as_you_here(r, ws, &inbound.space_id, conn)?
+            // `participation_mode != active`: no flow starts or wakes on someone else's message here
+            // (decided in code, before anything reads it); under `off` nothing else acts on it
+            // either, under `record` only an item's thread still takes it (crate::respond).
+            let participation_mode = if inbound.next == Next::Handle {
+                spaces::settings(r, &inbound.space_id)
+                    .map(|s| s.participation_mode)
+                    .unwrap_or_default()
             } else {
-                spaces::ReplyAsYou::Draft
+                steve_types::ParticipationMode::Active
             };
-            Ok((rf, addressed, reply_as_you))
+            Ok((rf, addressed, participation_mode))
         })?;
 
         // Step 2, second half: the signal.
@@ -1009,10 +1011,12 @@ impl Channels {
             inbound.next,
             Next::Record(LABEL_BOT | LABEL_BOT_ANSWERED | crate::arbiter::LABEL_AUTOMATED)
         ) && inbound.history.is_none()
-            && reply_as_you == spaces::ReplyAsYou::Draft;
+            && participation_mode == steve_types::ParticipationMode::Active;
         ev.record_only = match &inbound.next {
-            Next::Handle if reply_as_you == spaces::ReplyAsYou::Off => Some(LABEL_REPLY_OFF.into()),
-            Next::Handle if reply_as_you == spaces::ReplyAsYou::Record => {
+            Next::Handle if participation_mode == steve_types::ParticipationMode::Off => {
+                Some(LABEL_REPLY_OFF.into())
+            }
+            Next::Handle if participation_mode == steve_types::ParticipationMode::Record => {
                 Some(LABEL_REPLY_RECORD.into())
             }
             Next::Handle if !addressed => Some(rules::LABEL_UNADDRESSED.into()),
@@ -1224,7 +1228,7 @@ impl InboundWrite<'_> {
             bot_count: info.bot_count,
             membership_verified_conn: verified_conn,
             has_external: info.has_external,
-            muted: spaces::default_new_space_muted(mode, info.kind),
+            participation_mode: spaces::default_new_space_participation_mode(mode, info.kind),
             now,
             platform: facts.platform.as_deref(),
         };
@@ -1302,8 +1306,8 @@ impl InboundWrite<'_> {
                 }
             }
         }
-        // New bot groups default to silent record (`muted = true`, `configured = false`) instead of
-        // opening a 4-choice ask decision in Inbox (#213).
+        // New bot groups default to silent record (`participation_mode = record`, `configured = false`)
+        // instead of opening a 4-choice ask decision in Inbox (#213).
         let _ = (history, mode);
 
         Ok(PreparedSpace {
@@ -2357,15 +2361,9 @@ impl Channels {
             .blocking(move |ch| ch.response_context(&ws_owned, &conn_owned, &inbound_owned))
             .await?;
         let mut facts = inbound.facts.clone().unwrap_or_default();
-        // whether Steve replies for you here (your own account only): `off` leaves someone else's
-        // message alone, before anything reads it; `record` below, after an item's thread
-        let policy = if mode == Mode::Own {
-            set.reply_as_you
-        } else {
-            spaces::ReplyAsYou::Draft
-        };
+        let policy = set.participation_mode;
         let yours = inbound.next == Next::Own || inbound.from_owner;
-        if policy == spaces::ReplyAsYou::Off && !yours {
+        if policy == steve_types::ParticipationMode::Off && !yours {
             return Ok(Response::skipped(label.unwrap_or(LABEL_REPLY_OFF)));
         }
         if let Some(r) = self.forward_item_thread(ws, inbound, &plan).await? {
@@ -2398,7 +2396,7 @@ impl Channels {
                     // drafted for you (`record`) or no rule would hand it to you (crate::decide)
                     let starred = mode == Mode::Own
                         && crate::decide::starred(r, &ws_owned, sender_party_id.as_deref())?;
-                    if policy == spaces::ReplyAsYou::Record && !starred {
+                    if policy == steve_types::ParticipationMode::Record && !starred {
                         return Ok((starred, None, false));
                     }
                     let voice_mentioned = if voice_differs {
@@ -2412,7 +2410,7 @@ impl Channels {
                 })
             })
             .await?;
-        if policy == spaces::ReplyAsYou::Record && !starred {
+        if policy == steve_types::ParticipationMode::Record && !starred {
             return Ok(Response::skipped(LABEL_REPLY_RECORD));
         }
         // nobody speaks here: recorded only
@@ -2430,7 +2428,7 @@ impl Channels {
             return Ok(Response::skipped(rules::LABEL_UNADDRESSED));
         }
 
-        if policy == spaces::ReplyAsYou::Record {
+        if policy == steve_types::ParticipationMode::Record {
             plan.act = rules::Act::Handoff;
             return self.execute(&plan).await;
         }
@@ -2493,11 +2491,9 @@ impl Channels {
             sender_name: m.sender_name.clone(),
             act: rules::Act::Record,
             rule: None,
-            muted: set.muted,
+            participation_mode: set.participation_mode,
             trigger: None,
             burst_message_ids: Vec::new(),
-            proposal_prompt: None,
-            proposal_draft: None,
         };
 
         Ok(ResponseContext {
@@ -2622,374 +2618,239 @@ impl Channels {
             context: &context,
             cache: Some(self.intent_cache()),
         };
-        let verdict = rules::evaluate(&rules, &facts, set.muted, &judge).await;
+        let verdict = rules::evaluate(&rules, &facts, &judge).await;
         plan.act = verdict.act;
         plan.rule = verdict.rule;
-        if starred && plan.act == rules::Act::Record && !verdict.muted {
+        if starred && plan.act == rules::Act::Record {
             plan.act = rules::Act::Handoff;
         }
 
         // 7. carry it out (never sends: C6 does, after approval)
-        let mut r = self.execute(&plan).await?;
-        r.muted = verdict.muted;
+        let r = self.execute(&plan).await?;
         tracing::debug!(space = space.id, act = r.act.code(), rule = ?r.rule, "channel rules");
         Ok(r)
     }
 }
 
-fn build_bot_notice_prompt(
-    plan: &Plan,
-    kind: &crate::decide::BotNoticeKind,
-    setting: steve_types::BotNotices,
-    url: Option<String>,
-    summary: String,
-    now: i64,
-) -> steve_types::BotNoticeProposalPrompt {
-    steve_types::BotNoticeProposalPrompt {
-        space_id: plan.space_id.clone(),
-        space_name: plan.space_name.clone(),
-        sender_id: kind.sender_id.clone(),
-        sender_name: plan.sender_name.clone(),
-        kind_key: kind.key.clone(),
-        link_host: kind.link_host.clone(),
-        template: kind.template.clone(),
-        bot_notices: setting,
-        total_count: 1,
-        first_at: now,
-        last_at: now,
-        recent: vec![steve_types::BotNoticeSample {
-            message_id: plan.message_id.clone(),
-            summary,
-            url,
-            at: now,
-        }],
-    }
-}
-
-const BOT_NOTICE_DECIDE_MAX_ATTEMPTS: usize = 3;
-
 impl Channels {
-    async fn propose_bot_notice_item(
-        &self,
-        mut plan: Plan,
-        incoming: steve_types::BotNoticeProposalPrompt,
-    ) -> ChannelResult<Option<Response>> {
-        let mut prompt_enum = steve_types::DecisionPrompt::BotNoticeProposal(Box::new(incoming));
-        steve_modules::outbound::strip_decision_prompt_fences(&mut prompt_enum);
-        let draft = prompt_enum
-            .bot_notice_proposal()
-            .map(steve_types::BotNoticeProposalPrompt::render_draft)
-            .unwrap_or_default();
-        plan.act = rules::Act::CreateItem(rules::ItemMode::Propose);
-        plan.proposal_prompt = Some(Box::new(prompt_enum));
-        plan.proposal_draft = Some(draft);
-        let mut r = self.execute(&plan).await?;
-        if r.item_id.is_some() {
-            r.label = crate::decide::LABEL_BOT_ITEM.into();
-        }
-        Ok(Some(r))
-    }
-
-    /// G0 for a bot's message received on your own account ([`crate::decide::bot_notice`]): a notice
-    /// proposed as an item (no receipt is said as you), folded onto a matching open proposal card
-    /// within the folding window, recorded with a summary notice if rate-limited, or seen already.
-    /// `None`: just recorded, as any bot's message.
+    /// G0 for a bot's stored message received on your own account ([`crate::decide::bot_notice`]):
+    /// submits candidate notifications through `steve-core`'s intake gate without pre-creating an
+    /// `items` row; otherwise recorded. `None`: just recorded, as any bot's message.
     async fn bot_notice(
         &self,
         ws: &str,
         conn: &str,
         inbound: &Inbound,
     ) -> ChannelResult<Option<Response>> {
+        let Some(flow) = self.flow() else {
+            return Ok(None);
+        };
         let now = self.now();
-        let found = self
-            .read_bot_notice_plan(ws, conn, &inbound.space_id, &inbound.message_id, now)
-            .await?;
-        self.execute_bot_notice_plan(ws, conn, &inbound.space_id, &inbound.message_id, now, found)
-            .await
-    }
-
-    async fn read_bot_notice_plan(
-        &self,
-        ws: &str,
-        conn: &str,
-        space_id: &str,
-        message_id: &str,
-        now: i64,
-    ) -> ChannelResult<Option<(crate::decide::BotNotice, Option<Plan>, String)>> {
-        let (ws_owned, conn_owned, space_id, mid) = (
+        enum BotNoticePlan {
+            Seen,
+            Submit {
+                req: Box<steve_flow::ports::ItemCandidateRequest>,
+            },
+        }
+        let (ws_owned, conn_owned, space_id, message_id) = (
             ws.to_string(),
             conn.to_string(),
-            space_id.to_string(),
-            message_id.to_string(),
+            inbound.space_id.clone(),
+            inbound.message_id.clone(),
         );
-        self.blocking(move |ch| {
-            ch.store().read(|r| -> ChannelResult<_> {
-                let (_, mode) = crate::bindings::connection_account(r, &ws_owned, &conn_owned)?;
-                if mode != Mode::Own {
-                    return Ok(None);
-                }
-                let space = steve_store::channel_spaces::rows::get(r, &space_id)?
-                    .ok_or_else(|| ApiError::not_found("空间"))?;
-                if spaces::reply_as_you(r, &space.id)? == spaces::ReplyAsYou::Off {
-                    return Ok(None);
-                }
-                let notice = crate::decide::bot_notice(r, &space, &mid, now)?;
-                let plan = if matches!(
-                    notice,
-                    crate::decide::BotNotice::Item { .. } | crate::decide::BotNotice::Fold { .. }
-                ) {
-                    Some(crate::flow_actions::plan_in(r, &ws_owned, &mid)?)
-                } else {
-                    None
-                };
-                let space_title = spaces::display_title(r, &space)?;
-                Ok(Some((notice, plan, space_title)))
-            })
-        })
-        .await
-    }
-
-    async fn execute_bot_notice_plan(
-        &self,
-        ws: &str,
-        conn: &str,
-        space_id: &str,
-        message_id: &str,
-        now: i64,
-        mut initial: Option<(crate::decide::BotNotice, Option<Plan>, String)>,
-    ) -> ChannelResult<Option<Response>> {
-        for attempt in 0..BOT_NOTICE_DECIDE_MAX_ATTEMPTS {
-            let found = if attempt == 0 {
-                initial.take()
-            } else {
-                self.read_bot_notice_plan(ws, conn, space_id, message_id, now)
-                    .await?
-            };
-            match found {
-                None | Some((crate::decide::BotNotice::Record, _, _)) => return Ok(None),
-                Some((crate::decide::BotNotice::Seen, _, _)) => {
-                    metrics::counter!("steve_bot_notice_total", "outcome" => "seen").increment(1);
-                    return Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)));
-                }
-                Some((
-                    crate::decide::BotNotice::RateLimited {
-                        kind,
-                        url,
-                        summary,
-                        limit,
-                        ..
-                    },
-                    _,
-                    space_title,
-                )) => {
-                    let (ws_owned, space_id_owned) = (ws.to_string(), space_id.to_string());
-                    let clean_space = steve_modules::outbound::strip_untrusted_fences(&space_title);
-                    let clean_summary = steve_modules::outbound::strip_untrusted_fences(&summary);
-                    let safe_url = url.filter(|u| crate::decide::is_http_url(u));
-                    let clean_kind_key = steve_modules::outbound::strip_untrusted_fences(&kind.key);
-                    self.blocking(move |ch| {
-                        ch.store().write(|w| -> ChannelResult<()> {
-                            let bucket = now.div_euclid(crate::decide::BOT_NOTICE_RATE_WINDOW_MS);
-                            let causal_key =
-                                format!("bot_notice_rate_limit:{space_id_owned}:{bucket}");
-                            let prior_suppressed =
-                                steve_store::thread::open_notice_params_by_causal_key(
-                                    w,
+        let prepared = self
+            .blocking(move |ch| {
+                ch.store()
+                    .read(|r| -> ChannelResult<Option<BotNoticePlan>> {
+                        let (_, mode) =
+                            crate::bindings::connection_account(r, &ws_owned, &conn_owned)?;
+                        if mode != Mode::Own {
+                            return Ok(None);
+                        }
+                        let space = steve_store::channel_spaces::rows::get(r, &space_id)?
+                            .ok_or_else(|| ApiError::not_found("空间"))?;
+                        if !spaces::speaks_as_you(r, &ws_owned, &space.id, Some(&conn_owned))? {
+                            return Ok(None);
+                        }
+                        let set = spaces::settings(r, &space.id)?;
+                        if set.participation_mode != steve_types::ParticipationMode::Active
+                            || set.attention != Attention::Realtime
+                        {
+                            return Ok(None);
+                        }
+                        match crate::decide::bot_notice(r, &space, &message_id, now)? {
+                            crate::decide::BotNotice::Record => Ok(None),
+                            crate::decide::BotNotice::Seen => Ok(Some(BotNoticePlan::Seen)),
+                            crate::decide::BotNotice::Item {
+                                kind, url, summary, ..
+                            } => {
+                                let plan = crate::flow_actions::plan_in(r, &ws_owned, &message_id)?;
+                                let space_title = spaces::display_title(r, &space)?;
+                                let adapter = spaces::provider_system(
+                                    r,
                                     &ws_owned,
-                                    &causal_key,
-                                )?
-                                .and_then(|p| p.get("suppressed").and_then(Value::as_u64))
-                                .unwrap_or(0);
-                            let suppressed = prior_suppressed.saturating_add(1);
-                            let params = json!({
-                                "space_id": space_id_owned,
-                                "space": clean_space,
-                                "suppressed": suppressed,
-                                "limit": limit,
-                                "latest": clean_summary,
-                                "latest_url": safe_url,
-                                "kind_key": clean_kind_key,
-                            });
-                            let fallback = format!(
-                                "「{clean_space}」最近 1 小时已达待决定上限（{limit} 条），另有 {suppressed} 条机器人通知只记录未提单。最新：{clean_summary}"
-                            );
-                            steve_store::thread::post_notice_with_causal_key(
-                                w,
-                                &ws_owned,
-                                "channel",
-                                "info",
-                                &fallback,
-                                Some("hub.notice.bot_notice_rate_limited"),
-                                Some(&params),
-                                None,
-                                Some(&causal_key),
-                                false,
-                                now,
-                            )?;
-                            Ok(())
-                        })
+                                    &space.system_id,
+                                    &space.connection_id,
+                                )?;
+                                let safe_url = url.filter(|u| crate::decide::is_http_url(u));
+                                let clean_summary =
+                                    steve_modules::outbound::strip_untrusted_fences(&summary);
+                                let clean_title = if !clean_summary.trim().is_empty() {
+                                    clean_summary.chars().take(80).collect()
+                                } else if !plan.text.trim().is_empty() {
+                                    steve_modules::outbound::strip_untrusted_fences(&plan.text)
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .chars()
+                                        .take(80)
+                                        .collect()
+                                } else {
+                                    format!("{space_title}：机器人消息建议")
+                                };
+                                let raw_body = if !plan.text.trim().is_empty() {
+                                    plan.text.clone()
+                                } else {
+                                    clean_summary.clone()
+                                };
+                                let mut goal = crate::replies::item_goal(&raw_body, &[], false);
+                                if let Some(ref u) = safe_url
+                                    && !goal.contains(u)
+                                {
+                                    if !goal.is_empty() {
+                                        goal.push('\n');
+                                    }
+                                    goal.push_str(u);
+                                }
+                                let sample_at = now;
+                                let sender_name = (!plan.sender_name.trim().is_empty())
+                                    .then(|| plan.sender_name.clone());
+                                let mut links = vec![steve_store::PendingLinkSpec {
+                                    predicate: "from".into(),
+                                    object_kind: "chan_message".into(),
+                                    object_id: plan.message_id.clone(),
+                                    props: json!({}),
+                                    source: crate::replies::LINK_SOURCE.into(),
+                                    confidence: 1.0,
+                                }];
+                                if let Some(party) = &plan.sender_party_id {
+                                    links.push(steve_store::PendingLinkSpec {
+                                        predicate: "raised_by".into(),
+                                        object_kind: "party".into(),
+                                        object_id: party.clone(),
+                                        props: json!({}),
+                                        source: crate::replies::LINK_SOURCE.into(),
+                                        confidence: 1.0,
+                                    });
+                                }
+                                let bot = set.item_defaults["bot_id"]
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned);
+                                let req = steve_flow::ports::ItemCandidateRequest {
+                                    ws: ws_owned,
+                                    title: clean_title,
+                                    goal,
+                                    bot,
+                                    node_tag: None,
+                                    project: set.item_defaults["project_id"]
+                                        .as_str()
+                                        .map(String::from),
+                                    tag_ids: crate::compose::str_list(&set.item_defaults["tags"]),
+                                    source: (
+                                        space_title.clone(),
+                                        crate::replies::LINK_SOURCE.into(),
+                                    ),
+                                    accept_auto: false,
+                                    run_id: String::new(),
+                                    title_fallback: false,
+                                    path: steve_types::ItemIntakePath::BotNotice,
+                                    source_ref: steve_types::SourceRef::ChannelSpace {
+                                        connection_id: plan.connection_id.clone(),
+                                        adapter,
+                                        space_id: plan.space_id.clone(),
+                                        thread_id: plan.thread_key.clone(),
+                                        sender_id: (!kind.sender_id.is_empty())
+                                            .then_some(kind.sender_id),
+                                    },
+                                    source_label: space_title,
+                                    sender_name: sender_name.clone(),
+                                    space_id: Some(plan.space_id.clone()),
+                                    summary: clean_summary.clone(),
+                                    link_host: kind.link_host,
+                                    sample: Some(steve_types::ItemProposalSample {
+                                        id: plan.message_id.clone(),
+                                        summary: clean_summary,
+                                        sender_name,
+                                        url: safe_url,
+                                        at: sample_at,
+                                    }),
+                                    fold_key_override: Some(format!(
+                                        "bot_notice:{}:{}",
+                                        plan.space_id, kind.key
+                                    )),
+                                    ci_failure: None,
+                                    links,
+                                    tier_decide: Some(false),
+                                };
+                                Ok(Some(BotNoticePlan::Submit { req: Box::new(req) }))
+                            }
+                        }
                     })
-                    .await?;
-                    metrics::counter!("steve_bot_notice_total", "outcome" => "rate_limited")
-                        .increment(1);
-                    return Ok(Some(Response::skipped(
-                        crate::decide::LABEL_BOT_RATE_LIMITED,
-                    )));
-                }
-                Some((
-                    crate::decide::BotNotice::Fold {
-                        kind,
-                        setting,
-                        url,
-                        summary,
-                        decision_id,
-                        item_id,
-                        ..
-                    },
-                    Some(plan),
-                    _,
-                )) => {
-                    let incoming =
-                        build_bot_notice_prompt(&plan, &kind, setting, url, summary, now);
-                    let plan_for_tx = plan.clone();
-                    let (decision_id_tx, item_id_tx, kind_key_tx, incoming_tx) = (
-                        decision_id.clone(),
-                        item_id.clone(),
-                        kind.key.clone(),
-                        incoming.clone(),
-                    );
-                    let folded = self
-                        .blocking(move |ch| {
-                            ch.store().write(|w| -> ChannelResult<bool> {
-                                if spaces::reply_as_you(w, &plan_for_tx.space_id)?
-                                    == spaces::ReplyAsYou::Off
-                                {
-                                    return Ok(false);
-                                }
-                                let cur_setting =
-                                    steve_store::channel_spaces::preferences::bot_notices(
-                                        w,
-                                        &plan_for_tx.space_id,
-                                    )?
-                                    .as_deref()
-                                    .and_then(steve_types::BotNotices::parse)
-                                    .unwrap_or_default();
-                                if cur_setting == steve_types::BotNotices::Record {
-                                    return Ok(false);
-                                }
-                                let Some(decision) =
-                                    steve_store::decision_repo::get(w, &decision_id_tx)?
-                                else {
-                                    return Ok(false);
-                                };
-                                let fold_since =
-                                    now.saturating_sub(steve_types::BOT_NOTICE_FOLD_WINDOW_MS);
-                                if decision.status != steve_types::DecisionStatus::Open
-                                    || decision.item_id.as_deref() != Some(item_id_tx.as_str())
-                                {
-                                    return Ok(false);
-                                }
-                                let Some(prev) = decision
-                                    .question_template
-                                    .as_ref()
-                                    .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                                    .filter(|p| {
-                                        p.space_id == plan_for_tx.space_id
-                                            && p.kind_key == kind_key_tx
-                                            && p.first_at >= fold_since
-                                    })
-                                else {
-                                    return Ok(false);
-                                };
-                                let merged = prev.merge_incoming(
-                                    &incoming_tx,
-                                    steve_types::BOT_NOTICE_RECENT_MAX,
-                                );
-                                let mut prompt_enum =
-                                    steve_types::DecisionPrompt::BotNoticeProposal(Box::new(
-                                        merged,
-                                    ));
-                                steve_modules::outbound::strip_decision_prompt_fences(
-                                    &mut prompt_enum,
-                                );
-                                let Some(clean_merged) = prompt_enum.bot_notice_proposal() else {
-                                    return Ok(false);
-                                };
-                                let merged_draft = clean_merged.render_draft();
-                                let options = clean_merged.decision_options();
-                                if !steve_store::DecisionRows(w).update_template_and_draft(
-                                    &decision_id_tx,
-                                    &prompt_enum,
-                                    &merged_draft,
-                                    &options,
-                                )? {
-                                    return Ok(false);
-                                }
-                                steve_store::item_repo::append_goal_in(
-                                    w,
-                                    &plan_for_tx.ws,
-                                    &item_id_tx,
-                                    &merged_draft,
-                                    now,
-                                )?;
-                                crate::conversations::link_channel_item(
-                                    w,
-                                    &plan_for_tx.ws,
-                                    &plan_for_tx,
-                                    &item_id_tx,
-                                )?;
-                                Ok(true)
-                            })
-                        })
-                        .await?;
-                    if folded {
-                        metrics::counter!("steve_bot_notice_total", "outcome" => "folded")
-                            .increment(1);
-                        return Ok(Some(Response {
-                            by: respond::By::Rules,
-                            act: rules::Act::CreateItem(rules::ItemMode::Propose),
-                            rule: None,
-                            muted: false,
-                            label: crate::decide::LABEL_BOT_FOLDED.into(),
-                            decision_id: Some(decision_id),
-                            out_message_id: None,
-                            item_id: Some(item_id),
-                            composer_skip: None,
-                        }));
-                    }
-                    // Concurrent state changed (`set_record`, Settings -> `record`, card settled,
-                    // or reply_as_you -> Off); re-evaluate from `read_bot_notice_plan`.
-                    continue;
-                }
-                Some((
-                    crate::decide::BotNotice::Item {
-                        kind,
-                        setting,
-                        url,
-                        summary,
-                        ..
-                    },
-                    Some(plan),
-                    _,
-                )) => {
-                    let incoming =
-                        build_bot_notice_prompt(&plan, &kind, setting, url, summary, now);
-                    return Box::pin(self.propose_bot_notice_item(plan, incoming)).await;
-                }
-                Some((
-                    crate::decide::BotNotice::Item { .. } | crate::decide::BotNotice::Fold { .. },
-                    None,
-                    _,
-                )) => return Ok(None),
+            })
+            .await?;
+        let Some(plan) = prepared else {
+            return Ok(None);
+        };
+        let req = match plan {
+            BotNoticePlan::Seen => {
+                return Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)));
             }
+            BotNoticePlan::Submit { req } => *req,
+        };
+        let outcome = match flow.core.submit_item_candidate(req).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(space = inbound.space_id, "bot notice intake failed: {e}");
+                return Ok(None);
+            }
+        };
+        match outcome {
+            steve_types::IntakeOutcome::Proposed { decision_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: crate::decide::LABEL_BOT_ITEM.into(),
+                decision_id: Some(decision_id),
+                out_message_id: None,
+                item_id: None,
+                composer_skip: None,
+            })),
+            steve_types::IntakeOutcome::Folded { decision_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: crate::decide::LABEL_BOT_FOLDED.into(),
+                decision_id: Some(decision_id),
+                out_message_id: None,
+                item_id: None,
+                composer_skip: None,
+            })),
+            steve_types::IntakeOutcome::RateLimited => Ok(Some(Response::skipped(
+                crate::decide::LABEL_BOT_RATE_LIMITED,
+            ))),
+            steve_types::IntakeOutcome::Muted => Ok(None),
+            steve_types::IntakeOutcome::Created { item_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: format!("机器人的通知，已直接建事项 {item_id}"),
+                decision_id: None,
+                out_message_id: None,
+                item_id: Some(item_id),
+                composer_skip: None,
+            })),
         }
-        tracing::warn!(
-            space = space_id,
-            message = message_id,
-            attempts = BOT_NOTICE_DECIDE_MAX_ATTEMPTS,
-            "bot_notice fold raced repeatedly across retries; failing closed without proposing"
-        );
-        Ok(None)
     }
 }
 
@@ -3045,19 +2906,14 @@ mod tests {
     use steve_modules::testkit::{ME, TestEnv, WS, caller};
     use steve_modules::vault::Vault;
     use steve_modules::vault::keystore::FileKeyStore;
-    use steve_store::DecisionRows;
-    use steve_store::channel_spaces::preferences::{self, Preference};
-    use steve_store::decision_repo::{self, DecisionChange};
     use steve_store::testkit::channels::seed::people::{Bot, bots};
 
     use crate::channel::{InboundMessage, SpaceKind};
-    use crate::decide::{
-        BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW, LABEL_BOT_ITEM, LABEL_BOT_RATE_LIMITED,
-    };
+    use crate::decide::LABEL_BOT_ITEM;
     use crate::fake::channel::FakeChannel;
     use crate::outbound::{OutLink, Outbox};
     use crate::respond::SUBJECT_MESSAGE;
-    use crate::{Channels, Replies};
+    use crate::{Channels, Replies, spaces};
 
     struct BotRaceHarness {
         env: TestEnv,
@@ -3139,312 +2995,79 @@ mod tests {
         }
     }
 
-    fn open_item_decision_id(h: &BotRaceHarness) -> String {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bot_notice_and_rules_respect_record_only_participation_mode() {
+        // Bug #1 regression: a space set to `participation_mode = record` must suppress BOTH G0
+        // bot-notice intake candidates AND all rules (including `When::Intent` model calls).
+        let h = BotRaceHarness::new();
+        let seed_in =
+            h.ch.on_message(
+                WS,
+                &h.conn,
+                h.bot_card("m1", "Alert 1", "https://h1.example.com/a/1"),
+            )
+            .await
+            .unwrap();
+        let space_id = seed_in.space_id.clone();
+        assert_eq!(seed_in.response.unwrap().label, LABEL_BOT_ITEM);
+        assert_eq!(h.core.candidates().len(), 1);
+
         h.env
             .store()
-            .read(|r| decision_repo::recent_templated_proposals(r, WS, "item", 0))
-            .unwrap()
-            .into_iter()
-            .find(|d| d.status == steve_types::DecisionStatus::Open)
-            .expect("open bot_notice decision")
-            .id
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn bot_notice_fold_race_re_evaluates_record_without_extra_item() {
-        // Case A: concurrent `set_record` settles card & switches pref to `record` after initial
-        // `read` chose `Fold`. Stale `Fold` write tx returns `false`, and retry must re-evaluate to
-        // `Record` (`Ok(None)`) without creating a duplicate item.
-        let h_rec = BotRaceHarness::new();
-        let first = h_rec
-            .ch
-            .on_message(
-                WS,
-                &h_rec.conn,
-                h_rec.bot_card("m1", "Alert 1", "https://h1.example.com/a/1"),
-            )
-            .await
-            .unwrap()
-            .response
-            .unwrap();
-        assert_eq!(first.label, LABEL_BOT_ITEM);
-        let d1_id = first
-            .decision_id
-            .clone()
-            .unwrap_or_else(|| open_item_decision_id(&h_rec));
-        assert_eq!(h_rec.core.created().len(), 1);
-
-        h_rec.env.clock.advance(10_000);
-        let second_in = h_rec
-            .ch
-            .on_inbound(
-                WS,
-                &h_rec.conn,
-                h_rec.bot_card("m2", "Alert 2", "https://h1.example.com/a/2"),
-            )
-            .await
-            .unwrap();
-        let now_rec = h_rec.ch.now();
-        let initial_rec = h_rec
-            .ch
-            .read_bot_notice_plan(
-                WS,
-                &h_rec.conn,
-                &second_in.space_id,
-                &second_in.message_id,
-                now_rec,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            initial_rec.as_ref().map(|(n, _, _)| n),
-            Some(crate::decide::BotNotice::Fold { .. })
-        ));
-
-        // Simulate concurrent `set_record` finishing before the Fold write tx commits.
-        h_rec
-            .env
-            .store()
             .write(|w| {
-                preferences::set(
+                spaces::patch(
                     w,
-                    WS,
-                    &second_in.space_id,
-                    Preference::BotNotices("record"),
-                    now_rec,
-                )?;
-                DecisionRows(w).settle(
-                    &d1_id,
-                    &json!({"choice": "set_record"}),
-                    DecisionChange::Resolve,
-                    None,
-                )?;
-                Ok::<_, steve_store::StoreError>(())
+                    &steve_store::base::Viewer::bare(WS, ME),
+                    &space_id,
+                    &spaces::SpacePatch {
+                        participation_mode: Some("record".into()),
+                        rules: Some(Some(
+                            json!([{"when": {"kind": "intent", "text": "需要排查"}, "act": "create_item"}]),
+                        )),
+                        ..Default::default()
+                    },
+                    h.ch.now(),
+                )
             })
             .unwrap();
 
-        let raced_rec = h_rec
-            .ch
-            .execute_bot_notice_plan(
+        h.env.clock.advance(10_000);
+        let suppressed_bot =
+            h.ch.on_message(
                 WS,
-                &h_rec.conn,
-                &second_in.space_id,
-                &second_in.message_id,
-                now_rec,
-                initial_rec,
-            )
-            .await
-            .unwrap();
-        assert!(
-            raced_rec.is_none(),
-            "concurrent set_record race must fall back to Record (Ok(None)), got {raced_rec:?}"
-        );
-        assert_eq!(
-            h_rec.core.created().len(),
-            1,
-            "concurrent set_record race must not create an extra item"
-        );
-
-        // Even if Settings concurrently flips `bot_notices = "record"` while the open card has NOT
-        // been settled yet, the in-tx preference check rejects folding and retry resolves `Record`.
-        let h_pref = BotRaceHarness::new();
-        let p1 = h_pref
-            .ch
-            .on_message(
-                WS,
-                &h_pref.conn,
-                h_pref.bot_card("p1", "Pref alert 1", "https://h2.example.com/a/1"),
+                &h.conn,
+                h.bot_card("m2", "Alert 2", "https://h1.example.com/a/2"),
             )
             .await
             .unwrap()
             .response
             .unwrap();
-        let p1_dec = p1
-            .decision_id
-            .clone()
-            .unwrap_or_else(|| open_item_decision_id(&h_pref));
-        h_pref.env.clock.advance(10_000);
-        let p2_in = h_pref
-            .ch
-            .on_inbound(
-                WS,
-                &h_pref.conn,
-                h_pref.bot_card("p2", "Pref alert 2", "https://h2.example.com/a/2"),
-            )
-            .await
-            .unwrap();
-        let p_now = h_pref.ch.now();
-        let p_initial = h_pref
-            .ch
-            .read_bot_notice_plan(WS, &h_pref.conn, &p2_in.space_id, &p2_in.message_id, p_now)
-            .await
-            .unwrap();
-        h_pref
-            .env
-            .store()
-            .write(|w| {
-                preferences::set(
-                    w,
-                    WS,
-                    &p2_in.space_id,
-                    Preference::BotNotices("record"),
-                    p_now,
-                )
-            })
-            .unwrap();
-        let pref_res = h_pref
-            .ch
-            .execute_bot_notice_plan(
-                WS,
-                &h_pref.conn,
-                &p2_in.space_id,
-                &p2_in.message_id,
-                p_now,
-                p_initial,
-            )
-            .await
-            .unwrap();
-        assert!(pref_res.is_none());
-        let still_open = h_pref
-            .env
-            .store()
-            .read(|r| decision_repo::get(r, &p1_dec))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            still_open
-                .question_template
-                .as_ref()
-                .and_then(steve_types::DecisionPrompt::bot_notice_proposal)
-                .unwrap()
-                .total_count,
-            1,
-            "Settings flip to `record` must block folding onto the open card too"
-        );
-    }
+        assert_eq!(suppressed_bot.act, crate::rules::Act::Record);
+        assert_eq!(suppressed_bot.label, super::LABEL_BOT);
+        assert_eq!(h.core.candidates().len(), 1);
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn bot_notice_fold_race_re_evaluates_rate_limit_without_extra_item() {
-        // Case B: concurrent card closure + hourly limit saturation after initial `read` chose `Fold`.
-        // Re-evaluation must hit `RateLimited` rather than calling `propose_bot_notice_item`.
-        let h_lim = BotRaceHarness::new();
-        let k1 = h_lim
-            .ch
-            .on_message(
-                WS,
-                &h_lim.conn,
-                h_lim.bot_card("k1", "K1 #1", "https://k1.example.com/a/1"),
-            )
-            .await
-            .unwrap()
-            .response
-            .unwrap();
-        assert_eq!(k1.label, LABEL_BOT_ITEM);
-        let d_k1 = k1
-            .decision_id
-            .clone()
-            .unwrap_or_else(|| open_item_decision_id(&h_lim));
-
-        h_lim.env.clock.advance(10_000);
-        let k1_follow = h_lim
-            .ch
-            .on_inbound(
-                WS,
-                &h_lim.conn,
-                h_lim.bot_card("k1_f", "K1 #2", "https://k1.example.com/a/2"),
-            )
-            .await
-            .unwrap();
-        let initial_lim = h_lim
-            .ch
-            .read_bot_notice_plan(
-                WS,
-                &h_lim.conn,
-                &k1_follow.space_id,
-                &k1_follow.message_id,
-                h_lim.ch.now(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            initial_lim.as_ref().map(|(n, _, _)| n),
-            Some(crate::decide::BotNotice::Fold { .. })
-        ));
-
-        // Close d_k1 and fill the remaining 4 slots of the 5/h window before k1_f's Fold write tx runs.
-        h_lim
-            .env
-            .store()
-            .write(|w| {
-                DecisionRows(w).settle(
-                    &d_k1,
-                    &json!({"choice": "no"}),
-                    DecisionChange::Resolve,
-                    None,
-                )
-            })
-            .unwrap();
-        for idx in 2..=BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW {
-            h_lim.env.clock.advance(10_000);
-            let r = h_lim
-                .ch
-                .on_message(
-                    WS,
-                    &h_lim.conn,
-                    h_lim.bot_card(
-                        &format!("k{idx}"),
-                        &format!("K{idx}"),
-                        &format!("https://k{idx}.example.com/a/1"),
-                    ),
-                )
+        // Non-bot human message in a `record` space skips rules with zero IntentJudge model calls.
+        let mut human_msg = FakeChannel::message("D_ALERT", "h1", "u_other", "服务器报错了");
+        human_msg.created = h.ch.now();
+        let suppressed_human =
+            h.ch.on_message(WS, &h.conn, human_msg)
                 .await
                 .unwrap()
                 .response
                 .unwrap();
-            assert_eq!(r.label, LABEL_BOT_ITEM);
-        }
-        assert_eq!(
-            h_lim.core.created().len(),
-            BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW
-        );
-
-        let raced_lim = h_lim
-            .ch
-            .execute_bot_notice_plan(
-                WS,
-                &h_lim.conn,
-                &k1_follow.space_id,
-                &k1_follow.message_id,
-                h_lim.ch.now(),
-                initial_lim,
-            )
-            .await
-            .unwrap()
-            .expect("rate-limited skipped response");
-        assert_eq!(raced_lim.label, LABEL_BOT_RATE_LIMITED);
-        assert!(raced_lim.item_id.is_none());
-        assert_eq!(
-            h_lim.core.created().len(),
-            BOT_NOTICE_MAX_PROPOSALS_PER_WINDOW,
-            "rate-limited Fold race must not bypass hourly cap by creating item #6"
-        );
+        assert_eq!(suppressed_human.act, crate::rules::Act::Record);
+        assert_eq!(suppressed_human.label, super::LABEL_REPLY_RECORD);
+        assert!(h.env.gateway.calls.lock().unwrap().is_empty());
     }
 
     /// Regression guard keeping inbound and backward-paging futures compact enough for
     /// unoptimized debug builds executing on Tokio's 2 MiB multi-thread worker stacks (#1092).
     #[test]
     fn bot_notice_and_inbound_futures_stay_size_bounded() {
-        // Boxing `Plan.proposal_prompt` reduced `Plan` from 688 B to 368 B.
         const MAX_PLAN_BYTES: usize = 512;
-        // `Channels::respond` pins `respond_unmarked` (14,720 B pre-fix).
         const MAX_RESPOND_FUTURE_BYTES: usize = 2 * 1024;
-        // Unmarked inner path still holds normal flow planning, capped below 14,584 B pre-fix.
         const MAX_RESPOND_UNMARKED_FUTURE_BYTES: usize = 12 * 1024;
-        // `bot_notice` pins `propose_bot_notice_item` (12,712 B pre-fix).
-        const MAX_BOT_NOTICE_FUTURE_BYTES: usize = 6 * 1024;
-        // Boxing `Plan.proposal_prompt` shaved ~640 B off `propose_bot_notice_item` (8,672 B pre-fix).
-        const MAX_PROPOSE_ITEM_FUTURE_BYTES: usize = 8 * 1024 + 256;
-        // `older_history_fetch` pins `handle_envelope_with_timeout` (26,248 B pre-fix -> 2,592 B).
+        const MAX_BOT_NOTICE_FUTURE_BYTES: usize = 8 * 1024;
         const MAX_OLDER_HISTORY_FUTURE_BYTES: usize = 4 * 1024;
 
         let h = BotRaceHarness::new();
@@ -3466,41 +3089,6 @@ mod tests {
             from_owner: false,
             response: None,
         };
-        let plan = crate::respond::Plan {
-            ws: WS.into(),
-            connection_id: h.conn.clone(),
-            mode: crate::spaces::Mode::Bot,
-            space_id: "spc_1".into(),
-            space_name: "Alert Bot".into(),
-            message_id: "cm_1".into(),
-            external_id: "ext_1".into(),
-            thread_key: None,
-            text: "alert".into(),
-            sender_account_id: None,
-            sender_party_id: None,
-            sender_name: "Bot".into(),
-            act: crate::rules::Act::Record,
-            rule: None,
-            muted: false,
-            trigger: None,
-            burst_message_ids: Vec::new(),
-            proposal_prompt: None,
-            proposal_draft: None,
-        };
-        let prompt = steve_types::BotNoticeProposalPrompt {
-            space_id: "spc_1".into(),
-            space_name: "Alert Bot".into(),
-            sender_id: "u_bot".into(),
-            sender_name: "Bot".into(),
-            kind_key: "alert".into(),
-            link_host: None,
-            template: None,
-            bot_notices: steve_types::BotNotices::Auto,
-            total_count: 1,
-            first_at: 0,
-            last_at: 0,
-            recent: Vec::new(),
-        };
         let viewer = steve_store::base::Viewer::bare(WS, ME);
         let cursor = crate::history_paging::RemoteBeforeCursor {
             before_ms: 1,
@@ -3521,10 +3109,6 @@ mod tests {
             let fut = h.ch.bot_notice(WS, &h.conn, &inbound);
             std::mem::size_of_val(&fut)
         };
-        let propose_item_bytes = {
-            let fut = h.ch.propose_bot_notice_item(plan, prompt);
-            std::mem::size_of_val(&fut)
-        };
         let older_history_bytes = {
             let fut =
                 crate::history_paging::older_history_fetch(&h.ch, &viewer, "spc_1", cursor, 50);
@@ -3532,13 +3116,12 @@ mod tests {
         };
 
         eprintln!(
-            "FUTURE_SIZES plan={} prompt={} respond={} respond_unmarked={} bot_notice={} propose_item={} older_history={}",
+            "FUTURE_SIZES plan={} prompt={} respond={} respond_unmarked={} bot_notice={} older_history={}",
             plan_bytes,
             prompt_bytes,
             respond_bytes,
             respond_unmarked_bytes,
             bot_notice_bytes,
-            propose_item_bytes,
             older_history_bytes,
         );
 
@@ -3557,10 +3140,6 @@ mod tests {
         assert!(
             bot_notice_bytes <= MAX_BOT_NOTICE_FUTURE_BYTES,
             "bot_notice={bot_notice_bytes} > {MAX_BOT_NOTICE_FUTURE_BYTES}"
-        );
-        assert!(
-            propose_item_bytes <= MAX_PROPOSE_ITEM_FUTURE_BYTES,
-            "propose_item={propose_item_bytes} > {MAX_PROPOSE_ITEM_FUTURE_BYTES}"
         );
         assert!(
             older_history_bytes <= MAX_OLDER_HISTORY_FUTURE_BYTES,

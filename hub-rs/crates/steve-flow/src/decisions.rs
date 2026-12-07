@@ -122,6 +122,7 @@ impl DecisionHandler for SignalDecisions {
                     ws: cx.ws.into(),
                     event_id: d.subject_id.clone(),
                     decision_id: d.id.clone(),
+                    actor: cx.actor.into(),
                 });
                 self.wake.notify_one();
             }
@@ -163,11 +164,12 @@ pub(crate) async fn followup(cx: &FlowCx, f: Followup) {
             ws,
             event_id,
             decision_id,
+            actor,
         } => {
             if !committed(cx, &decision_id).await {
                 return;
             }
-            if let Err(e) = to_item(cx, &ws, &event_id).await {
+            if let Err(e) = to_item(cx, &ws, &event_id, &actor).await {
                 tracing::warn!(event = %event_id, "转成事项 failed: {e}");
             }
         }
@@ -176,7 +178,7 @@ pub(crate) async fn followup(cx: &FlowCx, f: Followup) {
 
 /// “转成事项”: an item from the event's summary and text, linked `from` it and `raised_by` the
 /// sender; the event's outcome becomes `item`.
-pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str) -> FlowResult<String> {
+pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str, actor: &str) -> FlowResult<String> {
     let ev = cx
         .store()
         .read(|c| crate::ingest::event_json(c, event_id))?;
@@ -205,6 +207,7 @@ pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str) -> FlowResult<String
         .core
         .create_item(ItemRequest {
             requester: None,
+            requested_by: steve_types::RequestedBy::Member { id: actor.into() },
             ws: ws.into(),
             title: summary.chars().take(80).collect(),
             goal,

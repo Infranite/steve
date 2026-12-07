@@ -775,9 +775,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     assert_eq!(counts.get("github.check_passed").copied(), Some(1));
     assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
-        h.flow_core.created().is_empty(),
+        h.flow_core.created().is_empty() && h.flow_core.candidates().is_empty(),
         "skipped checks must not propose repair items: {:?}",
-        h.flow_core.created()
+        h.flow_core.candidates()
     );
 
     // 2. Cancelled checks on main (e.g. concurrency cancel) must NOT propose a repair item.
@@ -805,9 +805,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     let counts = signal_counts();
     assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
-        h.flow_core.created().is_empty(),
+        h.flow_core.created().is_empty() && h.flow_core.candidates().is_empty(),
         "cancelled checks must not propose repair items: {:?}",
-        h.flow_core.created()
+        h.flow_core.candidates()
     );
 
     // 3. Same branch advances to a newer head commit; a failure on the old commit must NOT propose.
@@ -826,9 +826,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     let counts = signal_counts();
     assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
-        h.flow_core.created().is_empty(),
+        h.flow_core.created().is_empty() && h.flow_core.candidates().is_empty(),
         "superseded old commit failure must not propose repair items: {:?}",
-        h.flow_core.created()
+        h.flow_core.candidates()
     );
 
     // 4. A real failure on the current main head MUST propose a repair item (ignoring cancelled peers).
@@ -855,42 +855,46 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     assert_eq!(counts.get("github.check_failed").copied(), Some(1));
     for _ in 0..100 {
         h.flow.run_followups().await;
-        if !h.flow_core.created().is_empty() {
+        if !h.flow_core.candidates().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let created = h.flow_core.created();
-    assert_eq!(created.len(), 1, "{created:?}");
-    assert!(created[0].propose, "{created:?}");
     assert!(
-        created[0].title.starts_with(&format!(
+        h.flow_core.created().is_empty(),
+        "{:?}",
+        h.flow_core.created()
+    );
+    let candidates = h.flow_core.candidates();
+    assert_eq!(candidates.len(), 1, "{candidates:?}");
+    assert!(
+        candidates[0].title.starts_with(&format!(
             "主干检查失败：{REPO} · main 检查失败：plugins (ubuntu-22.04)"
         )),
         "unexpected proposal title: {}",
-        created[0].title
+        candidates[0].title
     );
     assert!(
-        !created[0].title.contains("plugins (macos-15)"),
+        !candidates[0].title.contains("plugins (macos-15)"),
         "cancelled check leaked into proposal title: {}",
-        created[0].title
+        candidates[0].title
     );
     assert!(
-        created[0]
+        candidates[0]
             .goal
             .contains(steve_modules::outbound::UNTRUSTED_OPEN),
         "model goal must stay fenced: {}",
-        created[0].goal
+        candidates[0].goal
     );
     assert!(
-        created[0]
+        candidates[0]
             .goal
             .contains(steve_modules::outbound::UNTRUSTED_CLOSE),
         "model goal must stay fenced: {}",
-        created[0].goal
+        candidates[0].goal
     );
-    match &created[0].proposal_prompt {
-        Some(steve_types::DecisionPrompt::CiFailureProposal {
+    match &candidates[0].ci_failure {
+        Some(steve_types::CiFailureProposalData {
             repo,
             target: steve_types::CiFailureTarget::Branch { name },
             head_sha,
@@ -916,12 +920,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
             assert_eq!(*suggested_action, steve_types::CiSuggestedAction::FixCode);
             assert_eq!(*configured_goal, None);
         }
-        other => panic!("expected Branch CiFailureProposal, got: {other:?}"),
+        other => panic!("expected Branch CiFailureProposalData, got: {other:?}"),
     }
-    let draft = created[0]
-        .proposal_draft
-        .as_deref()
-        .expect("proposal draft");
+    let draft = &candidates[0].summary;
     assert!(
         !draft.contains(steve_modules::outbound::UNTRUSTED_OPEN),
         "{draft}"
@@ -1802,18 +1803,19 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
     h.gh.settle().await;
     close_item(&h, &id);
 
-    // First failure on current head -> proposes a follow-up item instead of failing automation.
+    // First failure on current head -> proposes an itemless follow-up proposal card instead of failing automation.
     h.fake.set_check(REPO, &sha, "ci-gate", Some("failure"));
     h.gh.poll_repo(&h.repo).await.expect("poll fail 1");
     let rows = settle_check_failed_signals(&h, 1).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["outcome"], "item", "{rows:?}");
     assert_eq!(rows[0]["reason"], "item_closed_proposed", "{rows:?}");
-    let proposal_id = rows[0]["work_item_id"]
+    let decision_id = rows[0]["decision_id"]
         .as_str()
-        .expect("proposal item id")
+        .expect("proposal decision id")
         .to_string();
-    assert_ne!(proposal_id, id);
+    assert!(rows[0]["work_item_id"].is_null(), "{rows:?}");
+    assert!(h.flow_core.created().is_empty());
     assert!(
         h.flow_core
             .calls()
@@ -1821,45 +1823,38 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
             .all(|c| !matches!(c, FlowCall::Supplement { item, .. } if item == &id)),
         "closed item must never be supplemented directly"
     );
-    let created = h.flow_core.created();
-    assert_eq!(created.len(), 1);
+    let candidates = h.flow_core.candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].project.as_deref(), Some(PROJECT));
+    assert!(candidates[0].title.contains(&id), "{}", candidates[0].title);
     assert!(
-        created[0].propose,
-        "closed-item follow-up must be a proposal"
-    );
-    assert_eq!(created[0].project.as_deref(), Some(PROJECT));
-    assert!(created[0].title.contains(&id), "{}", created[0].title);
-    assert!(
-        created[0].title.contains(&format!("#{n}")),
+        candidates[0].title.contains(&format!("#{n}")),
         "{}",
-        created[0].title
+        candidates[0].title
     );
     assert!(
-        created[0]
+        candidates[0]
             .goal
             .contains(steve_modules::outbound::UNTRUSTED_OPEN),
         "external GitHub fields must stay quoted as untrusted data"
     );
-    let follows_linked = h
-        .env
-        .store()
-        .read::<_, steve_store::StoreError>(|r| {
-            steve_store::link_repo::subject_for_object(r, WS, "item", "follows", "item", &id)
-        })
-        .expect("follows link");
-    assert_eq!(follows_linked.as_deref(), Some(proposal_id.as_str()));
-    let panels = h
-        .env
-        .store()
-        .read(|r| steve_github::panel::item_panels(r, WS, &proposal_id, h.env.clock.now()))
-        .expect("proposal panels");
-    assert_eq!(panels.len(), 1, "{panels:?}");
-
-    // Second check failure on the SAME head commit -> deduped and linked to the existing proposal.
     let pr_id = q(&h, Inspect::GhPrsId, &[&(n as i64)])
         .as_str()
         .expect("pr id")
         .to_string();
+    assert!(
+        candidates[0]
+            .links
+            .iter()
+            .any(|l| { l.predicate == "follows" && l.object_kind == "item" && l.object_id == id })
+    );
+    assert!(
+        candidates[0].links.iter().any(|l| {
+            l.predicate == "follows" && l.object_kind == "gh_pr" && l.object_id == pr_id
+        })
+    );
+
+    // Second check failure on the SAME head commit -> deduped against the open proposal.
     let mut second_ev = steve_flow::RawEvent::new(
         "github",
         "github.check_failed",
@@ -1896,9 +1891,9 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
         .find(|r| r["reason"] == "item_closed_existing_proposal")
         .expect("deduped signal");
     assert_eq!(second["outcome"], "linked", "{second:?}");
-    assert_eq!(second["work_item_id"], proposal_id);
+    assert_eq!(second["decision_id"], decision_id);
     assert_eq!(
-        h.flow_core.created().len(),
+        h.flow_core.candidates().len(),
         1,
         "duplicate check failure on same head must not open a second proposal"
     );
@@ -1917,7 +1912,7 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
         rows.iter().all(|r| r["outcome"] != "failed"),
         "none of the closed-item check failures may end as failed: {rows:?}"
     );
-    assert_eq!(h.flow_core.created().len(), 2);
+    assert_eq!(h.flow_core.candidates().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

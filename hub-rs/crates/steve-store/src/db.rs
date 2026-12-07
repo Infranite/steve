@@ -372,6 +372,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/178.sql"),
     // 179: record whether a pending attempt cancellation waits until session/prompt is written.
     include_str!("../migrations/179.sql"),
+    // 180: unify space participation/intake switches, add `item_proposals` + `items.origin`, and strip flow/rule `mode`.
+    include_str!("../migrations/180.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

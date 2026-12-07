@@ -4,6 +4,7 @@ install! { prepare(reg, _cx) [mut registry] => [registry] {
     // C8: the `space`, `persona` and `channel` draft targets; capi: the “新群” card
     steve_channels::drafts::register(&mut registry, Arc::new(steve_modules::SystemClock));
     steve_channels::space_decisions::register(&mut registry);
+    registry.item_source(Box::new(steve_channels::item_source::ChannelItemSourceProvider));
 }}
 
 install! { outbound(reg, _cx) [declared, mut registry] => [declared, disclosure, late, out_link, outbox, registry] {

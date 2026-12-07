@@ -1860,11 +1860,11 @@ pub fn merge_ci_draft_json(
             }
         }
     }
-    if let DecisionPrompt::CiFailureProposal {
+    if let Some(steve_types::CiFailureProposalData {
         category,
         suggested_action,
         ..
-    } = merged_prompt
+    }) = merged_prompt.ci_failure_data()
     {
         base.insert("category".into(), json!(category));
         base.insert("suggested_action".into(), json!(suggested_action));
@@ -1874,31 +1874,14 @@ pub fn merge_ci_draft_json(
     pretty.chars().take(CI_RAW_DETAIL_MAX_CHARS).collect()
 }
 
-/// Merges an incoming code-fix CI failure update into an already-open `"item"` proposal card
-/// matching the exact structured [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted
-/// failed job set)`) inside the caller's write transaction, returning the merged item ID when
-/// found so callers avoid creating a duplicate card.
-pub fn merge_open_ci_item_proposal(
+/// Merges `prompt` into an open `item_proposal` decision matching `identity`.
+fn try_merge_open_ci_proposal(
     tx: &mut W<'_>,
     ws: &str,
+    open_item: &steve_store::Decision,
     prompt: &DecisionPrompt,
     draft_payload: &Value,
 ) -> StoreResult<Option<String>> {
-    let Some(identity) = prompt.ci_failure_identity() else {
-        return Ok(None);
-    };
-    let open_items = steve_store::decision_repo::recent_templated_proposals(tx, ws, "item", 0)?;
-    let Some(open_item) = open_items.into_iter().find(|d| {
-        d.status == DecisionStatus::Open
-            && d.result.get("expire_reason").is_none()
-            && d.question_template
-                .as_ref()
-                .and_then(DecisionPrompt::ci_failure_identity)
-                .as_ref()
-                == Some(&identity)
-    }) else {
-        return Ok(None);
-    };
     let merged_prompt = open_item
         .question_template
         .as_ref()
@@ -1915,12 +1898,12 @@ pub fn merge_open_ci_item_proposal(
         tracing::warn!(
             decision_id = %open_item.id,
             ws,
-            subject = "item",
+            subject = steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
             "ci failure proposal merge skipped: decision no longer open"
         );
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => "item",
+            "subject" => steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
             "outcome" => "skipped_not_open"
         )
         .increment(1);
@@ -1928,11 +1911,48 @@ pub fn merge_open_ci_item_proposal(
     }
     metrics::counter!(
         "steve_github_ci_dedupe_total",
-        "subject" => "item",
+        "subject" => steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
         "outcome" => "merged"
     )
     .increment(1);
-    Ok(Some(open_item.item_id.unwrap_or(open_item.id)))
+    Ok(Some(
+        open_item
+            .item_id
+            .clone()
+            .unwrap_or_else(|| open_item.id.clone()),
+    ))
+}
+
+/// Merges an incoming code-fix CI failure update into an already-open `item_proposal` card
+/// keyed by [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted failed job set)`)
+/// inside the caller's write transaction, returning the decision or item ID when found.
+pub fn merge_open_ci_item_proposal(
+    tx: &mut W<'_>,
+    ws: &str,
+    prompt: &DecisionPrompt,
+    draft_payload: &Value,
+) -> StoreResult<Option<String>> {
+    let Some(identity) = prompt.ci_failure_identity() else {
+        return Ok(None);
+    };
+    let open_items = steve_store::decision_repo::recent_templated_proposals(
+        tx,
+        ws,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+        0,
+    )?;
+    let Some(open_item) = open_items.into_iter().find(|d| {
+        d.status == DecisionStatus::Open
+            && d.result.get("expire_reason").is_none()
+            && d.question_template
+                .as_ref()
+                .and_then(DecisionPrompt::ci_failure_identity)
+                .as_ref()
+                == Some(&identity)
+    }) else {
+        return Ok(None);
+    };
+    try_merge_open_ci_proposal(tx, ws, &open_item, prompt, draft_payload)
 }
 
 /// Opens or merges an infrastructure rerun proposal card (`subject_type = "gh_ci_rerun"`)
@@ -1954,14 +1974,14 @@ pub fn open_or_merge_ci_rerun_decision(
         return Ok(None);
     };
     let dedupe_key = identity.to_key();
-    // Cross-category dedupe: if a code-fix `item` proposal already exists for this exact
-    // `(repo, head_sha, failed_jobs)`, merge into the open item proposal (preserving higher
-    // severity) or suppress after an already-settled item proposal instead of opening a
+    // Cross-category dedupe: if a code-fix `item_proposal` already exists for this exact
+    // `(repo, head_sha, failed_jobs)`, merge into the open proposal (preserving higher
+    // severity) or suppress after an already-settled proposal instead of opening a
     // conflicting rerun card.
     let item_proposals = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
-        "item",
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
         CI_DEDUPE_SCAN_LIMIT,
     )?;
     let matching_items: Vec<_> = item_proposals
@@ -1978,40 +1998,13 @@ pub fn open_or_merge_ci_rerun_decision(
         .iter()
         .find(|d| d.status == DecisionStatus::Open && d.result.get("expire_reason").is_none())
     {
-        let merged_prompt = open_item
-            .question_template
-            .as_ref()
-            .and_then(|prev| prev.merge_ci_failure(prompt))
-            .unwrap_or_else(|| prompt.clone());
-        let merged_draft = merge_ci_draft_json(&open_item.draft, draft_payload, &merged_prompt);
-        let updated = DecisionRows(tx).update_template_and_draft(
-            &open_item.id,
-            &merged_prompt,
-            &merged_draft,
-            &open_item.options,
-        )?;
-        if !updated {
-            tracing::warn!(
-                decision_id = %open_item.id,
-                ws = %repo.workspace_id,
-                subject = "item",
-                "ci failure proposal merge skipped: decision no longer open"
-            );
-            metrics::counter!(
-                "steve_github_ci_dedupe_total",
-                "subject" => "item",
-                "outcome" => "skipped_not_open"
-            )
-            .increment(1);
-            return Ok(None);
-        }
-        metrics::counter!(
-            "steve_github_ci_dedupe_total",
-            "subject" => "item",
-            "outcome" => "merged"
-        )
-        .increment(1);
-        return Ok(Some(open_item.id.clone()));
+        return try_merge_open_ci_proposal(
+            tx,
+            &repo.workspace_id,
+            open_item,
+            prompt,
+            draft_payload,
+        );
     }
     if matching_items.iter().any(|d| {
         matches!(
@@ -2182,15 +2175,16 @@ impl<'a> CiCardInvalidation<'a> {
     }
 
     fn matches_prompt(self, prompt: &DecisionPrompt) -> bool {
-        let DecisionPrompt::CiFailureProposal {
+        let Some(steve_types::CiFailureProposalData {
             repo,
             target,
             head_sha,
             ..
-        } = prompt
+        }) = prompt.ci_failure_data()
         else {
             return false;
         };
+        let target = &target;
         match self {
             Self::PrClosed {
                 repo: ev_repo,
@@ -2244,8 +2238,8 @@ impl<'a> CiCardInvalidation<'a> {
     }
 }
 
-/// Expires open `gh_ci_rerun` cards immediately and marks matching `ci_failure_proposal` item
-/// cards due now so `decisions.expire` closes both card and item through the single expiry path.
+/// Expires open `gh_ci_rerun` and `item_proposal` CI cards immediately so stale CI decisions
+/// never linger after PR/branch updates.
 pub fn expire_stale_ci_decisions(
     tx: &mut W<'_>,
     ws: &str,
@@ -2254,7 +2248,13 @@ pub fn expire_stale_ci_decisions(
 ) -> StoreResult<usize> {
     let reason = invalidation.reason();
     let mut expired = 0;
-    for (subject, subject_label) in [(GH_CI_RERUN, GH_CI_RERUN), ("item", "item")] {
+    for (subject, subject_label) in [
+        (GH_CI_RERUN, GH_CI_RERUN),
+        (
+            steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+            steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+        ),
+    ] {
         let open = steve_store::decision_repo::recent_templated_proposals(tx, ws, subject, 0)?;
         for d in open {
             if d.status != DecisionStatus::Open || d.result.get("expire_reason").is_some() {
@@ -2286,6 +2286,16 @@ pub fn expire_stale_ci_decisions(
                 steve_store::wait_repo::mark_decision_due_now(tx, &d, now, &meta_value)?
             };
             if changed {
+                if d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+                    && let Some(row) = steve_store::item_proposal_repo::by_decision(tx, ws, &d.id)?
+                {
+                    steve_store::item_proposal_repo::mark_status(
+                        tx,
+                        ws,
+                        &row.id,
+                        steve_store::ProposalStatus::Expired,
+                    )?;
+                }
                 metrics::counter!(
                     "steve_decision_fact_expired_total",
                     "subject_type" => subject_label,
@@ -2901,6 +2911,9 @@ mod tests {
                     tags: vec![],
                     requested_by: None,
                     title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -4810,23 +4823,101 @@ mod tests {
                         prompt_pr(10, "sha_pr10", CiFailureCategory::Infrastructure),
                         "r1",
                     )?;
-                    let p_item = prompt_pr(11, "sha_pr11_old", CiFailureCategory::CodeFailure);
-                    let item_head = DecisionRows(w)
-                        .open(&NewDecision {
-                            workspace_id: "default".into(),
-                            kind: "propose".into(),
-                            subject_type: "item".into(),
-                            subject_id: "ST-11".into(),
-                            item_id: Some("ST-11".into()),
-                            question_template: Some(p_item.clone()),
-                            options: Some(vec!["yes".into(), "no".into()]),
-                            requested_by: "steve".into(),
-                            source: Some(steve_store::DecisionSource::Revision {
-                                revision: "i11".into(),
-                            }),
-                            ..Default::default()
-                        })?
-                        .id;
+                    let ci_item = steve_types::CiFailureProposalData {
+                        repo: "Acme/Widget".into(),
+                        target: CiFailureTarget::PullRequest {
+                            number: 11,
+                            title: Some("fix".into()),
+                            branch: Some("feat".into()),
+                        },
+                        head_sha: Some("sha_pr11_old".into()),
+                        url: Some("https://github.com/Acme/Widget/pull/1".into()),
+                        failed: vec![CiFailedCheck {
+                            name: "build".into(),
+                            conclusion: Some("failure".into()),
+                            url: None,
+                        }],
+                        category: CiFailureCategory::CodeFailure,
+                        suggested_action: CiSuggestedAction::FixCode,
+                        configured_goal: None,
+                    };
+                    let item_source_ref = steve_types::SourceRef::GithubRepo {
+                        connection_id: "c_gh".into(),
+                        repo_id: "r1".into(),
+                        repo_full_name: "Acme/Widget".into(),
+                        event_type: "github.check_failed".into(),
+                    };
+                    let p_item =
+                        DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+                            path: steve_types::ItemIntakePath::GithubTemplate,
+                            source_ref: item_source_ref.clone(),
+                            source_label: "GitHub Acme/Widget".into(),
+                            sender_name: None,
+                            space_id: None,
+                            title: "Fix PR #11 CI".into(),
+                            summary: "build failed".into(),
+                            link_host: None,
+                            recent: vec![],
+                            total_count: 1,
+                            first_at: now,
+                            last_at: now,
+                            tier_decide: false,
+                            extra_options: vec![],
+                            ci_failure: Some(ci_item),
+                        }));
+                    let item_head_row = DecisionRows(w).open(&NewDecision {
+                        workspace_id: "default".into(),
+                        kind: "propose".into(),
+                        subject_type: steve_types::ITEM_PROPOSAL_SUBJECT_TYPE.into(),
+                        subject_id: "prp_11".into(),
+                        item_id: None,
+                        question_template: Some(p_item.clone()),
+                        options: Some(vec![
+                            steve_types::ITEM_PROPOSAL_CHOICE_CREATE.into(),
+                            steve_types::ITEM_PROPOSAL_CHOICE_DISMISS.into(),
+                        ]),
+                        requested_by: "steve".into(),
+                        source: Some(steve_store::DecisionSource::Revision {
+                            revision: "i11".into(),
+                        }),
+                        ..Default::default()
+                    })?;
+                    steve_store::item_proposal_repo::insert(
+                        w,
+                        &steve_store::NewItemProposal {
+                            id: "prp_11",
+                            workspace_id: "default",
+                            fold_key: &item_source_ref.fold_key(),
+                            scope_key: &item_source_ref.scope_key(),
+                            source_ref: &item_source_ref,
+                            path: steve_types::ItemIntakePath::GithubTemplate,
+                            decision_id: &item_head_row.id,
+                            candidate: &steve_store::StoredProposalCandidate {
+                                title: "Fix PR #11 CI".into(),
+                                goal: "Fix build".into(),
+                                bot_id: None,
+                                project_id: None,
+                                explicit_no_project: false,
+                                node: None,
+                                node_tags: vec![],
+                                placement_reason: None,
+                                placement_why: None,
+                                accept_auto: false,
+                                requester: None,
+                                deps: vec![],
+                                opening: None,
+                                files: vec![],
+                                chat_origin: None,
+                                kind: None,
+                                tags: vec![],
+                                source: ("GitHub".into(), "sig".into()),
+                                title_fallback: false,
+                                links: vec![],
+                            },
+                            at: now,
+                        },
+                    )?;
+                    let item_head = item_head_row.id;
                     let rerun_passed = open_rerun(
                         w,
                         prompt_pr(12, "sha_pr12", CiFailureCategory::Infrastructure),
@@ -4931,10 +5022,10 @@ mod tests {
                 assert!(d1.result["ci_failure_identity"].is_string());
 
                 let d2 = steve_store::decision_repo::get(r, &item_head)?.unwrap();
-                assert_eq!(d2.status, DecisionStatus::Open);
-                assert_eq!(d2.wait.deadline.0, d2.wait.started_at.0);
-                assert!(d2.wait.is_due(now));
+                assert_eq!(d2.status, DecisionStatus::Expired);
                 assert_eq!(d2.result["expire_reason"], "ci_pr_head_superseded");
+                let prp2 = steve_store::item_proposal_repo::get(r, "default", "prp_11")?.unwrap();
+                assert_eq!(prp2.status, steve_store::ProposalStatus::Expired);
 
                 let d3 = steve_store::decision_repo::get(r, &rerun_passed)?.unwrap();
                 assert_eq!(d3.status, DecisionStatus::Expired);

@@ -81,7 +81,7 @@ fn creation_saves_prerequisites_before_admission_and_starts_once_after_restart()
             deps: vec![first.clone(), second.clone()],
             opening: Some("original dispatch context".into()),
             files: vec![attachment.clone()],
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(k.item_label(&i.id), "block");
@@ -164,7 +164,7 @@ fn creation_obeys_disabled_continuation_when_completion_calls_back_directly() {
             title: "blocked snapshot".into(),
             goal: "wait".into(),
             deps: vec![dep.clone()],
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     k.finish(&dep).unwrap();
@@ -184,11 +184,20 @@ fn creation_rejects_an_invalid_prerequisite_batch_without_leaving_an_item_or_ses
         .item_create(
             "other",
             &crate::repo::NewItem {
-                tags: k.task_tags("other"),
                 title: "foreign".into(),
                 goal: "private".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: k.task_tags("other"),
+                requested_by: Some("me".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap();
@@ -201,7 +210,7 @@ fn creation_rejects_an_invalid_prerequisite_batch_without_leaving_an_item_or_ses
                     title: "invalid".into(),
                     goal: "invalid prerequisites".into(),
                     deps: vec![valid.clone(), invalid.into()],
-                    ..Default::default()
+                    ..crate::CreateItem::test_me("", "", "")
                 })
                 .is_err()
         );
@@ -223,7 +232,7 @@ fn creation_waits_for_success_and_respects_notify_and_proposal_decisions() {
                 bot: Some("dev".into()),
                 deps: vec![dep.clone()],
                 propose,
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap()
     };

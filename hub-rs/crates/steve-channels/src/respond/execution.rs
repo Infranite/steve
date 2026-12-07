@@ -84,7 +84,7 @@ impl Channels {
     ) -> ChannelResult<Response> {
         let d = self.store().write(|tx| open_handoff(tx, plan))?;
         r.decision_id = Some(d);
-        if !plan.muted {
+        if plan.participation_mode == crate::spaces::ParticipationMode::Active {
             let owner = self
                 .store()
                 .read(|r| personas::owner_name_for_space(r, &plan.ws, &plan.space_id))?;
@@ -215,7 +215,7 @@ impl Channels {
                 r.out_message_id = Some(m);
                 r.decision_id = Some(d);
             }
-            Act::CreateItem(_) => {
+            Act::CreateItem => {
                 let d = self.store().write(|tx| open_handoff(tx, plan))?;
                 r.act = Act::Handoff;
                 r.label = "转给你，可以转成事项".into();

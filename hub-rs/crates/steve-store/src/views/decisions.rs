@@ -81,16 +81,16 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
         "design_implementation" | "question" | "action" => true,
-        "item" => match d.kind.as_str() {
-            "propose" => match &d.question {
-                Said::Key {
-                    template: DecisionPrompt::BotNoticeProposal(p),
-                } => p.bot_notices == steve_types::BotNotices::Item,
-                _ => true,
-            },
-            "accept" | "ask" | "approve" => true,
-            _ => false,
-        },
+        "item" => matches!(d.kind.as_str(), "accept" | "ask" | "approve" | "propose"),
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE => {
+            d.kind == "propose"
+                && matches!(
+                    &d.question,
+                    Said::Key {
+                        template: DecisionPrompt::ItemProposal(p),
+                    } if p.tier_decide
+                )
+        }
         // Bot creation / placement decisions
         "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
         // Failures & stalls
@@ -586,39 +586,48 @@ mod tests {
     }
 
     #[test]
-    fn bot_notice_proposal_tiers_only_item_mode_as_decide() {
-        let prompt = |mode: steve_types::BotNotices| {
-            DecisionPrompt::BotNoticeProposal(Box::new(steve_types::BotNoticeProposalPrompt {
-                space_id: "sp_1".into(),
-                space_name: "Ops".into(),
-                sender_id: "bot_1".into(),
-                sender_name: "DeployBot".into(),
-                kind_key: "alert".into(),
+    fn item_proposal_tiers_only_decide_flag_as_decide() {
+        let prompt = |tier_decide: bool| {
+            DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+                path: steve_types::ItemIntakePath::BotNotice,
+                source_ref: steve_types::SourceRef::ChannelSpace {
+                    connection_id: "con_1".into(),
+                    adapter: "feishu_user".into(),
+                    space_id: "sp_1".into(),
+                    thread_id: None,
+                    sender_id: Some("bot_1".into()),
+                },
+                source_label: "Ops".into(),
+                sender_name: Some("DeployBot".into()),
+                space_id: Some("sp_1".into()),
+                title: "Alert".into(),
+                summary: "CPU high".into(),
                 link_host: None,
-                template: None,
-                bot_notices: mode,
+                recent: vec![],
                 total_count: 1,
                 first_at: 10,
                 last_at: 10,
-                recent: vec![],
+                tier_decide,
+                extra_options: vec![],
+                ci_failure: None,
             }))
         };
 
-        let mut auto_card = sample("propose", "item");
-        auto_card.question = Said::Key {
-            template: prompt(steve_types::BotNotices::Auto),
+        let mut folded_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        folded_card.question = Said::Key {
+            template: prompt(false),
         };
         assert_eq!(
-            tier(&auto_card, false, false, false, false, false),
+            tier(&folded_card, false, false, false, false, false),
             (DecisionTier::Folded, Some(FoldReason::LowPriority)),
         );
 
-        let mut item_card = sample("propose", "item");
-        item_card.question = Said::Key {
-            template: prompt(steve_types::BotNotices::Item),
+        let mut decide_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        decide_card.question = Said::Key {
+            template: prompt(true),
         };
         assert_eq!(
-            tier(&item_card, false, false, false, false, false),
+            tier(&decide_card, false, false, false, false, false),
             (DecisionTier::Decide, None),
         );
     }

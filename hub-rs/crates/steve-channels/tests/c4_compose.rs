@@ -22,7 +22,7 @@ use steve_channels::compose::{
 use steve_channels::deliver::{Delivered, OutRequest, Outbound, Purpose};
 use steve_channels::fake::channel::FakeChannel;
 use steve_channels::flow_actions::{LateChannels, ReplyAs, SendToSpace};
-use steve_channels::replies::{item_ack, propose_ack};
+use steve_channels::replies::item_ack;
 use steve_channels::respond::SUBJECT_MESSAGE;
 use steve_channels::rules::{Act, INTENT_START};
 use steve_channels::{
@@ -256,13 +256,13 @@ async fn setup() -> H {
         &h.oncall.clone(),
         json!([
             {"when": {"kind": "mention_or_dm"}, "act": "reply"},
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"}
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"}
         ]),
     );
     set_rules(
         &h,
         &h.pm.clone(),
-        json!([{"when": {"kind": "intent", "text": "是需求"}, "act": "create_item", "mode": "propose"}]),
+        json!([{"when": {"kind": "intent", "text": "是需求"}, "act": "create_item"}]),
     );
     // Pre-configure active bot groups for compose tests (new bot groups default to silent record
     // until enabled; #213).
@@ -288,7 +288,7 @@ async fn setup() -> H {
                         bot_count: None,
                         membership_verified_conn: None,
                         has_external: external,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: None,
                     },
@@ -676,7 +676,7 @@ async fn an_item_the_owner_asked_for_keeps_their_words_as_the_goal() {
         &h,
         &c,
         json!([
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"},
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"},
             {"when": {"kind": "mention_or_dm"}, "act": "reply"}
         ]),
     );
@@ -697,12 +697,11 @@ async fn an_item_the_owner_asked_for_keeps_their_words_as_the_goal() {
     )
     .await;
     let r = i.response.clone().expect("response");
-    assert_eq!(
-        r.act,
-        Act::CreateItem(steve_channels::rules::ItemMode::Start)
-    );
-    let created = h.core.created();
-    let q = created.last().expect("item");
+    assert_eq!(r.act, Act::CreateItem);
+    assert!(r.decision_id.is_some());
+    assert!(r.item_id.is_none());
+    let candidates = h.core.candidates();
+    let q = candidates.last().expect("candidate");
     let open = steve_modules::outbound::UNTRUSTED_OPEN;
     assert!(
         q.goal
@@ -718,12 +717,39 @@ async fn an_item_the_owner_asked_for_keeps_their_words_as_the_goal() {
 async fn create_item_answers_its_number_and_links_it() {
     let h = setup().await;
     let c = h.oncall.clone();
-    // an addressed message that needs hands-on work makes an item (the intent rule ahead of the reply)
+    // Default intake mode proposes an item-less `item_proposal` decision card without creating
+    // an `items` row or replying in chat.
+    let pm = h.pm.clone();
+    let i = push(
+        &h,
+        &pm,
+        msg("C_REQ", "q1", "uhan", "@需求官 希望能导出报表", true),
+    )
+    .await;
+    let r = i.response.clone().expect("response");
+    assert_eq!(r.act, Act::CreateItem);
+    assert!(r.decision_id.is_some(), "proposal opens a decision card");
+    assert!(r.item_id.is_none(), "no pre-created items row on proposal");
+    assert_eq!(r.label, "待你决定是否建事项");
+    assert!(r.out_message_id.is_none());
+    let cand = h.core.candidates();
+    assert_eq!(cand.len(), 1);
+    assert_eq!(cand[0].bot.as_deref(), Some("steve"));
+    assert_eq!(
+        cand[0].source,
+        ("产品需求群".to_string(), "chan".to_string())
+    );
+    assert!(h.core.created().is_empty());
+    nothing_sent(&h);
+
+    // When the owner has enabled direct item creation (`Direct` intake), `create_item` creates
+    // the item immediately, links it to message & sender, and drafts the item number receipt.
+    h.core.set_direct_intake(true);
     set_rules(
         &h,
         &c,
         json!([
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"},
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"},
             {"when": {"kind": "mention_or_dm"}, "act": "reply"}
         ]),
     );
@@ -740,19 +766,15 @@ async fn create_item_answers_its_number_and_links_it() {
     )
     .await;
     let r = i.response.clone().expect("response");
-    assert_eq!(
-        r.act,
-        Act::CreateItem(steve_channels::rules::ItemMode::Start)
-    );
+    assert_eq!(r.act, Act::CreateItem);
     let item = r.item_id.clone().expect("item");
     assert_eq!(r.label, format!("建了事项 {item}"));
 
-    let created = h.core.created();
-    assert_eq!(created.len(), 1);
-    let q = &created[0];
+    let cand = h.core.candidates();
+    assert_eq!(cand.len(), 2);
+    let q = &cand[1];
     assert_eq!(q.bot.as_deref(), Some("ops"), "the persona's Bot");
     assert_eq!(q.source, ("运维群".to_string(), "chan".to_string()));
-    assert!(!q.propose);
     // somebody else's message: all of it is quoted data for the agent
     let open = steve_modules::outbound::UNTRUSTED_OPEN;
     assert!(
@@ -799,23 +821,6 @@ async fn create_item_answers_its_number_and_links_it() {
     let e = inspect::signals::signal_outcome_work_item_id(h.env.store(), &i.message_id).unwrap();
     assert_eq!(e, vec![json!("item"), json!(item)]);
     nothing_sent(&h);
-
-    // propose: “我整理成了一条需求…”
-    let pm = h.pm.clone();
-    let i = push(
-        &h,
-        &pm,
-        msg("C_REQ", "q1", "uhan", "@需求官 希望能导出报表", true),
-    )
-    .await;
-    let r = i.response.clone().expect("response");
-    let item = r.item_id.clone().expect("item");
-    assert_eq!(r.label, format!("提了方案 {item}"));
-    assert!(h.core.created()[1].propose);
-    assert_eq!(h.core.created()[1].bot.as_deref(), Some("steve"));
-    let m = inspect::messages::message_text(h.env.store(), r.out_message_id.as_deref().unwrap())
-        .unwrap();
-    assert_eq!(m[0], json!(propose_ack(&owner(&h))));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -887,6 +892,9 @@ async fn run_action(h: &H, a: &dyn Action, cfg: Value, event: Value) -> (NodeOut
         dry_run: false,
         sender: Value::Null,
         effects: Default::default(),
+        pending_links: vec![],
+        source_ref_override: None,
+        path_override: None,
     };
     let o = a.run(&mut cx, &cfg, &Value::Null).await;
     let eff = json!({
@@ -1290,12 +1298,13 @@ async fn media_cleanup_during_download_never_reaches_the_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_reply_by_the_raiser_goes_to_its_item() {
     let h = setup().await;
+    h.core.set_direct_intake(true);
     let c = h.oncall.clone();
     set_rules(
         &h,
         &c,
         json!([
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"},
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"},
             {"when": {"kind": "mention_or_dm"}, "act": "reply"}
         ]),
     );

@@ -1372,8 +1372,19 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
             "default",
             &steve_store::NewItem {
                 title: "Ship".into(),
+                goal: String::new(),
+                bot_id: String::new(),
                 project_id: Some(proj_id.clone()),
-                ..Default::default()
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

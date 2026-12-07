@@ -397,6 +397,9 @@ pub struct Item {
     pub closed_reason: Option<String>,
     /// True when `title` was produced by deterministic fallback rather than title generation (#671).
     pub title_fallback: bool,
+    pub origin: String,
+    pub proposal_id: Option<String>,
+    pub origin_source_ref: Option<steve_types::SourceRef>,
 }
 
 impl Item {
@@ -451,6 +454,9 @@ impl Item {
             closed_at: r.get("closed_at")?,
             closed_reason: r.get("closed_reason")?,
             title_fallback: bool_col(r, "title_fallback")?,
+            origin: r.get("origin")?,
+            proposal_id: r.get("proposal_id")?,
+            origin_source_ref: json_col(r, "origin_source_ref", None)?,
         })
     }
 }

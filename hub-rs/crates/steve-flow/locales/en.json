@@ -179,6 +179,7 @@
   "flow.node.http_url": "Invalid URL: %{url}",
   "flow.node.item_accept": "accept must be auto or inherit",
   "flow.node.item_mode": "mode must be start or propose",
+  "flow.node.item_mode_removed": "mode is not supported on event flow item actions; approval is governed by item intake settings",
   "flow.node.link_by": "by must be branch, ref or thread",
   "flow.node.link_fallback": "fallback must be create or none",
   "flow.node.missing_command": "Enter the command",

@@ -36,8 +36,18 @@ fn item(s: &Store, title: &str) -> String {
                 title: title.into(),
                 goal: title.into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Active),
-                ..Default::default()
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()

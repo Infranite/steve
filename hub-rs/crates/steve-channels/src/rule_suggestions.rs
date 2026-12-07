@@ -10,7 +10,7 @@ use steve_store::channel_message_repo::outbound as message_repo;
 use steve_store::{DecisionRows, NewDecision, W};
 
 use crate::ChannelResult;
-use crate::spaces::{self, Attention, Mode, ReplyAsYou, SUBJECT_SPACE};
+use crate::spaces::{self, Attention, ParticipationMode, SUBJECT_SPACE};
 
 /// Number of times similar messages must be ignored before suggesting "record only".
 pub const IGNORE_SUGGEST_THRESHOLD: usize = 3;
@@ -110,12 +110,8 @@ pub fn on_message_ignored(
         Err(steve_modules::ApiError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let voice_mode = crate::bindings::connection_account(w, ws, &space.connection_id)
-        .ok()
-        .map(|(_, mode)| mode);
-    let already_record_only = set.muted
-        || set.attention >= Attention::Quiet
-        || (voice_mode == Some(Mode::Own) && set.reply_as_you != ReplyAsYou::Draft);
+    let already_record_only =
+        set.participation_mode != ParticipationMode::Active || set.attention >= Attention::Quiet;
     if already_record_only {
         return Ok(None);
     }
@@ -366,13 +362,12 @@ mod tests {
         assert_eq!(sug.result["category"], "mention");
         assert_eq!(sug.result["ignored_count"], IGNORE_SUGGEST_THRESHOLD);
 
-        // Accepting "record_only" switches the space to record-only (muted + reply_as_you=record).
+        // Accepting "record_only" switches the space to `participation_mode = record`.
         decisions::dispatch(&h.env.modules, &caller(WS, ME), &sug.id, "record_only", "")
             .unwrap()
             .unwrap();
         let set = h.env.store().read(|r| spaces::settings(r, &space)).unwrap();
-        assert!(set.muted);
-        assert_eq!(set.reply_as_you, ReplyAsYou::Record);
+        assert_eq!(set.participation_mode, ParticipationMode::Record);
         assert!(set.configured);
 
         // Undo restores previous flags cleanly.
@@ -380,8 +375,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let restored = h.env.store().read(|r| spaces::settings(r, &space)).unwrap();
-        assert!(!restored.muted);
-        assert_eq!(restored.reply_as_you, ReplyAsYou::Draft);
+        assert_eq!(restored.participation_mode, ParticipationMode::Active);
     }
 
     #[tokio::test(flavor = "multi_thread")]

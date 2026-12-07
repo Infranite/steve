@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
 
 /// One table of each module migration, in migration order.
-const NEW_TABLES: [(&str, i64); 41] = [
+const NEW_TABLES: [(&str, i64); 42] = [
     ("connections", 5),
     ("ext_events", 6),
     ("spaces", 7),
@@ -51,6 +51,7 @@ const NEW_TABLES: [(&str, i64); 41] = [
     ("task_channel_bindings", 164),
     ("channel_proactive_outbox", 164),
     ("member_settings", 172),
+    ("item_proposals", 180),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -294,12 +295,15 @@ fn rerunning_the_module_migrations_changes_nothing() {
     // Historical module migrations are directly repeatable, except:
     // - 012 (index 11) rebuilds `spaces` to its v12 column list, which would drop columns added by
     //   later migrations (e.g. 160, 161, 162);
+    // - 019 (index 18) runs DML referencing `space_settings.muted`, which migration 180 retired
+    //   (019's merge behavior is verified at its historical schema version by `tests/migration_019.rs`);
     // - 034 (index 33) contains one-shot ALTERs.
     // Their replay protection is the runner's schema_version transaction, exercised below.
     // 035 is indexes only and repeatable again (036's indexes went with their table).
     for m in db::MIGRATIONS[3..11]
         .iter()
-        .chain(&db::MIGRATIONS[12..33])
+        .chain(&db::MIGRATIONS[12..18])
+        .chain(&db::MIGRATIONS[19..33])
         .chain(&db::MIGRATIONS[34..35])
     {
         c.execute_batch(m).unwrap();
@@ -3153,8 +3157,18 @@ fn migration_155_persists_and_clears_title_fallback() {
                 title: "0.18 的事项页和会话页降噪以后虽然简洁了".into(),
                 goal: "full prompt".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
                 title_fallback: true,
-                ..Default::default()
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()

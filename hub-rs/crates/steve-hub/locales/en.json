@@ -315,7 +315,7 @@
   "hub.not_found.workspace": "No such space",
   "hub.notice.archived": "Archived %{n} items finished %{days} days ago or more: %{ids}",
   "hub.notice.archived_more": "Archived %{n} items finished %{days} days ago or more: %{ids} and more",
-  "hub.notice.bot_notice_rate_limited": "\"%{space}\" reached the hourly proposal limit (%{limit}); %{suppressed} more bot notices were recorded only. Latest: %{latest}",
+  "hub.notice.item_intake_rate_limited": "\"%{source}\" reached the hourly proposal limit (%{limit}); further inferred items were recorded only. Latest: %{latest}",
   "hub.notice.disk_floor": "Only %{free} of disk left, below the %{floor} needed to start work: Steve reclaimed what build caches it could, and new items won't get a workspace for now. Free up disk space, or see what takes it in Settings · Data · Workspaces and disk.",
   "hub.notice.disk_low": "Only %{free} of disk left (warning line %{low}): Steve reclaimed the build caches of finished and idle items. Below %{floor} new items won't get a workspace for now; see what takes the space in Settings · Data · Workspaces and disk.",
   "hub.notice.no_reason": "Channel did not give a reason",

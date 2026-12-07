@@ -35,7 +35,18 @@ fn new_item(s: &Store, ws: &str, title: &str) -> Item {
                 title: title.into(),
                 goal: format!("{title} goal"),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -71,8 +82,19 @@ fn delivery_tags_are_multi_select_and_do_not_change_the_item_type() {
                 title: "设计方案与数据报表".into(),
                 goal: "先设计，再交报告".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![kind.id.clone()],
-                ..Default::default()
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -153,8 +175,19 @@ fn item_numbers_are_global_per_prefix() {
                 title: "c".into(),
                 goal: "g".into(),
                 bot_id: "steve".into(),
+                project_id: None,
                 kind: Some("chat".into()),
-                ..Default::default()
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -172,6 +205,8 @@ fn item_json_shape() {
         title: "派生".into(),
         goal: "g".into(),
         bot_id: "steve".into(),
+        project_id: None,
+        kind: None,
         source: Some(("派生".into(), "fork".into())),
         parent: Some(Parent {
             item: Some(None),
@@ -179,7 +214,11 @@ fn item_json_shape() {
             at: Some(Some(12)),
         }),
         phase: Some(steve_types::ItemPhase::Paused),
-        ..Default::default()
+        requested_by: Some("usr_dev".into()),
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Derived {
+            parent: "ses_1".into(),
+        },
     };
     let i = s.items().create(WS, &fork).unwrap().unwrap();
     let j = serde_json::to_value(&i).unwrap();
@@ -191,7 +230,8 @@ fn item_json_shape() {
             "priority": "medium", "archived": false, "created": i.created, "updated": i.updated, "project_id": null, "star": false,
             "due": null, "snooze": null, "source": ["派生", "fork"], "parent": {"item": null, "session": "ses_1", "at": 12},
             "phase": "paused", "cycle": 1, "delivery_revision": 0, "cas_revision": i.cas_revision, "outcome": null, "acceptance": null, "closing": null,
-            "closed_at": null, "closed_reason": null, "design_gate": false, "title_fallback": false
+            "closed_at": null, "closed_reason": null, "design_gate": false, "title_fallback": false,
+            "origin": "derived", "proposal_id": null, "origin_source_ref": null
         })
     );
     s.fixture_write(|c| {
@@ -1545,8 +1585,19 @@ fn has_task_no_matches_only_workspace_tasks() {
                 title: "chat thread".into(),
                 goal: "chat".into(),
                 bot_id: "steve".into(),
+                project_id: None,
                 kind: Some("chat".into()),
-                ..Default::default()
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
