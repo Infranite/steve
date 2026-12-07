@@ -48,7 +48,7 @@ fn is_bot(c: &mut impl Read, ws: &str, id: &str) -> steve_store::Result<bool> {
 }
 
 fn is_owner(c: &mut impl Read, ws: &str, user: &str) -> steve_store::Result<bool> {
-    Ok(Members::new(c).role(ws, user)?.as_deref() == Some("owner"))
+    Members::new(c).is_owner(ws, user)
 }
 
 pub async fn list(State(st): State<AppState>, Extension(cx): Extension<Ctx>) -> ApiResult {

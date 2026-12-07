@@ -155,6 +155,17 @@ impl RemoteNode {
         self.conn(true).ok().map(|c| c.generation())
     }
 
+    /// Generation and mode of the currently attached open (not yet closed) link, if any.
+    pub fn live_link(&self) -> Option<(u64, steve_node_api::upgrade_v1::Mode)> {
+        self.slot
+            .lock()
+            .unwrap()
+            .link
+            .as_ref()
+            .filter(|l| !l.conn.is_closed())
+            .map(|l| (l.conn.generation(), l.conn.mode()))
+    }
+
     fn live_conn(&self) -> ApiResult<Arc<Conn>> {
         self.slot
             .lock()

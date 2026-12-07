@@ -1,0 +1,11 @@
+{
+  "id": "op_compat_cancel_2",
+  "issued_at": 1764200000000,
+  "accept_before": 1764200060000,
+  "grant": "grant_1",
+  "body": {
+    "target": "op_compat_turn_1",
+    "reason": "steer",
+    "mode": "after_prompt"
+  }
+}

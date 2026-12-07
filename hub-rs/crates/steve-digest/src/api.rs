@@ -40,8 +40,7 @@ pub fn routes() -> Router<Modules> {
 }
 
 fn owner(m: &Modules, who: &Caller) -> ApiResult<()> {
-    let role = m.store.read(|r| r.members().role(&who.ws, &who.me))?;
-    if role.as_deref() != Some("owner") {
+    if !m.store.read(|r| r.members().is_owner(&who.ws, &who.me))? {
         return Err(ApiError::Forbidden(steve_i18n::t!("digest.owner_only")));
     }
     Ok(())

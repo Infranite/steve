@@ -13,6 +13,7 @@ Dir	steve-hub/src/backup/files.rs	1
 Dir	steve-hub/src/health_watch/inspect.rs	1
 Dir	steve-hub/src/metrics/backup.rs	1
 Dir	steve-hub/src/nodes/install.rs	1
+Dir	steve-hub/src/nodes/upgrade.rs	1
 Dir	steve-hub/src/plugins/mod.rs	4
 Dir	steve-hub/src/upgrades/cli.rs	1
 Dir	steve-hub/src/upgrades/mod.rs	1
@@ -69,7 +70,7 @@ Fs	steve-hub/src/metrics/backup.rs	2
 Fs	steve-hub/src/nodes/fleet.rs	1
 Fs	steve-hub/src/nodes/install.rs	16
 Fs	steve-hub/src/nodes/tailcat.rs	3
-Fs	steve-hub/src/nodes/upgrade.rs	12
+Fs	steve-hub/src/nodes/upgrade.rs	13
 Fs	steve-hub/src/plugins/install.rs	18
 Fs	steve-hub/src/plugins/mod.rs	28
 Fs	steve-hub/src/plugins/run.rs	3

@@ -15,7 +15,7 @@ const run = (phase, extra = {}) => ({ operation_id: "op", version: "0.2.112", fr
 
 test("the Hub's own Node comes first, joined to its device row only by node_id; duplicates and the Hub row are dropped", () => {
   const devices = [hubDevice, { ...hubDevice, id: "old", roles: ["执行节点"], name: "Build box duplicate", node_id: "build" }]
-  const nodes = [node("build", { upgrade: { build: { version: "0.2.109", commit: "abc", target: "x" }, policy: "notify", can: true, reason: "outdated" } }), node("build"), node(LOCAL_NODE, { local: true, name: "hub · local" })]
+  const nodes = [node("build", { node_version: "0.2.109", upgrade: { build: { version: "0.2.109", commit: "abc", target: "x" }, policy: "notify", can: true, reason: "outdated" } }), node("build"), node(LOCAL_NODE, { local: true, name: "hub · local" })]
   const vs = nodeViews(devices, nodes, "0.2.112")
   assert.deepEqual(vs.map((v) => v.id), [LOCAL_NODE, "build"])
   assert.equal(vs[0].name, "Studio Mac", "the local Node is named by its device")
@@ -278,4 +278,58 @@ test("local Node draining surfaces live status, upgradeCard and long-wait alert"
   const [vSwitch] = nodeViews([hubDevice], [], "0.19.0", switchingDrain)
   assert.equal(localDrainLongWait(switchingDrain, NOW), false)
   assert.deepEqual(nodeStatus(vSwitch, "0.19.0"), { kind: "upgrading", tone: "info", phase: "switching", version: "0.19.0" })
+})
+
+test("remote nodeViews trusts only current-generation node_version and hides version when upgrade is stale", () => {
+  const switching = node("n-switch", {
+    linked: true,
+    node_version: null,
+    upgrade: {
+      build: { version: "0.28.0", commit: "abc", target: "x" },
+      checked_at: NOW - 5_000,
+      stale: true,
+      policy: "notify",
+      can: false,
+      reason: "unknown",
+    },
+  })
+  const omitted = node("n-omitted", {
+    linked: true,
+    upgrade: {
+      build: { version: "0.28.0", commit: "abc", target: "x" },
+      stale: false,
+      policy: "notify",
+      can: false,
+      reason: "unknown",
+    },
+  })
+  const staleSameGen = node("n-stale-same", {
+    linked: true,
+    node_version: "0.29.0",
+    upgrade: {
+      build: { version: "0.29.0", commit: "def", target: "x" },
+      stale: true,
+      policy: "notify",
+      can: true,
+      reason: "outdated",
+    },
+  })
+  const fresh = node("n-fresh", {
+    linked: true,
+    node_version: "0.29.0",
+    upgrade: {
+      build: { version: "0.29.0", commit: "def", target: "x" },
+      stale: false,
+      policy: "notify",
+      can: true,
+      reason: "outdated",
+    },
+  })
+  const vs = nodeViews([], [switching, omitted, staleSameGen, fresh], "0.30.0")
+  assert.equal(vs[0].version, null, "generation-switch window must not show prior-generation build version")
+  assert.equal(upgradeCard(vs[0], "0.30.0").kind, "unknown")
+  assert.equal(nodeStatus(vs[0], "0.30.0").kind, "online")
+  assert.equal(vs[1].version, null, "missing node_version must not copy upgrade.build.version")
+  assert.equal(vs[2].version, null, "stale upgrade report must hide version")
+  assert.equal(vs[3].version, "0.29.0", "fresh current-generation node_version is preserved")
 })

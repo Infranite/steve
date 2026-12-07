@@ -843,6 +843,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing).",
     ),
     MetricSpec::counter(
+        "steve_github_ci_auto_rerun_state_parse_errors_total",
+        Count,
+        "Decode failures encountered when reading persisted owner_pr_auto_reruns JSON state from gh_repos.poll_state.",
+    ),
+    MetricSpec::counter(
+        "steve_github_ci_auto_rerun_total",
+        Count,
+        "Automatic infrastructure CI re-run outcomes on workspace-user pull requests. Terminal outcomes (done, reconciled, partial, failed, skipped_stale) increment once when claimed; unknown increments per transient attempt (including give-up); budget_exhausted increments when triage opens a manual card past budget.",
+    ),
+    MetricSpec::counter(
         "steve_github_ci_owner_notice_total",
         Count,
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
@@ -957,6 +967,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Store connections one request took. Labels: route.",
     ),
     MetricSpec::counter(
+        "steve_hub_admin_node_actions_total",
+        Count,
+        "Hub-admin Node lifecycle actions via /api/admin/nodes/{id}/{action}. Labels: action (pause, resume, revoke, unknown), outcome (ok, forbidden, conflict, not_found, error).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_admin_node_list_total",
+        Count,
+        "Hub-admin inventory reads via GET /api/admin/nodes. Label: outcome (ok, off, forbidden, error).",
+    ),
+    MetricSpec::counter(
         "steve_hub_check_config_harness_verify_total",
         Count,
         "Core harness verification outcomes during `steve-hub --check-config` upgrade preflight. Labels: status (ready, adapter_missing, initialize_failed, version_too_old, auth_required, session_failed, probe_failed, missing_result).",
@@ -977,6 +997,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Harness upgrades finished on Nodes. Labels: trigger (manual, auto), outcome (succeeded, failed).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_cancel_requested_total",
+        Count,
+        "Turn cancellations recorded by the Hub NodeRuntime and item close. Label: mode (after_prompt, immediate).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_cancel_upgrade_dispatched_total",
+        Count,
+        "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
         Count,
         "Hub HTTP policy-request RPCs forwarded to paired remote Nodes. Labels: action (create, cancel), outcome (ok, error, timeout).",
@@ -985,6 +1015,46 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_policy_sync_total",
         Count,
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_reconcile_total",
+        Count,
+        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, store_error, status_error, status_timeout, abandon_error, abandon_timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_rpc_total",
+        Count,
+        "Best-effort abandon switch RPCs sent to Nodes across upgrade termination paths. Labels: site (cancel, drain_timeout, switch_refused, settle, phase_write), outcome (ok, error, timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_auto_retries_total",
+        Count,
+        "Automatic Node upgrade retries evaluated after staging transfer failures. Label: outcome (started, start_failed, exhausted).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_errors_total",
+        Count,
+        "Filesystem errors encountered while removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_reclaimed_bytes_total",
+        Bytes,
+        "Bytes reclaimed by removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_removed_total",
+        Count,
+        "Unreferenced Node upgrade bundles removed by cleanup trigger. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_runs_total",
+        Count,
+        "Executions of unreferenced Node upgrade bundle cleanup. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_cancel_total",
+        Count,
+        "Owner requests handled by POST /api/nodes/{id}/upgrade/cancel. Label: outcome (ok, forbidden, not_upgrading, switching, not_cancellable, off, error).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_http_phase_check_errors_total",
@@ -1016,6 +1086,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_upgrade_stage_failures_total",
         Count,
         "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_throttle_wait_seconds",
+        Seconds,
+        Buckets::Default,
+        "Per-chunk pacing delay applied when a Node has a Hub upgrade download rate limit configured. Label: path (http, link).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_throttled_bytes_total",
+        Bytes,
+        "Archive bytes paced under a per-Node Hub upgrade download rate limit. Label: path (http, link).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_transfer_bytes_total",
@@ -1496,6 +1577,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_selection_total",
         Count,
         "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi).",
+    ),
+    MetricSpec::counter(
+        "steve_node_session_cancel_sent_total",
+        Count,
+        "ACP session/cancel notifications emitted by a Node session actor. Label: phase (after_prompt, prompting).",
     ),
     MetricSpec::counter(
         "steve_node_snapshot_limit_halvings_total",

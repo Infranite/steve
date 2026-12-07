@@ -320,7 +320,7 @@ pub async fn create(State(svc): State<Arc<NodeService>>, caller: Caller) -> Resp
     let Some(installs) = svc.installs.get().cloned() else {
         return err(404, "not available");
     };
-    if !super::tailcat::is_owner(&svc.store, &caller.me).await {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, steve_i18n::t!("hub.nodes.install_owner_only"));
     }
     if tailcat::program().is_none() {

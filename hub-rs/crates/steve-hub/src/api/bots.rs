@@ -91,7 +91,7 @@ fn record_workspace_bot_refusal(reason: &'static str) {
 fn is_bot_owner(owner: Option<&str>, caller: &Ctx) -> bool {
     match owner.filter(|s| !s.is_empty()) {
         Some(owner) => owner == caller.me,
-        None => caller.user.get("role").and_then(Value::as_str) == Some("owner"),
+        None => super::is_hub_admin(caller),
     }
 }
 
@@ -920,11 +920,11 @@ pub async fn memory_remove(
 
 pub async fn memories_clear(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
     st.write(move |r| {
-        let role = r
+        let is_owner = r
             .raw_store()
-            .read(|db| steve_store::Members::new(db).role(&c.ws, &c.me))
+            .read(|db| steve_store::Members::new(db).is_owner(&c.ws, &c.me))
             .map_err(|e| ApiError::internal(e.to_string()))?;
-        if role.as_deref() != Some("owner") {
+        if !is_owner {
             metrics::counter!(
                 "steve_security_refusals_total",
                 "boundary" => "bot_memories",

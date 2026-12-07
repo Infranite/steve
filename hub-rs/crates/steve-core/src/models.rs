@@ -457,7 +457,7 @@ pub fn touches_main_bot_model(patch: &Map<String, Value>) -> bool {
 
 /// Fail-closed check that `actor` holds instance-wide admin (`users.role = 'owner'`).
 pub fn is_instance_admin(c: &mut impl steve_store::Read, actor: &str) -> steve_store::Result<bool> {
-    Ok(steve_store::UserRows(c).role(actor)?.as_deref() == Some("owner"))
+    steve_store::UserRows(c).is_hub_admin(actor)
 }
 
 /// Fail-closed check that `actor` is an owner of workspace `ws` (`workspace_members.role = 'owner'`).
@@ -466,7 +466,7 @@ pub fn is_workspace_owner(
     ws: &str,
     actor: &str,
 ) -> steve_store::Result<bool> {
-    Ok(steve_store::Members::new(c).role(ws, actor)?.as_deref() == Some("owner"))
+    steve_store::Members::new(c).is_owner(ws, actor)
 }
 
 /// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in `schema`.

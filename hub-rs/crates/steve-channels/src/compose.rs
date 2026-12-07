@@ -528,11 +528,7 @@ fn is_owner_trigger(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResul
         return Ok(false);
     }
     let owner_uid = owner_user(r, &plan.ws, &plan.connection_id)?;
-    if steve_store::Members::new(r)
-        .role(&plan.ws, &owner_uid)?
-        .as_deref()
-        != Some("owner")
-    {
+    if !steve_store::Members::new(r).is_owner(&plan.ws, &owner_uid)? {
         return Ok(false);
     }
     let (conn_account, _) = bindings::connection_account(r, &plan.ws, &plan.connection_id)?;

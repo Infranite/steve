@@ -12,7 +12,7 @@ import { isMacNativeApp } from "@/native-shell"
 import { useT } from "@/i18n"
 import { isChatRoute, MOBILE_TAB_KEYS, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, type SidebarNavKey } from "@/nav"
 import { useItemRunCounts } from "@/running-pill"
-import { currentWorkspaceRole, LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
+import { currentWorkspaceRole, isWorkspaceOwnerRole, LOADED_WEB_VERSION, st, useDecisionBadgeCount, useShellSelector } from "@/store"
 import { memberActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { useMe } from "@/mine"
@@ -86,7 +86,7 @@ function SidebarToggle({ className }: { className?: string }) {
 function accountRolesLine(t: ReturnType<typeof useT>, hubAdmin: boolean, wsRole: string, wsName?: string, email?: string | null): string {
   const roles: string[] = []
   if (hubAdmin) roles.push(t("core:sidebar.role.hubAdmin"))
-  if (wsRole === "owner") {
+  if (isWorkspaceOwnerRole(wsRole)) {
     roles.push(wsName ? t("core:sidebar.role.wsOwner", { ws: wsName }) : t("core:sidebar.role.owner"))
   } else if (wsRole === "member") {
     roles.push(wsName ? t("core:sidebar.role.wsMember", { ws: wsName }) : t("core:sidebar.role.member"))

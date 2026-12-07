@@ -707,7 +707,9 @@ pub fn sender_is_owner(
     let Some(user) = steve_store::parties::linked_user(r, ws, party)? else {
         return Ok(false);
     };
-    Ok(steve_store::Members::new(r).role(ws, &user)?.as_deref() == Some("owner"))
+    steve_store::Members::new(r)
+        .is_owner(ws, &user)
+        .map_err(Into::into)
 }
 
 /// Steve's conversation, as the channel module needs it (the hub implements it over steve-core).
@@ -4343,11 +4345,7 @@ pub fn authorize_stop(
         )));
     }
     let space_id = shown_space(r, ws, viewer, conv)?;
-    if steve_store::Members::new(r)
-        .role(ws, &viewer.user)?
-        .as_deref()
-        != Some("owner")
-    {
+    if !steve_store::Members::new(r).is_owner(ws, &viewer.user)? {
         return Err(steve_modules::ApiError::forbidden(steve_i18n::t!(
             "channels.error.not_owner"
         )));

@@ -15,6 +15,13 @@ reasons! {
         UpgradeRequired = upgrade_required [Conflict] (),
         LocalNodeUpdating = local_node_updating [Unavailable] (),
         DirectoryMissing = directory_missing [NotFound] (),
+        AdminOnly = admin_only [Forbidden] (),
+        AdminNodeNotFound = admin_node_not_found [NotFound] (),
+        AdminActionNotFound = admin_action_not_found [NotFound] (),
+        AdminLocalManagedSeparately = admin_local_managed_separately [Conflict] (),
+        AdminAlreadyRevoked = admin_already_revoked [Conflict] (),
+        AdminStateConflict = admin_state_conflict [Conflict] (),
+        AdminNodesOff = admin_nodes_off [Conflict] (),
     }
     retired { }
 }
@@ -70,7 +77,7 @@ pub enum NodeProtocolOlder {
     Hub,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum NodeOfflineReason {
@@ -82,7 +89,7 @@ pub enum NodeOfflineReason {
     Unreachable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct NodeOffline {
     pub reason: NodeOfflineReason,
@@ -1628,6 +1635,19 @@ pub enum LocalPolicyRpcResponse {
 /// Requester sentinel stored in `node_upgrades.requested_by` when auto-upgrade initiates a run.
 pub const NODE_UPGRADE_REQUESTER_HUB: &str = "hub";
 
+/// Lower bound for per-Node Hub-enforced upgrade download pacing (`64 KiB/s`): bounds total
+/// archive transfer duration so even a large (~93 MB) release finishes within ~25 minutes instead
+/// of stalling for hours when throttling is configured.
+pub const NODE_UPGRADE_RATE_LIMIT_MIN_BPS: i64 = 64 * 1024;
+
+/// Upper bound for per-Node Hub-enforced upgrade download pacing (`1 GiB/s`): bounds virtual-clock
+/// pacing arithmetic while covering full LAN throughput before disabling throttling (`None`).
+pub const NODE_UPGRADE_RATE_LIMIT_MAX_BPS: i64 = 1024 * 1024 * 1024;
+
+/// Maximum non-abandoned attempts per `(node_id, version, commit_sha)` (including the initial run
+/// and manual retries; under `auto`, at most two automatic retries follow the first failure).
+pub const NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS: usize = 3;
+
 /// Delivery channel carrying an upgrade archive to a Node during `staging`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1819,6 +1839,181 @@ impl NodeUpgradeFailure {
             detail: None,
         }
     }
+
+    /// Whether a failed upgrade stopped during `staging` due to a transfer interruption eligible
+    /// for automatic retry under the `auto` policy.
+    pub fn is_auto_retryable_transfer_failure(&self) -> bool {
+        if self.switched || self.step != NodeUpgradeStep::Staging {
+            return false;
+        }
+        match self.code {
+            NodeUpgradeFailureCode::StageStall => true,
+            NodeUpgradeFailureCode::DownloadStall => match self.transient_error {
+                None
+                | Some(
+                    NodeUpgradeTransientError::TunnelFailed
+                    | NodeUpgradeTransientError::ConnectFailed
+                    | NodeUpgradeTransientError::ReadTimeout
+                    | NodeUpgradeTransientError::RateLimited
+                    | NodeUpgradeTransientError::ServerError
+                    | NodeUpgradeTransientError::StreamInterrupted,
+                ) => true,
+                Some(NodeUpgradeTransientError::TlsError | NodeUpgradeTransientError::Unknown) => {
+                    false
+                }
+            },
+            NodeUpgradeFailureCode::PrepareFailed
+            | NodeUpgradeFailureCode::StageRefused
+            | NodeUpgradeFailureCode::UnpackTimeout
+            | NodeUpgradeFailureCode::DownloadFailed
+            | NodeUpgradeFailureCode::ClockSkew
+            | NodeUpgradeFailureCode::AuthRefused
+            | NodeUpgradeFailureCode::StageConflict
+            | NodeUpgradeFailureCode::RedirectRefused
+            | NodeUpgradeFailureCode::LocalStorage
+            | NodeUpgradeFailureCode::ChecksumMismatch
+            | NodeUpgradeFailureCode::SizeMismatch
+            | NodeUpgradeFailureCode::UnpackFailed
+            | NodeUpgradeFailureCode::DrainTimeout
+            | NodeUpgradeFailureCode::SwitchRefused
+            | NodeUpgradeFailureCode::SwitchUnknown
+            | NodeUpgradeFailureCode::RolledBack
+            | NodeUpgradeFailureCode::RollbackFailedHealth
+            | NodeUpgradeFailureCode::HubRestarted
+            | NodeUpgradeFailureCode::HubRestartedUnknown
+            | NodeUpgradeFailureCode::NodeFailed
+            | NodeUpgradeFailureCode::Unknown => false,
+        }
+    }
+}
+
+/// Lifecycle action accepted by `POST /api/admin/nodes/{id}/{action}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeAction {
+    Pause,
+    Resume,
+    Revoke,
+}
+
+impl AdminNodeAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    pub const fn audit_action(self) -> &'static str {
+        match self {
+            Self::Pause => "node.pause",
+            Self::Resume => "node.resume",
+            Self::Revoke => "node.revoke",
+        }
+    }
+}
+
+/// Lifecycle state reported on [`AdminNodeView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeLifecycle {
+    Pending,
+    Active,
+    Paused,
+    Revoked,
+}
+
+impl AdminNodeLifecycle {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "revoked" => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// Ownership classification displayed in the Hub admin Nodes table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeOwnerKind {
+    Hub,
+    User,
+}
+
+/// Why a Node listed in [`AdminNodeView`] is currently paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodePauseReason {
+    Manual,
+    TakeoverSuspected,
+}
+
+/// Read-only HTTP view of one Node in the Hub admin inventory (`GET /api/admin/nodes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodeView {
+    pub node_id: String,
+    pub name: String,
+    pub local: bool,
+    pub owner_kind: AdminNodeOwnerKind,
+    pub owner: String,
+    pub owner_name: Option<String>,
+    pub owner_is_hub_admin: bool,
+    pub is_mine: bool,
+    pub state: AdminNodeLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pause_reason: Option<AdminNodePauseReason>,
+    pub linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offline: Option<NodeOffline>,
+    pub node_version: Option<String>,
+    pub version_behind: bool,
+    pub last_seen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by_name: Option<String>,
+    pub max_sessions: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub created: i64,
+}
+
+/// Response body of `GET /api/admin/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodesResponse {
+    pub nodes: Vec<AdminNodeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub off: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -2125,5 +2320,97 @@ mod login_shell_path_tests {
             NodeUpgradeFailureCode::LocalStorage.metric_label(),
             "local_storage"
         );
+    }
+
+    #[test]
+    fn auto_retryable_transfer_failure_classification_is_exhaustive() {
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MIN_BPS, 64 * 1024);
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MAX_BPS, 1024 * 1024 * 1024);
+        assert_eq!(NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS, 3);
+
+        let all_codes = [
+            NodeUpgradeFailureCode::PrepareFailed,
+            NodeUpgradeFailureCode::StageRefused,
+            NodeUpgradeFailureCode::StageStall,
+            NodeUpgradeFailureCode::UnpackTimeout,
+            NodeUpgradeFailureCode::DownloadStall,
+            NodeUpgradeFailureCode::DownloadFailed,
+            NodeUpgradeFailureCode::ClockSkew,
+            NodeUpgradeFailureCode::AuthRefused,
+            NodeUpgradeFailureCode::StageConflict,
+            NodeUpgradeFailureCode::RedirectRefused,
+            NodeUpgradeFailureCode::LocalStorage,
+            NodeUpgradeFailureCode::ChecksumMismatch,
+            NodeUpgradeFailureCode::SizeMismatch,
+            NodeUpgradeFailureCode::UnpackFailed,
+            NodeUpgradeFailureCode::DrainTimeout,
+            NodeUpgradeFailureCode::SwitchRefused,
+            NodeUpgradeFailureCode::SwitchUnknown,
+            NodeUpgradeFailureCode::RolledBack,
+            NodeUpgradeFailureCode::RollbackFailedHealth,
+            NodeUpgradeFailureCode::HubRestarted,
+            NodeUpgradeFailureCode::HubRestartedUnknown,
+            NodeUpgradeFailureCode::NodeFailed,
+            NodeUpgradeFailureCode::Unknown,
+        ];
+        for code in all_codes {
+            let failure = NodeUpgradeFailure::new(NodeUpgradeStep::Staging, code, false);
+            let expected = matches!(
+                code,
+                NodeUpgradeFailureCode::StageStall | NodeUpgradeFailureCode::DownloadStall
+            );
+            assert_eq!(
+                failure.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for {code:?}"
+            );
+        }
+
+        let transient_cases = [
+            (None, true),
+            (Some(NodeUpgradeTransientError::TunnelFailed), true),
+            (Some(NodeUpgradeTransientError::ConnectFailed), true),
+            (Some(NodeUpgradeTransientError::ReadTimeout), true),
+            (Some(NodeUpgradeTransientError::RateLimited), true),
+            (Some(NodeUpgradeTransientError::ServerError), true),
+            (Some(NodeUpgradeTransientError::StreamInterrupted), true),
+            (Some(NodeUpgradeTransientError::TlsError), false),
+            (Some(NodeUpgradeTransientError::Unknown), false),
+        ];
+        for (transient, expected) in transient_cases {
+            let mut f = NodeUpgradeFailure::new(
+                NodeUpgradeStep::Staging,
+                NodeUpgradeFailureCode::DownloadStall,
+                false,
+            );
+            f.transient_error = transient;
+            assert_eq!(
+                f.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for transient {transient:?}"
+            );
+        }
+
+        let switched = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            true,
+        );
+        assert!(!switched.is_auto_retryable_transfer_failure());
+
+        for non_staging_step in [
+            NodeUpgradeStep::Preparing,
+            NodeUpgradeStep::Draining,
+            NodeUpgradeStep::Switching,
+            NodeUpgradeStep::Linking,
+            NodeUpgradeStep::Unknown,
+        ] {
+            let f = NodeUpgradeFailure::new(
+                non_staging_step,
+                NodeUpgradeFailureCode::StageStall,
+                false,
+            );
+            assert!(!f.is_auto_retryable_transfer_failure());
+        }
     }
 }

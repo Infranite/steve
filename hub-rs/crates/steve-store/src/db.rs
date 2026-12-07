@@ -370,8 +370,12 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/177.sql"),
     // 178: close open unkeyed item-less failure notices (#1125).
     include_str!("../migrations/178.sql"),
-    // 179: drop pre-typed open merge proposals and expire linked open party_merge decisions via normal wait sweep.
+    // 179: record whether a pending attempt cancellation waits until session/prompt is written.
     include_str!("../migrations/179.sql"),
+    // 180: per-Node Hub-enforced upgrade download rate limit and cancelled pre-switch phase.
+    include_str!("../migrations/180.sql"),
+    // 181: drop open merge proposals, expire open party_merge decisions, and detach unverified/rule:email_prefix accounts from me.
+    include_str!("../migrations/181.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
@@ -1143,10 +1147,10 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT wm.user_id, s.workspace_id, s.key, s.value, s.updated, wm.created
              FROM workspace_members wm
              JOIN settings s ON s.workspace_id = wm.workspace_id
-             WHERE wm.role = 'owner'
+             WHERE wm.role = ?1
                AND s.key IN ('tz', 'stats.tz')",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1195,14 +1199,14 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT w.id, (
                  SELECT wm.user_id
                  FROM workspace_members wm
-                 WHERE wm.workspace_id = w.id AND wm.role = 'owner'
+                 WHERE wm.workspace_id = w.id AND wm.role = ?1
                  ORDER BY wm.created ASC
                  LIMIT 1
              )
              FROM workspaces w
              ORDER BY w.id ASC",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         for row in rows {

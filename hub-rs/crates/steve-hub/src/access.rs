@@ -1297,7 +1297,7 @@ pub async fn overview(
     let store = store_of(&st)?;
     let me = c.me.clone();
     let ws = c.ws.clone();
-    let all = q.all.as_deref() == Some("1") && is_owner(&c);
+    let all = q.all.as_deref() == Some("1") && crate::api::is_hub_admin(&c);
     let (tokens, clients, users) = tokio::task::spawn_blocking(move || {
         let tokens = store.access().tokens(Some(&me))?;
         let clients = store.access().clients(if all { None } else { Some(&me) })?;
@@ -1341,11 +1341,6 @@ pub async fn overview(
             "users": users,
         }),
     ))
-}
-
-/// Whether the caller is the instance's owner.
-fn is_owner(c: &crate::api::Ctx) -> bool {
-    c.user.get("role").and_then(Value::as_str) == Some("owner")
 }
 
 #[derive(Deserialize)]
@@ -1441,7 +1436,7 @@ pub async fn client_revoke(
 ) -> Result<axum::response::Response, crate::error::ApiError> {
     let store = store_of(&st)?;
     let me = c.me.clone();
-    let owner = is_owner(&c);
+    let owner = crate::api::is_hub_admin(&c);
     let cid = id.clone();
     let done = tokio::task::spawn_blocking(move || {
         let Some(cl) = store
@@ -2294,7 +2289,7 @@ pub fn restore_oidc(
 }
 
 fn owner_only(c: &crate::api::Ctx) -> Result<(), crate::error::ApiError> {
-    if is_owner(c) {
+    if crate::api::is_hub_admin(c) {
         Ok(())
     } else {
         Err(crate::error::ApiError::Json(

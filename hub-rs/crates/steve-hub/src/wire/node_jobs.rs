@@ -656,6 +656,7 @@ impl NodeRuntime {
                 Cancel {
                     target,
                     reason: "the Hub cancels the job".into(),
+                    mode: steve_node_api::CancelMode::Immediate,
                 },
             )?
         };

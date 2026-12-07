@@ -259,10 +259,16 @@ pub struct NewAttempt<'a> {
     pub execution: &'a Value,
     pub spec: &'a Value,
     pub digest: &'a str,
+    pub cancel_mode: Option<steve_node_api::CancelMode>,
 }
 pub fn insert_attempt_in(tx: &rusqlite::Connection, a: &NewAttempt<'_>, now: i64) -> Result<bool> {
     let execution = to_json(a.execution)?;
     let spec = to_json(a.spec)?;
+    let (cancel_requested, cancel_after_prompt) = match a.cancel_mode {
+        None => (0_i64, 0_i64),
+        Some(steve_node_api::CancelMode::Immediate) => (1_i64, 0_i64),
+        Some(steve_node_api::CancelMode::AfterPrompt) => (1_i64, 1_i64),
+    };
     let same: Option<bool> = tx.query_row("SELECT turn_id=? AND ordinal=? AND node_id=? AND operation_id=? AND execution=? AND spec=? AND digest=? FROM runtime_attempts WHERE attempt_id=?",
         params![a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,a.id],|r|r.get(0)).optional()?;
     if let Some(same) = same {
@@ -275,8 +281,8 @@ pub fn insert_attempt_in(tx: &rusqlite::Connection, a: &NewAttempt<'_>, now: i64
     if !valid {
         return Err(conflict("attempt requires an open turn on its bound Node"));
     }
-    tx.execute("INSERT INTO runtime_attempts(attempt_id,turn_id,ordinal,node_id,operation_id,execution,spec,digest,state,created,updated) VALUES (?,?,?,?,?,?,?,?,'planned',?,?)",
-        params![a.id,a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,now,now])?;
+    tx.execute("INSERT INTO runtime_attempts(attempt_id,turn_id,ordinal,node_id,operation_id,execution,spec,digest,state,cancel_requested,cancel_after_prompt,created,updated) VALUES (?,?,?,?,?,?,?,?,'planned',?,?,?,?)",
+        params![a.id,a.turn,a.ordinal,a.node,a.operation,execution,spec,a.digest,cancel_requested,cancel_after_prompt,now,now])?;
     Ok(true)
 }
 
@@ -316,7 +322,32 @@ pub fn cancel_attempt_in(
     revision: i64,
     now: i64,
 ) -> Result<bool> {
-    Ok(tx.execute("UPDATE runtime_attempts SET cancel_requested=1,revision=revision+1,updated=? WHERE attempt_id=? AND revision=? AND state<>'finished'",params![now,id,revision])?==1)
+    cancel_attempt_with_mode_in(tx, id, revision, steve_node_api::CancelMode::Immediate, now)
+}
+
+/// Persist cancellation with [`steve_node_api::CancelMode`] (`AfterPrompt` stays set only while
+/// no `Immediate` cancel has arrived).
+pub fn cancel_attempt_with_mode_in(
+    tx: &rusqlite::Connection,
+    id: &str,
+    revision: i64,
+    mode: steve_node_api::CancelMode,
+    now: i64,
+) -> Result<bool> {
+    let after_prompt = mode.is_after_prompt();
+    Ok(tx.execute(
+        "UPDATE runtime_attempts
+         SET cancel_after_prompt = CASE
+                 WHEN cancel_requested = 0 THEN ?1
+                 WHEN ?1 = 0 THEN 0
+                 ELSE cancel_after_prompt
+             END,
+             cancel_requested = 1,
+             revision = revision + 1,
+             updated = ?2
+         WHERE attempt_id = ?3 AND revision = ?4 AND state <> 'finished'",
+        params![after_prompt, now, id, revision],
+    )? == 1)
 }
 pub struct TurnUpdate<'a> {
     pub state: &'a str,
@@ -738,7 +769,7 @@ pub fn lease_command_in(
     let full = session_room_on(tx, node)?.full();
     let row: Option<(String,String,String,String,String,i64,bool)>=tx.query_row(
         &format!("SELECT c.operation_id,c.node_id,c.method,c.request,c.digest,c.lease_generation,c.maybe_sent FROM node_commands c WHERE c.node_id=? AND c.state='pending' AND c.retry_at<=? AND (c.lease_until IS NULL OR c.lease_until<=?) AND (c.dependency_operation IS NULL OR EXISTS(SELECT 1 FROM node_commands d WHERE d.operation_id=c.dependency_operation AND d.state='finished' AND json_extract(d.receipt,'$.success')=1)) AND NOT (?4 AND {WAITING}) AND NOT (c.method='start_turn' AND c.maybe_sent=0
-         AND EXISTS(SELECT 1 FROM runtime_attempts a WHERE a.attempt_id=c.target_attempt AND a.cancel_requested=1))
+         AND EXISTS(SELECT 1 FROM runtime_attempts a WHERE a.attempt_id=c.target_attempt AND a.cancel_requested=1 AND a.cancel_after_prompt=0))
          ORDER BY c.created,c.rowid LIMIT 1"),
         params![node,now,now,full],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
     let Some((operation, node, method, request, digest, generation, maybe_sent)) = row else {

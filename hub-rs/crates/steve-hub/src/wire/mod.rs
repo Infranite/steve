@@ -293,7 +293,6 @@ fn remote_nodes(
             cfg.data_dir.clone(),
             Arc::new(crate::nodes::upgrade::LiveFleet {
                 fleet: svc.fleet.clone(),
-                registry: svc.registry.clone(),
             }),
             crate::nodes::upgrade::Timing::from_vars(|k| vars(k)),
         );

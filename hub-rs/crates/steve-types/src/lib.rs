@@ -115,7 +115,10 @@ pub use autonomy::{
 pub use bot_accessory::BotAccessory;
 pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
-pub use devices::{DevicesEvent, SessionOpenReason};
+pub use devices::{
+    AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
+    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{

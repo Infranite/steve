@@ -912,7 +912,7 @@ pub fn require_item_revision_in(
 
 /// Retires undispatched work with a finished cycle. Keep the person's queued text and files in
 /// dispatch history, and leave already submitted work to its original receipt.
-pub fn finish_item_dispatch_in(w: &mut crate::W<'_>, id: &str, cycle: i64) -> Result<()> {
+pub fn finish_item_dispatch_in(w: &mut crate::W<'_>, id: &str, cycle: i64) -> Result<u64> {
     let sessions = all(
         w.conn,
         "SELECT id FROM sessions WHERE item_id=?",
@@ -942,14 +942,14 @@ pub fn finish_item_dispatch_in(w: &mut crate::W<'_>, id: &str, cycle: i64) -> Re
          WHERE item_id=? AND cycle=? AND status='pending'",
         params![at, id, cycle],
     )?;
-    w.conn.execute(
-        "UPDATE runtime_attempts SET cancel_requested=1,revision=revision+1,updated=?
-         WHERE state<>'finished' AND cancel_requested=0 AND turn_id IN (
+    let immediate_cancels = w.conn.execute(
+        "UPDATE runtime_attempts SET cancel_requested=1,cancel_after_prompt=0,revision=revision+1,updated=?
+         WHERE state<>'finished' AND (cancel_requested=0 OR cancel_after_prompt=1) AND turn_id IN (
           SELECT t.turn_id FROM runtime_turns t JOIN sessions s ON s.id=t.session_id
           WHERE s.item_id=?
          )",
         params![at, id],
-    )?;
+    )? as u64;
     w.conn.execute(
         "UPDATE gh_effects SET state=CASE WHEN state='pending' THEN 'failed' ELSE state END,
          next_at=NULL,last_error='item cycle closed',updated=?
@@ -957,7 +957,7 @@ pub fn finish_item_dispatch_in(w: &mut crate::W<'_>, id: &str, cycle: i64) -> Re
            AND decision_id IN (SELECT id FROM decisions WHERE item_id=?)",
         params![at, id],
     )?;
-    Ok(())
+    Ok(immediate_cancels)
 }
 
 /// Writes one lifecycle step of `id` inside the caller's transaction (stats mark a status change as
