@@ -198,7 +198,10 @@ async fn rejected_requests_return_403_for_auth_peer_state_time_and_path_checks()
     let missing_body: Value =
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024).await.unwrap())
             .unwrap();
-    assert_eq!(missing_body, json!({ "error": "upgrade is no longer staging" }));
+    assert_eq!(
+        missing_body,
+        json!({ "error": "upgrade is no longer staging" })
+    );
 
     // 5. Non-proxy remote peer, even with valid signature.
     let remote_peer: SocketAddr = "198.51.100.25:55555".parse().unwrap();
@@ -1465,13 +1468,9 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
     // Case 2: Unauthenticated / malformed / forged POST /progress floods against an active operation
     // must not drain a Node's verified progress-reporting quota.
     let prog_clock = Arc::new(steve_runtime::FakeClock::new(0));
-    let prog_svc = NodeService::with_upgrade_clock(
-        h.store.clone(),
-        h.fleet.clone(),
-        None,
-        prog_clock.clone(),
-    )
-    .unwrap();
+    let prog_svc =
+        NodeService::with_upgrade_clock(h.store.clone(), h.fleet.clone(), None, prog_clock.clone())
+            .unwrap();
     let prog_app = node_router(prog_svc.clone());
     prog_svc
         .fleet
@@ -1548,9 +1547,14 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     assert_eq!(
-        send_router(&prog_app, shared_peer, "/node/upgrades/nup_a", &get_prog_refs)
-            .await
-            .status(),
+        send_router(
+            &prog_app,
+            shared_peer,
+            "/node/upgrades/nup_a",
+            &get_prog_refs
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
 
@@ -1635,7 +1639,13 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     for i in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
-        let res = send_router(&flood_app, shared_peer, "/node/upgrades/nup_a", &hdrs_flood_a).await;
+        let res = send_router(
+            &flood_app,
+            shared_peer,
+            "/node/upgrades/nup_a",
+            &hdrs_flood_a,
+        )
+        .await;
         assert_eq!(
             res.status(),
             StatusCode::OK,
@@ -1643,9 +1653,14 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         );
     }
     assert_eq!(
-        send_router(&flood_app, shared_peer, "/node/upgrades/nup_a", &hdrs_flood_a)
-            .await
-            .status(),
+        send_router(
+            &flood_app,
+            shared_peer,
+            "/node/upgrades/nup_a",
+            &hdrs_flood_a
+        )
+        .await
+        .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     for i in 1..=identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
@@ -1674,9 +1689,14 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         .collect();
     for i in 0..identity::UPGRADE_HTTP_RATE_LIMIT_BURST {
         assert_eq!(
-            send_router(&flood_app, shared_peer, "/node/upgrades/nup_b", &hdrs_flood_b)
-                .await
-                .status(),
+            send_router(
+                &flood_app,
+                shared_peer,
+                "/node/upgrades/nup_b",
+                &hdrs_flood_b
+            )
+            .await
+            .status(),
             StatusCode::OK,
             "node_b verified archive burst on same peer IP must remain untouched (attempt {i})"
         );
@@ -1692,7 +1712,13 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         "staged",
         payload,
     );
-    let unknown_get = send_router(&flood_app, shared_peer, "/node/upgrades/nup_unknown_op", &[]).await;
+    let unknown_get = send_router(
+        &flood_app,
+        shared_peer,
+        "/node/upgrades/nup_unknown_op",
+        &[],
+    )
+    .await;
     let unknown_prog = send_progress_req(
         &flood_app,
         shared_peer,
@@ -1702,8 +1728,13 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
     )
     .await;
 
-    let staged_get_hdrs =
-        signed_headers(&flood_svc.hub_id, node_a.as_str(), "nup_staged_done", now(), &id_a);
+    let staged_get_hdrs = signed_headers(
+        &flood_svc.hub_id,
+        node_a.as_str(),
+        "nup_staged_done",
+        now(),
+        &id_a,
+    );
     let staged_get_refs: Vec<(&str, &str)> = staged_get_hdrs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1772,7 +1803,11 @@ async fn unauthenticated_floods_and_bad_signatures_never_throttle_verified_nodes
         db_staged_prog,
     ] {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let ct = resp.headers().get(axum::http::header::CONTENT_TYPE).cloned();
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .cloned()
+            .expect("409 response includes content-type");
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
