@@ -906,6 +906,10 @@ pub fn teams(r: &mut impl crate::Read, ws: &str) -> Result<Vec<Team>> {
     teams_on(r.connection(), ws)
 }
 
+pub fn default_team(r: &mut impl crate::Read, ws: &str) -> Result<Option<Team>> {
+    selected(r, ws, None)
+}
+
 pub fn bindings(r: &mut impl crate::Read, ws: &str, bot: &str) -> Result<Vec<String>> {
     bindings_on(r.connection(), ws, bot)
 }

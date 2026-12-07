@@ -33,6 +33,33 @@ pub struct ItemRequest {
     pub accept_auto: bool,
     /// The flow run that asked for it (for logs; the `from` link is written by this module).
     pub run_id: String,
+    /// Optional parent item id when creating child batch items under a daily parent.
+    pub parent_item_id: Option<String>,
+    /// Container-only parent item (active container, no Bot session launched).
+    pub container_only: bool,
+}
+
+impl Default for ItemRequest {
+    fn default() -> Self {
+        Self {
+            requester: None,
+            ws: String::new(),
+            title: String::new(),
+            goal: String::new(),
+            bot: None,
+            node_tag: None,
+            project: None,
+            tag_ids: Vec::new(),
+            source: (String::new(), steve_types::ItemSourceKind::Sched),
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            run_id: String::new(),
+            parent_item_id: None,
+            container_only: false,
+        }
+    }
 }
 
 /// Typed failure returned by [`Core::supplement`].
@@ -59,6 +86,10 @@ pub trait Core: Send + Sync {
     async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
     /// The `/汇报` text (`digestText`).
     async fn digest_text(&self, ws: &str) -> Result<String, String>;
+    /// Reopen a closed container-only parent item so a new child batch can attach safely.
+    async fn reopen_parent(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Whether a schedule's item could run at all: its principal (`requester` while a member,
     /// else the workspace's service principal) with `bot` (its harness installed, ready and
     /// signed in on a Node). Synchronous, in the caller's read or write scope, and

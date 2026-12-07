@@ -218,6 +218,7 @@ pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str) -> FlowResult<String
             proposal_draft: None,
             accept_auto: false,
             run_id: String::new(),
+            ..Default::default()
         })
         .await
         .map_err(|e| ApiError::rule(steve_i18n::t!("flow.decision.item_failed", error = e)))?;

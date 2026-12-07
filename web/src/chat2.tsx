@@ -2,6 +2,7 @@ import { notices, useShellSelector, useShellStore, useNotices } from "@/store"
 import { onViewKind, table } from "@/data/sync"
 import { useChatLive, useSpaceLive } from "@/data/live"
 import { getItems, getItem, type Item } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { useWorkSummary } from "@/running-pill"
 /* Chat page, second pass (ST-6): what Steve did for each message, folded like an agent transcript; notifications and a
  * compact summary in a right rail (a sheet on narrow screens); failures also leave one short line in the conversation.
@@ -403,7 +404,7 @@ export function RailToggle({ className, spec = CHAT_RIGHT_RAIL_TRIGGER }: { clas
   useShellSelector(() => (spec.showUnreadDot ? st.noticeSeen : 0))
   useWorkSummary()
   const n = spec.showUnreadDot ? unreadNotices().length : 0
-  const run = spec.showRunningInAria ? getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length : 0
+  const run = spec.showRunningInAria ? excludeFoldedDigestChildren(getItems()).filter((i) => itemDisplayStatus(i) === "run" && !i.arch).length : 0
   const label = [
     spec.showRunningInAria ? t("shell:chat.railLabel.running", { count: run }) : t(spec.labelKey),
     n && t("shell:chat.railLabel.unread", { count: n }),
@@ -442,7 +443,7 @@ const DAY = 86400_000
 
 function deliveredItems() {
   const cutoff = Date.now() - 7 * DAY
-  const closed = getItems().filter((i) => i.st === "done" && !i.arch && i.updated > cutoff)
+  const closed = excludeFoldedDigestChildren(getItems()).filter((i) => i.st === "done" && !i.arch && i.updated > cutoff)
   return partitionDoneAndReports(closed, isClosedReportItem)
     .done.sort((a, b) => b.updated - a.updated)
     .slice(0, 5)
@@ -542,7 +543,7 @@ export function NoticesSection({ active = true }: { active?: boolean } = {}) {
 function RailBody() {
   useWorkSummary()
   const t = useT()
-  const run = getItems().filter((i) => itemDisplayStatus(i) === "run" && !i.arch)
+  const run = excludeFoldedDigestChildren(getItems()).filter((i) => itemDisplayStatus(i) === "run" && !i.arch)
   return (
     <div className="flex flex-col gap-7" data-rail-body>
       {/* what runs for you, then what happened; waiting decisions stay in 待我决定 */}

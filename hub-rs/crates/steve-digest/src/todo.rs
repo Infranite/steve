@@ -97,6 +97,7 @@ pub struct NewTodo<'a> {
     pub pri: i64,
     pub star: bool,
     pub recur: Option<&'a str>,
+    pub inferred_kind: Option<steve_types::InferredTodoKind>,
 }
 
 /// What a person sets on a todo; validated as a whole ([`check`]) before it is written.
@@ -432,7 +433,30 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
     } else if t.source != "steve" {
         f.due_quote = None;
     }
-    let id = insert(tx, t.ws, t.owner, &f, t.source, t.writer, t.packet, now)?;
+    let id = insert(
+        tx,
+        t.ws,
+        t.owner,
+        &f,
+        t.source,
+        t.writer,
+        t.packet,
+        t.inferred_kind,
+        now,
+    )?;
+    let origin: &'static str = match t.source {
+        "steve" => "steve",
+        "agent" => "agent",
+        "you" => "you",
+        _ => "other",
+    };
+    let source_kind: &'static str = t.inferred_kind.map(|k| k.as_str()).unwrap_or(origin);
+    metrics::counter!(
+        "steve_todo_created_total",
+        "origin" => origin,
+        "source_kind" => source_kind,
+    )
+    .increment(1);
     // the first todo a member writes themselves turns their morning brief on
     if t.source != "steve" {
         crate::brief::ensure(tx, t.ws, t.owner, now)?;
@@ -457,6 +481,7 @@ fn insert(
     source: &str,
     writer: &str,
     packet: Option<&str>,
+    inferred_kind: Option<steve_types::InferredTodoKind>,
     now: i64,
 ) -> Result<String> {
     let id = Todos(tx).insert(TodoInput {
@@ -466,6 +491,7 @@ fn insert(
         source,
         writer,
         packet,
+        inferred_kind,
         now,
     })?;
     crate::emit(tx, ws, &id);
@@ -628,6 +654,7 @@ pub fn complete(
         &row.source,
         &row.writer,
         None,
+        row.inferred_kind,
         now,
     )?;
     let mut todos = Todos(tx);
@@ -791,6 +818,7 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
         None => None,
     };
     let mut out = json!(&row);
+    out["inferred"] = json!(row.source == "steve" || row.inferred_kind.is_some());
     out["matter"] = json!(
         row.fields
             .matter

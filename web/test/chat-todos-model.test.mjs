@@ -855,6 +855,8 @@ test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejec
     chan: "chat",
     mail: "mail",
     sched: "calendar",
+    digest_parent: "calendar",
+    digest_batch: "calendar",
     manual: "personal",
     fork: "session",
     script: "session",
@@ -886,4 +888,54 @@ test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejec
   assert.equal(built.doneToday.find((r) => r.entityId === "ST-SIG")?.sourceKind, "signal")
   assert.equal(built.running.find((r) => r.entityId === "ST-MCP")?.sourceKind, "integration")
   assert.equal(built.running.find((r) => r.entityId === "ST-PROP")?.sourceKind, "chat")
+})
+
+test("buildChatTodoRows and countActiveItemWork exclude folded digest_batch children", () => {
+  const items = [
+    item({
+      id: "ST-700",
+      t: "对话整理 · 12-07",
+      st: "run",
+      phase: "active",
+      src: ["整理", "digest_parent"],
+    }),
+    item({
+      id: "ST-701",
+      t: "对话整理 · 第 1 批",
+      st: "run",
+      phase: "active",
+      src: ["整理批次", "digest_batch"],
+      parent: { item: "ST-700" },
+    }),
+    item({
+      id: "ST-702",
+      t: "对话整理 · 第 2 批",
+      st: "done",
+      phase: "closed",
+      src: ["整理批次", "digest_batch"],
+      parent: { item: "ST-700" },
+    }),
+  ]
+  const sessions = [
+    session({ id: "s_701", item_id: "ST-701", status: "running", updated: NOW - MIN }),
+  ]
+
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions,
+    todos: [],
+  })
+  assert.deepEqual(
+    built.idle.map((r) => r.entityId),
+    ["ST-700"],
+  )
+  assert.equal(built.running.length, 0)
+  assert.equal(built.doneToday.length, 0)
+
+  const counts = countActiveItemWork({ items, sessions, decisions: [], now: NOW })
+  assert.deepEqual(counts, { running: 1, waiting: 0 })
 })

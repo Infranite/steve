@@ -138,6 +138,8 @@ pub struct CreateItem {
     pub placement_why: Option<String>,
     /// True when `title` came from deterministic fallback and should be highlighted for renaming (#671).
     pub title_fallback: bool,
+    /// True for container-only parent items that aggregate child items without launching a Bot session.
+    pub container_only: bool,
 }
 
 /// What [`Core::queued_send_now`] did with a queued message.
@@ -472,6 +474,44 @@ impl Core {
 
     pub fn create_item(&self, n: CreateItem) -> Result<Item> {
         self.tx().create_item(n)
+    }
+
+    /// Reopen a closed container-only daily digest parent before attaching a new child batch (#1202).
+    pub fn reopen_digest_parent(&self, ws: &str, item_id: &str) -> Result<()> {
+        let mut tx = self.tx();
+        let item = tx.item(item_id)?;
+        if item.workspace_id != ws {
+            return Err(crate::error::msg(steve_i18n::t!("core.item.not_found")));
+        }
+        if item.phase == crate::cycle::CLOSED {
+            tx.start_new_cycle(item_id, "steve", None)?;
+        }
+        tx.start_item_work(item_id)?;
+        Ok(())
+    }
+
+    /// Automatically complete a daily digest parent when all child batches closed and backlog drained (#1202).
+    pub fn complete_digest_parent(&self, ws: &str, item_id: &str) -> Result<bool> {
+        let mut tx = self.tx();
+        let item = tx.item(item_id)?;
+        if item.workspace_id != ws || item.phase == crate::cycle::CLOSED {
+            return Ok(false);
+        }
+        let ready = tx.db().store().read(|r| -> steve_store::Result<bool> {
+            let open = steve_store::digest::batches_on(r).has_open_batches(ws, item_id)?;
+            let (queued, leased, _) = steve_store::digest::packets_on(r).backlog_counts(ws)?;
+            Ok(!open && queued == 0 && leased == 0)
+        })?;
+        if !ready {
+            return Ok(false);
+        }
+        let close = crate::cycle::CloseRequest {
+            kind: crate::cycle::CloseKind::Complete,
+            reason: "digest_day_drained".into(),
+            policy: Some(crate::cycle::ClosePolicy::Automatic),
+            ..crate::cycle::CloseRequest::default()
+        };
+        tx.commit_cycle(&item, &close, None, None)
     }
     pub fn start_session(
         &self,
@@ -2589,7 +2629,13 @@ impl Tx<'_> {
             };
             let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
             let (placement, bot, project, blocked, dispatching, deferred_by_setting) =
-                if explicit_bot.is_some() {
+                if n.container_only {
+                    let project = match &n.project {
+                        Some(Some(pid)) => db.project(Some(pid))?,
+                        _ => None,
+                    };
+                    (None, None, project, None, false, false)
+                } else if explicit_bot.is_some() {
                     let (placement, project) = crate::placement::validate(
                         db,
                         self.rt(),
@@ -2641,7 +2687,7 @@ impl Tx<'_> {
                     bot_id: bot.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
                     project_id: project.as_ref().map(|p| p.id.clone()),
                     kind: None,
-                    phase: None,
+                    phase: n.container_only.then_some(steve_types::ItemPhase::Active),
                     source: n.source.clone(),
                     parent: n.parent.clone(),
                     tags,
@@ -2900,8 +2946,8 @@ impl Tx<'_> {
                 &steve_types::DispatchEvent::Queued,
             )?;
         }
-        if n.propose {
-            // Proposal decision already opened atomically in the create transaction above.
+        if n.propose || n.container_only {
+            // Container parents never launch a session; proposal decisions already opened above.
         } else if let Some(ref blocked) = blocked {
             match self.rt().propose_bot(&n, blocked) {
                 Ok(Some(proposal)) => {

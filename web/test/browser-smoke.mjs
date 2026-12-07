@@ -130,6 +130,7 @@ export const EXTENDED_WEIGHT_S = Object.freeze({
   "decision-source": 35.8,
   "delivery": 28.6,
   "devices-look": 68.5,
+  "digest-parent": 24.0,
   "feed": 37.0,
   "handoff-card": 71.6,
   "hub-management": 48.9,

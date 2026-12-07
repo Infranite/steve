@@ -1,11 +1,13 @@
 /* What one tool call of a research run did, for its label and for the run's summary. Told by the
  * unified category the harness adapter reports (ACP `kind`) and, for Steve's own canonical tools,
  * by their name. */
+import { stripStevePrefix } from "../data/steve-tool-display"
+
 export type ToolClass = "read" | "search" | "exec" | "edit" | "fetch" | "kb" | "item" | "meet" | "other"
 export type ToolLike = { name: string; kind?: string; args?: Record<string, unknown> }
 
-/** Strip MCP server prefixes for display (`mcp__steve__steve_item_get` → `steve_item_get`, `mcp__server__tool` → `tool`). */
-export const toolShort = (name: string) => name.replace(/^mcp__[^_]+__/, "")
+/** Strip MCP server prefixes for display (`mcp__steve__steve_item_get` / `mcp_steve_steve_item_get` → `steve_item_get`). */
+export const toolShort = stripStevePrefix
 const BY_KIND: Record<string, ToolClass> = { read: "read", search: "search", exec: "exec", edit: "edit", delete: "edit", move: "edit", fetch: "fetch" }
 /** Fallback for stored historical transcript steps recorded before ACP `kind` categories were persisted. */
 const BY_NAME: Record<string, ToolClass> = { Read: "read", Grep: "search", Glob: "search", LS: "search", Bash: "exec" }

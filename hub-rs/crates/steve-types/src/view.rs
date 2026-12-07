@@ -181,11 +181,13 @@ pub enum ItemSourceKind {
     Script,
     Mcp,
     A2a,
+    DigestParent,
+    DigestBatch,
     Workflow,
 }
 
 impl ItemSourceKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Chat,
         Self::ChatProposal,
         Self::Manual,
@@ -197,6 +199,8 @@ impl ItemSourceKind {
         Self::Script,
         Self::Mcp,
         Self::A2a,
+        Self::DigestParent,
+        Self::DigestBatch,
         Self::Workflow,
     ];
 
@@ -213,6 +217,8 @@ impl ItemSourceKind {
             Self::Script => "script",
             Self::Mcp => "mcp",
             Self::A2a => "a2a",
+            Self::DigestParent => "digest_parent",
+            Self::DigestBatch => "digest_batch",
             Self::Workflow => "workflow",
         }
     }

@@ -100,7 +100,10 @@ impl steve_flow::Core for FlowCore {
                     required_specialties: vec![],
                     project: req.project.map(Some),
                     source: Some(req.source),
-                    parent: None,
+                    parent: req.parent_item_id.map(|id| steve_store::Parent {
+                        item: Some(Some(id)),
+                        ..Default::default()
+                    }),
                     tag_ids: req.tag_ids,
                     deps: vec![],
                     propose: req.propose,
@@ -110,6 +113,7 @@ impl steve_flow::Core for FlowCore {
                     files: vec![],
                     actor: Some("steve".into()),
                     requester: req.requester,
+                    container_only: req.container_only,
                     ..Default::default()
                 })
                 .map_err(|e| e.to_string())?;
@@ -149,6 +153,10 @@ impl steve_flow::Core for FlowCore {
     async fn digest_text(&self, ws: &str) -> Result<String, String> {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.digest_text(&ws).map_err(|e| e.to_string())).await
+    }
+    async fn reopen_parent(&self, ws: &str, item_id: &str) -> Result<(), String> {
+        let (c, ws, id) = (self.core.clone(), ws.to_string(), item_id.to_string());
+        blocking(move || c.reopen_digest_parent(&ws, &id).map_err(|e| e.to_string())).await
     }
     /// `item.link` (S2): the text goes to the item like a user supplement (`auto`: steer a running
     /// turn, else a new one).

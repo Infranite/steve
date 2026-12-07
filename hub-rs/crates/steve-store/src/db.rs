@@ -378,6 +378,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/181.sql"),
     // 182: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
     include_str!("../migrations/182.sql"),
+    // 183: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
+    include_str!("../migrations/183.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

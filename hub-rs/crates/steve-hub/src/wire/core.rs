@@ -1534,6 +1534,7 @@ impl CoreDomain {
             requester: None,
             placement_reason: None,
             placement_why: None,
+            container_only: false,
         };
         let rt = self.routed.clone();
         let result =

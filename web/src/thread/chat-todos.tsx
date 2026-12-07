@@ -31,6 +31,7 @@ import {
 } from "@/analysis-report"
 import { hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
+import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { openDecisions, sessionViews } from "@/data/sync"
@@ -42,7 +43,7 @@ import { useWorkSummary } from "@/running-pill"
 import { getItems, itemRunning, st, useShellSelector, useUserTimezone } from "@/store"
 import { loadTodos, useMinute, useTodos } from "@/todos/data"
 import { dueWhen, type Todo } from "@/todos/model"
-import { QuickAdd, complete, useDueText } from "@/todos/parts"
+import { QuickAdd, complete, drop, useDueText } from "@/todos/parts"
 import { openSheet, useScrollMore } from "@/ui"
 import {
   applyProjectFilterAndCap,
@@ -88,12 +89,17 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
       </span>
     )
   }
-  const Icon = SOURCE_ICON[row.sourceKind]
-  const label = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
+  const Icon = SOURCE_ICON[row.sourceKind] ?? MessagesSquareIcon
+  const inferred =
+    row.group === "todo" && row.todo && row.todo.source !== "you"
+      ? inferredTodoBadgeLabel(t, row.todo.inferred_kind, row.todo.source)
+      : null
+  const rawLabel = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
+  const label = inferred ? `${inferred} · ${rawLabel}` : rawLabel
   return (
     <span className="inline-flex min-w-0 shrink-0 items-center gap-1" data-chat-todo-source={row.sourceKind}>
       <Icon className="size-3 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
-      <span className="max-w-[7.5rem] truncate">{label}</span>
+      <span className="max-w-[9rem] truncate">{label}</span>
     </span>
   )
 }
@@ -528,8 +534,23 @@ export function ChatTodosPane({
             </>
           )}
         </span>
-        <span className="flex justify-end pl-1" aria-hidden>
-          {row.harness && <HarnessMark harness={row.harness} className="size-3.5" />}
+        <span className="flex items-center justify-end gap-1 pl-1">
+          {row.group === "todo" && row.todo?.state === "open" && row.todo.source === "steve" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                void drop(row.todo!)
+              }}
+              aria-label={t("todos:action.removeInferred")}
+              title={t("todos:action.removeInferred")}
+              data-todo-remove={row.entityId}
+              className="relative z-10 flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          )}
+          {row.harness && <HarnessMark harness={row.harness} className="size-3.5" aria-hidden />}
         </span>
       </div>
     )

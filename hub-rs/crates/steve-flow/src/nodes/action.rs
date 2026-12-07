@@ -118,6 +118,170 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
     if let Err(why) = schedules::can_run(cx.core.as_ref(), cx.store(), &ws, &spec) {
         return Ok(fail(why));
     }
+    let tag_ids: Vec<String> = cfg["tags"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let project = cfg["project"].as_str().map(String::from);
+    let is_bound_digest = cx
+        .store()
+        .read(|r| steve_store::digest::packets_on(r).schedule(&ws))?
+        .as_deref()
+        == Some(run.flow_id.as_str());
+    if is_bound_digest {
+        let local_day = schedules::local(at, tz, "%Y-%m-%d");
+        let mm_dd = schedules::local(at, tz, "%m-%d");
+        let now = cx.now();
+        let (existing_parent, parent_closed, backlog_initial) =
+            cx.store().read(|r| -> steve_store::Result<_> {
+                let (queued, leased, _) = steve_store::digest::packets_on(r).backlog_counts(&ws)?;
+                let parent = steve_store::digest::batches_on(r).daily_parent(
+                    &ws,
+                    &run.flow_id,
+                    &local_day,
+                )?;
+                let closed = match &parent {
+                    Some(p) => steve_store::item_repo::item_brief(r, &ws, &p.parent_item_id)?
+                        .is_some_and(|(_, ph)| ph == "closed"),
+                    None => false,
+                };
+                Ok((parent, closed, queued + leased))
+            })?;
+        let parent_id = match existing_parent {
+            Some(parent) => {
+                if parent_closed
+                    && let Err(e) = cx.core.reopen_parent(&ws, &parent.parent_item_id).await
+                {
+                    return Ok(fail(format!("重新打开每日汇总事项失败：{e}")));
+                }
+                parent.parent_item_id
+            }
+            None => {
+                let parent_req = ItemRequest {
+                    requester: requester.clone(),
+                    ws: ws.clone(),
+                    title: format!("{} · {}", s.name, mm_dd),
+                    goal: format!("{}（{} 每日汇总）", s.name, local_day),
+                    bot: None,
+                    node_tag: None,
+                    project: project.clone(),
+                    tag_ids: tag_ids.clone(),
+                    source: ("定时整理".into(), steve_types::ItemSourceKind::DigestParent),
+                    propose: false,
+                    proposal_prompt: None,
+                    proposal_draft: None,
+                    accept_auto: false,
+                    run_id: String::new(),
+                    parent_item_id: None,
+                    container_only: true,
+                };
+                let created_parent_id = match cx.core.create_item(parent_req).await {
+                    Ok(id) => id,
+                    Err(e) => return Ok(fail(format!("建立每日汇总事项失败：{e}"))),
+                };
+                cx.store().write(|w| {
+                    steve_store::digest::batches_on(w).insert_daily_parent(
+                        &steve_store::digest::NewDailyParent {
+                            ws: &ws,
+                            flow_id: &run.flow_id,
+                            local_day: &local_day,
+                            parent_item_id: &created_parent_id,
+                            schedule_name: &s.name,
+                            backlog_initial,
+                            now,
+                        },
+                    )
+                })?;
+                created_parent_id
+            }
+        };
+        let batch_no = cx
+            .store()
+            .read(|r| steve_store::digest::batches_on(r).next_batch_no(&ws, &parent_id))?;
+        let child_req = ItemRequest {
+            requester,
+            ws: ws.clone(),
+            title: format!("{} · {} · 第 {} 批", s.name, mm_dd, batch_no),
+            goal: format!(
+                "{what}\n\n（定时整理 · {local_day} · 第 {batch_no} 批，{planned}{last}）"
+            ),
+            bot: Some(bot),
+            node_tag: None,
+            project,
+            tag_ids,
+            source: ("整理批次".into(), steve_types::ItemSourceKind::DigestBatch),
+            propose,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: cfg["accept"] == "auto",
+            run_id: run.id.clone(),
+            parent_item_id: Some(parent_id.clone()),
+            container_only: false,
+        };
+        let child_item_id = match cx.core.create_item(child_req).await {
+            Ok(id) => id,
+            Err(e) => return Ok(fail(format!("建立整理批次事项失败：{e}"))),
+        };
+        cx.store().write(|w| -> steve_store::Result<()> {
+            let (queued, leased, _) = steve_store::digest::packets_on(w).backlog_counts(&ws)?;
+            let backlog_now = queued + leased;
+            let prior = steve_store::digest::batches_on(w).batches_for_parent(&ws, &parent_id)?;
+            let done_so_far: i64 = prior.iter().map(|b| b.packets_done).sum();
+            let failed_so_far: i64 = prior.iter().map(|b| b.packets_failed).sum();
+            steve_store::digest::batches_on(w).insert_batch_run(
+                &steve_store::digest::NewBatchRun {
+                    child_item_id: &child_item_id,
+                    parent_item_id: &parent_id,
+                    ws: &ws,
+                    flow_id: &run.flow_id,
+                    flow_run_id: &run.id,
+                    batch_no,
+                    backlog_at_start: backlog_now,
+                    now,
+                },
+            )?;
+            let total_segments = (done_so_far + backlog_now + failed_so_far).max(done_so_far);
+            let line = format!("已整理 {done_so_far} / {total_segments} 段（{batch_no} 批）");
+            steve_store::item_repo::add_progress(w, &parent_id, "steve", &line, now)?;
+            w.emit(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Item {
+                    ws: ws.clone().into(),
+                    id: parent_id.clone().into(),
+                },
+            ));
+            Links(w).add(
+                &ws,
+                &NewLink::new(
+                    ObjRef::new("item", &child_item_id),
+                    "from",
+                    ObjRef::new("flow_run", &run.id),
+                    "sched",
+                ),
+            )?;
+            Ok(())
+        })?;
+        metrics::counter!("steve_digest_batches_total", "outcome" => "started").increment(1);
+        metrics::counter!(
+            "steve_digest_parent_summary_updates_total",
+            "trigger" => "batch_started"
+        )
+        .increment(1);
+        return Ok(ActionOutcome::Done {
+            output: json!({
+                "item_id": child_item_id,
+                "parent_item_id": parent_id,
+                "batch_no": batch_no,
+            }),
+            outcome: "item",
+            label: format!("建立第 {batch_no} 批 {child_item_id}"),
+            item_id: Some(child_item_id),
+            cost: 0.0,
+        });
+    }
     let req = ItemRequest {
         requester,
         ws: ws.clone(),
@@ -125,21 +289,15 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
         goal: format!("{what}\n\n（定时任务「{}」，{planned}{last}）", s.name),
         bot: Some(bot),
         node_tag: None,
-        project: cfg["project"].as_str().map(String::from),
-        tag_ids: cfg["tags"]
-            .as_array()
-            .map(|t| {
-                t.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        project,
+        tag_ids,
         source: ("定时".into(), steve_types::ItemSourceKind::Sched),
         propose,
         proposal_prompt: None,
         proposal_draft: None,
         accept_auto: cfg["accept"] == "auto",
         run_id: run.id.clone(),
+        ..Default::default()
     };
     let item_id = match cx.core.create_item(req).await {
         Ok(id) => id,
@@ -889,6 +1047,7 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
         proposal_draft,
         accept_auto: cfg["accept"] == "auto",
         run_id: cx.run.id.clone(),
+        ..Default::default()
     };
     let item_id = match cx.flow.core.create_item(req).await {
         Ok(id) => id,

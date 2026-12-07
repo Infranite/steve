@@ -3,6 +3,7 @@
  * Plan counts are projected with the list. The plan text is loaded when the item is opened. */
 import { partitionDoneAndReports } from "@/analysis-report"
 import { AgentInbox, type AgentTask } from "@/components/affect/agent-inbox"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { besideState, laneOf } from "@/item-lanes"
 import { stepOf } from "@/running-pill"
 import { botName, isClosedReportItem, itemDisplayState, type Item } from "@/store"
@@ -13,7 +14,7 @@ import { useT } from "@/i18n"
 /** `cap`: the Done column shows this many until you ask for all of them, as the list folds its closed groups */
 export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
   const t = useT()
-  const { done: boardItems, reports } = partitionDoneAndReports(xs, isClosedReportItem)
+  const { done: boardItems, reports } = partitionDoneAndReports(excludeFoldedDigestChildren(xs), isClosedReportItem)
   const tasks: AgentTask[] = boardItems.flatMap((i) => {
     const s = itemDisplayState(i), lane = laneOf(s)
     if (!lane) return []

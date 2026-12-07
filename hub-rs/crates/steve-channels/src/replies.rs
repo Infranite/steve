@@ -876,6 +876,7 @@ fn prepare_item_request(
             proposal_draft,
             accept_auto: false,
             run_id: String::new(),
+            ..Default::default()
         };
         Ok((req, personas::owner_name_for_space(r, &ws, &space.id)?))
     })

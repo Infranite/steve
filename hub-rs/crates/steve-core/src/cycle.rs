@@ -1235,7 +1235,7 @@ impl Tx<'_> {
         self.item(&item.id)
     }
 
-    fn commit_cycle(
+    pub(crate) fn commit_cycle(
         &mut self,
         i: &Item,
         c: &CloseRequest,

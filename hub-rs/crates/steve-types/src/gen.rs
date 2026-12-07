@@ -328,6 +328,22 @@ fn bindings_match() {
         ItemGitDiffFile,
         ItemGitResponse,
         ItemGitFileDiffResponse,
+        ProducerKind,
+        AudienceKind,
+        AskKind,
+        AutoOutputSeverity,
+        InferredTodoKind,
+        AutoOutput,
+        ItemOrigin,
+        DigestInputConv,
+        DigestRollupProgress,
+        DigestRollupNeedsOwner,
+        DigestRollupExposure,
+        DigestRollupRecorded,
+        DigestRollupChild,
+        DigestRollupAuditChange,
+        DigestRollup,
+        DigestBatchSummary,
     );
     let index = files
         .keys()

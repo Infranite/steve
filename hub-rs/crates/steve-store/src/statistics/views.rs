@@ -390,6 +390,16 @@ impl<C: Read> ItemStats<'_, C> {
         if only == Some("done") {
             exclude_analysis_reports(&mut q, "i");
         }
+        q.and_where(
+            Expr::exists(
+                Query::select()
+                    .column("child_item_id")
+                    .from("digest_batch_runs")
+                    .and_where(Expr::col("child_item_id").equals(("i", "id")))
+                    .take(),
+            )
+            .not(),
+        );
         self.0.all(&q, |r| {
             Ok(ItemView {
                 id: r.get(0)?,

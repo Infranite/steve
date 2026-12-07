@@ -27,6 +27,7 @@ pub use item_delivery::{
     ClosePolicy, CloseRequest, DeliveryBaseline, DeliveryProof, DeliveryRef, DeliveryVersion,
     PullProof,
 };
+pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
 pub mod backup;
@@ -58,6 +59,12 @@ pub mod view;
 pub mod wait;
 pub mod work;
 
+pub use auto_output::{
+    AskKind, AudienceKind, AutoOutput, AutoOutputSeverity, DigestBatchSummary, DigestInputConv,
+    DigestRollup, DigestRollupAuditChange, DigestRollupChild, DigestRollupExposure,
+    DigestRollupNeedsOwner, DigestRollupProgress, DigestRollupRecorded, InferredTodoKind,
+    ItemOrigin, ProducerKind,
+};
 pub use error::{
     ALL_REASONS, Code, Error, HttpErrorBody, NOW_MAX_ATTEMPTS, Param, Params, Reason, ReasonCode,
     ReasonDef, ReasonSet, Retry,

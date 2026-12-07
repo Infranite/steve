@@ -88,33 +88,90 @@ impl Core for FakeCore {
     async fn create_item(&self, req: ItemRequest) -> Result<String, String> {
         lock(&self.calls).push(CoreCall::Create(req.clone()));
         self.with_store(|s| {
-            let bot = match req.bot.as_deref() {
-                Some(bot) => bot.to_owned(),
-                None => {
-                    s.bots()
-                        .list(Some(&req.ws))
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .find(|bot| bot.enabled)
-                        .ok_or("fixture has no enabled Bot")?
-                        .id
+            let item_id = if req.container_only || req.parent_item_id.is_some() {
+                let bot_id = if req.container_only {
+                    req.bot.clone().unwrap_or_default()
+                } else {
+                    match req.bot.as_deref() {
+                        Some(bot) => bot.to_owned(),
+                        None => {
+                            s.bots()
+                                .list(Some(&req.ws))
+                                .map_err(|e| e.to_string())?
+                                .into_iter()
+                                .find(|bot| bot.enabled)
+                                .ok_or("fixture has no enabled Bot")?
+                                .id
+                        }
+                    }
+                };
+                let item = s
+                    .items()
+                    .create(
+                        &req.ws,
+                        &steve_store::NewItem {
+                            title: req.title.clone(),
+                            goal: req.goal.clone(),
+                            bot_id,
+                            project_id: req.project.clone(),
+                            phase: Some(if req.propose {
+                                steve_types::ItemPhase::Ready
+                            } else {
+                                steve_types::ItemPhase::Active
+                            }),
+                            source: Some(req.source.clone()),
+                            parent: req.parent_item_id.as_ref().map(|p| steve_store::Parent {
+                                item: Some(Some(p.clone())),
+                                ..Default::default()
+                            }),
+                            tags: req.tag_ids.clone(),
+                            requested_by: req.requester.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?
+                    .ok_or("fixture failed to create item")?;
+                if req.accept_auto {
+                    s.items()
+                        .patch(
+                            &item.id,
+                            &steve_store::ItemPatch {
+                                accept_mode: Some(Some("auto".into())),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
                 }
+                item.id
+            } else {
+                let bot = match req.bot.as_deref() {
+                    Some(bot) => bot.to_owned(),
+                    None => {
+                        s.bots()
+                            .list(Some(&req.ws))
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|bot| bot.enabled)
+                            .ok_or("fixture has no enabled Bot")?
+                            .id
+                    }
+                };
+                flow_store::create_item(
+                    s,
+                    flow_store::FixtureItem {
+                        ws: &req.ws,
+                        title: &req.title,
+                        bot: &bot,
+                        project: req.project.as_deref(),
+                        source: (&req.source.0, req.source.1),
+                        requester: req.requester.as_deref(),
+                        tag_ids: &req.tag_ids,
+                        propose: req.propose,
+                        accept_auto: req.accept_auto,
+                    },
+                )
+                .map_err(|e| e.to_string())?
             };
-            let item_id = flow_store::create_item(
-                s,
-                flow_store::FixtureItem {
-                    ws: &req.ws,
-                    title: &req.title,
-                    bot: &bot,
-                    project: req.project.as_deref(),
-                    source: (&req.source.0, req.source.1),
-                    requester: req.requester.as_deref(),
-                    tag_ids: &req.tag_ids,
-                    propose: req.propose,
-                    accept_auto: req.accept_auto,
-                },
-            )
-            .map_err(|e| e.to_string())?;
             if req.propose
                 && let Some(ref prompt) = req.proposal_prompt
             {
@@ -164,6 +221,29 @@ impl Core for FakeCore {
 
     async fn digest_text(&self, _: &str) -> Result<String, String> {
         Ok("现在：0 件等你，1 件在进行，今天完成 2 件。".into())
+    }
+
+    async fn reopen_parent(&self, _: &str, item_id: &str) -> Result<(), String> {
+        self.with_store(|s| {
+            let cycle = s
+                .items()
+                .get(item_id)
+                .map_err(|e| e.to_string())?
+                .map_or(1, |i| i.cycle);
+            s.write(|w| -> steve_store::Result<()> {
+                steve_store::lifecycle_write_in(
+                    w,
+                    item_id,
+                    &steve_store::LifecycleWrite {
+                        cycle: cycle + 1,
+                        phase: steve_types::ItemPhase::Active,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        })
     }
 
     async fn supplement(

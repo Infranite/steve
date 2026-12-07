@@ -4,9 +4,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::{ApiError, ApiResult, Caller, Modules};
-use steve_store::digest::NewChange;
-use steve_store::digest::NewSummary;
+use steve_store::auto_outputs::{self, AutoOutputError};
+use steve_store::digest::{NewChange, NewSummary};
 use steve_store::{StoreError, W};
+use steve_types::{
+    AskKind, AudienceKind, AutoOutputSeverity, DigestInputConv, InferredTodoKind, ProducerKind,
+};
 
 use crate::{ConvRef, bot, conv, matter, memindex, profile, queue, todo};
 
@@ -64,7 +67,10 @@ pub fn tools() -> Vec<Value> {
                     "matter": {"type": "string"}, "new_matter": {"type": "string", "minLength": 1, "maxLength": 200}}, "required": ["first", "last", "summary", "tags"]}},
                 "todos": {"type": "array", "maxItems": 30, "items": {"type": "object", "additionalProperties": false, "properties": {
                     "text": {"type": "string", "minLength": 1, "maxLength": 500}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}},
+                    "kind": {"type": "string", "enum": ["self_commitment", "request_to_owner", "approval_waiting"]},
                     "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "due": {"type": "integer"}, "due_quote": {"type": "string"}}, "required": ["text", "positions"]}},
+                "exposures": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": false, "properties": {
+                    "headline": {"type": "string", "minLength": 1, "maxLength": 300}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}}}, "required": ["headline", "positions"]}},
                 "memories": {"type": "array", "maxItems": 10, "items": {"type": "object", "additionalProperties": false, "properties": {
                     "id": {"type": "string"}, "text": {"type": "string", "minLength": 1, "maxLength": 2000}, "kind": {"type": "string", "enum": ["fact", "decision", "preference", "rule", "event"]},
                     "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"}}, "required": ["first", "last"]}}
@@ -124,6 +130,26 @@ fn storage(e: StoreError) -> ApiError {
         StoreError::Hook(s) => bad(&s),
         e => e.into(),
     }
+}
+fn auto_out_err(e: AutoOutputError) -> ApiError {
+    match e {
+        AutoOutputError::Store(s) => storage(s),
+        other => bad(&other.to_string()),
+    }
+}
+fn digest_context(
+    w: &mut W<'_>,
+    ws: &str,
+    run: &str,
+    conv: &ConvRef,
+) -> ApiResult<(Option<(String, String)>, Option<String>, String)> {
+    let batch = w
+        .digest_batches()
+        .batch_by_child(ws, run)?
+        .map(|b| (b.flow_id, b.parent_item_id));
+    let conv_name = crate::matter::name_of(w, ws, &conv.kind, &conv.id)?;
+    let conv_href = conv.href();
+    Ok((batch, conv_name, conv_href))
 }
 fn refused(e: matter::Refused) -> ApiError {
     bad(&format!("{e:?}"))
@@ -257,9 +283,37 @@ fn batch(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
         })?;
         w.digest_packets().set_batch_owner(&cx.ws, &id, run, now)?;
         let mut out = Vec::new();
+        let mut by_conv: std::collections::BTreeMap<String, DigestInputConv> =
+            std::collections::BTreeMap::new();
         for pid in ids {
             let p = owned(w, cx, &Lease { packet: pid, batch: id.clone() }, now)?;
+            if let Some(conv) = ConvRef::parse(&p.conv) {
+                let name = crate::matter::name_of(w, &cx.ws, &conv.kind, &conv.id)?
+                    .unwrap_or_else(|| conv.key());
+                by_conv
+                    .entry(p.conv.clone())
+                    .and_modify(|e| e.packets += 1)
+                    .or_insert(DigestInputConv {
+                        conv: p.conv.clone(),
+                        name,
+                        href: conv.href(),
+                        packets: 1,
+                    });
+            }
             out.push(json!({"packet": p.id, "batch": id, "conv": p.conv, "tokens": p.tokens, "lease_until": p.lease_until}));
+        }
+        let inputs: Vec<DigestInputConv> = by_conv.into_values().collect();
+        let leased_count = out.len() as i64;
+        if leased_count > 0 {
+            metrics::counter!(
+                "steve_digest_batch_packets_total",
+                "kind" => "leased",
+            )
+            .increment(leased_count as u64);
+            metrics::histogram!("steve_digest_batch_packets_per_run").record(leased_count as f64);
+            w.digest_batches()
+                .record_leased(&cx.ws, run, leased_count, &inputs, now)?;
+            crate::rollup::refresh_for_child(w, &cx.ws, run, "batch_lease", now)?;
         }
         Ok(json!({"packets": out, "due": true}))
     })
@@ -400,10 +454,18 @@ struct Segment {
 struct Todo {
     text: String,
     positions: Vec<i64>,
+    #[serde(default)]
+    kind: Option<InferredTodoKind>,
     matter: Option<String>,
     matter_at: Option<i64>,
     due: Option<i64>,
     due_quote: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exposure {
+    headline: String,
+    positions: Vec<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -426,6 +488,8 @@ struct Chunk {
     segments: Vec<Segment>,
     #[serde(default)]
     todos: Vec<Todo>,
+    #[serde(default)]
+    exposures: Vec<Exposure>,
     #[serde(default)]
     memories: Vec<Memory>,
 }
@@ -506,7 +570,11 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         if ch.state == "done" {
             return Ok(json!({"already_done": true, "chunk": a.chunk}));
         }
-        if a.segments.len() > 100 || a.todos.len() > 30 || a.memories.len() > 10 {
+        if a.segments.len() > 100
+            || a.todos.len() > 30
+            || a.exposures.len() > 20
+            || a.memories.len() > 10
+        {
             return Err(bad("chunk write too large"));
         }
         let summary_only = p.facts["conv"]["depth"] == "summary";
@@ -539,8 +607,16 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 "segments must cover every positive position in the chunk",
             ));
         }
-        let mut out = json!({"segments": [], "todos": [], "memories": []});
+        let mut out = json!({"segments": [], "todos": [], "exposures": [], "memories": []});
         let mut targets = Vec::new();
+        let conversation = cv(&p)?;
+        let (batch_ctx, conv_name, conv_href) = digest_context(w, &cx.ws, run, &conversation)?;
+        let producer_id = batch_ctx
+            .as_ref()
+            .map(|(flow, _)| flow.as_str())
+            .unwrap_or(&cx.bot_id);
+        let parent_item_id = batch_ctx.as_ref().map(|(_, p)| p.as_str());
+        let child_item_id = batch_ctx.as_ref().map(|_| run);
         for s in a.segments {
             check_range(s.first, s.last)?;
             if s.tags.iter().any(|t| !TAGS.contains(&t.as_str()))
@@ -602,6 +678,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     _ => None,
                 })
             };
+            let summary_snippet = s.summary.clone();
+            let seg_num_first = s.first;
+            let seg_num_last = s.last;
             let id = matter::segment(
                 w,
                 &cx.ws,
@@ -621,7 +700,32 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             // The storage contract records segment undo; attach it to this actual Bot run.
             w.digest_changes()
                 .set_segment_run(&cx.ws, &id, run, opened)?;
-            targets.push((s.first, s.last, target.clone()));
+            auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Record,
+                    audience_ref: None,
+                    ask_kind: AskKind::None,
+                    due: None,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: &summary_snippet,
+                    source_conv: Some(&p.conv),
+                    source_message_id: None,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("segment"),
+                    target_id: Some(&id),
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: Some(&format!("seg:{}:{}:{}", p.id, a.chunk, id)),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
+            targets.push((seg_num_first, seg_num_last, target.clone()));
             out["segments"]
                 .as_array_mut()
                 .unwrap()
@@ -642,7 +746,6 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             }
             Ok(ids.into_iter().next())
         };
-        let conversation = cv(&p)?;
         for t in a.todos {
             if t.positions.is_empty() || t.positions.len() > 100 {
                 return Err(bad("todo needs source positions"));
@@ -664,6 +767,14 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     ))
                 })
                 .collect::<ApiResult<Vec<_>>>()?;
+            let inferred_kind = t.kind.unwrap_or_else(|| {
+                if !ms.is_empty() && ms.iter().all(|v| v["mine"].as_bool() == Some(true)) {
+                    InferredTodoKind::SelfCommitment
+                } else {
+                    InferredTodoKind::RequestToOwner
+                }
+            });
+            let first_msg_id = ms.first().and_then(|v| v["id"].as_str());
             let target = target_at(t.matter, t.matter_at)?;
             let id = todo::create(
                 w,
@@ -679,6 +790,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     packet: Some(&p.id),
                     refs,
                     parties: parties(&ms),
+                    inferred_kind: Some(inferred_kind),
                     ..Default::default()
                 },
                 now,
@@ -695,7 +807,75 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 after: &json!({"todo": id, "updated": now}),
                 now,
             })?;
+            let ask_kind = match inferred_kind {
+                InferredTodoKind::ApprovalWaiting => AskKind::Decide,
+                InferredTodoKind::SelfCommitment | InferredTodoKind::RequestToOwner => AskKind::Do,
+            };
+            auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Owner,
+                    audience_ref: Some(user),
+                    ask_kind,
+                    due: t.due,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: &t.text,
+                    source_conv: Some(&p.conv),
+                    source_message_id: first_msg_id,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("todo"),
+                    target_id: Some(&id),
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: Some(&format!("todo:{id}")),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
             out["todos"].as_array_mut().unwrap().push(json!(id));
+        }
+        for ex in a.exposures {
+            let headline = ex.headline.trim();
+            if headline.is_empty() || headline.chars().count() > 300 || ex.positions.is_empty() {
+                return Err(bad("invalid exposure entry"));
+            }
+            let mut ms = Vec::new();
+            for n in &ex.positions {
+                check_range(*n, *n)?;
+                ms.extend(messages(&p, *n, *n)?);
+            }
+            let first_msg_id = ms.first().and_then(|v| v["id"].as_str());
+            let dedupe = first_msg_id.map(|mid| format!("exp:{}:{}:{mid}", cx.ws, p.conv));
+            let ao_id = auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Owner,
+                    audience_ref: Some(user),
+                    ask_kind: AskKind::Decide,
+                    due: None,
+                    severity: AutoOutputSeverity::SecurityExposure,
+                    headline,
+                    source_conv: Some(&p.conv),
+                    source_message_id: first_msg_id,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("exposure"),
+                    target_id: first_msg_id,
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: dedupe.as_deref(),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
+            out["exposures"].as_array_mut().unwrap().push(json!(ao_id));
         }
         for mm in a.memories {
             check_range(mm.first, mm.last)?;
@@ -803,6 +983,31 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             after: &json!({"mem": id, "status": status}),
                             now,
                         })?;
+                        auto_outputs::insert(
+                            w,
+                            &auto_outputs::NewAutoOutput {
+                                ws: &cx.ws,
+                                producer_kind: ProducerKind::Digest,
+                                producer_id,
+                                audience_kind: AudienceKind::Record,
+                                audience_ref: None,
+                                ask_kind: AskKind::Know,
+                                due: None,
+                                severity: AutoOutputSeverity::Normal,
+                                headline: &text,
+                                source_conv: Some(&p.conv),
+                                source_message_id: None,
+                                source_label: conv_name.as_deref(),
+                                source_href: Some(&conv_href),
+                                target_kind: Some("memory"),
+                                target_id: Some(&id),
+                                parent_item_id,
+                                child_item_id,
+                                dedupe_key: Some(&format!("mem:{}:{id}", p.id)),
+                                now,
+                            },
+                        )
+                        .map_err(auto_out_err)?;
                     }
                     out["memories"]
                         .as_array_mut()
@@ -845,6 +1050,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         let mut packets = w.digest_packets();
         let b = packets.batching(&cx.ws)?;
         packets.renew(&p, &b, now)?;
+        if let Some(pid) = parent_item_id {
+            crate::rollup::refresh_parent_progress(w, &cx.ws, pid, "chunk", now)?;
+        }
         out["done"] = json!(true);
         Ok(out)
     })
@@ -894,9 +1102,10 @@ fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
                 now,
             },
         )?;
+        let run = bot::run(cx).map_err(storage)?;
         w.digest_changes().record(NewChange {
             ws: &cx.ws,
-            run: bot::run(cx).map_err(storage)?,
+            run,
             writer: &cx.bot_id,
             op: "summary",
             target: &p.conv,
@@ -905,6 +1114,47 @@ fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
             after: &json!({"conv": p.conv, "version": version}),
             now,
         })?;
+        let (batch_ctx, conv_name, conv_href) = digest_context(w, &cx.ws, run, &conversation)?;
+        let producer_id = batch_ctx
+            .as_ref()
+            .map(|(flow, _)| flow.as_str())
+            .unwrap_or(&cx.bot_id);
+        let parent_item_id = batch_ctx.as_ref().map(|(_, p)| p.as_str());
+        let child_item_id = batch_ctx.as_ref().map(|_| run);
+        auto_outputs::insert(
+            w,
+            &auto_outputs::NewAutoOutput {
+                ws: &cx.ws,
+                producer_kind: ProducerKind::Digest,
+                producer_id,
+                audience_kind: AudienceKind::Record,
+                audience_ref: None,
+                ask_kind: AskKind::None,
+                due: None,
+                severity: AutoOutputSeverity::Normal,
+                headline: &a.summary,
+                source_conv: Some(&p.conv),
+                source_message_id: None,
+                source_label: conv_name.as_deref(),
+                source_href: Some(&conv_href),
+                target_kind: Some("summary"),
+                target_id: Some(&p.conv),
+                parent_item_id,
+                child_item_id,
+                dedupe_key: Some(&format!("sum:{}:v{version}", p.conv)),
+                now,
+            },
+        )
+        .map_err(auto_out_err)?;
+        metrics::counter!(
+            "steve_digest_batch_packets_total",
+            "kind" => "done",
+        )
+        .increment(1);
+        w.digest_batches().record_packet_done(&cx.ws, run, now)?;
+        if let Some(pid) = parent_item_id {
+            crate::rollup::refresh_parent_progress(w, &cx.ws, pid, "packet_finish", now)?;
+        }
         if let Some(kind) = a.kind {
             let stored = w.digest_profiles().get(&cx.ws, &p.conv)?;
             if stored.as_ref().is_none_or(|s| s.kind.is_none()) {
@@ -928,13 +1178,41 @@ fn control(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> 
     }
     let a: Args = parse(args)?;
     m.store.write(|w| {
-        let p = owned(w, cx, &Lease { packet: a.packet, batch: a.batch }, now)?;
+        let p = owned(
+            w,
+            cx,
+            &Lease {
+                packet: a.packet,
+                batch: a.batch,
+            },
+            now,
+        )?;
         let b = w.digest_packets().batching(&cx.ws)?;
         match a.action.as_str() {
-            "renew" => { w.digest_packets().renew(&p, &b, now)?; Ok(json!({"renewed": true, "lease_until": now + b.lease_ms()})) }
-            "retry" => Ok(json!({"state": w.digest_packets().packet_done(&p, false, a.error.as_deref(), &b, now)?})),
-            "yield" => { w.digest_packets().yield_lease(&p, now)?;
-                Ok(json!({"state": "queued", "yielded": true})) }
+            "renew" => {
+                w.digest_packets().renew(&p, &b, now)?;
+                Ok(json!({"renewed": true, "lease_until": now + b.lease_ms()}))
+            }
+            "retry" => {
+                let state =
+                    w.digest_packets()
+                        .packet_done(&p, false, a.error.as_deref(), &b, now)?;
+                if state == "failed" {
+                    let run = bot::run(cx).map_err(storage)?;
+                    metrics::counter!(
+                        "steve_digest_batch_packets_total",
+                        "kind" => "failed",
+                    )
+                    .increment(1);
+                    w.digest_batches().record_packet_failed(&cx.ws, run, now)?;
+                    crate::rollup::refresh_for_child(w, &cx.ws, run, "packet_failed", now)?;
+                }
+                Ok(json!({"state": state}))
+            }
+            "yield" => {
+                w.digest_packets().yield_lease(&p, now)?;
+                Ok(json!({"state": "queued", "yielded": true}))
+            }
             _ => Err(bad("unknown lease action")),
         }
     })

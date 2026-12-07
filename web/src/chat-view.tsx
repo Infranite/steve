@@ -3,6 +3,7 @@ import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
 import { getItems, isClosedReportItem } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { partitionDoneAndReports } from "@/analysis-report"
 import type { RFile } from "@/api"
 import { Files } from "@/attach"
@@ -256,11 +257,12 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
 function Away({ from }: { from: number }) {
   const t = useT()
   const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
+  const visibleItems = excludeFoldedDigestChildren(getItems())
   const { done, reports } = partitionDoneAndReports(
-    getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch),
+    visibleItems.filter((i) => i.st === "done" && i.updated >= from && !i.arch),
     isClosedReportItem,
   )
-  const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
+  const failed = visibleItems.filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
   const name = (i: Item) => `${i.id} ${i.t}`
   const items: AwayItem[] = [
     ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),

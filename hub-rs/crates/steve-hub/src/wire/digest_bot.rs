@@ -11,6 +11,12 @@ use serde_json::{Value, json};
 use steve_digest::{bot, queue};
 use steve_flow::{FlowCx, policy::OverlapPolicy, runs, schedules};
 use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
+use steve_store::bot_dispatch::{Scope, default_team, scope_for};
+use steve_store::digest::{batches_on, packets_on};
+use steve_store::notify::{NoticeClass, post_in};
+use steve_store::outbox::{ConsumeError, Consumer, Event, Since};
+use steve_store::{Store, auto_outputs};
+use steve_types::AutoOutputSeverity;
 
 pub fn routes(flow: Arc<FlowCx>) -> Router<Modules> {
     Router::new()
@@ -29,12 +35,37 @@ async fn read(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
     m.blocking(move |m| {
         owner(m, &who)?;
         let id = m.store.read(|r| r.digest_packets().schedule(&who.ws))?;
-        let diagnostic = match &id {
-            Some(id) => m.store.read::<_, steve_store::StoreError>(|r| Ok(runs::startup_diagnostic(r, &who.ws, id, BOT_SOURCE)))??,
-            None => None,
+        let mut diagnostics: Vec<Value> = match &id {
+            Some(id) => m
+                .store
+                .read::<_, steve_store::StoreError>(|r| {
+                    Ok(runs::startup_diagnostic(r, &who.ws, id, BOT_SOURCE))
+                })??
+                .map(|d| json!(d))
+                .into_iter()
+                .collect(),
+            None => Vec::new(),
         };
-        Ok(Json(json!({"schedule_id": id, "template": bot::template(), "diagnostics": diagnostic.into_iter().collect::<Vec<_>>()})))
-    }).await
+        if let Some(id) = &id {
+            let outside_team = m.store.read(|r| -> steve_store::Result<bool> {
+                let Some(s) = schedules::get(r, &who.ws, id)? else {
+                    return Ok(false);
+                };
+                let team = default_team(r, &who.ws)?;
+                Ok(scope_for(r, &who.ws, team.as_ref(), &s.spec.bot)? == Scope::OutsideTeam)
+            })?;
+            if outside_team {
+                diagnostics.push(json!({
+                    "code": "bot_outside_team",
+                    "message": steve_i18n::t!("hub.digest.bot_outside_team"),
+                }));
+            }
+        }
+        Ok(Json(
+            json!({"schedule_id": id, "template": bot::template(), "diagnostics": diagnostics}),
+        ))
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +89,15 @@ async fn bind(
                 if !matches!(s.spec.mode, schedules::Mode::Item | schedules::Mode::ItemAuto)
                     || s.spec.requester.as_deref() != Some(who.me.as_str()) || s.spec.overlap != OverlapPolicy::Skip {
                     return Err(ApiError::rule("Bind an item-mode schedule with requester set to your user id and overlap=skip"));
+                }
+                let team = default_team(w, &who.ws)?;
+                if scope_for(w, &who.ws, team.as_ref(), &s.spec.bot)? == Scope::OutsideTeam {
+                    metrics::counter!(
+                        "steve_digest_bind_rejected_total",
+                        "reason" => "outside_team",
+                    )
+                    .increment(1);
+                    return Err(ApiError::rule(steve_i18n::t!("hub.digest.bot_outside_team")));
                 }
             }
             w.digest_packets().bind_schedule(&who.ws, b.schedule_id.as_deref(), now)?;
@@ -216,13 +256,121 @@ pub async fn run(m: Modules, flow: Arc<FlowCx>) {
     steve_runtime::due::due_loop(source, m.clock.clone(), wake, backoff).await;
 }
 
+/// Watches child digest batch items closing and updates/closes their daily parent container (#1202).
+pub struct BatchCloseConsumer {
+    store: Store,
+    core: steve_core::Core,
+}
+
+impl BatchCloseConsumer {
+    pub const ID: &'static str = "digest.batch_close";
+
+    pub fn new(store: Store, core: steve_core::Core) -> Arc<Self> {
+        Arc::new(Self { store, core })
+    }
+}
+
+fn outbox_retry(e: impl std::fmt::Display) -> ConsumeError {
+    ConsumeError::Retry(e.to_string())
+}
+
+impl Consumer for BatchCloseConsumer {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn topic(&self) -> &'static str {
+        steve_core::outbox_work::ITEM_LIFECYCLE
+    }
+
+    fn since(&self) -> Since {
+        Since::Start
+    }
+
+    fn effect(&self, ev: &Event) -> Result<(), ConsumeError> {
+        let d = steve_core::outbox_work::item_lifecycle_of(ev)?;
+        if d.transition != "closed" {
+            return Ok(());
+        }
+        let ws = ev.workspace_id.as_str();
+        let Some(batch) = self
+            .store
+            .read(|r| batches_on(r).batch_by_child(ws, &d.item_id))
+            .map_err(outbox_retry)?
+        else {
+            return Ok(());
+        };
+        let outcome_label = match d.outcome.as_deref() {
+            Some("completed") => "completed",
+            Some("failed") => "failed",
+            Some("cancelled") => "cancelled",
+            _ => "other",
+        };
+        metrics::counter!("steve_digest_batches_total", "outcome" => outcome_label).increment(1);
+
+        let now = steve_store::now();
+        let (should_complete, parent_item_id) = self
+            .store
+            .write(|w| -> steve_store::Result<(bool, String)> {
+                let rollup = steve_digest::rollup::refresh_parent_progress(
+                    w,
+                    ws,
+                    &batch.parent_item_id,
+                    "batch_closed",
+                    now,
+                )?;
+                let child_exposures: Vec<_> = auto_outputs::list_for_child(w, ws, &d.item_id)
+                    .map_err(|e| steve_store::StoreError::Hook(e.to_string()))?
+                    .into_iter()
+                    .filter(|o| {
+                        o.severity == AutoOutputSeverity::SecurityExposure && o.acted_at.is_none()
+                    })
+                    .collect();
+                if let Some(first) = child_exposures.first() {
+                    let body = steve_i18n::t!(
+                        "hub.digest.security_exposure_notice",
+                        count = child_exposures.len(),
+                        headline = first.headline
+                    );
+                    post_in(
+                        w,
+                        ws,
+                        "digest_security",
+                        NoticeClass::warn(Some(&batch.parent_item_id)),
+                        &body,
+                    )?;
+                }
+                let open = batches_on(w).has_open_batches(ws, &batch.parent_item_id)?;
+                let (queued, leased, _) = packets_on(w).backlog_counts(ws)?;
+                let should_complete = d.outcome.as_deref() == Some("completed")
+                    && !open
+                    && queued == 0
+                    && leased == 0
+                    && rollup
+                        .as_ref()
+                        .is_none_or(|r| r.progress.packets_failed == 0);
+                Ok((should_complete, batch.parent_item_id.clone()))
+            })
+            .map_err(outbox_retry)?;
+
+        if should_complete {
+            self.core
+                .complete_digest_parent(ws, &parent_item_id)
+                .map_err(outbox_retry)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures::FutureExt;
     use steve_digest::queue::BotRunner;
     use steve_flow::testkit::FlowEnv;
+    use steve_modules::Clock;
     use steve_modules::testkit::{ME, OTHER, WS, call, caller};
+    use steve_runtime::due::DueSource;
     use steve_store::testkit::{flow as flow_fixture, hub::digest as fixtures};
 
     async fn bound() -> (FlowEnv, String) {
@@ -1179,5 +1327,192 @@ mod tests {
             flow_fixture::enabled_trigger_count(e.env.store(), &id).unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_bot_outside_default_team_and_reports_diagnostic() {
+        let e = FlowEnv::new();
+        // Seed a secondary bot and set a default Team excluding it.
+        let bot = e
+            .env
+            .store()
+            .bots()
+            .create(
+                WS,
+                &steve_store::NewBot {
+                    name: "Outside".into(),
+                    harness: "codex".into(),
+                    ..Default::default()
+                },
+                ME,
+            )
+            .unwrap()
+            .unwrap();
+        steve_store::core_fixture::thread::default_team(e.env.store(), WS, "steve");
+        let (st, sched) = call(
+            &e.router(),
+            Some(&caller(WS, ME)),
+            "POST",
+            "/schedules",
+            Some(&json!({
+                "name":"Digest Outside", "cron":"*/30 * * * *", "what":"Organize",
+                "bot":bot.id, "mode":"item_auto", "overlap":"skip", "requester":ME,
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{sched}");
+        let sched_id = sched["id"].as_str().unwrap().to_string();
+        let api = routes(e.flow.clone()).with_state(e.env.modules.clone());
+        let (st, v) = call(
+            &api,
+            Some(&caller(WS, ME)),
+            "PUT",
+            "/digest/bot",
+            Some(&json!({"schedule_id": sched_id})),
+        )
+        .await;
+        assert_eq!(st, 400, "{v}");
+
+        // Existing bound schedule whose bot is removed from Team later surfaces bot_outside_team diagnostic.
+        e.env
+            .store()
+            .write(|w| w.digest_packets().bind_schedule(WS, Some(&sched_id), 2))
+            .unwrap();
+        let (st, read_v) = call(&api, Some(&caller(WS, ME)), "GET", "/digest/bot", None).await;
+        assert_eq!(st, 200, "{read_v}");
+        let diags = read_v["diagnostics"].as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d["code"] == "bot_outside_team"),
+            "{read_v}"
+        );
+    }
+
+    async fn wait_run_settled(
+        store: &Store,
+        flow_id: &str,
+        expected_len: usize,
+    ) -> Vec<runs::RunRow> {
+        for _ in 0..200 {
+            let list = store
+                .read(|r| runs::page(r, WS, flow_id, None, 10))
+                .unwrap();
+            if list.len() == expected_len && list[0].status != "running" {
+                assert_eq!(
+                    list[0].status, "done",
+                    "run failed: status={}, error={:?}, outcome_label={}",
+                    list[0].status, list[0].error, list[0].outcome_label
+                );
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let last = store
+            .read(|r| runs::page(r, WS, flow_id, None, 10))
+            .unwrap();
+        panic!("timed out waiting for run to settle (expected_len={expected_len}): {last:?}");
+    }
+
+    #[tokio::test]
+    async fn bound_digest_schedule_creates_daily_parent_and_batch_children() {
+        let (e, id) = bound().await;
+        let now = e.env.clock.now();
+        packet(&e, WS, now);
+        let bot_source = queue::BotSource::new(&e.env.modules, Runner::new(e.flow.clone()));
+        bot_source.run_due(now).await.unwrap();
+
+        let runs_list = wait_run_settled(e.env.store(), &id, 1).await;
+        let child_id = runs_list[0].work_item_id.clone().expect("batch child item");
+        let (parent, batch1) = e
+            .env
+            .store()
+            .read(|r| -> steve_store::Result<_> {
+                let b = batches_on(r).batch_by_child(WS, &child_id)?.unwrap();
+                let p = batches_on(r)
+                    .parent_by_item(WS, &b.parent_item_id)?
+                    .unwrap();
+                Ok((p, b))
+            })
+            .unwrap();
+        assert_eq!(batch1.batch_no, 1);
+        assert_eq!(parent.flow_id, id);
+
+        // Close batch 1 child & packet so second batch same local day reuses same daily parent and bumps batch_no.
+        e.env
+            .store()
+            .write(|w| -> steve_store::Result<()> {
+                let b = w.digest_packets().batching(WS)?;
+                let (_, ids) = w
+                    .digest_packets()
+                    .lease_matching(WS, now, &b, 10, |_, _| Ok(true))?;
+                for pid in ids {
+                    let p = w.digest_packets().get(WS, &pid)?.unwrap();
+                    w.digest_packets()
+                        .packet_done(&p, true, None, &b, now + 10)?;
+                }
+                steve_store::lifecycle_write_in(
+                    w,
+                    &child_id,
+                    &steve_store::LifecycleWrite {
+                        phase: steve_types::ItemPhase::Closed,
+                        outcome: Some("completed".into()),
+                        ..Default::default()
+                    },
+                )?;
+                steve_store::lifecycle_write_in(
+                    w,
+                    &parent.parent_item_id,
+                    &steve_store::LifecycleWrite {
+                        phase: steve_types::ItemPhase::Closed,
+                        outcome: Some("completed".into()),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        e.env.clock.advance(65_000);
+        let now2 = e.env.clock.now();
+        e.env
+            .store()
+            .write(|w| {
+                w.digest_packets().insert(
+                    &queue::NewPacket {
+                        ws: WS,
+                        conv: "space:fixture",
+                        seq: 2,
+                        kind: "window",
+                        trigger: "quiet",
+                        first_id: "m2",
+                        last_id: "m2",
+                        first_at: now2,
+                        last_at: now2,
+                        count: 1,
+                        priority: 1,
+                        facts: &json!({}),
+                        candidates: &json!([]),
+                    },
+                    &[],
+                    now2 - 60_000,
+                )
+            })
+            .unwrap();
+        bot_source.run_due(now2).await.unwrap();
+
+        let runs_after = wait_run_settled(e.env.store(), &id, 2).await;
+        let child2_id = runs_after[0]
+            .work_item_id
+            .clone()
+            .expect("second batch child");
+        assert_ne!(child2_id, child_id);
+        let batches = e
+            .env
+            .store()
+            .read(|r| batches_on(r).batches_for_parent(WS, &parent.parent_item_id))
+            .unwrap();
+        let parent_item = e.env.store().items().get(&parent.parent_item_id).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].batch_no, 2);
+        assert_eq!(parent_item.unwrap().phase, steve_types::ItemPhase::Active);
     }
 }

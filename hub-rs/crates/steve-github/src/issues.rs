@@ -129,6 +129,7 @@ impl GitHub {
                 proposal_draft: propose.then_some(plain_goal),
                 accept_auto: false,
                 run_id: String::new(),
+                ..Default::default()
             })
             .await
             .map_err(|e| ApiError::rule(steve_i18n::t!("github.issue.create_failed", error = e)))?;
