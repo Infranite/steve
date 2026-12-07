@@ -73,7 +73,7 @@
 //!     [`config::CommentGrants`] ([`config::GrantCapability`]: Chinese name “在 GitHub 评论”, the
 //!     repo as resource, `plan_grant` → a `gh.grant.add` operation); the grants list shows the
 //!     resource with `resource_label`;
-//! 22. web: `#/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
+//! 22. web: `#/settings/connections/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
 
 steve_i18n::init!();
 

@@ -4,7 +4,7 @@
  * Plugins are Hub-scoped software (providers, storage/infra drivers, themes) managed by the
  * instance owner: installing, upgrading, rolling back, configuring shared bundled companion
  * daemons, and managing public/private plugin libraries. Connecting accounts and toggling
- * capabilities belong strictly to 连接 (#/integrations), never here.
+ * capabilities belong strictly to 连接 (#/settings/connections), never here.
  *
  * Data: GET /plugins & /plugins/themes (hub-rs steve-hub plugins/api.rs); accountsApi.accounts
  * only resolves names and links for the caller's existing connections. */
@@ -344,7 +344,7 @@ export function PluginsSettingsPane() {
             const acct = accountOf(mine, connection.connection)
             const href = connection.connection
               ? connectionDetailHref(connection.connection)
-              : pluginDestination(plugin)?.href ?? "#/integrations"
+              : pluginDestination(plugin)?.href ?? "#/settings/connections"
             return (
               <Notice
                 key={connection.instance}
@@ -1092,7 +1092,7 @@ function CompanionRow({
 
 function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
   const t = useT()
-  const destHref = pluginDestination(p)?.href ?? "#/integrations"
+  const destHref = pluginDestination(p)?.href ?? "#/settings/connections"
   if (!p.connections.length) {
     return (
       <IntegrationRow
@@ -2681,7 +2681,7 @@ function UninstallDialog({
                   variant="ghost"
                   onClick={() => {
                     onClose()
-                    go(pluginDestination(p)?.href ?? "#/integrations")
+                    go(pluginDestination(p)?.href ?? "#/settings/connections")
                   }}
                 >
                   {t("pages:plugins.toIntegrations")}

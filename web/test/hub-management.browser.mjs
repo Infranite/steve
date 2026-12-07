@@ -126,7 +126,7 @@ const waitReady = async (p) => { await p.locator("[data-hub-edit]").waitFor(); a
 try {
   for (const p of [page, other]) {
     await p.goto(base + "/auth/dev")
-    await p.goto(base + "/#/devices/hub")
+    await p.goto(base + "/#/settings/devices")
     await waitReady(p)
   }
   const initial = await read()
@@ -154,7 +154,7 @@ try {
   assert.equal((await page.locator("#hub-note").inputValue()).length, 1002)
   await cancelDirty("unicode-validation")
   check("Validation counts Unicode scalars, keeps all overlong input and focuses the invalid field")
-  const sibling = await a.newPage(); await sibling.goto(base + "/#/devices/hub"); await waitReady(sibling)
+  const sibling = await a.newPage(); await sibling.goto(base + "/#/settings/devices"); await waitReady(sibling)
   await page.locator("[data-hub-alias-edit]").click(); await page.locator("#hub-alias").fill("My private alias")
   await page.locator("[data-hub-alias-save]").click(); await page.getByText("已更新此客户端的个人别名", { exact: true }).waitFor()
   assert.equal(await page.locator("[data-hub-alias-value]").innerText(), "My private alias")
@@ -195,7 +195,7 @@ try {
   assert.equal(await page.locator("[data-hub-save]").isDisabled(), true)
   assert.equal(await page.locator("[data-hub-cancel]").isDisabled(), true)
   await page.locator("[data-hub-save]").evaluate((el) => el.click())
-  await page.evaluate(() => { location.hash = "#/devices/clients" })
+  await page.evaluate(() => { location.hash = "#/settings/mydevices" })
   await page.waitForFunction(() => location.hash === "#/settings/devices")
   await page.getByText("读回的最新值与本次草稿一致。请核对更新记录；未将超时当作保存成功。", { exact: true }).waitFor()
   const afterTimeout = await read()
@@ -233,12 +233,12 @@ try {
   await waitReady(page)
   check("Role revocation returns HTTP 403, disables writes and preserves the copyable browser draft")
   await edit(); await page.locator("#hub-name").fill("Navigation draft")
-  await withDialog("nav-decline", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "dismiss")
+  await withDialog("nav-decline", () => page.evaluate(() => { location.hash = "#/settings/mydevices" }), "dismiss")
   await page.waitForFunction(() => location.hash === "#/settings/devices")
   assert.equal(await page.locator("#hub-name").inputValue(), "Navigation draft")
-  await withDialog("nav-accept", () => page.evaluate(() => { location.hash = "#/devices/clients" }), "accept")
+  await withDialog("nav-accept", () => page.evaluate(() => { location.hash = "#/settings/mydevices" }), "accept")
   await page.locator("[data-access-pane]").waitFor()
-  await page.goto(base + "/#/devices/hub"); await waitReady(page)
+  await page.goto(base + "/#/settings/devices"); await waitReady(page)
   check("Dirty route navigation can be declined without losing the editor, or accepted to open the clients page")
   await put({ display_name: "很长的共享Hub名称😀".repeat(5), purpose_note: "多段用途备注\n".repeat(20) })
   await page.reload(); await waitReady(page)
@@ -246,7 +246,7 @@ try {
     await page.setViewportSize({ width, height: 1000 })
     await page.goto(base + "/#/more")
     if (width === 320) { await page.locator('[data-more-nav="settings"]').click(); await page.locator('[data-settings-cat="devices"]').click(); await waitReady(page) }
-    else { await page.goto(base + "/#/devices/hub"); await waitReady(page) }
+    else { await page.goto(base + "/#/settings/devices"); await waitReady(page) }
     await edit()
     await page.locator("#hub-name").fill("长名称😀".repeat(10))
     await page.locator("#hub-note").fill("长段落 plain text ".repeat(20))
@@ -271,7 +271,7 @@ try {
   }
   const english = await browser.newContext({ locale: "en-US", viewport: { width: 320, height: 1000 } })
   const enPage = await english.newPage(); enPage.on("pageerror", (e) => errors.push(e.message))
-  await enPage.goto(base + "/auth/dev"); await enPage.goto(base + "/#/devices/hub"); await waitReady(enPage)
+  await enPage.goto(base + "/auth/dev"); await enPage.goto(base + "/#/settings/devices"); await waitReady(enPage)
   await enPage.waitForFunction(() => document.documentElement.lang === "en")
   await enPage.getByRole("button", { name: "Edit shared information", exact: true }).click()
   await enPage.evaluate(() => { const sizes = [...document.querySelectorAll("[data-hub-management], [data-hub-management] *")].map((el) => [el, parseFloat(getComputedStyle(el).fontSize)]); for (const [el, size] of sizes) el.style.fontSize = (size * 2) + "px" })

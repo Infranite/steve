@@ -222,7 +222,7 @@ async fn gmail_oauth_round_trip_creates_account_and_connection() {
         hd[header::LOCATION]
             .to_str()
             .expect("loc")
-            .starts_with("/#/accounts?error="),
+            .starts_with("/#/settings/connections/accounts?error="),
         "replayed state accepted"
     );
     // a second consent for the same mailbox reconnects the same connection
@@ -260,7 +260,10 @@ async fn callback_refuses_foreign_expired_unknown_and_denied() {
     };
     let err = |hd: &axum::http::HeaderMap| {
         let l = hd[header::LOCATION].to_str().expect("loc").to_string();
-        assert!(l.starts_with("/#/accounts?error="), "{l}");
+        assert!(
+            l.starts_with("/#/settings/connections/accounts?error="),
+            "{l}"
+        );
         let q = l.split_once("error=").expect("q").1.to_string();
         url::form_urlencoded::parse(q.as_bytes())
             .next()

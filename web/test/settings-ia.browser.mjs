@@ -1262,7 +1262,7 @@ try {
     }
   }
   {
-    const { ctx, page, errors, vaultInitCalls } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    const { ctx, page, errors, vaultInitCalls } = await openPage({ owner: true, wsRole: "member", width: 1512, hash: "/#/settings/vault", vaultInitialized: false })
     try {
       const enableCard = page.locator("[data-enable-vault]")
       await enableCard.waitFor()
@@ -1279,7 +1279,7 @@ try {
     }
   }
   {
-    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/vault", vaultInitialized: false })
+    const { ctx, page, errors } = await openPage({ owner: false, wsRole: "owner", width: 1512, hash: "/#/settings/vault", vaultInitialized: false })
     try {
       const enableCard = page.locator("[data-enable-vault]")
       await enableCard.waitFor()

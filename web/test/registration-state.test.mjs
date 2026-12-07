@@ -31,7 +31,6 @@ test("registrationGuidance renders actionable copy for every verify error_kind a
     "verify_upsert_rejected",
     "verify_missing_credentials",
     "verify_vault_unavailable",
-    "verify_failed",
   ]
   for (const kind of verifyKinds) {
     const gFeishu = registrationGuidance({ brand: "feishu", state: "credentials_saved", error_kind: kind, expires_at: 0 })

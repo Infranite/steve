@@ -176,7 +176,7 @@ const run = async ({ width, height, scheme }) => {
     await fits(); await shot("schedule-budget")
     await page.keyboard.press("Escape")
     // 信号 with nothing connected: what to do about it, and no filters over an empty page
-    await page.goto(base + "/test/fixtures/auto.html#/signals"); await page.locator("[data-sig-connect]").waitFor()
+    await page.goto(base + "/test/fixtures/auto.html#/auto/signals"); await page.locator("[data-sig-connect]").waitFor()
     assert.equal(await page.locator("[data-sig-search]").count(), 0)
     await fits(); await shot("signals-connect")
     // a failed signal: its long reason is two lines until you ask for the rest; the group header is just its count

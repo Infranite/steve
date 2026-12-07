@@ -31,9 +31,9 @@ const AREA_TO_DOMAIN: Record<string, DomainId> = {
 export const domainOfArea = (area: AreaId): DomainId => AREA_TO_DOMAIN[area] ?? "im"
 
 export const connectionHref = (id: string, focus?: DomainId): string =>
-  connectionHrefWithBase("#/integrations", id, focus)
+  connectionHrefWithBase("#/settings/connections", id, focus)
 
-/** Builds a connection detail hash under a specific base (`#/settings/myconn`, `#/settings/connections`, or `#/integrations`). */
+/** Builds a connection detail hash under a specific base (`#/settings/myconn` or `#/settings/connections`). */
 export const connectionHrefWithBase = (base: string, id: string, focus?: DomainId): string => {
   const clean = base.replace(/\/+$/, "")
   return `${clean}/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`

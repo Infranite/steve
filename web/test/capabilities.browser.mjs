@@ -6,7 +6,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 const base = process.env.STEVE_TEST_WEB || 'http://127.0.0.1:5195'
 const shots = process.env.STEVE_TEST_SHOTS; if (shots) mkdirSync(shots, { recursive: true })
 
-/* 能力 (#/capabilities) against a mocked Hub: the sidebar entry; MCP 服务器 with Steve · 内置 (always on, its tools
+/* 能力 (#/settings/caps) against a mocked Hub: the sidebar entry; MCP 服务器 with Steve · 内置 (always on, its tools
  * folded inside), connecting from outside (the address the Hub says, a token made once and put into the client's
  * configuration, the tools such a client gets) and the library with the Bots that use each server, chosen from the
  * card; 技能; A2A with a remote agent added by its card (read first, its skills shown, a key kept by name only) and
@@ -47,12 +47,12 @@ const run = async ({ width, height, scheme }) => {
   await page.addInitScript(() => { localStorage.setItem('steve-lang', 'zh-CN') })
   await page.goto(base + '/#/')
 
-  /* 能力 lives under 设置 (and legacy #/capabilities redirects to #/settings/caps) */
+  /* 能力 lives under 设置 */
   if (width >= 768) {
     await page.locator('[data-nav=settings]').click()
     await page.locator('[data-settings-cat=caps]').click()
   } else {
-    await page.goto(base + '/#/capabilities')
+    await page.goto(base + '/#/settings/caps')
   }
   await page.waitForFunction(() => location.hash === '#/settings/caps')
   await page.locator('[data-caps-page=mcp]').waitFor()

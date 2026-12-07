@@ -103,10 +103,10 @@ async function fixture({ runtimes = [legacy, runtime("fixture-runtime", "not_ins
     else return route.fulfill({ status: 404, json: {} })
     return route.fulfill({ json: data })
   })
-  f.open = async (hash = "#/devices/nodes/local/harness") => {
+  f.open = async (hash = "#/settings/mydevices/nodes/local/harness") => {
     await page.goto(base + "/" + hash)
-    await page.locator(hash.startsWith("#/devices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
-    if (hash.startsWith("#/devices")) {
+    await page.locator(hash.startsWith("#/settings/mydevices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
+    if (hash.startsWith("#/settings/mydevices")) {
       await page.locator("[data-node-harness-id], [data-node-harness-empty], [data-harness-section-toggle]").first().waitFor()
     }
   }
@@ -247,7 +247,7 @@ try {
     assert.equal(f.bots.find(b => b.id === "pi-bot").perm_mode, "full_access")
     assert.equal(f.bots.find(b => b.id === "pi-bot").model, "fixture-model")
 
-    await page.goto(base + "/#/devices/nodes/local/harness")
+    await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
     await card(page).locator('[data-harness-use="fixture-runtime"]').click()
     await page.locator("#new-goal").fill("Fixture conversation after runtime installation")
     assert.match(await page.locator('[data-select="new-bot"]').innerText(), /pi-bot/)

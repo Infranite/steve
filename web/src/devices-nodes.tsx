@@ -1,4 +1,4 @@
-/* Devices · Nodes (#/devices/nodes): every computer that runs sessions for this Hub, one card each, its own Node first.
+/* Devices · Nodes (#/settings/mydevices): every computer that runs sessions for this Hub, one card each, its own Node first.
  * A card leads with what needs doing (at most two lines), then four figures with their last hour: CPU load, memory,
  * network throughput and session tokens, and at the foot what its agents are doing and its harnesses.
  * The whole card opens the Node's page. Unpaired Nodes fold away under the cards. */

@@ -158,7 +158,6 @@ export default {
       verify_upsert_rejected: "The credentials were saved, but the connection could not be bound to this workspace.",
       verify_missing_credentials: "The locally saved app credentials are incomplete.",
       verify_vault_unavailable: "The local vault is temporarily unavailable, so the saved app credentials could not be read.",
-      verify_failed: "The app was created, but Steve couldn't connect to {{brand}} with it; the credentials are saved and you can retry.",
     },
     verifyHint: {
       verify_token_rejected: "If you just created the app, the credentials may still be propagating. Otherwise check in the {{brand}} Developer Console that the app is enabled and its secret has not been reset, then click “Retry connection check”.",
@@ -172,7 +171,6 @@ export default {
       verify_upsert_rejected: "Check existing connections or account ownership rules in this workspace, then click “Retry connection check”.",
       verify_missing_credentials: "Cancel this setup and start over, or reset the App Secret in the developer console and connect it with “Use an existing app”.",
       verify_vault_unavailable: "Your saved app credentials are still kept locally — do not cancel this setup. Unlock the vault, recover its key, allow keychain access, or wait for key rotation to finish, then click “Retry connection check”.",
-      verify_failed: "Your credentials are saved. Click “Retry connection check” to run the check again and show the exact reason.",
     },
   },
   feishu: {
