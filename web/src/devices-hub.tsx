@@ -39,41 +39,33 @@ export function HubOfflinePage() {
   return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:tab.hub")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
 }
 
-export function HubTab({ stacked = false }: { stacked?: boolean }) {
+export function HubTab() {
   const t = useT()
   const { access: v } = useDevices()
-  if (stacked) {
-    return (
-      <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
-        <div className="flex min-w-0 flex-col gap-4">
-          <HubCard route={v?.route ?? null} />
-          <HubMachine />
-          <RemoteNodes />
-        </div>
-        <Panel>
-          <Row
-            icon={<Tile I={LaptopIcon} />}
-            title={t("manage:hubDevices.ownNodesTitle")}
-            sub={t("manage:hubDevices.ownNodesSub")}
-            onClick={() => go("#/settings/mydevices")}
-            data-hub-own-nodes-link
-          >
-            <Chevron />
-          </Row>
-        </Panel>
-        {/* Phase 1 B4 slot: honest empty placeholder until the Hub admin list-all-nodes API lands. Zero fake rows. */}
-        <Section label={t("manage:hubDevices.allNodesTitle")} data-hub-all-nodes-slot>
-          <Blank>{t("manage:hubDevices.allNodesEmpty")}</Blank>
-        </Section>
-        <NodeDefaults />
-        <SignIn />
-      </div>
-    )
-  }
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]" data-devices-hub>
-      <div className="flex min-w-0 flex-col gap-4"><HubCard route={v?.route ?? null} /><HubMachine /></div>
-      <div className="flex min-w-0 flex-col gap-4"><RemoteNodes /><NodeDefaults /><SignIn /></div>
+    <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
+      <div className="flex min-w-0 flex-col gap-4">
+        <HubCard route={v?.route ?? null} />
+        <HubMachine />
+        <RemoteNodes />
+      </div>
+      <Panel>
+        <Row
+          icon={<Tile I={LaptopIcon} />}
+          title={t("manage:hubDevices.ownNodesTitle")}
+          sub={t("manage:hubDevices.ownNodesSub")}
+          onClick={() => go("#/settings/mydevices")}
+          data-hub-own-nodes-link
+        >
+          <Chevron />
+        </Row>
+      </Panel>
+      {/* Phase 1 B4 slot: honest empty placeholder until the Hub admin list-all-nodes API lands. Zero fake rows. */}
+      <Section label={t("manage:hubDevices.allNodesTitle")} data-hub-all-nodes-slot>
+        <Blank>{t("manage:hubDevices.allNodesEmpty")}</Blank>
+      </Section>
+      <NodeDefaults />
+      <SignIn />
     </div>
   )
 }

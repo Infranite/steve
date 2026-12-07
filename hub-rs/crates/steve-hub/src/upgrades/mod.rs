@@ -225,8 +225,6 @@ pub struct Capability {
     pub can_execute: bool,
     pub owner: bool,
     pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason_code: Option<CapabilityReasonCode>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -238,8 +236,6 @@ pub struct InstallView {
     pub release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_service: Option<steve_install::service::LegacyMacosServiceKind>,
 }
 
 impl InstallView {
@@ -249,20 +245,15 @@ impl InstallView {
             home: Some(install.home),
             release: install.release,
             repo: install.repo,
-            legacy_service: install.legacy_service,
         }
     }
 
-    pub fn redacted(
-        kind: install::InstallKind,
-        legacy_service: Option<steve_install::service::LegacyMacosServiceKind>,
-    ) -> Self {
+    pub fn redacted(kind: install::InstallKind) -> Self {
         Self {
             kind,
             home: None,
             release: None,
             repo: None,
-            legacy_service,
         }
     }
 }
@@ -295,12 +286,6 @@ pub enum OperationErrorCode {
     CommittedStartupFailed,
     DatabaseRecoveryRequired,
     RollbackFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CapabilityReasonCode {
-    LegacyMacosService,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -806,9 +791,6 @@ impl Updates {
     /// Why this page can't upgrade this installation itself; `None` when it can.
     pub fn execution_reason(&self) -> Option<String> {
         let install = self.install(&self.repo);
-        if install.kind == install::InstallKind::LegacyMacosService {
-            return install.reason();
-        }
         if self.managed {
             return self.blocked_reason.clone();
         }
@@ -1036,8 +1018,6 @@ impl Updates {
             "managed supervisor"
         };
         let execution_reason = self.execution_reason();
-        let reason_code = (kind == install::InstallKind::LegacyMacosService)
-            .then_some(CapabilityReasonCode::LegacyMacosService);
         Ok(UpdateStatus {
             repository: self.repository.clone(),
             current: CurrentVersions::current(self.current_hub.clone(), self.current_web.clone()),
@@ -1046,9 +1026,8 @@ impl Updates {
                 can_execute: execution_reason.is_none(),
                 owner: true,
                 reason: execution_reason.unwrap_or_else(|| ready.into()),
-                reason_code,
             },
-            install: InstallView::redacted(kind, install.legacy_service),
+            install: InstallView::redacted(kind),
             check: self.cached_check().map(|cached| cached.result),
             operation,
             history,
@@ -1067,7 +1046,7 @@ impl Updates {
         } else {
             // Paths, backup snapshots, live drain details, and raw diagnostic errors belong to the
             // instance owner only.
-            v.install = InstallView::redacted(install.kind, install.legacy_service);
+            v.install = InstallView::redacted(install.kind);
             v.backup = None;
             v.capability.reason = steve_i18n::t!("hub.upgrade.owner_only_reason");
             if let Some(op) = v.operation.as_mut() {
@@ -1081,15 +1060,6 @@ impl Updates {
     }
     /// `repo`: STEVE_REPO, where release scripts run from.
     pub fn install(&self, repo: &Path) -> install::Install {
-        #[cfg(target_os = "macos")]
-        let legacy_macos_service = if self.kind.is_none() {
-            runner::account_home()
-                .and_then(|uh| steve_install::service::detect_legacy_hub_launchd(&uh, &self.home))
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "macos"))]
-        let legacy_macos_service = None;
         let mut install = install::detect(&install::Probe {
             managed: self.managed,
             blocked: self.blocked_reason.is_some(),
@@ -1097,7 +1067,6 @@ impl Updates {
             exe: std::env::current_exe().ok(),
             repo,
             forced: std::env::var("STEVE_INSTALL_KIND").ok(),
-            legacy_macos_service,
         });
         if let Some(kind) = self.kind {
             install.kind = kind;

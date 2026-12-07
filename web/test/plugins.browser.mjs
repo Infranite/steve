@@ -811,7 +811,7 @@ try {
     })
 
     const q = theme === "dark" ? "?dark" : ""
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections`)
     await page.locator("[data-integrations-plugins]").waitFor()
     return { page, calls }
   }
@@ -883,7 +883,7 @@ try {
     )
 
     /* Platform-specific provider route surfaces installed plugin for that platform */
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/example`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/settings/connections/example`)
     await page.locator('[data-provider-page="example"] [data-provider-plugins]').waitFor()
     assert.equal(await page.locator('[data-provider-plugins] [data-integrations-plugin="bridge-im"]').count(), 1)
     await page.close()

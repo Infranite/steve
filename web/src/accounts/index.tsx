@@ -1,4 +1,4 @@
-/* 账号 (accounts-vault.md §8, prototype people.tsx AccountsView / AccountDetail): your and your company's accounts, grouped
+/* 账号 (accounts-vault.md §8): your and your company's accounts, grouped by system */
  * by system; connections to Steve with their health, capabilities, re-authorization, pause and disconnect. */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { PlugIcon, CloudIcon, CodeIcon, CalendarIcon, CreditCardIcon, GitPullRequestIcon, LockIcon, MailIcon, MessageSquareIcon, PhoneIcon, PlusIcon, RefreshCwIcon, KeyRoundIcon, WebhookIcon } from "lucide-react"
@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
-import { go, Page, Row, Meta, Empty, StatusDot, Panel, Section, Note, Blank, Notice, Pill, Tile, Chevron, Loading as Spin } from "@/ui"
+import { go, Row, Meta, Empty, StatusDot, Panel, Section, Note, Blank, Notice, Pill, Tile, Chevron, Loading as Spin } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { partyActor, resolveActor, type Actor } from "@/actor"
@@ -31,10 +31,10 @@ import { toggleSingleCap } from "@/integrations/connections-model"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
-const Loading = ({ title, back, embedded }: { title: string; back?: [string, string]; embedded?: boolean }) =>
-  embedded ? <SettingsFrame title={title} back={back} wide paneId="connections"><Spin /></SettingsFrame> : <Page title={title} back={back}><Spin /></Page>
-const Failed = ({ title, err, back, embedded }: { title: string; err: string; back?: [string, string]; embedded?: boolean }) =>
-  embedded ? <SettingsFrame title={title} back={back} wide paneId="connections"><Empty title={err} /></SettingsFrame> : <Page title={title} back={back}><Empty title={err} /></Page>
+const Loading = ({ title, back }: { title: string; back?: [string, string] }) =>
+  <SettingsFrame title={title} back={back} wide paneId="connections"><Spin /></SettingsFrame>
+const Failed = ({ title, err, back }: { title: string; err: string; back?: [string, string] }) =>
+  <SettingsFrame title={title} back={back} wide paneId="connections"><Empty title={err} /></SettingsFrame>
 
 const ACCOUNTS_PREVIEW_LIMIT = 5
 
@@ -181,39 +181,39 @@ function BySystem({ xs, empty, showOwner }: { xs: RAccount[]; empty: string; sho
   return <div className="flex flex-col gap-3">{groups.map(([n, g]) => <div key={n} data-system-group={n}><div className="mb-1.5 px-1 type-footnote text-muted-foreground">{n}</div><Panel>{g.map((a) => <AcctRow key={a.id} a={a} showOwner={showOwner} />)}</Panel></div>)}</div>
 }
 
-/** `#/accounts`, `#/accounts/:id`, `#/accounts/:id/reauth` (and redirected `#/settings/connections/accounts*`); `?error=…` is the OAuth callback's failure */
-export function AccountsRoute({ route, id, sub, embedded = false }: { route: string; id?: string; sub?: string; embedded?: boolean }) {
+/** `#/settings/connections/accounts`, `#/settings/connections/accounts/:id`, `#/settings/connections/accounts/:id/reauth`; `?error=…` is the OAuth callback's failure */
+export function AccountsRoute({ route, id, sub }: { route: string; id?: string; sub?: string }) {
   useEffect(() => {
     const m = /\?(.*)$/.exec(location.hash); if (!m || !route.includes("?")) return
     const err = new URLSearchParams(m[1]).get("error"); if (err) toast(err)
-    const base = location.hash.split("?")[0] || (embedded ? "#/settings/connections/accounts" : "#/accounts")
+    const base = location.hash.split("?")[0] || "#/settings/connections/accounts"
     history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
-  }, [route, embedded])
+  }, [route])
   /* `/reauth` (from the 待我决定 card) is consumed once: the page is re-entered without it, then the connection starts it */
   useEffect(() => {
     if (!id || sub !== "reauth") return
     reauthFor = id
-    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || ((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id)
+    const base = location.hash.split("?")[0].replace(/\/reauth$/, "") || ("#/settings/connections/accounts/" + id)
     history.replaceState(null, "", location.pathname + location.search + base)
     window.dispatchEvent(new HashChangeEvent("hashchange"))
-  }, [id, sub, embedded])
+  }, [id, sub])
   if (id && sub === "reauth") return null
-  return id ? <AccountDetail key={id} id={id} embedded={embedded} /> : <AccountsView embedded={embedded} />
+  return id ? <AccountDetail key={id} id={id} /> : <AccountsView />
 }
 let reauthFor: string | null = null
 
-function AccountsView({ embedded = false }: { embedded?: boolean }) {
+function AccountsView() {
   const t = useT()
-  const back: [string, string] | undefined = embedded ? ["#/settings/connections", t("manage:settings.catConnections")] : undefined
+  const back: [string, string] = ["#/settings/connections", t("manage:settings.catConnections")]
   const L = useHubQuery(["accounts", "list"], async () => {
     const [mine, company, rules, systems] = await Promise.all([accountsApi.accounts({ scope: "mine" }), accountsApi.accounts({ scope: "company" }), accountsApi.rules(), accountsApi.systems()])
     const adapters = await accountsApi.adapters().catch(() => [] as RAdapter[]) // no adapters: only "record an account"
     return { mine, company, rules, systems, adapters }
   }, { events: ["account_config", "connection"], refetchOnVisible: true })
   const [dlg, setDlg] = useState<{ k: "new" } | { k: "connect"; a: RAdapter } | null>(null)
-  if (L.loading) return <Loading title={t("accounts:page.title")} back={back} embedded={embedded} />
-  if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.error?.message ?? ""} back={back} embedded={embedded} />
+  if (L.loading) return <Loading title={t("accounts:page.title")} back={back} />
+  if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.error?.message ?? ""} back={back} />
   const { mine, company, rules, systems, adapters } = L.data
   const conn = mine.filter((a) => a.connection), rest = mine.filter((a) => !a.connection)
   const offer = adapters.filter((a) => a.auth === "oauth" || a.auth === "credential")
@@ -226,7 +226,7 @@ function AccountsView({ embedded = false }: { embedded?: boolean }) {
       </DropdownMenuContent></DropdownMenu></>
   const content = (
     <>
-      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go((embedded ? "#/settings/connections/accounts/" : "#/accounts/") + id) }} />}
+      {dlg?.k === "new" && <NewAccountDialog systems={systems} onClose={() => setDlg(null)} onDone={(id) => { setDlg(null); go("#/settings/connections/accounts/" + id) }} />}
       {dlg?.k === "connect" && <ConnectDialog adapter={dlg.a} onClose={() => setDlg(null)} />}
       <div className="flex flex-col gap-8">
         {/* no accounts at all: one line on where they come from, not three empty boxes with a note each */}
@@ -245,9 +245,7 @@ function AccountsView({ embedded = false }: { embedded?: boolean }) {
       </div>
     </>
   )
-  return embedded
-    ? <SettingsFrame title={t("accounts:page.title")} sub={t("accounts:page.sub")} back={back} actions={actionsNode} wide paneId="connections">{content}</SettingsFrame>
-    : <Page title={t("accounts:page.title")} sub={t("accounts:page.sub")} max={760} actions={actionsNode}>{content}</Page>
+  return <SettingsFrame title={t("accounts:page.title")} sub={t("accounts:page.sub")} back={back} actions={actionsNode} wide paneId="connections">{content}</SettingsFrame>
 }
 
 function MatchRules({ rules, onChange }: { rules: RMatchRule[]; onChange: () => void }) {
@@ -274,9 +272,9 @@ function MatchRules({ rules, onChange }: { rules: RMatchRule[]; onChange: () => 
 }
 
 /* ═════════ 账号详情 ═════════ */
-function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolean }) {
+function AccountDetail({ id }: { id: string }) {
   const t = useT()
-  const accountsListHref = embedded ? "#/settings/connections/accounts" : "#/accounts"
+  const accountsListHref = "#/settings/connections/accounts"
   const connIdRef = useRef<string | null | undefined>(undefined)
   const L = useHubQuery(["accounts", "detail", id], async () => {
     const a = await accountsApi.account(id)
@@ -302,8 +300,8 @@ function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolea
       onDone={() => { setDisconnectReq(null); void L.reload() }}
     />
   ) : null
-  if (L.loading) return <><Loading title={t("accounts:page.title")} back={[accountsListHref, t("accounts:page.title")]} embedded={embedded} />{disconnectModal}</>
-  if (L.error || !L.data) return <><Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={[accountsListHref, t("accounts:page.title")]} embedded={embedded} />{disconnectModal}</>
+  if (L.loading) return <><Loading title={t("accounts:page.title")} back={[accountsListHref, t("accounts:page.title")]} />{disconnectModal}</>
+  if (L.error || !L.data) return <><Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={[accountsListHref, t("accounts:page.title")]} />{disconnectModal}</>
   const { a, c, adapter } = L.data
   const mine = a.party.is_me || a.party.type === "org" || a.party.type === "team"
   const back: [string, string] = mine ? [accountsListHref, t("accounts:page.title")] : ["#/contacts/" + a.party.id, a.party.name]
@@ -348,9 +346,7 @@ function AccountDetail({ id, embedded = false }: { id: string; embedded?: boolea
   )
   return (
     <>
-      {embedded
-        ? <SettingsFrame title={a.display_name || a.handle} back={back} sub={subNode} actions={actionsNode} paneId="connections">{content}</SettingsFrame>
-        : <Page title={a.display_name || a.handle} back={back} max={680} sub={subNode} actions={actionsNode}>{content}</Page>}
+      <SettingsFrame title={a.display_name || a.handle} back={back} sub={subNode} actions={actionsNode} paneId="connections">{content}</SettingsFrame>
       {disconnectModal}
     </>
   )

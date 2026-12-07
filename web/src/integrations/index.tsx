@@ -19,7 +19,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
+import { go, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
 import { cn } from "cn"
 import { Trans } from "react-i18next"
 import { SettingsFrame } from "@/settings-shell"
@@ -34,8 +34,6 @@ import { ConnectDialog } from "@/accounts/dialogs"
 import { pluginsApi, type PluginsView } from "@/api/plugins"
 import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
 import {
-  connectionDetailHref,
-  filterInstalledProviderPlugins,
   findPluginEntry,
   installedProviderPlugins,
   isSharedCompanionUnconfigured,
@@ -51,7 +49,6 @@ import {
   integrationsApi,
   areaLabel,
   asAdapter,
-  connectionHref,
   domainLabel,
   installationsOf,
   type DomainId,
@@ -102,13 +99,12 @@ type PluginModal =
   | { kind: "connect"; storeId: string; pluginId: string }
   | { kind: "companion"; storeId: string; pluginId: string; thenConnect: boolean }
 
-/** #/integrations, #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
+/** #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
 export function IntegrationsRoute({
   id,
   sub,
   scope = "all",
-  baseHref = "#/integrations",
-  embedded = false,
+  baseHref = "#/settings/connections",
   title: titleProp,
   subtitle: subtitleProp,
   wsScope,
@@ -120,7 +116,6 @@ export function IntegrationsRoute({
   sub?: string
   scope?: ConnectionScope
   baseHref?: string
-  embedded?: boolean
   title?: string
   subtitle?: ReactNode
   wsScope?: string | null
@@ -144,16 +139,11 @@ export function IntegrationsRoute({
   const pluginsView = P.data ?? null
   const pluginOwner = Boolean(pluginsView?.owner)
   const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
-  const wrap = (children: ReactNode, titleOverride = pageTitle, wideOverride = true) =>
-    embedded ? (
-      <SettingsFrame title={titleOverride} sub={id ? undefined : subtitleProp} wsScope={id ? undefined : wsScope} back={back} wide={wideOverride} paneId={paneId}>
-        {children}
-      </SettingsFrame>
-    ) : (
-      <Page title={titleOverride} back={back} max={wideOverride ? 760 : 720}>
-        {children}
-      </Page>
-    )
+  const wrap = (children: ReactNode, titleOverride = pageTitle, wideOverride = true) => (
+    <SettingsFrame title={titleOverride} sub={id ? undefined : subtitleProp} wsScope={id ? undefined : wsScope} back={back} wide={wideOverride} paneId={paneId}>
+      {children}
+    </SettingsFrame>
+  )
 
   const openPluginConnect = (entry: PluginEntry) =>
     setPluginModal({ kind: "connect", storeId: entry.store.id, pluginId: entry.plugin.id })
@@ -185,7 +175,7 @@ export function IntegrationsRoute({
         onConnected={async (connectionId) => {
           setPluginModal(null)
           await Promise.all([L.reload(), P.reload()])
-          go(embedded ? connectionHrefWithBase(baseHref, connectionId) : connectionDetailHref(connectionId))
+          go(connectionHrefWithBase(baseHref, connectionId))
         }}
       />
     ) : pluginModal?.kind === "companion" && modalEntry?.plugin.installed?.companion ? (
@@ -240,7 +230,6 @@ export function IntegrationsRoute({
           plugins={pluginsView}
           scope={scope}
           baseHref={baseHref}
-          embedded={embedded}
           title={pageTitle}
           sub={subtitleProp}
           wsScope={wsScope}
@@ -267,7 +256,6 @@ export function IntegrationsRoute({
           focus={focus}
           x={L.data}
           reload={() => void L.reload()}
-          embedded={embedded}
           back={[baseHref, pageTitle]}
           paneId={paneId}
           onDisconnect={(req) => setLeave({ req, afterDone: () => go(baseHref) })}
@@ -297,7 +285,6 @@ export function IntegrationsRoute({
           pluginOwner={pluginOwner}
           baseHref={baseHref}
           backLabel={pageTitle}
-          embedded={embedded}
           paneId={paneId}
           onConnectPlugin={openPluginConnect}
           onConfigureCompanion={(e) => openPluginCompanion(e, true)}
@@ -339,7 +326,6 @@ function ConnectionsOverview({
   plugins,
   scope,
   baseHref,
-  embedded,
   title,
   sub,
   wsScope,
@@ -353,7 +339,6 @@ function ConnectionsOverview({
   plugins: PluginsView | null
   scope: ConnectionScope
   baseHref: string
-  embedded: boolean
   title: string
   sub?: ReactNode
   wsScope?: string | null
@@ -367,7 +352,7 @@ function ConnectionsOverview({
   const model = useMemo(() => buildConnectionsModel(x, scope), [x, scope])
   const installedProviders = useMemo(() => (scope === "mine" ? [] : installedProviderPlugins(plugins)), [plugins, scope])
   const detailHref = (cid: string, focus?: DomainId) =>
-    baseHref === "#/integrations" ? connectionHref(cid, focus) : connectionHrefWithBase(baseHref, cid, focus)
+    connectionHrefWithBase(baseHref, cid, focus)
   const [view, setView] = useState<"domain" | "account">("domain")
   const [query, setQuery] = useState("")
   const [domainFilter, setDomainFilter] = useState<DomainId | "all">("all")
@@ -763,14 +748,10 @@ function ConnectionsOverview({
       </div>
     </>
   )
-  return embedded ? (
+  return (
     <SettingsFrame title={title} sub={subNode} wsScope={wsScope} toolbar={toolbarNode} wide paneId={paneId}>
       {overviewBody}
     </SettingsFrame>
-  ) : (
-    <Page title={title} sub={subNode} toolbar={toolbarNode}>
-      {overviewBody}
-    </Page>
   )
 }
 
@@ -817,7 +798,7 @@ function FeishuPullQuietRow({ indented = false }: { indented?: boolean }) {
   )
 }
 
-function ConnectPickerDialog({ section, baseHref = "#/integrations", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
+function ConnectPickerDialog({ section, baseHref = "#/settings/connections", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
   const t = useT()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -979,15 +960,14 @@ function InstalledPluginsSection({
   )
 }
 
-/* ═════════ provider setup & management page (#/integrations/:provider) ═════════ */
+/* ═════════ provider setup & management page (#/settings/connections/:provider) ═════════ */
 function ProviderView({
   p,
   x,
   plugins,
   pluginOwner,
-  baseHref = "#/integrations",
+  baseHref = "#/settings/connections",
   backLabel,
-  embedded = false,
   paneId = "connections",
   onConnectPlugin,
   onConfigureCompanion,
@@ -999,7 +979,6 @@ function ProviderView({
   pluginOwner: boolean
   baseHref?: string
   backLabel?: string
-  embedded?: boolean
   paneId?: string
   onConnectPlugin: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
@@ -1143,10 +1122,8 @@ function ProviderView({
       </div>
     </>
   )
-  return embedded ? (
+  return (
     <SettingsFrame title={p.name} back={back} sub={subNode} paneId={paneId}>{body}</SettingsFrame>
-  ) : (
-    <Page title={p.name} back={back} max={720} sub={subNode}>{body}</Page>
   )
 }
 
@@ -1192,7 +1169,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
             data-way={a.id}
           >
             {a.auth === "managed" ? (
-              <Button size="sm" variant="outline" onClick={() => go("#/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
+              <Button size="sm" variant="outline" onClick={() => go("#/settings/connections/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
             ) : (
               <Button size="sm" variant="outline" onClick={() => onConnect(a)} data-way-go={a.id}><PlusIcon />{t("integrations:page.connect")}</Button>
             )}

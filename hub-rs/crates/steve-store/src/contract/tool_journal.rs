@@ -10,6 +10,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use steve_node_api::{ApiResult, Code, Digest, Error, NodeId, OperationId, Revision, ToolResult};
 
+const JOURNAL_VERSION: i64 = 2;
+
 pub struct Journal {
     db: Mutex<Connection>,
     _lock: File,
@@ -56,45 +58,39 @@ impl Journal {
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(internal)?;
-        if version > 2 {
+        if version > JOURNAL_VERSION {
             return Err(Error::new(Code::Unsupported, "newer tool journal"));
+        }
+        if version != JOURNAL_VERSION {
+            let has_calls: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'calls'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            if has_calls.is_some() {
+                tracing::warn!(
+                    old_version = version,
+                    target_version = JOURNAL_VERSION,
+                    "dropping incompatible tool journal table"
+                );
+                metrics::counter!("steve_tool_journal_resets_total").increment(1);
+                tx.execute_batch("DROP TABLE IF EXISTS calls;")
+                    .map_err(internal)?;
+            }
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS calls (key TEXT PRIMARY KEY, digest TEXT NOT NULL, operation TEXT NOT NULL,
                 node TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL, name TEXT NOT NULL,
                 catalog TEXT NOT NULL, deadline INTEGER NOT NULL, created INTEGER NOT NULL,
                 updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0);
-             UPDATE calls SET state='unknown' WHERE state='running';
-             PRAGMA user_version=2;",
-        ).map_err(internal)?;
-        if version == 1 {
-            tx.execute_batch(
-                "UPDATE calls SET result=json_set(result,'$.error',json_object(
-                   'code', CASE json_extract(result,'$.error.code')
-                       WHEN 'offline' THEN 'unavailable' WHEN 'denied' THEN 'forbidden'
-                       WHEN 'expired' THEN 'stale' WHEN 'downgrade' THEN 'invalid'
-                       WHEN 'busy' THEN 'busy' WHEN 'unsupported' THEN 'unsupported'
-                       WHEN 'stale' THEN 'stale' WHEN 'conflict' THEN 'conflict'
-                       WHEN 'exhausted' THEN 'exhausted' WHEN 'invalid' THEN 'invalid'
-                       WHEN 'outcome_unknown' THEN 'outcome_unknown' WHEN 'gap' THEN 'gap'
-                       WHEN 'unauthenticated' THEN 'unauthenticated' WHEN 'not_found' THEN 'not_found'
-                       WHEN 'too_large' THEN 'too_large' WHEN 'not_configured' THEN 'not_configured'
-                       WHEN 'rate_limited' THEN 'rate_limited' WHEN 'timeout' THEN 'timeout'
-                       WHEN 'incompatible' THEN 'incompatible' WHEN 'internal' THEN 'internal'
-                       ELSE 'internal' END,
-                   'retry',json_object('kind','never'),
-                   'reason',CASE json_extract(result,'$.error.code') WHEN 'downgrade' THEN 'node.downgrade' END,
-                   'params',json_patch(
-                       CASE WHEN json_extract(result,'$.error.operation') IS NULL THEN '{}' ELSE
-                           json_object('operation',json_extract(result,'$.error.operation')) END,
-                       CASE WHEN json_extract(result,'$.error.state') IS NULL THEN '{}' ELSE
-                           json_object('state',json_extract(result,'$.error.state')) END),
-                   'safe_detail',COALESCE(json_extract(result,'$.error.safe_detail'),'')))
-                 WHERE json_extract(result,'$.status')='failed'
-                   AND json_type(result,'$.error.retry')='text';",
-            )
+             UPDATE calls SET state='unknown' WHERE state='running';",
+        )
+        .map_err(internal)?;
+        tx.pragma_update(None, "user_version", JOURNAL_VERSION)
             .map_err(internal)?;
-        }
         tx.commit().map_err(internal)?;
         Ok(Self {
             db: Mutex::new(db),
@@ -206,151 +202,129 @@ fn find(db: &Connection, key: &str, digest: Option<&Digest>) -> ApiResult<Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use steve_node_api::{NodeReason, Retry};
 
-    #[test]
-    fn v1_tool_journal_migrates_legacy_retry_shapes_and_recovers_running() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("host-tools.sqlite3");
-        {
-            let db = Connection::open(&path).unwrap();
-            db.execute_batch(
-                "CREATE TABLE calls (
-                    key TEXT PRIMARY KEY, digest TEXT NOT NULL, operation TEXT NOT NULL,
-                    node TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL, name TEXT NOT NULL,
-                    catalog TEXT NOT NULL, deadline INTEGER NOT NULL, created INTEGER NOT NULL,
-                    updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT,
-                    cancel_requested INTEGER NOT NULL DEFAULT 0
-                 );
-                 PRAGMA user_version=1;",
+    fn seed_calls_table(path: &Path, version: i64, done_result: &str) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE calls (
+                key TEXT PRIMARY KEY, digest TEXT NOT NULL, operation TEXT NOT NULL,
+                node TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL, name TEXT NOT NULL,
+                catalog TEXT NOT NULL, deadline INTEGER NOT NULL, created INTEGER NOT NULL,
+                updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        let digest = Digest::sha256(b"d").to_string();
+        for (k, op, state, res) in [
+            ("k_done", "op_done", "done", Some(done_result)),
+            ("k_running", "op_run", "running", None),
+        ] {
+            db.execute(
+                "INSERT INTO calls(key,digest,operation,node,session,workspace,name,catalog,deadline,created,updated,state,result)
+                 VALUES (?1,?2,?3,'n1','s1','default','tool','cat_1',999,1,1,?4,?5)",
+                params![k, digest, op, state, res],
             )
             .unwrap();
-            let digest = Digest::sha256(b"d").to_string();
-            let cases = [
-                (
-                    "k_offline",
-                    "op_offline",
-                    "done",
-                    Some(
-                        r#"{"status":"failed","error":{"code":"offline","retry":"same_operation","operation":"op_offline","state":"unknown","safe_detail":"node away"}}"#,
-                    ),
-                ),
-                (
-                    "k_downgrade",
-                    "op_down",
-                    "done",
-                    Some(
-                        r#"{"status":"failed","error":{"code":"downgrade","retry":"never","safe_detail":"older"}}"#,
-                    ),
-                ),
-                (
-                    "k_denied",
-                    "op_den",
-                    "done",
-                    Some(
-                        r#"{"status":"failed","error":{"code":"denied","retry":"after_reconcile","safe_detail":"forbidden"}}"#,
-                    ),
-                ),
-                (
-                    "k_expired",
-                    "op_exp",
-                    "done",
-                    Some(
-                        r#"{"status":"failed","error":{"code":"expired","retry":"never","safe_detail":"late"}}"#,
-                    ),
-                ),
-                (
-                    "k_unknown_code",
-                    "op_unk",
-                    "done",
-                    Some(
-                        r#"{"status":"failed","error":{"code":"mystery","retry":"same_operation","safe_detail":null}}"#,
-                    ),
-                ),
-                ("k_running", "op_run", "running", None),
-            ];
-            for (k, op, state, res) in cases {
-                db.execute(
-                    "INSERT INTO calls(key,digest,operation,node,session,workspace,name,catalog,deadline,created,updated,state,result)
-                     VALUES (?1,?2,?3,'n1','s1','default','tool','cat_1',999,1,1,?4,?5)",
-                    params![k, digest, op, state, res],
-                )
-                .unwrap();
-            }
         }
+    }
+
+    #[test]
+    fn older_tool_journal_is_dropped_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-tools.sqlite3");
+        seed_calls_table(
+            &path,
+            1,
+            r#"{"status":"failed","error":{"code":"offline","retry":"same_operation","safe_detail":"node away"}}"#,
+        );
 
         let journal = Journal::open(dir.path()).unwrap();
+        assert!(journal.read("k_done", None).unwrap().is_none());
+        assert!(journal.read("k_running", None).unwrap().is_none());
 
-        let offline = journal.read("k_offline", None).unwrap().unwrap().result;
-        assert_eq!(
-            offline,
-            ToolResult::Failed {
-                error: Error::new(Code::Unavailable, "node away")
-                    .retry(Retry::Never)
-                    .with_param("operation", "op_offline")
-                    .with_param("state", "unknown")
-            }
+        let digest = Digest::sha256(b"fresh");
+        let op = OperationId::new("op_fresh").unwrap();
+        let node = NodeId::new("n1").unwrap();
+        let catalog = Revision::new("cat_1").unwrap();
+        assert!(
+            journal
+                .reserve(Intent {
+                    key: "k_fresh",
+                    digest: &digest,
+                    operation: &op,
+                    node: &node,
+                    holder: "s1",
+                    workspace: "default",
+                    name: "tool",
+                    catalog: &catalog,
+                    deadline: 999,
+                    at: 10,
+                })
+                .unwrap()
+                .is_none()
         );
-
-        let downgrade = journal.read("k_downgrade", None).unwrap().unwrap().result;
+        let saved = ToolResult::Failed {
+            error: Error::new(Code::Unavailable, "fresh failure"),
+        };
+        journal.complete("k_fresh", &saved, 11).unwrap();
         assert_eq!(
-            downgrade,
-            ToolResult::Failed {
-                error: NodeReason::downgrade("older")
-            }
+            journal.read("k_fresh", None).unwrap().unwrap().result,
+            saved
         );
-
-        let denied = journal.read("k_denied", None).unwrap().unwrap().result;
-        assert_eq!(
-            denied,
-            ToolResult::Failed {
-                error: Error::new(Code::Forbidden, "forbidden")
-            }
-        );
-
-        let expired = journal.read("k_expired", None).unwrap().unwrap().result;
-        assert_eq!(
-            expired,
-            ToolResult::Failed {
-                error: Error::new(Code::Stale, "late")
-            }
-        );
-
-        let unknown_code = journal
-            .read("k_unknown_code", None)
-            .unwrap()
-            .unwrap()
-            .result;
-        match unknown_code {
-            ToolResult::Failed { error } => {
-                assert_eq!(error.code, Code::Internal);
-                assert_eq!(error.retry, Retry::Never);
-                assert_eq!(error.safe_detail, "");
-            }
-            other => panic!("expected Failed, got {other:?}"),
-        }
-
-        let running = journal.read("k_running", None).unwrap().unwrap().result;
-        assert_eq!(
-            running,
-            ToolResult::Unknown {
-                operation: OperationId::new("op_run").unwrap(),
-            }
-        );
-
         drop(journal);
+
         let db = Connection::open(&path).unwrap();
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, JOURNAL_VERSION);
         drop(db);
 
-        // Reopening at v2 is idempotent and preserves migrated errors.
         let journal2 = Journal::open(dir.path()).unwrap();
         assert_eq!(
-            journal2.read("k_offline", None).unwrap().unwrap().result,
-            offline
+            journal2.read("k_fresh", None).unwrap().unwrap().result,
+            saved
         );
+    }
+
+    #[test]
+    fn current_tool_journal_recovers_running_and_preserves_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-tools.sqlite3");
+        let saved = ToolResult::Failed {
+            error: Error::new(Code::Unavailable, "node away"),
+        };
+        let done_json = serde_json::to_string(&saved).unwrap();
+        seed_calls_table(&path, JOURNAL_VERSION, &done_json);
+
+        let journal = Journal::open(dir.path()).unwrap();
+        assert_eq!(journal.read("k_done", None).unwrap().unwrap().result, saved);
+        assert_eq!(
+            journal.read("k_running", None).unwrap().unwrap().result,
+            ToolResult::Unknown {
+                operation: OperationId::new("op_run").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn newer_tool_journal_returns_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-tools.sqlite3");
+        seed_calls_table(&path, JOURNAL_VERSION + 1, "{}");
+
+        let err = match Journal::open(dir.path()) {
+            Ok(_) => panic!("expected newer journal error"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, Code::Unsupported);
+
+        let db = Connection::open(&path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

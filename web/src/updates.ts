@@ -1,7 +1,7 @@
 import type { SnapshotId } from "./gen"
 import { hubUrl } from "@/hub"
 import { modReq } from "@/api"
-import type { CapabilityReasonCode, Health, Install } from "@/upgrade-guide"
+import type { Health, Install } from "@/upgrade-guide"
 import { t } from "@/i18n"
 
 import { formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, readableVersion, shortVersion, BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels } from "@/version-label"
@@ -21,7 +21,7 @@ export type UpdateOperationSource = "in_app" | "terminal_deploy"
 export type UpdateOperation = { id: string; idempotency_key: string; version: string; phase: UpdatePhase; created_at: number; updated_at: number; requested_by: string; approved_by?: string | null; approved_at?: number | null; error: string | null; error_code?: UpdateErrorCode | null; previous: string | null; previous_version?: string | null; target: string | null; source?: UpdateOperationSource; runner?: { kind: string; log?: string | null } | null; backup_snapshot?: SnapshotId | null; progress?: UpdateProgress; drain?: UpdateDrain }
 /** The verified pre-upgrade snapshot and its repository. */
 export type UpdateBackup = { snapshot_id: SnapshotId | null; dir: string }
-export type UpdateState = { repository: string; current: { hub: string; web: string; build_commit?: string | null; build_channel?: string | null }; capability: { managed: boolean; can_execute: boolean; reason: string; reason_code?: CapabilityReasonCode | null; owner?: boolean }; check: UpdateCheck | null; operation: UpdateOperation | null; history?: UpdateOperation[]; install?: Install; backup?: UpdateBackup | null }
+export type UpdateState = { repository: string; current: { hub: string; web: string; build_commit?: string | null; build_channel?: string | null }; capability: { managed: boolean; can_execute: boolean; reason: string; owner?: boolean }; check: UpdateCheck | null; operation: UpdateOperation | null; history?: UpdateOperation[]; install?: Install; backup?: UpdateBackup | null }
 export const updates = {
   status: () => modReq<UpdateState>("GET", "/updates", undefined, AbortSignal.timeout(8000)),
   check: () => modReq<UpdateCheck>("POST", "/updates/check", {}, AbortSignal.timeout(30_000)),

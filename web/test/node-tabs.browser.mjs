@@ -194,14 +194,16 @@ await page.route("**/*", async (route) => {
   if (p === "/api/node-context") return json(route, { owner_context: "off" })
   if (p === "/api/node-tags") return json(route, { tags: { "n-auth": ["mac"] } })
   if (p === "/api/access") return json(route, { tokens: [], clients: [], current: null })
+  if (p === "/api/vault/status") return json(route, { initialized: false })
+  if (p === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: HUB, web_version: HUB })
   return json(route, {}, 404)
 })
 
 try {
   // 1. Multi-Node list stays separate from single-Node detail
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
   await page.locator('[data-node-row="n-auth"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/n-auth")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-auth")
   await page.locator('[data-node-panel="overview"]').waitFor()
 
   // 2. Needs-attention actions pinned at top of Overview; internal fingerprint/raw state NOT exposed here
@@ -228,7 +230,7 @@ try {
   ]
   for (const [tab, marker] of expectedPanels) {
     await page.locator(`[data-node-tab="${tab}"]`).click()
-    const wantHash = tab === "overview" ? "#/devices/nodes/n-auth" : `#/devices/nodes/n-auth/${tab}`
+    const wantHash = tab === "overview" ? "#/settings/mydevices/nodes/n-auth" : `#/settings/mydevices/nodes/n-auth/${tab}`
     await page.waitForFunction((h) => location.hash === h, wantHash)
     await page.locator(`[data-node-panel="${tab}"]`).waitFor()
     await page.locator(marker).waitFor()
@@ -236,10 +238,10 @@ try {
 
   // 5. URL tab state survives a full reload and direct deep link
   await page.locator('[data-node-tab="diagnostics"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/n-auth/diagnostics")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-auth/diagnostics")
   await page.reload()
   await page.locator('[data-node-panel="diagnostics"]').waitFor()
-  assert.equal(await page.evaluate(() => location.hash), "#/devices/nodes/n-auth/diagnostics")
+  assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices/nodes/n-auth/diagnostics")
   // Raw JSON stays collapsed until explicitly opened
   assert.equal(await page.locator('[data-node-raw-state] details').evaluate((el) => el.open), false)
   await page.locator("[data-node-raw-toggle]").click()
@@ -247,21 +249,21 @@ try {
   await page.locator(`[data-node-fingerprint="${FP}"]`).waitFor()
 
   // Direct link to Version tab + unknown tab fallback to overview
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/n-auth/version")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-auth/version")
   await page.locator('[data-node-panel="version"]').waitFor()
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/n-auth/not-a-tab")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-auth/not-a-tab")
   await page.locator('[data-node-panel="overview"]').waitFor()
 
   // 6. Offline Node puts human reason on Overview and raw link error in Diagnostics
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/n-offline")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-offline")
   await page.locator('[data-node-offline-reason="unreachable"]').waitFor()
   assert.equal(await page.locator("[data-node-link-error]").count(), 0, "raw link error stays off Overview")
   await page.locator('[data-node-action="offline"] [data-node-action-goto="diagnostics"]').click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes/n-offline/diagnostics")
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-offline/diagnostics")
   await page.locator("[data-node-link-error]").getByText("connection refused: tcp connect").waitFor()
 
   // 6b. Upgrade-only Node shows single upgradeRequired prompt on Overview and Harness tab without probe failure
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/n-stale")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-stale")
   await page.locator('[data-node-action="upgradeRequired"]').waitFor()
   assert.equal(await page.locator('[data-node-action="harnessProbeFailed"]').count(), 0)
   await page.locator('[data-node-tab="harness"]').click()
