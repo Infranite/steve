@@ -562,7 +562,7 @@ impl Channels {
                     }
                     return Ok(InboundWriteStage::Duplicate(inbound));
                 }
-                ch.supersede_on_owner_message(&ws_owned, &conn_owned, &inbound, &msg, now)?;
+                ch.supersede_on_inbound_message(&ws_owned, &conn_owned, &inbound, &msg, now)?;
                 // a sender known only by an id: the name job looks them up soon (crate::names)
                 if steve_modules::accounts::looks_like_handle(&written.sender_name)
                     && !msg.sender.is_bot
@@ -856,7 +856,7 @@ impl Channels {
         }
     }
 
-    fn supersede_on_owner_message(
+    fn supersede_on_inbound_message(
         &self,
         ws: &str,
         conn: &str,
@@ -866,8 +866,8 @@ impl Channels {
     ) -> ChannelResult<()> {
         // Messages created before the connection was enabled (`History::Before`) predate any live
         // drafts or hand-off cards; skip supersession before touching the store (#939).
-        // `History::Backfill` and `History::Late` owner messages were written after `enabled_at`
-        // (e.g. reconnect gap repair or delayed delivery) and must still supersede older live
+        // `History::Backfill` and `History::Late` messages were written after `enabled_at`
+        // (e.g. reconnect gap repair or delayed delivery) and must still evaluate older live
         // drafts/ask cards via the indexed read-before-write path so stale cards cannot linger.
         if matches!(inbound.history, Some(History::Before)) {
             crate::presence::record_supersession_metric(
@@ -878,20 +878,55 @@ impl Channels {
             return Ok(());
         }
         let store = self.store();
-        // your own words in a space where your own account speaks: what Steve still has waiting to
-        // say for you about an older message you are now there for is stale
-        // (crate::presence::supersede). Not where a bot speaks (its hand-offs stay), not a bot
-        // account's own words, not another assistant's automatic reply on your account.
-        if inbound.next == Next::Record(crate::arbiter::LABEL_AUTOMATED) {
+        // Your own words or a peer's immediate follow-up in a group where your own account speaks
+        // can supersede older drafts/ask cards (`crate::presence::supersede`). Not where a bot
+        // speaks (its hand-offs stay), not Steve's own echo, and not another assistant's automatic
+        // reply on your account.
+        if inbound.next == Next::Record(crate::arbiter::LABEL_AUTOMATED)
+            || inbound.next == Next::Record(LABEL_ECHO)
+        {
             return Ok(());
         }
-        let should_supersede = store.read(|r| -> ChannelResult<bool> {
-            let yours = inbound.from_owner
-                || (inbound.next == Next::Own
-                    && spaces::channel_settings(r, ws, conn)?.is_some_and(|s| s.mode == Mode::Own));
-            Ok(yours && spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn))?)
-        })?;
-        if should_supersede {
+        let caller = store.read(
+            |r| -> ChannelResult<Option<crate::presence::SupersedeCaller>> {
+                let yours = inbound.from_owner
+                    || (inbound.next == Next::Own
+                        && spaces::channel_settings(r, ws, conn)?
+                            .is_some_and(|s| s.mode == Mode::Own));
+                if !spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn))? {
+                    return Ok(None);
+                }
+                if yours {
+                    return Ok(Some(crate::presence::SupersedeCaller::OwnerMessage));
+                }
+                if inbound.next == Next::Own || msg.sender.is_bot {
+                    return Ok(None);
+                }
+                // A non-owner follow-up right after the owner spoke in a group may satisfy
+                // `presence::about`'s `answered_back` branch for an earlier open draft/ask card.
+                // Check cheaply on the read snapshot before entering `supersede_store`.
+                let is_group = steve_store::channel_spaces::rows::get(r, &inbound.space_id)?
+                    .is_some_and(|s| s.kind != "dm");
+                if !is_group {
+                    return Ok(None);
+                }
+                let from = msg.created.saturating_sub(crate::presence::OWNER_LIVE_MS);
+                let to = msg.created.saturating_sub(1);
+                if to < from || !crate::presence::you_spoke(r, ws, &inbound.space_id, from, to)? {
+                    return Ok(None);
+                }
+                if !crate::presence::has_pending_supersession(
+                    r,
+                    ws,
+                    &inbound.space_id,
+                    msg.created,
+                )? {
+                    return Ok(None);
+                }
+                Ok(Some(crate::presence::SupersedeCaller::PeerFollowUp))
+            },
+        )?;
+        if let Some(caller) = caller {
             let (sid, mid, before) = (
                 inbound.space_id.clone(),
                 inbound.message_id.clone(),
@@ -908,11 +943,20 @@ impl Channels {
                 what,
                 crate::presence::BY_YOU,
                 &mid,
-                crate::presence::SupersedeCaller::OwnerMessage,
+                caller,
             ) {
                 Ok(0) => {}
-                Ok(n) => tracing::info!(space = sid, closed = n, "you answered: cards superseded"),
-                Err(e) => tracing::warn!(space = sid, "you answered: cards not superseded: {e}"),
+                Ok(n) => tracing::info!(
+                    space = sid,
+                    caller = caller.code(),
+                    closed = n,
+                    "cards superseded"
+                ),
+                Err(e) => tracing::warn!(
+                    space = sid,
+                    caller = caller.code(),
+                    "cards not superseded: {e}"
+                ),
             }
         }
         Ok(())
