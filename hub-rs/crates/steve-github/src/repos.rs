@@ -58,6 +58,8 @@ pub struct Settings {
     /// `all|unlinked|external`.
     pub pr_review_scope: String,
     pub issue_triage: bool,
+    pub auto_review_merge: bool,
+    pub reviewer_bot_id: Option<String>,
     /// Optional owner-declared required/gate check names (unioned with GitHub branch rulesets /
     /// branch protection when filtering CI failure proposals).
     pub required_checks: Vec<String>,
@@ -68,8 +70,14 @@ const ENUMS: [(&str, &[&str]); 3] = [
     ("ci_fail", &["supplement", "signal"]),
     ("pr_review_scope", &["all", "unlinked", "external"]),
 ];
-const BOOLS: [&str; 3] = ["delete_branch", "pr_review", "issue_triage"];
+const BOOLS: [&str; 4] = [
+    "delete_branch",
+    "pr_review",
+    "issue_triage",
+    "auto_review_merge",
+];
 const REQUIRED_CHECKS_KEY: &str = "required_checks";
+const REVIEWER_BOT_ID_KEY: &str = "reviewer_bot_id";
 
 fn parse_required_checks(v: &Value) -> Option<Vec<String>> {
     let arr = v.as_array()?;
@@ -104,6 +112,11 @@ impl Settings {
                 .unwrap_or(d)
                 .to_string()
         };
+        let reviewer_bot_id = v[REVIEWER_BOT_ID_KEY]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             merge_method: e("merge_method", "squash"),
             delete_branch: v["delete_branch"].as_bool().unwrap_or(true),
@@ -111,6 +124,8 @@ impl Settings {
             pr_review: v["pr_review"].as_bool().unwrap_or(false),
             pr_review_scope: e("pr_review_scope", "all"),
             issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
+            auto_review_merge: v["auto_review_merge"].as_bool().unwrap_or(false),
+            reviewer_bot_id,
             required_checks: parse_required_checks(&v[REQUIRED_CHECKS_KEY]).unwrap_or_default(),
         }
     }
@@ -121,6 +136,8 @@ impl Settings {
             "ci_fail": self.ci_fail,
             "pr_review": self.pr_review, "pr_review_scope": self.pr_review_scope,
             "issue_triage": self.issue_triage,
+            "auto_review_merge": self.auto_review_merge,
+            "reviewer_bot_id": self.reviewer_bot_id,
             "required_checks": self.required_checks,
         })
     }
@@ -133,6 +150,21 @@ impl Settings {
             if k == REQUIRED_CHECKS_KEY {
                 if let Some(list) = parse_required_checks(v) {
                     out[k] = json!(list);
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
+                continue;
+            }
+            if k == REVIEWER_BOT_ID_KEY {
+                if v.is_null() {
+                    out[k] = Value::Null;
+                } else if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    out[k] = if trimmed.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(trimmed)
+                    };
                 } else {
                     bad.push(format!("settings.{k}"));
                 }
@@ -239,6 +271,9 @@ pub fn pr_out(
     p: &PrRow,
 ) -> steve_store::Result<Value> {
     let rows = steve_store::github::checks_for_sha(c, &repo.id, &p.head_sha)?;
+    let pipeline = steve_store::change_requests::ChangeRequests(c)
+        .get(&p.workspace_id, &p.id)?
+        .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
     let checks: Vec<Value> = latest_checks(&rows)
         .into_iter()
         .map(|k| json!({"name": k.name, "state": check_state(k), "url": k.url, "job_id": k.job_id}))
@@ -254,6 +289,7 @@ pub fn pr_out(
         "checks_state": p.checks_state, "checks": checks, "review_state": p.review_state,
         "mergeable": p.mergeable, "item": item, "link_source": p.link_source,
         "opened_by": p.opened_by, "updated": p.updated,
+        "pipeline": pipeline,
     }))
 }
 
@@ -1202,7 +1238,15 @@ pub fn patch_repo_tx(
         r.project_id = project.clone();
     }
     if let Some(m) = &p.settings {
-        r.settings = Settings::patched(&r.settings, m)?;
+        let next_settings = Settings::patched(&r.settings, m)?;
+        if let Some(bot_id) = next_settings[REVIEWER_BOT_ID_KEY]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            && !matches!(steve_store::BotRows(tx).local(ws, bot_id)?, Some((_, true)))
+        {
+            return Err(ApiError::Invalid(vec!["settings.reviewer_bot_id".into()]).into());
+        }
+        r.settings = next_settings;
     }
     let was_enabled = r.enabled;
     if let Some(e) = p.enabled {
@@ -1287,6 +1331,7 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         )
         .route("/github/repos/{id}/sync", post(sync_now))
         .route("/github/prs", get(prs))
+        .route("/github/prs/{id}/timeline", get(pr_timeline))
         .route("/github/prs/{id}/merge", post(crate::accept::request_merge))
         .route(
             "/github/items/{id}/delivery",
@@ -1380,6 +1425,33 @@ async fn prs(
     Query(q): Query<ListQuery>,
 ) -> VaultResult<Json<Value>> {
     Ok(Json(gh.prs_out(&who, &q)?))
+}
+
+async fn pr_timeline(
+    Extension(gh): Extension<GitHub>,
+    who: Caller,
+    Path(id): Path<String>,
+) -> VaultResult<Json<steve_types::ChangeRequestTimelineResponse>> {
+    let ws = who.ws.clone();
+    let payload = gh
+        .store()
+        .read::<_, steve_store::StoreError>(|r| {
+            let Some(pr) = steve_store::github::pr_get(r, &id)?.filter(|p| p.workspace_id == ws)
+            else {
+                return Ok(None);
+            };
+            let mut repo = steve_store::change_requests::ChangeRequests(r);
+            let state = repo
+                .get(&ws, &pr.id)?
+                .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
+            let timeline = repo.timeline(&ws, &pr.id)?;
+            Ok(Some(steve_types::ChangeRequestTimelineResponse {
+                state,
+                timeline,
+            }))
+        })?
+        .ok_or_else(|| ApiError::not_found("PR"))?;
+    Ok(Json(payload))
 }
 
 async fn issues(

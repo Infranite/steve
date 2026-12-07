@@ -71,6 +71,7 @@ pub mod alarms;
 pub mod api;
 pub mod bots;
 pub mod budget;
+pub mod change_request;
 mod claim;
 pub mod corrections;
 pub mod cron;
@@ -125,7 +126,8 @@ pub use link::ItemFinder;
 pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
 pub use ports::{
-    Core, ItemCandidateRequest, ItemRequest, ScheduleGate, ScheduleGuard, SupplementError,
+    Core, EscalationDecisionRequest, ItemCandidateRequest, ItemRequest, ItemSummary, ScheduleGate,
+    ScheduleGuard, SupplementError,
 };
 pub use scheduler::Scheduler;
 
@@ -175,6 +177,8 @@ pub struct FlowCx {
     pub alarms: alarms::AlarmSources,
     /// Pre-start guards checked before starting a schedule run.
     pub schedule_guards: Vec<Arc<dyn ScheduleGuard>>,
+    /// Hosting platform adapters registered for change-request automation.
+    pub change_request_hosts: change_request::ChangeRequestHosts,
     wake: Arc<Notify>,
     followup_wake: Arc<Notify>,
     pub(crate) alarm_wake: Arc<Notify>,
@@ -340,6 +344,7 @@ pub struct FlowSetup {
     finders: link::ItemFinders,
     alarms: alarms::AlarmSources,
     schedule_guards: Vec<Arc<dyn ScheduleGuard>>,
+    change_request_hosts: change_request::ChangeRequestHosts,
     wake: Arc<Notify>,
     followup_wake: Arc<Notify>,
     tx: mpsc::UnboundedSender<Followup>,
@@ -359,6 +364,7 @@ impl FlowSetup {
             finders: link::ItemFinders::default(),
             alarms: alarms::AlarmSources::default(),
             schedule_guards: Vec::new(),
+            change_request_hosts: change_request::ChangeRequestHosts::default(),
             wake: Arc::new(Notify::new()),
             followup_wake: Arc::new(Notify::new()),
             tx,
@@ -394,6 +400,10 @@ impl FlowSetup {
                 self.followup_wake.clone(),
             )),
         );
+        r.decision(
+            change_request::ESCALATION_SUBJECT_TYPE,
+            Box::new(decisions::ChangeRequestDecisions::new(self.clock.clone())),
+        );
     }
 
     /// Registers a node kind (`script`, `cmd`, `http`, `bot`, plugin kinds); replaces a built-in of
@@ -428,6 +438,12 @@ impl FlowSetup {
         self
     }
 
+    /// Registers a hosting platform plugin for automated change-request review & merge.
+    pub fn change_request_host(mut self, h: Arc<dyn change_request::ChangeRequestHost>) -> Self {
+        self.change_request_hosts.add(h);
+        self
+    }
+
     /// Registers an event source (its `id()` is the `connections.adapter` it serves).
     pub fn event_adapter(mut self, a: Arc<dyn EventAdapter>) -> Self {
         self.events.add(a);
@@ -457,6 +473,7 @@ impl FlowSetup {
             signals: signals::SignalDebounce::default(),
             alarms: self.alarms,
             schedule_guards: self.schedule_guards,
+            change_request_hosts: self.change_request_hosts,
             wake: self.wake,
             followup_wake: self.followup_wake,
             alarm_wake: Arc::new(Notify::new()),

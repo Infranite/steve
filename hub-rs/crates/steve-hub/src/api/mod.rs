@@ -789,6 +789,7 @@ pub(crate) enum Noun {
     File,
     Project,
     Bot,
+    Skill,
 }
 
 impl Noun {
@@ -802,6 +803,7 @@ impl Noun {
             Noun::File => steve_i18n::t!("hub.not_found.file"),
             Noun::Project => steve_i18n::t!("hub.not_found.project"),
             Noun::Bot => steve_i18n::t!("hub.not_found.bot"),
+            Noun::Skill => steve_i18n::t!("hub.not_found.skill"),
         }
     }
 }
@@ -820,6 +822,15 @@ pub(crate) fn own_bot(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
         Ok(())
     } else {
         Err(BackendError::not_found(Noun::Bot.missing()))
+    }
+}
+
+/// `ownSkill(id)`: the skill must exist in the current workspace.
+pub(crate) fn own_skill(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
+    if r.skill_in_workspace(id, ws)? {
+        Ok(())
+    } else {
+        Err(BackendError::not_found(Noun::Skill.missing()))
     }
 }
 

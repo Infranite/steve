@@ -95,3 +95,7 @@ required-features = ["fake"]
 [[test]]
 name = "b46_ci_triage"
 required-features = ["fake"]
+
+[[test]]
+name = "pr_review_merge"
+required-features = ["fake"]

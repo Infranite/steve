@@ -115,6 +115,8 @@ pub struct CreateItem {
     pub excluded_bots: Vec<String>,
     /// `None`: not given (the bot's default project); `Some(None)`: explicitly no project.
     pub project: Option<Option<String>>,
+    /// Optional git branch to reuse or bind on the item's worktree (e.g., existing PR branch for rework).
+    pub branch: Option<String>,
     /// `[label, kind]`, e.g. `["对话", ItemSourceKind::Chat]`; `None` keeps `["对话", ItemSourceKind::Chat]`.
     pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
@@ -163,6 +165,7 @@ impl CreateItem {
             required_specialties: Vec::new(),
             excluded_bots: Vec::new(),
             project: None,
+            branch: None,
             source: None,
             parent: None,
             tag_ids: Vec::new(),
@@ -194,6 +197,7 @@ pub(crate) struct MaterializeItemSpec {
     pub required_specialties: Vec<String>,
     pub excluded_bots: Vec<String>,
     pub project: Option<Option<String>>,
+    pub branch: Option<String>,
     pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
     pub tag_ids: Vec<String>,
@@ -868,6 +872,39 @@ impl Core {
                 && row.decision_id.as_deref() == Some(d.id.as_str())
                 && matches!(row.status.as_str(), "failed" | "unknown")
         }))
+    }
+
+    /// Opens an owner decision card on behalf of an automated flow escalation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_flow_escalation_decision(
+        &self,
+        ws: &str,
+        subject_type: &str,
+        subject_id: &str,
+        item_id: Option<&str>,
+        question: &str,
+        draft: &str,
+        options: Vec<String>,
+    ) -> Result<String> {
+        let store = self.store().store().clone();
+        let d = store.write(|w| {
+            steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                workspace_id: ws.into(),
+                kind: "ask".into(),
+                subject_type: subject_type.into(),
+                subject_id: subject_id.into(),
+                item_id: item_id.map(str::to_string),
+                session_id: None,
+                question: question.into(),
+                draft: Some(draft.into()),
+                options: Some(options),
+                requested_by: "steve".into(),
+                question_template: None,
+                source: Some(steve_store::DecisionSource::Record),
+                wait: None,
+            })
+        })?;
+        Ok(d.id)
     }
 
     /// Settles an open owner decision on behalf of「替我审批」using the dedicated system actor,
@@ -2395,12 +2432,19 @@ impl Tx<'_> {
                 origin: spec.origin.clone(),
             },
         )?;
-        if spec.accept_auto
+        let branch_patch = spec
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned);
+        if (spec.accept_auto || branch_patch.is_some())
             && let Some(patched) = steve_store::item_patch_in(
                 w,
                 &item.id,
                 &steve_store::ItemPatch {
-                    accept_mode: Some(Some("auto".into())),
+                    accept_mode: spec.accept_auto.then(|| Some("auto".into())),
+                    branch: branch_patch.map(Some),
                     ..Default::default()
                 },
             )?
@@ -2545,6 +2589,7 @@ impl Tx<'_> {
                 required_specialties: spec.required_specialties.clone(),
                 excluded_bots: spec.excluded_bots.clone(),
                 project: Some(mat.item.project_id.clone()),
+                branch: spec.branch.clone(),
                 source: spec.source.clone(),
                 parent: spec.parent.clone(),
                 tag_ids: spec.tag_ids.clone(),
@@ -2612,6 +2657,7 @@ impl Tx<'_> {
             required_specialties: n.required_specialties,
             excluded_bots: n.excluded_bots,
             project: n.project,
+            branch: n.branch,
             source: n.source,
             parent: n.parent,
             tag_ids: n.tag_ids,
@@ -4109,6 +4155,7 @@ impl Tx<'_> {
                 s,
                 &item,
                 summary,
+                result,
                 outputs,
                 checks,
                 unfinished,
@@ -4123,12 +4170,23 @@ impl Tx<'_> {
         s: &Session,
         item: &Item,
         summary: &str,
+        result: Option<&Value>,
         outputs: &[Output],
         checks: &[Check],
         unfinished: &[String],
         design_report: Option<(String, i64)>,
     ) -> Result<()> {
         let item_id = item.id.as_str();
+        self.db().store().write(|w| {
+            steve_store::item_delivery::record_payload(
+                w,
+                item_id,
+                item.cycle,
+                summary,
+                result,
+                crate::util::now(),
+            )
+        })?;
         /* a new delivery also replaces an older one still waiting for acceptance */
         supersede(
             self.db(),
@@ -6157,6 +6215,7 @@ impl Tx<'_> {
                                     required_specialties: Vec::new(),
                                     excluded_bots: Vec::new(),
                                     project: Some(before.project_id.clone()),
+                                    branch: None,
                                     source: None,
                                     parent: None,
                                     tag_ids: Vec::new(),
@@ -6625,6 +6684,7 @@ impl Tx<'_> {
                         row.candidate.project_id.clone(),
                         row.candidate.explicit_no_project,
                     ),
+                    branch: None,
                     source: Some(row.candidate.source.clone()),
                     parent: None,
                     tag_ids: row.candidate.tags.clone(),
@@ -8498,6 +8558,7 @@ impl Tx<'_> {
             required_specialties: vec![],
             excluded_bots: vec![],
             project: Some(parent.as_ref().and_then(|p| p.project_id.clone())),
+            branch: None,
             source: Some(("派生".into(), steve_types::ItemSourceKind::Fork)),
             parent: Some(Parent {
                 item: Some(s.item_id.clone()),

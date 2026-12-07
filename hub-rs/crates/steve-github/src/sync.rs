@@ -2191,6 +2191,67 @@ impl GitHub {
                 now,
             )?;
         }
+        let head_changed = prev.as_ref().is_some_and(|p| p.head_sha != row.head_sha);
+        let draft_to_ready = prev.as_ref().is_some_and(|p| p.draft) && !row.draft;
+        let auto_rm = Settings::of(&repo.settings).auto_review_merge;
+        if is_open && is_fresh_pr_view {
+            let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+            let mut tracked = cr_repo.get(&repo.workspace_id, &row.id)?.is_some();
+            if head_changed && (tracked || auto_rm) {
+                cr_repo.reset_for_new_head(
+                    &repo.workspace_id,
+                    "github",
+                    &repo.id,
+                    &row.id,
+                    row.number,
+                    &row.head_sha,
+                    row.item_id.as_deref(),
+                    now,
+                )?;
+                let short_sha: String = row.head_sha.chars().take(8).collect();
+                cr_repo.append_timeline(
+                    &repo.workspace_id,
+                    &row.id,
+                    steve_types::ChangeRequestStage::WaitingCi,
+                    "head_updated",
+                    &format!("New head commit pushed ({short_sha})"),
+                    &json!({ "head_ref": row.head_ref, "head_sha": row.head_sha }),
+                    Some(&row.head_sha),
+                    "github",
+                    now,
+                )?;
+                tracked = true;
+                fx.signals.push(self.pr_signal(
+                    repo,
+                    &row,
+                    "github.pr_synchronized",
+                    format!("pr_sync:{}:{}", row.id, row.head_sha),
+                    format!(
+                        "{} · PR #{} 有新提交：{}",
+                        repo.full_name, row.number, row.title
+                    ),
+                    actor(sender).or_else(|| actor(&v["user"])),
+                    updated,
+                    json!([]),
+                ));
+            }
+            if (draft_to_ready || head_changed || prev.is_none())
+                && !row.draft
+                && row.checks_state == "success"
+                && (tracked || auto_rm)
+            {
+                fx.signals.push(self.pr_signal(
+                    repo,
+                    &row,
+                    "github.pr_ready",
+                    format!("pr_ready:{}:{}", row.id, row.head_sha),
+                    format!("{} · PR #{} 已就绪且检查通过", repo.full_name, row.number),
+                    actor(sender).or_else(|| actor(&v["user"])),
+                    updated,
+                    json!([]),
+                ));
+            }
+        }
         // Closed: after being open here, or new but closed since the repo was linked.
         let was_open = match &prev {
             Some(p) => p.state == "open",
@@ -2212,6 +2273,30 @@ impl GitHub {
                 "{} · PR #{} {verb}：{}",
                 repo.full_name, row.number, row.title
             );
+            let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+            if cr_repo.get(&repo.workspace_id, &row.id)?.is_some() {
+                let cr_stage = if row.state == "merged" {
+                    steve_types::ChangeRequestStage::Merged
+                } else {
+                    steve_types::ChangeRequestStage::Closed
+                };
+                cr_repo.set_stage(&repo.workspace_id, &row.id, cr_stage, Some(None), None, now)?;
+                cr_repo.append_timeline(
+                    &repo.workspace_id,
+                    &row.id,
+                    cr_stage,
+                    if row.state == "merged" {
+                        "merged_on_host"
+                    } else {
+                        "closed_on_host"
+                    },
+                    &summary,
+                    &json!({ "state": row.state }),
+                    Some(&row.head_sha),
+                    "github",
+                    now,
+                )?;
+            }
             fx.signals.push(self.pr_signal(
                 repo,
                 &row,
@@ -2269,6 +2354,22 @@ impl GitHub {
         occurred: i64,
         failed: Value,
     ) -> SignalEvent {
+        let ci_state = match pr.checks_state.as_str() {
+            "success" => "passed",
+            "failure" => "failed",
+            "pending" => "pending",
+            _ => "none",
+        };
+        let also = match ty {
+            "github.check_passed" | "github.pr_ready" => {
+                vec![steve_flow::change_request::CHECKS_PASSED.to_string()]
+            }
+            "github.check_failed" => vec![steve_flow::change_request::CHECKS_FAILED.to_string()],
+            "github.pr_synchronized" => vec![steve_flow::change_request::UPDATED.to_string()],
+            "github.pr_merged" => vec![steve_flow::change_request::MERGED.to_string()],
+            "github.pr_closed" => vec![steve_flow::change_request::CLOSED.to_string()],
+            _ => Vec::new(),
+        };
         SignalEvent {
             type_key: ty.into(),
             external_id,
@@ -2279,10 +2380,21 @@ impl GitHub {
             actor,
             summary: cut(&summary, 200),
             payload: json!({
+                "platform": "github",
+                "cr_id": pr.id,
+                "repo_id": repo.id,
+                "repo_name": repo.full_name,
+                "head_branch": pr.head_ref,
+                "base_branch": pr.base_ref,
+                "default_branch": repo.default_branch,
+                "is_draft": pr.draft,
+                "ci_state": ci_state,
+                "origin_item_id": pr.item_id,
                 "repo": repo.full_name, "number": pr.number, "title": pr.title, "url": pr.url,
                 "head_ref": pr.head_ref, "head_sha": pr.head_sha, "item_id": pr.item_id,
                 "failed": failed, "ci_fail": Settings::of(&repo.settings).ci_fail,
             }),
+            also,
             record_only: false,
         }
     }
@@ -2542,6 +2654,7 @@ impl GitHub {
                     "url": row.url, "head_ref": null, "head_sha": null, "item_id": row.item_id,
                     "failed": [],
                 }),
+                also: Vec::new(),
                 record_only: false,
             });
         }
@@ -3060,6 +3173,28 @@ impl GitHub {
                             }
                         }
                     }
+                    let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+                    if cr_repo.get(&repo.workspace_id, &pr.id)?.is_some() {
+                        cr_repo.set_stage(
+                            &repo.workspace_id,
+                            &pr.id,
+                            steve_types::ChangeRequestStage::WaitingCi,
+                            None,
+                            None,
+                            now,
+                        )?;
+                        cr_repo.append_timeline(
+                            &repo.workspace_id,
+                            &pr.id,
+                            steve_types::ChangeRequestStage::WaitingCi,
+                            "checks_failed",
+                            &ev.summary,
+                            &json!({ "failed": failed }),
+                            Some(sha),
+                            "github",
+                            now,
+                        )?;
+                    }
                     poll_state_dirty |= record_emitted_ci_failure(&mut poll_state, &external_id);
                     fx.triage_metrics.push((
                         "pr",
@@ -3141,6 +3276,7 @@ impl GitHub {
                                 "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
                                 "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
                             }),
+                            also: Vec::new(),
                             record_only: false,
                         });
                         fx.gh.insert(repo.id.clone());
@@ -3342,6 +3478,7 @@ impl GitHub {
                                             200,
                                         ),
                                         payload,
+                                        also: Vec::new(),
                                         record_only,
                                     });
                                     fx.gh.insert(repo.id.clone());

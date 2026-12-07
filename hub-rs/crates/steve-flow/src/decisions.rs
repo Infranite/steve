@@ -7,12 +7,17 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use steve_modules::Clock;
 use steve_modules::decisions::{DecisionCx, DecisionHandler, DecisionOutcome, choice_result};
 use steve_modules::{ApiError, ApiResult};
 use steve_store::base::ObjRef;
 use steve_store::base::links::{Links, NewLink};
+use steve_store::change_requests::ChangeRequests;
 use steve_store::{Decision, DecisionRows, SignalRows, W};
+use steve_types::ChangeRequestStage;
 use tokio::sync::{Notify, mpsc};
+
+use crate::LateClock;
 
 use crate::engine::{self, GATE_YES};
 use crate::nodes::action::NOTIFY_OPTIONS;
@@ -214,6 +219,7 @@ pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str, actor: &str) -> Flow
             bot,
             node_tag: None,
             project: None,
+            branch: None,
             tag_ids: Vec::new(),
             source: (label, steve_types::ItemSourceKind::Sig),
             propose: false,
@@ -277,4 +283,74 @@ pub(crate) fn retry(tx: &mut W<'_>, run: &mut runs::RunRow) -> FlowResult<()> {
     run.outcome = None;
     run.outcome_label = String::new();
     Ok(runs::save(tx, run)?)
+}
+
+/// Decision handler for escalated automated change-request reviews/merges (`subject_type =
+/// "change_request"`).
+pub(crate) struct ChangeRequestDecisions {
+    clock: Arc<LateClock>,
+}
+
+impl ChangeRequestDecisions {
+    pub(crate) fn new(clock: Arc<LateClock>) -> Self {
+        Self { clock }
+    }
+}
+
+impl DecisionHandler for ChangeRequestDecisions {
+    fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
+        // Escalation subjects encode `<cr_id>:<reason_or_sha>` for per-incident deduplication.
+        let cr_id = d
+            .subject_id
+            .rsplit_once(':')
+            .map_or(d.subject_id.as_str(), |(id, _)| id);
+        let mut repo = ChangeRequests(tx);
+        let row = repo
+            .get(cx.ws, cr_id)?
+            .ok_or_else(|| ApiError::not_found("change_request"))?;
+        let now = self.clock.now();
+        match cx.choice {
+            "retry" => {
+                repo.reset_to_waiting_ci(cx.ws, cr_id, now)?;
+                repo.append_timeline(
+                    cx.ws,
+                    cr_id,
+                    ChangeRequestStage::WaitingCi,
+                    "manual_retry",
+                    "Owner requested retry of automated PR review pipeline",
+                    &json!({ "decision_id": d.id, "actor": cx.actor, "note": cx.text }),
+                    row.in_flight_head_sha.as_deref(),
+                    cx.actor,
+                    now,
+                )?;
+                metrics::counter!(
+                    "steve_change_request_actions_total",
+                    "action" => "decision",
+                    "outcome" => "retry"
+                )
+                .increment(1);
+            }
+            "take_over" | "manual" | "close" | "ignore" => {
+                repo.append_timeline(
+                    cx.ws,
+                    cr_id,
+                    row.stage,
+                    "decision_resolved",
+                    &format!("Owner resolved escalation with choice `{}`", cx.choice),
+                    &json!({ "decision_id": d.id, "choice": cx.choice, "actor": cx.actor, "note": cx.text }),
+                    row.in_flight_head_sha.as_deref(),
+                    cx.actor,
+                    now,
+                )?;
+                metrics::counter!(
+                    "steve_change_request_actions_total",
+                    "action" => "decision",
+                    "outcome" => "resolved"
+                )
+                .increment(1);
+            }
+            _ => return Err(ApiError::invalid("choice")),
+        }
+        Ok(choice_result(cx).into())
+    }
 }

@@ -31,6 +31,7 @@ mod contract;
 pub use contract::approval;
 pub use contract::audit as audit_repo;
 pub use contract::backup_policy;
+pub use contract::change_requests;
 pub use contract::channel_feed;
 pub use contract::channel_messages as channel_message_repo;
 pub use contract::channel_names;

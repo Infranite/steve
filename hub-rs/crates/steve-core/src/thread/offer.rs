@@ -1159,6 +1159,7 @@ impl Core {
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
                     project: n.project,
+                    branch: None,
                     source: Some(if n.start {
                         ("对话".into(), steve_types::ItemSourceKind::Chat)
                     } else {

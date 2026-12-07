@@ -21,7 +21,9 @@ use crate::adapter::{
     AdapterError, Batch, EventAdapter, EventTypeDef, IngestMode, PushRequest, RawEvent, ScopeDef,
 };
 use crate::nodes::{Grant, NodeOutcome, RunCx};
-use crate::ports::{Core, ItemCandidateRequest, ItemRequest};
+use crate::ports::{
+    Core, EscalationDecisionRequest, ItemCandidateRequest, ItemRequest, ItemSummary,
+};
 use crate::{Action, FlowCx, FlowSetup, GraphEngine, NodeKind};
 
 /// One call to [`FakeCore`].
@@ -32,6 +34,7 @@ pub enum CoreCall {
     Pause(String),
     Resume(String),
     Supplement { item: String, text: String },
+    Escalate(EscalationDecisionRequest),
 }
 
 /// steve-core stand-in: `create_item` inserts an `items` row `ST-<n>` (with `accept_mode`, `source`,
@@ -133,6 +136,13 @@ impl Core for FakeCore {
                 },
             )
             .map_err(|e| e.to_string())?;
+            if let Some(branch) = req.branch.as_ref().filter(|b| !b.is_empty()) {
+                let p = steve_store::ItemPatch {
+                    branch: Some(Some(branch.clone())),
+                    ..Default::default()
+                };
+                s.items().patch(&item_id, &p).map_err(|e| e.to_string())?;
+            }
             if req.propose
                 && let Some(ref prompt) = req.proposal_prompt
             {
@@ -359,6 +369,81 @@ impl Core for FakeCore {
             text: text.into(),
         });
         Ok(())
+    }
+
+    async fn item_info(&self, ws: &str, item_id: &str) -> Result<Option<ItemSummary>, String> {
+        let ws = ws.to_string();
+        let item_id = item_id.to_string();
+        self.with_store(|s| {
+            let Some(item) = s.items().get(&item_id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if item.workspace_id != ws {
+                return Ok(None);
+            }
+            let payload = s
+                .read(|r| steve_store::item_delivery::payload(r, &item_id))
+                .map_err(|e| e.to_string())?;
+            let decision_summary = if payload.is_none() {
+                s.read(|r| steve_store::decision_repo::delivery_summary(r, &item_id))
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let latest_session_harness = s
+                .sessions()
+                .of_item(&item_id)
+                .ok()
+                .and_then(|v| v.into_iter().last())
+                .map(|sess| sess.harness);
+            Ok(Some(ItemSummary {
+                id: item.id,
+                workspace_id: item.workspace_id,
+                title: item.title,
+                phase: item.phase.as_str().into(),
+                outcome: item.outcome,
+                bot_id: item.bot_id,
+                project_id: item.project_id,
+                branch: item.branch,
+                source_kind: item.source.1,
+                latest_session_harness,
+                delivery_summary: payload
+                    .as_ref()
+                    .map(|p| p.summary.clone())
+                    .or(decision_summary),
+                delivery_result: payload.and_then(|p| p.result),
+            }))
+        })
+    }
+
+    async fn open_escalation_decision(
+        &self,
+        req: EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        lock(&self.calls).push(CoreCall::Escalate(req.clone()));
+        self.with_store(|s| {
+            let id = s
+                .write(|w| {
+                    steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws,
+                        kind: "ask".into(),
+                        subject_type: req.subject_type,
+                        subject_id: req.subject_id,
+                        item_id: req.item_id,
+                        session_id: None,
+                        question: req.question,
+                        draft: Some(req.draft),
+                        options: Some(req.options),
+                        requested_by: "steve".into(),
+                        question_template: None,
+                        source: Some(steve_store::DecisionSource::Record),
+                        wait: None,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .id;
+            Ok(id)
+        })
     }
 }
 

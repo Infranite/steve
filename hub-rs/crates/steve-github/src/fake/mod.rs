@@ -486,6 +486,31 @@ impl FakeGitHub {
         });
     }
 
+    pub fn set_behind_by(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        behind_by: u64,
+        files: &[&str],
+    ) {
+        let files_json: Vec<Value> = files
+            .iter()
+            .map(|f| json!({ "filename": f, "status": "modified" }))
+            .collect();
+        self.set_compare(
+            repo,
+            base,
+            head,
+            json!({
+                "behind_by": behind_by,
+                "ahead_by": 1,
+                "status": if behind_by > 0 { "diverged" } else { "ahead" },
+                "files": files_json,
+            }),
+        );
+    }
+
     /// A new commit on the PR's head (pair with a `pull_request.synchronize` webhook).
     pub fn push_to_pr(&self, repo: &str, number: u64, sha: &str) {
         self.with(|w| {

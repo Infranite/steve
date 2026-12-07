@@ -338,6 +338,17 @@ fn bindings_match() {
         ItemGitDiffFile,
         ItemGitResponse,
         ItemGitFileDiffResponse,
+        ChangeRequestStage,
+        ReviewSeverity,
+        PriorItemStatus,
+        PriorItemCheck,
+        ReviewFinding,
+        ReviewVerdict,
+        PreMergeCheckRule,
+        PreMergeCheckResult,
+        ChangeRequestTimelineEntry,
+        ChangeRequestPipelineView,
+        ChangeRequestTimelineResponse,
     );
     let index = files
         .keys()

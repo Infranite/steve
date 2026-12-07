@@ -254,6 +254,21 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
     ),
     MetricSpec::counter(
+        "steve_change_request_actions_total",
+        Count,
+        "Automated change-request flow action outcomes. Labels: action (admit, start_review, collect_verdict, merge, rework, escalate, decision), outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_head_claims_total",
+        Count,
+        "Atomic head commit claims for change-request review. Labels: outcome (claimed, in_flight, already_reviewed).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_merge_gates_total",
+        Count,
+        "Deterministic pre-merge gate evaluations before merging a change request. Labels: gate (head_match, head_ci, target_branch_ci, pre_merge_checks, merge_commit), outcome (passed, blocked, failed).",
+    ),
+    MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
@@ -856,6 +871,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_ci_owner_notice_total",
         Count,
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
+    ),
+    MetricSpec::counter(
+        "steve_github_cr_host_ops_total",
+        Count,
+        "GitHub hosting adapter operations behind ChangeRequestHost. Labels: op, outcome.",
     ),
     MetricSpec::counter(
         "steve_github_delivery_outcome_total",

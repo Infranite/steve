@@ -3476,6 +3476,7 @@ async fn w34_thread_replay_core_restart_14_boot_postback_no_unsolicited_message(
             required_specialties: Vec::new(),
             excluded_bots: Vec::new(),
             project: None,
+            branch: None,
             source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
             parent: None,
             tag_ids: Vec::new(),

@@ -84,6 +84,7 @@ pub mod api;
 pub mod auth;
 pub mod automation;
 pub(crate) mod automation_rules;
+pub mod change_request;
 pub mod ci_triage;
 pub mod comment;
 pub mod config;

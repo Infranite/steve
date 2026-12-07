@@ -1,7 +1,9 @@
 /** GitHub installations, repositories, and their activity. */
 import { modReq as req, qs as q } from "@/api"
 
-export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; pr_review?: boolean; issue_triage?: boolean }
+import type { ChangeRequestPipelineView, ChangeRequestTimelineResponse, ConnectorRunStatus } from "../gen"
+
+export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; pr_review?: boolean; issue_triage?: boolean; required_checks?: string[]; auto_review_merge?: boolean; reviewer_bot_id?: string | null }
 export type GhApp = {
   app_id: number
   slug: string
@@ -32,9 +34,9 @@ export type GhCheck = { name: string; state: "ok" | "fail" | "pending" | "skippe
 export type GhPr = {
   id: string; repo: string; number: number; title: string; url: string; state: "open" | "closed" | "merged"; draft: boolean; head_ref: string; head_sha: string
   checks_state: "none" | "pending" | "success" | "failure"; checks: GhCheck[]; review_state: string; mergeable: string | null; item: GhItemRef; link_source: string | null; opened_by: string; updated: number
+  pipeline?: ChangeRequestPipelineView | null
 }
 export type GhIssue = { id: string; repo_id: string; number: number; title: string; state: string; labels: string[]; url: string; item: GhItemRef }
-import type { ConnectorRunStatus } from "../gen"
 
 export type GhRun = {
   id: string; flow_id: string; flow_name: string; flow_deleted: boolean; status: ConnectorRunStatus
@@ -58,6 +60,7 @@ export const gh = {
   unlink: (id: string) => req<{ ok: true }>("DELETE", "/github/repos/" + encodeURIComponent(id)),
   sync: (id: string) => req<unknown>("POST", `/github/repos/${encodeURIComponent(id)}/sync`, {}),
   requestMerge: (id: string, head: string) => req<string>("POST", `/github/prs/${encodeURIComponent(id)}/merge`, { head }),
+  prTimeline: (id: string) => req<ChangeRequestTimelineResponse>("GET", `/github/prs/${encodeURIComponent(id)}/timeline`),
   prs: (repo: string, state: "open" | "all") => req<GhPr[]>("GET", "/github/prs" + q({ repo, state })),
   issues: (repo: string, state: "open" | "all") => req<GhIssue[]>("GET", "/github/issues" + q({ repo, state })),
   deliveries: (repo: string, limit = 50, automation?: "only") => req<GhDelivery[]>("GET", "/github/deliveries" + q({ repo, limit, automation })),

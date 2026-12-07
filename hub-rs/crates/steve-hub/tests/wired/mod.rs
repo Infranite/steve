@@ -275,6 +275,7 @@ async fn github_signals_reach_the_signals_page() {
                 }),
                 summary: "octo/app · PR #1 检查失败：build".into(),
                 payload: json!({"repo": "octo/app", "number": 1}),
+                also: Vec::new(),
                 record_only: false,
             },
         )
@@ -934,6 +935,7 @@ async fn a_new_issue_becomes_a_suggestion() {
                 }),
                 summary: "octo/app #7 导出 CSV 时乱码-I7".into(),
                 payload: json!({"repo": "octo/app", "number": 7}),
+                also: Vec::new(),
                 record_only: false,
             },
         )

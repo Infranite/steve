@@ -2998,6 +2998,8 @@ mod tests {
             updated: 0,
             remote_url: None,
             default_branch: None,
+            review_skill_id: None,
+            pre_merge_checks: Vec::new(),
         }
     }
     fn ctx() -> RouteCtx {

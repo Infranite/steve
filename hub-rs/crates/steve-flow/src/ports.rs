@@ -26,6 +26,8 @@ pub struct ItemRequest {
     pub node_tag: Option<String>,
     /// `None` = the bot's default project.
     pub project: Option<String>,
+    /// Optional git branch for the item's worktree (reuses an existing PR branch for rework).
+    pub branch: Option<String>,
     pub tag_ids: Vec<String>,
     /// `["定时", ItemSourceKind::Sched]`.
     pub source: (String, steve_types::ItemSourceKind),
@@ -51,6 +53,8 @@ pub struct ItemCandidateRequest {
     pub bot: Option<String>,
     pub node_tag: Option<String>,
     pub project: Option<String>,
+    /// Optional git branch for the item's worktree (reuses an existing PR branch for rework).
+    pub branch: Option<String>,
     pub tag_ids: Vec<String>,
     pub source: (String, steve_types::ItemSourceKind),
     pub accept_auto: bool,
@@ -126,6 +130,46 @@ pub trait Core: Send + Sync {
         let _ = (ws, item_id, text, mode);
         Err(SupplementError::Other("补充事项还没有接上".into()))
     }
+    /// Reads item status, assignment, and latest delivered payload for automation coordination.
+    async fn item_info(&self, _ws: &str, _item_id: &str) -> Result<Option<ItemSummary>, String> {
+        Ok(None)
+    }
+    /// Opens an owner decision card when automated workflows hit a manual gate or retry limit.
+    async fn open_escalation_decision(
+        &self,
+        _req: EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        Err("升级决策卡还没有接上".into())
+    }
+}
+
+/// Snapshot of an existing Steve item for flow inspection (review/rework coordination).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub phase: String,
+    pub outcome: Option<String>,
+    pub bot_id: Option<String>,
+    pub project_id: Option<String>,
+    pub branch: Option<String>,
+    pub source_kind: steve_types::ItemSourceKind,
+    pub latest_session_harness: Option<String>,
+    pub delivery_summary: Option<String>,
+    pub delivery_result: Option<serde_json::Value>,
+}
+
+/// Request to raise an owner decision card when automation must escalate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationDecisionRequest {
+    pub ws: String,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub item_id: Option<String>,
+    pub question: String,
+    pub draft: String,
+    pub options: Vec<String>,
 }
 
 /// Decision of a [`ScheduleGuard`] when a scheduled or manual run is about to start.

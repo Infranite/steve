@@ -48,6 +48,7 @@ impl EventSink for FlowSink {
             ev.summary,
         );
         raw.thread_key = ev.thread_key;
+        raw.also = ev.also;
         raw.group_key = ev.group_key;
         raw.scope_ext_id = ev.scope_ext_id;
         raw.actor = ev.actor.map(|a| ActorRef::Handle {
@@ -978,6 +979,9 @@ pub fn issue_template_graph() -> Value {
     })
 }
 
+/// `flows.origin` of the built-in PR automated review, bounded rework, and merge flow.
+pub const REVIEW_MERGE_FLOW: &str = "plugin:github:pr-review-merge";
+
 impl GitHub {
     /// The flow module (template install). Unset: no template.
     pub fn set_flow(&self, f: Arc<FlowCx>) {
@@ -1036,7 +1040,15 @@ impl GitHub {
             "在仓库启用初筛后，由无工具 Bot 判断新 Issue 并保存内部事项。",
             auto::graph(auto::ISSUE_TYPE, "初筛新 Issue"),
         )?;
-        Ok(checks.or(review).or(issues))
+        let review_merge = self.install_one(
+            ws,
+            actor,
+            REVIEW_MERGE_FLOW,
+            "PR 自动评审与合并",
+            "PR 在当前 head 上 CI 通过后，自动分派独立评审 Bot 评审，通过并在门禁绿灯时自动合并，不通过则评论并在上限内自动返工。",
+            steve_flow::change_request::review_merge_graph(),
+        )?;
+        Ok(checks.or(review).or(issues).or(review_merge))
     }
 
     /// One template, unless the workspace ever had it (a deleted template stays deleted).
