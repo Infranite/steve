@@ -6,7 +6,7 @@
 //! - G0 a bot or the system: recorded ([`crate::inbound`] `LABEL_BOT`). A bot's notice becomes a
 //!   proposed item only by its structure or your setting, never by its words ([`bot_notice`]): in a
 //!   private chat with the bot, a card that carries an action link, or any message of a bot whose
-//!   space you set to `item` (`spaces::BotNotices`); the same link is proposed once.
+//!   space you set to `item` (`steve_types::BotNotices`); the same link is proposed once.
 //! - G1, G2 you answered, or you are chatting there ([`crate::presence`]);
 //! - G3 the sender is still going on: their messages are answered as one turn
 //!   ([`crate::presence::take_turn`]);
@@ -41,14 +41,14 @@
 use serde_json::{Value, json};
 use steve_store::base::DecisionKind;
 use steve_store::{DecisionRows, NewDecision, W, channel_message_repo as repo};
-use steve_types::{BOT_NOTICE_FOLD_WINDOW_MS, DecisionStatus};
+use steve_types::{BOT_NOTICE_FOLD_WINDOW_MS, BotNotices, DecisionStatus};
 use url::Url;
 
 use crate::ChannelResult;
 use crate::context::{self, Side, Why};
 use crate::deliver::Outcome;
 use crate::respond::{Plan, SUBJECT_MESSAGE};
-use crate::spaces::{self, BotNotices, Mode};
+use crate::spaces::{self, Mode};
 
 /// The card's summary, in characters at most (the model is asked for one sentence; this only
 /// bounds a runaway answer).

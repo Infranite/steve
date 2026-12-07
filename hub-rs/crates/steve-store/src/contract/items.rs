@@ -609,3 +609,31 @@ pub fn workflow_child_summaries(
     }
     Ok(out)
 }
+
+/// `true` when `item` already has an active session or any session created since the prior cycle
+/// closed (conservative `>=` tie-break so same-ms reopen/session creation counts as started).
+pub fn has_current_cycle_session(r: &mut impl Read, item: &str, cycle: i64) -> Result<bool> {
+    let prev_closed: Option<i64> = r
+        .one(
+            Query::select()
+                .expr(Func::max(Expr::col("closed")))
+                .from("item_cycles")
+                .and_where(Expr::col("item_id").eq(item))
+                .and_where(Expr::col("cycle").lt(cycle)),
+            |row| row.get::<Option<i64>>(0),
+        )?
+        .flatten();
+    let mut q = Query::select();
+    q.column("id")
+        .from("sessions")
+        .and_where(Expr::col("item_id").eq(item))
+        .limit(1);
+    if let Some(closed_at) = prev_closed {
+        q.and_where(
+            Expr::col("status")
+                .ne("ended")
+                .or(Expr::col("created").gte(closed_at)),
+        );
+    }
+    r.one(&q, |_| Ok(())).map(|row| row.is_some())
+}
