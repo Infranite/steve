@@ -161,10 +161,12 @@ try {
     if (!tc.admin) {
       const note = page.locator("[data-catalog-sync-owner-only]")
       await note.waitFor()
-      assert.match(await note.innerText(), /仅实例管理员可手动同步/)
-      assert.equal(await page.locator("[data-catalog-sync]").count(), 0)
+      assert.match(await note.innerText(), /只有 Hub 管理员能手动同步/)
+      assert.equal(await page.locator("[data-catalog-sync]").count(), 1)
+      assert.equal(await page.locator("[data-catalog-sync]").isDisabled(), true)
     } else {
       await page.locator("[data-catalog-sync]").waitFor()
+      assert.equal(await page.locator("[data-catalog-sync]").isDisabled(), false)
     }
     if (!tc.wsOwner) {
       const priceNote = page.locator("[data-price-owner-only]")
@@ -177,7 +179,8 @@ try {
       assert.equal(await page.locator("[data-price-add]").count(), 0)
       assert.equal(await page.locator("[data-price-reset]").count(), 0)
       assert.equal(await page.locator("[data-price-save]").count(), 0)
-      assert.equal(await page.locator("[data-stats-rebuild]").count(), 0)
+      assert.equal(await page.locator("[data-stats-rebuild]").count(), 1)
+      assert.equal(await page.locator("[data-stats-rebuild]").isDisabled(), true)
       assert.equal(await page.locator('[data-price-row="0"] input').first().isDisabled(), true)
       if (shots && !tc.admin) await page.screenshot({ path: `${shots}/stats-prices-member-1440-light.png`, fullPage: true })
     } else {

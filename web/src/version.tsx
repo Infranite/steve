@@ -11,6 +11,7 @@ import { CodeBlock } from "@/components/ui/code-block"
 import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Row, go, Panel, Section, Card, Notice, Note, Chevron, Tile, LIFT, EASE } from "@/ui"
+import { ScopeHint } from "@/settings-shell"
 import { ChevronRightIcon } from "lucide-react"
 import { cn } from "cn"
 import { LOADED_WEB_VERSION, st, toast, useStore } from "@/store"
@@ -182,8 +183,27 @@ export function UpgradeSettings() {
   return <Section data-upgrade-settings label={t("pages:upgrade.section")}>
     {state && !canExecute && <UpgradeUnavailable state={state} manual={manual} />}
     <Panel className="anim-in">
-      <Row title="GitHub Release" sub={state?.repository ?? t("pages:upgrade.reading")}>
-        <Button size="sm" variant="outline" disabled={!state || !owner || busy || active || !!connection} onClick={() => void action("check")} data-upgrade-check><RefreshCwIcon />{busy ? t("pages:upgrade.wait") : t("pages:upgrade.check")}</Button>
+      <Row
+        title="GitHub Release"
+        sub={
+          <span className="flex flex-col gap-1">
+            <span>{state?.repository ?? t("pages:upgrade.reading")}</span>
+            {state && !owner && (
+              <ScopeHint kind="hub" data-upgrade-check-owner-only>{t("pages:upgrade.checkHubAdminOnly")}</ScopeHint>
+            )}
+          </span>
+        }
+      >
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!state || !owner || busy || active || !!connection}
+          onClick={() => void action("check")}
+          title={state && !owner ? t("pages:upgrade.checkHubAdminOnly") : undefined}
+          data-upgrade-check
+        >
+          <RefreshCwIcon />{busy ? t("pages:upgrade.wait") : t("pages:upgrade.check")}
+        </Button>
       </Row>
       {state && check && <div className="flex flex-col gap-2 px-3 py-3 type-callout" data-upgrade-check-status={check.status} data-upgrade-check-kind={check.error_kind ?? undefined}>
         <div className="flex items-start gap-3">
