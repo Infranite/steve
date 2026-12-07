@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  ANALYSIS_REPORT_UNREADABLE_KEY,
   analysisReportTone,
   analysisReportLabelKey,
   analysisReportShortKey,
-  closedAnalysisReport,
+  closedAnalysisReportDisplay,
   isClosedAnalysisReport,
 } from "../src/analysis-report.ts"
 import zhViews from "../src/i18n/locales/zh-CN/views.ts"
@@ -68,7 +69,13 @@ test("every analysis report kind and publish state has distinct non-misleading l
   assert.equal(isClosedAnalysisReport("working", true), false)
   assert.equal(isClosedAnalysisReport("failed", true), false)
   assert.equal(isClosedAnalysisReport("dropped", true), false)
-  assert.equal(closedAnalysisReport("done", true, undefined), undefined)
-  assert.equal(closedAnalysisReport("done", false, sample), undefined)
-  assert.deepEqual(closedAnalysisReport("done", true, sample), sample)
+  assert.deepEqual(closedAnalysisReportDisplay("done", true, undefined), { kind: "unreadable" })
+  assert.equal(closedAnalysisReportDisplay("done", false, sample), undefined)
+  assert.equal(closedAnalysisReportDisplay("working", true, undefined), undefined)
+  assert.deepEqual(closedAnalysisReportDisplay("done", true, sample), { kind: "report", report: sample })
+
+  const zhUnreadable = resolveKey(zhViews, ANALYSIS_REPORT_UNREADABLE_KEY)
+  const enUnreadable = resolveKey(enViews, ANALYSIS_REPORT_UNREADABLE_KEY)
+  assert.equal(zhUnreadable, "报告信息不可读")
+  assert.equal(enUnreadable, "Report unreadable")
 })

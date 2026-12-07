@@ -429,7 +429,7 @@ async fn issue_triage_skips_for_unlinked_pr_and_timeline_ref_but_triages_after_u
         &webhook_payload("issue", "opened", github_object(&h, "issues", i1).await),
     )
     .await;
-    let t1 = wait_trace(&h, &d1, "done").await;
+    let t1 = wait_trace(&h, &d1, "skipped").await;
     let r1 = &t1["runs"][0];
     assert_eq!(r1["outcome"], "ignored", "{r1}");
     assert_eq!(r1["label"], format!("已有在途 PR #{p1} 关联，跳过初筛"));
@@ -458,7 +458,7 @@ async fn issue_triage_skips_for_unlinked_pr_and_timeline_ref_but_triages_after_u
         &webhook_payload("issue", "opened", github_object(&h, "issues", i2).await),
     )
     .await;
-    let t2 = wait_trace(&h, &d2, "done").await;
+    let t2 = wait_trace(&h, &d2, "skipped").await;
     let r2 = &t2["runs"][0];
     assert_eq!(r2["outcome"], "ignored", "{r2}");
     assert_eq!(r2["label"], format!("已有在途 PR #{p2} 关联，跳过初筛"));
@@ -542,7 +542,7 @@ async fn issue_triage_pre_save_check_catches_pr_opened_during_model_call() {
         ),
     )
     .await;
-    let tr = wait_trace(&h, &delivery, "done").await;
+    let tr = wait_trace(&h, &delivery, "skipped").await;
     let run = &tr["runs"][0];
     assert_eq!(run["outcome"], "ignored", "{run}");
     assert!(run["item_id"].is_null());
@@ -704,7 +704,7 @@ async fn pr_review_skips_release_only_pr_but_reviews_release_pr_with_code() {
         ),
     )
     .await;
-    let t_rel = wait_trace(&h, &d_rel, "done").await;
+    let t_rel = wait_trace(&h, &d_rel, "skipped").await;
     let r_rel = &t_rel["runs"][0];
     assert_eq!(r_rel["outcome"], "ignored", "{r_rel}");
     assert_eq!(r_rel["label"], "发版说明 PR，跳过评审");
@@ -789,7 +789,7 @@ async fn pr_review_scope_policy_filters_linked_and_non_external_prs() {
         ),
     )
     .await;
-    let t_linked = wait_trace(&h, &d_linked, "done").await;
+    let t_linked = wait_trace(&h, &d_linked, "skipped").await;
     let r_linked = &t_linked["runs"][0];
     assert_eq!(r_linked["outcome"], "ignored", "{r_linked}");
     assert_eq!(
@@ -827,7 +827,7 @@ async fn pr_review_scope_policy_filters_linked_and_non_external_prs() {
         ),
     )
     .await;
-    let t_bot = wait_trace(&h, &d_bot, "done").await;
+    let t_bot = wait_trace(&h, &d_bot, "skipped").await;
     let r_bot = &t_bot["runs"][0];
     assert_eq!(r_bot["outcome"], "ignored", "{r_bot}");
     assert_eq!(r_bot["label"], "非外部 PR，按仓库策略跳过评审");
@@ -897,7 +897,7 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
         p.merged_at = Some(p.updated + 1);
     });
     let d1 = send_webhook(&h, "pull_request", &payload1).await;
-    let t1 = wait_trace(&h, &d1, "done").await;
+    let t1 = wait_trace(&h, &d1, "skipped").await;
     assert_eq!(t1["runs"][0]["outcome"], "ignored");
     assert_eq!(t1["runs"][0]["label"], "PR 已合并，跳过评审");
     assert_eq!(
@@ -923,7 +923,7 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
         p.merged_at = None;
     });
     let d2 = send_webhook(&h, "pull_request", &payload2).await;
-    let t2 = wait_trace(&h, &d2, "done").await;
+    let t2 = wait_trace(&h, &d2, "skipped").await;
     assert_eq!(t2["runs"][0]["outcome"], "ignored");
     assert_eq!(t2["runs"][0]["label"], "PR 已关闭，跳过评审");
     assert_eq!(
@@ -947,7 +947,7 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
         p.draft = true;
     });
     let d3 = send_webhook(&h, "pull_request", &payload3).await;
-    let t3 = wait_trace(&h, &d3, "done").await;
+    let t3 = wait_trace(&h, &d3, "skipped").await;
     assert_eq!(t3["runs"][0]["outcome"], "ignored");
     assert_eq!(t3["runs"][0]["label"], "PR 已转为草稿，跳过评审");
     assert_eq!(
@@ -969,7 +969,7 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
     );
     h.fake.push_to_pr(REPO, p4, &sha4b);
     let d4 = send_webhook(&h, "pull_request", &payload4).await;
-    let t4 = wait_trace(&h, &d4, "done").await;
+    let t4 = wait_trace(&h, &d4, "skipped").await;
     assert_eq!(t4["runs"][0]["outcome"], "ignored");
     assert_eq!(t4["runs"][0]["label"], "PR 已推送新提交，跳过旧版本评审");
     assert_eq!(
@@ -984,7 +984,7 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
         w.issues.iter_mut().find(|i| i.number == i5).unwrap().state = "closed".into();
     });
     let d5 = send_webhook(&h, "issues", &payload5).await;
-    let t5 = wait_trace(&h, &d5, "done").await;
+    let t5 = wait_trace(&h, &d5, "skipped").await;
     assert_eq!(t5["runs"][0]["outcome"], "ignored");
     assert_eq!(t5["runs"][0]["label"], "Issue 已关闭，跳过初筛");
     assert_eq!(
@@ -1220,7 +1220,7 @@ async fn issue_triage_paginates_long_timeline_beyond_first_100_events() {
         ),
     )
     .await;
-    let tr = wait_trace(&h, &delivery, "done").await;
+    let tr = wait_trace(&h, &delivery, "skipped").await;
     let run = &tr["runs"][0];
     assert_eq!(run["outcome"], "ignored", "{run}");
     let step = action_step_output(&h, run["id"].as_str().unwrap());
@@ -1273,7 +1273,7 @@ async fn save_analysis_report_skip_preserves_structured_reason() {
         ),
     )
     .await;
-    let tr = wait_trace(&h, &delivery, "done").await;
+    let tr = wait_trace(&h, &delivery, "skipped").await;
     let run = &tr["runs"][0];
     assert_eq!(run["outcome"], "ignored", "{run}");
     assert!(run["item_id"].is_null());

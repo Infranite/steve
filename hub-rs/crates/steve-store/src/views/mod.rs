@@ -41,7 +41,7 @@ mod items;
 mod sessions;
 mod thread;
 
-pub use items::ItemViews;
+pub use items::{ItemViewBatch, ItemViews, SkippedItemRow, decode_release_status};
 pub use sessions::SessionViews;
 pub use thread::{FIRST_PAGE, MessageViews, TAIL};
 

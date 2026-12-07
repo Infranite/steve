@@ -54,7 +54,7 @@ export function itemView(fields: Partial<ItemView> & Pick<ItemView, "id" | "titl
     star: false,
     archived: false,
     design_gate: false,
-    source: "",
+    source: "chat",
     created: 0,
     updated: 0,
     goals: 0,

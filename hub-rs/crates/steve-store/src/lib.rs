@@ -169,7 +169,7 @@ const READER_POOL_MIN_IDLE: u32 = 0;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     #[error(transparent)]
     Pool(#[from] r2d2::Error),
     #[error(transparent)]
@@ -205,6 +205,9 @@ pub enum StoreError {
     /// A notice payload violated the `thread_notices` causal-key contract.
     #[error(transparent)]
     InvalidNotice(#[from] NoticeContractError),
+    /// An item row's `source` JSON failed typed `ItemSourceKind` decoding or creation rules.
+    #[error(transparent)]
+    InvalidItemSource(#[from] ItemSourceError),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]
@@ -221,6 +224,28 @@ pub enum StoreError {
     /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
     #[error("Steve message in main thread without item_id requires a non-empty metadata object")]
     UntypedSteveMessage,
+}
+
+/// Typed decode and creation errors for `items.source`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ItemSourceError {
+    #[error("invalid item source json: {message}")]
+    InvalidJson { message: String },
+    #[error("unknown item source kind: {code}")]
+    UnknownKind { code: String },
+    #[error("retired item source kind: {code}")]
+    RetiredKind { code: String },
+}
+
+impl ItemSourceError {
+    /// Stable metric/log reason tag for item-source failures.
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidJson { .. } => "invalid_source_json",
+            Self::UnknownKind { .. } => "unknown_source_kind",
+            Self::RetiredKind { .. } => "retired_source_kind",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2038,7 +2063,7 @@ pub use contract::{tool_admission, tool_journal};
 
 #[cfg(test)]
 mod error_tests {
-    use super::StoreError;
+    use super::{ItemSourceError, StoreError};
     use rusqlite::ErrorCode;
 
     fn raw_sqlite_err(code: ErrorCode) -> rusqlite::Error {
@@ -2096,5 +2121,59 @@ mod error_tests {
         let json_err =
             StoreError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
         assert!(!json_err.is_transient_storage_failure());
+    }
+
+    #[test]
+    fn from_sqlite_downcasts_item_source_error() {
+        let unknown = StoreError::from(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(ItemSourceError::UnknownKind {
+                code: "mystery".into(),
+            }),
+        ));
+        assert!(matches!(
+            unknown,
+            StoreError::InvalidItemSource(ItemSourceError::UnknownKind { ref code })
+                if code == "mystery"
+        ));
+
+        let bad_json = crate::contract::sqlite::err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(ItemSourceError::InvalidJson {
+                message: "eof".into(),
+            }),
+        ));
+        assert!(matches!(
+            bad_json,
+            StoreError::InvalidItemSource(ItemSourceError::InvalidJson { .. })
+        ));
+
+        let other = StoreError::from(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other("other")),
+        ));
+        assert!(matches!(
+            other,
+            StoreError::Sqlite(rusqlite::Error::FromSqlConversionFailure(..))
+        ));
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::FromSqlConversionFailure(col, ty, inner) => {
+                match inner.downcast::<ItemSourceError>() {
+                    Ok(source_err) => Self::InvalidItemSource(*source_err),
+                    Err(inner) => {
+                        Self::Sqlite(rusqlite::Error::FromSqlConversionFailure(col, ty, inner))
+                    }
+                }
+            }
+            other => Self::Sqlite(other),
+        }
     }
 }
