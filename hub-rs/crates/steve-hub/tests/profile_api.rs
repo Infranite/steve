@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, header};
-use chrono::Datelike;
 use serde_json::{Value, json};
 use steve_channel_api::{CapabilityState, DirectorySpec, MessageContent, TenantInfo, WorkLocation};
 use steve_channels::fake::channel::FakeChannel;
@@ -27,8 +26,8 @@ use steve_modules::gateway::{Gateway, GatewayError, GatewayOut, Tier};
 use steve_modules::{Caller, Modules, Registry};
 use steve_store::base::Viewer;
 use steve_store::channel_message_repo::v2::{SentOutboundV2, record_sent_v2};
-use steve_store::channel_spaces::by_chat;
 use steve_store::channel_spaces::registration::{Space as RegSpace, create as create_space};
+use steve_store::channel_spaces::rows::{by_chat, get as get_space};
 use steve_store::connections::v2::save_state as save_conn_v2;
 use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
 use steve_store::{Members, Store, WS};
@@ -212,13 +211,14 @@ async fn start_env() -> TestEnv {
     }
 }
 
-fn utc_day_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
-    chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .unwrap()
-        .and_hms_opt(hour, min, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis()
+const DAY_MS: i64 = 86_400_000;
+
+fn is_utc_weekend(epoch_day: i64) -> bool {
+    matches!((epoch_day + 4).rem_euclid(7), 0 | 6)
+}
+
+fn utc_day_ms(epoch_day: i64, hour: u32, min: u32) -> i64 {
+    epoch_day * DAY_MS + i64::from(hour) * 3_600_000 + i64::from(min) * 60_000
 }
 
 fn ensure_owner_channel_and_space(
@@ -228,9 +228,12 @@ fn ensure_owner_channel_and_space(
     space_name: &str,
     now_ms: i64,
 ) -> (String, String, String) {
+    let caller = Caller {
+        ws: WS.to_owned(),
+        me: owner_id.to_owned(),
+    };
     let (conn_id, _party_id) =
-        FakeChannel::seed_connection(store, &Caller::new(WS, owner_id), Some("alex_handle"))
-            .expect("seed connection");
+        FakeChannel::seed_connection(store, &caller, Some("alex_handle")).expect("seed connection");
     store
         .write(|w| {
             let acc_id = steve_store::Connections(w)
@@ -278,7 +281,7 @@ fn seed_proxy_messages(
     store
         .write(|w| {
             for (idx, (ts, text)) in timestamps_and_texts.iter().enumerate() {
-                let content = MessageContent::text_only(*text);
+                let content = MessageContent::plain(*text);
                 record_sent_v2(
                     w,
                     &SentOutboundV2 {
@@ -433,29 +436,32 @@ async fn directory_fixture_populates_bot_prompt_header_under_300_chars_with_rule
         .await;
     assert_eq!(st_patch, 200);
 
-    let today_utc = chrono::DateTime::from_timestamp_millis(now)
-        .unwrap()
-        .date_naive();
-    let mut events = Vec::new();
+    let today_utc = now.div_euclid(DAY_MS);
     let mut day_cursor = today_utc;
+    let mut events = Vec::new();
     let mut weekdays_seeded = 0usize;
     while weekdays_seeded < 20 {
-        if !matches!(
-            day_cursor.weekday(),
-            chrono::Weekday::Sat | chrono::Weekday::Sun
-        ) {
-            let y = day_cursor.year();
-            let m = day_cursor.month();
-            let d = day_cursor.day();
-            for hr in [9u32, 11, 14, 17, 19] {
-                events.push((
-                    utc_day_ms(y, m, d, hr, 0),
-                    "Let us ship the contract tests cleanly.",
-                ));
+        if !is_utc_weekend(day_cursor) {
+            if day_cursor == today_utc {
+                let day_start = day_cursor * DAY_MS;
+                let span = now - day_start;
+                for offset in [0, span / 2, span] {
+                    events.push((
+                        day_start + offset,
+                        "Let us ship the contract tests cleanly.",
+                    ));
+                }
+            } else {
+                for hr in [9u32, 11, 14, 17, 19] {
+                    events.push((
+                        utc_day_ms(day_cursor, hr, 0),
+                        "Let us ship the contract tests cleanly.",
+                    ));
+                }
             }
             weekdays_seeded += 1;
         }
-        day_cursor = day_cursor.pred_opt().unwrap();
+        day_cursor -= 1;
     }
     seed_proxy_messages(&env.store, &conn_id, &acc_id, &space_id, "eng", &events);
 
@@ -731,9 +737,7 @@ async fn owner_controls_edit_proposes_and_delete_tombstones_survive_resynthesis(
 async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
     let env = start_env().await;
     let now = env.modules.clock.now();
-    let today = chrono::DateTime::from_timestamp_millis(now)
-        .unwrap()
-        .date_naive();
+    let today = now.div_euclid(DAY_MS);
 
     let (conn_id, acc_id, sp_work) =
         ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_work", "Work Space", now);
@@ -744,13 +748,22 @@ async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
     let (sp_side_conn, sp_side_acc) = env
         .store
         .read(|r| {
-            let s = steve_store::channel_spaces::get(r, &sp_side)?.expect("side space");
-            let c = steve_store::Connections(r)?
+            let s = get_space(r, &sp_side)?.expect("side space");
+            let c = steve_store::Connections(r)
                 .get(&s.connection_id)?
                 .expect("side conn");
             Ok::<_, steve_store::StoreError>((s.connection_id, c.account_id))
         })
         .unwrap();
+
+    let (st_tz, _) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({ "timezone": "UTC" })),
+        )
+        .await;
+    assert_eq!(st_tz, 200);
 
     // Seed 9 active days in `sp_work`, plus 11 separate weekdays in `sp_side`.
     let mut work_events = Vec::new();
@@ -758,25 +771,27 @@ async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
     let mut cursor = today;
     let mut seeded = 0usize;
     while seeded < 20 {
-        if !matches!(
-            cursor.weekday(),
-            chrono::Weekday::Sat | chrono::Weekday::Sun
-        ) {
-            let y = cursor.year();
-            let m = cursor.month();
-            let d = cursor.day();
+        if !is_utc_weekend(cursor) {
             if seeded < 9 {
-                for hr in [9u32, 12, 17] {
-                    work_events.push((utc_day_ms(y, m, d, hr, 0), "Morning review update."));
+                if cursor == today {
+                    let day_start = cursor * DAY_MS;
+                    let span = now - day_start;
+                    for offset in [0, span / 2, span] {
+                        work_events.push((day_start + offset, "Morning review update."));
+                    }
+                } else {
+                    for hr in [9u32, 12, 17] {
+                        work_events.push((utc_day_ms(cursor, hr, 0), "Morning review update."));
+                    }
                 }
             } else {
                 for hr in [10u32, 14, 18] {
-                    side_events.push((utc_day_ms(y, m, d, hr, 0), "Design sync notes."));
+                    side_events.push((utc_day_ms(cursor, hr, 0), "Design sync notes."));
                 }
             }
             seeded += 1;
         }
-        cursor = cursor.pred_opt().unwrap();
+        cursor -= 1;
     }
 
     seed_proxy_messages(&env.store, &conn_id, &acc_id, &sp_work, "wrk", &work_events);
@@ -1001,7 +1016,7 @@ fn all_four_profile_metrics_record_under_local_recorder() {
             let now = env.modules.clock.now();
             refresh_member_profile_facts(&env.store, WS, &env.owner_id, now).unwrap();
 
-            let (st, _) = send_req(
+            let (st, _, _) = send_req(
                 &env.app,
                 env.port,
                 Some(&env.cookie),

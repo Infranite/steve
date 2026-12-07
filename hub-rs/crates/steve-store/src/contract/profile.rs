@@ -219,12 +219,12 @@ impl<C: Read> ProfileFacts<'_, C> {
                 ])),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        let mut by_member: HashMap<(&str, &str), HashMap<&str, (&str, i64)>> = HashMap::new();
+        let mut by_member_field: HashMap<(&str, &str, &str), (&str, i64)> = HashMap::new();
         for (ws, user, field, origin, computed_at) in &facts {
-            by_member
-                .entry((ws.as_str(), user.as_str()))
-                .or_default()
-                .insert(field.as_str(), (origin.as_str(), *computed_at));
+            by_member_field.insert(
+                (ws.as_str(), user.as_str(), field.as_str()),
+                (origin.as_str(), *computed_at),
+            );
         }
 
         let required = [
@@ -234,16 +234,15 @@ impl<C: Read> ProfileFacts<'_, C> {
         ];
         let mut out = Vec::new();
         for (ws, user) in members {
-            let entry = by_member.get(&(ws.as_str(), user.as_str()));
-            let is_stale = required
-                .iter()
-                .any(|field| match entry.and_then(|m| m.get(field)) {
+            let is_stale = required.iter().any(|field| {
+                match by_member_field.get(&(ws.as_str(), user.as_str(), *field)) {
                     None => true,
                     Some((origin, computed_at)) => {
                         *origin != ProfileFactOrigin::OwnerExplicit.as_str()
                             && *computed_at < stale_before_ms
                     }
-                });
+                }
+            });
             if is_stale {
                 out.push((ws, user));
                 if out.len() >= limit {
@@ -498,27 +497,28 @@ fn collect_activity_events_all(
     let closure = load_owner_closure(r, ws, user_id)?;
     let mut out = Vec::new();
 
+    struct ChanActivityRow {
+        space_id: String,
+        system_id: String,
+        space_ext: String,
+        msg_ext: Option<String>,
+        ts: i64,
+        direction: String,
+        sender_acct: Option<String>,
+        sender_party: Option<String>,
+        on_behalf: String,
+        actor_origin: Option<String>,
+        purged: Option<i64>,
+        text: Option<String>,
+        space_conn: Option<String>,
+    }
+
     // 1. Channel IM messages: owner manual inbound or owner/proxy outbound, excluding bot-authored
     // `on_behalf IN ('none', 'persona')`, deduplicated across multiple connections sharing a space.
     let chan_ts = Expr::cust(
         "COALESCE(cm.ext_created, CASE WHEN cm.direction = 'out' THEN COALESCE(cm.sent, cm.created) ELSE cm.created END)",
     );
-    let chan_rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-    )> = r.all(
+    let chan_rows: Vec<ChanActivityRow> = r.all(
         Query::select()
             .column(("cm", "id"))
             .column(("cm", "space_id"))
@@ -550,59 +550,46 @@ fn collect_activity_events_all(
             .order_by_expr(chan_ts, Order::Asc)
             .order_by(("cm", "id"), Order::Asc),
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-                row.get(11)?,
-                row.get(12)?,
-                row.get(13)?,
-            ))
+            Ok(ChanActivityRow {
+                space_id: row.get(1)?,
+                system_id: row.get(2)?,
+                space_ext: row.get(3)?,
+                msg_ext: row.get(4)?,
+                ts: row.get(5)?,
+                direction: row.get(6)?,
+                sender_acct: row.get(7)?,
+                sender_party: row.get(8)?,
+                on_behalf: row.get(9)?,
+                actor_origin: row.get(10)?,
+                purged: row.get(11)?,
+                text: row.get(12)?,
+                space_conn: row.get(13)?,
+            })
         },
     )?;
     let mut seen_chan: HashSet<(String, String, String)> = HashSet::new();
-    for (
-        _msg_id,
-        space_id,
-        system_id,
-        space_ext,
-        msg_ext,
-        ts,
-        direction,
-        sender_acct,
-        sender_party,
-        on_behalf,
-        actor_origin,
-        purged,
-        text,
-        space_conn,
-    ) in chan_rows
-    {
-        let sender_matches = sender_party
+    for cr in chan_rows {
+        let sender_matches = cr
+            .sender_party
             .as_deref()
             .is_some_and(|p| closure.party_ids.contains(p))
-            || sender_acct
+            || cr
+                .sender_acct
                 .as_deref()
                 .is_some_and(|a| closure.party_account_ids.contains(a));
-        let owner_authored = if direction == "in" {
-            actor_origin.as_deref() == Some("self_manual")
+        let owner_authored = if cr.direction == "in" {
+            cr.actor_origin.as_deref() == Some("self_manual")
                 && (sender_matches
                     || (closure.member_count <= 1
-                        && space_conn
+                        && cr
+                            .space_conn
                             .as_deref()
                             .is_some_and(|c| closure.user_conn_ids.contains(c))))
-        } else if direction == "out" {
-            !matches!(on_behalf.as_str(), "none" | "persona")
+        } else if cr.direction == "out" {
+            !matches!(cr.on_behalf.as_str(), "none" | "persona")
                 && (sender_matches
-                    || space_conn
+                    || cr
+                        .space_conn
                         .as_deref()
                         .is_some_and(|c| closure.user_conn_ids.contains(c)))
         } else {
@@ -611,37 +598,39 @@ fn collect_activity_events_all(
         if !owner_authored {
             continue;
         }
-        if let Some(ext_id) = msg_ext
-            && !seen_chan.insert((system_id, space_ext, ext_id))
+        if let Some(ext_id) = cr.msg_ext
+            && !seen_chan.insert((cr.system_id, cr.space_ext, ext_id))
         {
             continue;
         }
-        let body = if purged.is_some() {
+        let body = if cr.purged.is_some() {
             None
         } else {
-            text.filter(|t| !t.trim().is_empty())
+            cr.text.filter(|t| !t.trim().is_empty())
         };
         out.push(ProfileActivityEvent {
-            timestamp_ms: ts,
+            timestamp_ms: cr.ts,
             text: body,
             source_kind: ProfileSourceKind::ChannelSpace,
-            source_id: space_id,
+            source_id: cr.space_id,
         });
+    }
+
+    struct MailActivityRow {
+        conn_id: String,
+        ts: i64,
+        from_acct: Option<String>,
+        from_party: Option<String>,
+        thread_created_by: String,
+        purged: Option<i64>,
+        body_new: Option<String>,
+        body_text: Option<String>,
+        snippet: String,
     }
 
     // 2. Sent Mail: synced Sent-folder mail (`direction = 'out', status = 'received'`) as well as
     // Hub-sent mail (`status = 'sent'`), excluding `bulk = 1`.
-    let mail_rows: Vec<(
-        String,
-        i64,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        String,
-    )> = r.all(
+    let mail_rows: Vec<MailActivityRow> = r.all(
         Query::select()
             .column(("m", "connection_id"))
             .column(("m", "date"))
@@ -667,49 +656,40 @@ fn collect_activity_events_all(
             .and_where(Expr::col(("m", "date")).lte(now_ms))
             .order_by(("m", "date"), Order::Asc),
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            ))
+            Ok(MailActivityRow {
+                conn_id: row.get(0)?,
+                ts: row.get(1)?,
+                from_acct: row.get(2)?,
+                from_party: row.get(3)?,
+                thread_created_by: row.get(4)?,
+                purged: row.get(5)?,
+                body_new: row.get(6)?,
+                body_text: row.get(7)?,
+                snippet: row.get(8)?,
+            })
         },
     )?;
-    for (
-        conn_id,
-        ts,
-        from_acct,
-        from_party,
-        thread_created_by,
-        purged,
-        body_new,
-        body_text,
-        snippet,
-    ) in mail_rows
-    {
-        let owned = thread_created_by == user_id
-            || closure.user_conn_ids.contains(&conn_id)
-            || from_party
+    for mr in mail_rows {
+        let owned = mr.thread_created_by == user_id
+            || closure.user_conn_ids.contains(&mr.conn_id)
+            || mr
+                .from_party
                 .as_deref()
                 .is_some_and(|p| closure.party_ids.contains(p))
-            || from_acct
+            || mr
+                .from_acct
                 .as_deref()
                 .is_some_and(|a| closure.party_account_ids.contains(a));
         if !owned {
             continue;
         }
-        let body = if purged.is_some() {
+        let body = if mr.purged.is_some() {
             None
         } else {
             [
-                body_new.as_deref(),
-                body_text.as_deref(),
-                Some(snippet.as_str()),
+                mr.body_new.as_deref(),
+                mr.body_text.as_deref(),
+                Some(mr.snippet.as_str()),
             ]
             .into_iter()
             .flatten()
@@ -718,10 +698,10 @@ fn collect_activity_events_all(
             .map(str::to_owned)
         };
         out.push(ProfileActivityEvent {
-            timestamp_ms: ts,
+            timestamp_ms: mr.ts,
             text: body,
             source_kind: ProfileSourceKind::MailConnection,
-            source_id: conn_id,
+            source_id: mr.conn_id,
         });
     }
 

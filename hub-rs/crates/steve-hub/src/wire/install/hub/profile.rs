@@ -14,7 +14,7 @@ pub const PROFILE_FACTS_BATCH_LIMIT: usize = 32;
 install! { install(reg, cx) [db, mut jobs] => [db, jobs] {
     let no_resume = cx.cfg.diagnostic();
     let store = db.clone();
-    jobs.push(Job::task("profile_facts_refresh", move || run(store, no_resume)));
+    jobs.push(Job::new("profile_facts_refresh", run(store, no_resume)));
 }}
 
 fn current_epoch_ms() -> i64 {
