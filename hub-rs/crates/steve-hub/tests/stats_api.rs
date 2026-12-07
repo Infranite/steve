@@ -1570,3 +1570,152 @@ async fn prices_put_requires_workspace_owner() {
     assert_eq!(after_reset["custom"], json!(false));
     assert_eq!(fixtures::price_history(&e.db).unwrap().0, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_stats_and_drill_down_exclude_closed_analysis_reports() {
+    use steve_store::base::{
+        ObjRef,
+        links::{Links, NewLink},
+    };
+    use steve_store::{LifecycleWrite, NewItem, NoPublisher, Store, WS, lifecycle_write_in, now};
+    use steve_types::ItemPhase;
+
+    let e = start().await;
+    let (done_id, report_id) = {
+        let s = Store::open(&e.db, NoPublisher).unwrap();
+        let feat_tag = s
+            .tags()
+            .kinds(WS)
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == "feat")
+            .unwrap()
+            .id;
+        let real_item = s
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    tags: vec![feat_tag.clone()],
+                    title: "real completed work".into(),
+                    goal: "ship fix".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let report_item = s
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    tags: vec![feat_tag],
+                    title: "PR #123 analysis report".into(),
+                    goal: "analyze PR".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let closed_at = now();
+        s.write(|w| {
+            for item in [&real_item, &report_item] {
+                lifecycle_write_in(
+                    w,
+                    &item.id,
+                    &LifecycleWrite {
+                        phase: ItemPhase::Closed,
+                        cycle: item.cycle,
+                        delivery_revision: item.delivery_revision,
+                        outcome: Some("completed".into()),
+                        closed_at: Some(closed_at),
+                        closed_reason: Some("completed".into()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            let mut report_link = NewLink::new(
+                ObjRef::new("item", &report_item.id),
+                steve_store::github::ANALYSIS_RESULT_PREDICATE,
+                ObjRef::new("event", "ev_stats_report"),
+                "github",
+            );
+            report_link.props = json!({
+                "subject": {
+                    "kind": "pr_review",
+                    "repo_id": "ghr_1",
+                    "number": 123,
+                    "head": "abc1234",
+                    "base": "main",
+                },
+                "report": "LGTM",
+            });
+            Links(w).add(WS, &report_link)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+        steve_stats::refresh::rebuild(&s, WS).unwrap();
+        (real_item.id, report_item.id)
+    };
+
+    let (status, sm) = e.call("GET", "/api/stats/summary?range=today", None).await;
+    assert_eq!(status, 200, "{sm}");
+    assert_eq!(sm["throughput"]["done"], json!(1), "{sm}");
+    assert_eq!(sm["throughput"]["net"], json!(0), "{sm}");
+    assert_eq!(sm["time"]["lead"]["n"], json!(1), "{sm}");
+    assert_eq!(sm["per_item"]["tokens"]["n"], json!(1), "{sm}");
+
+    let (status, day_series) = e
+        .call("GET", "/api/stats/series?metric=done&range=today", None)
+        .await;
+    assert_eq!(status, 200, "{day_series}");
+    assert_eq!(
+        day_series["series"][0]["values"],
+        json!([1.0]),
+        "{day_series}"
+    );
+
+    let (status, hour_series) = e
+        .call(
+            "GET",
+            "/api/stats/series?metric=done&range=today&bucket=hour",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{hour_series}");
+    let hour_sum: f64 = hour_series["series"][0]["values"]
+        .as_array()
+        .expect("hour values array")
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .sum();
+    assert_eq!(hour_sum, 1.0, "{hour_series}");
+
+    let (status, done_items) = e
+        .call("GET", "/api/stats/items?range=today&only=done", None)
+        .await;
+    assert_eq!(status, 200, "{done_items}");
+    assert_eq!(done_items["total"], json!(1), "{done_items}");
+    let done_ids: Vec<&str> = done_items["rows"]
+        .as_array()
+        .expect("done rows")
+        .iter()
+        .filter_map(|r| r["item_id"].as_str())
+        .collect();
+    assert_eq!(done_ids, vec![done_id.as_str()], "{done_items}");
+
+    let (status, all_items) = e.call("GET", "/api/stats/items?range=today", None).await;
+    assert_eq!(status, 200, "{all_items}");
+    assert_eq!(all_items["total"], json!(2), "{all_items}");
+    let all_ids: Vec<&str> = all_items["rows"]
+        .as_array()
+        .expect("all rows")
+        .iter()
+        .filter_map(|r| r["item_id"].as_str())
+        .collect();
+    assert!(all_ids.contains(&done_id.as_str()), "{all_items}");
+    assert!(all_ids.contains(&report_id.as_str()), "{all_items}");
+}

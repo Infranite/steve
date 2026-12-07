@@ -474,6 +474,7 @@ export default {
     phModels: "e.g. Use Codex for conversation replies, think harder on research",
     phData: "e.g. Keep conversation history for a year",
     ownerOnlyEditable: "Workspace owner only",
+    scopeWsOwnerOnly: "Shared across this workspace · Only workspace owners can change",
   },
   profile: {
     avatarScope: "Avatar applies only in “{{ws}}”",
@@ -508,6 +509,11 @@ export default {
     youTag: "You",
     allAccounts: "All {{n}} accounts",
     allAccountsWithPlain: "All {{n}} accounts ({{plain}} recorded only, not connected)",
+    pullQuietTitle: "Feishu auto-fetch quiet hours",
+    pullQuietSub: "During these hours, Feishu connections acting as you poll once every 2 minutes; direct messages still arrive right away. Separate from your own quiet hours in <a>Notifications</a>",
+    pullQuietScope: "Shared across this workspace · Uses the workspace owner's time zone",
+    pullQuietScopeOwnerOnly: "Shared across this workspace · Uses the workspace owner's time zone · Only workspace owners can change",
+    pullQuietOff: "Off",
   },
   hubDevices: {
     ownNodesTitle: "Your own computers live in Mine · My devices",
@@ -645,6 +651,8 @@ export default {
     macRemindersTitle: "Notifications for this Mac live in the Mac app settings",
     macRemindersSub: "System alerts, categories and sounds affect only this Mac; press ⌘, in the Mac app to open",
     macRemindersScope: "Shown only in the Mac app",
+    pullQuietTitle: "Feishu auto-fetch quiet hours live in My connections › Messages",
+    pullQuietSub: "That is a separate workspace-wide setting, different from your own quiet hours here",
   },
   look: {
     avatars: "Bot avatars",
@@ -657,7 +665,7 @@ export default {
     sizeKinds: { body: "Body & chat", heading: "Headings", meta: "Secondary & metadata", code: "Code & terminal" },
     sizeSteps: { sm: "Small", md: "Default", lg: "Large", xl: "XL" },
     reduceMotion: "Reduce motion",
-    reduceMotionSub: "Follows system setting when unset; only affects this device",
+    reduceMotionSub: "Follows system setting when unset",
     palette: "Colors and type",
     paletteNote: "Only affects this device, and takes effect as you choose.",
     morePlugins: "More themes can be installed as plugins",
