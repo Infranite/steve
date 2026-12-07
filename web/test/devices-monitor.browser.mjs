@@ -1,7 +1,7 @@
 // Vite-only fixture; external Playwright prerequisite, all API calls mocked.
-// Verifies: Devices · Monitor tab (#/devices/monitor) for owners (5 sections, 15m/1h/24h windows, golden KpiCharts,
-// collapsed insufficient-sample metrics, Node & plugin health matrices, mobile/dark layout, en locale), Devices ·
-// Overview alert surfacing, non-owner access restriction (zero /api/system/health requests & hidden tab), and
+// Verifies: Settings · Health (#/settings/health) for owners (5 sections, 15m/1h/24h windows, golden KpiCharts,
+// collapsed insufficient-sample metrics, Node & plugin health matrices, mobile/dark layout, en locale),
+// non-owner access restriction (zero /api/system/health requests & SettingsFallback forbidden page), and
 // Settings · About summary entry on updates.html.
 import assert from "node:assert/strict"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -116,18 +116,8 @@ try {
       return json(route, {}, 404)
     })
 
-    // Overview shows consolidated health alert row and navigates to Monitor
-    await page.goto(base + "/test/fixtures/devices.html#/devices")
-    const attnRow = page.locator('[data-attention-row="system-health"]')
-    await attnRow.waitFor()
-    await attnRow.getByText(/系统监控：5 项指标超出阈值/).waitFor()
-    await attnRow.locator("[data-attention-monitor]").click()
-    await page.waitForFunction(() => location.hash === "#/devices/monitor")
-
-    // Tab bar shows monitor count with critical badge
-    const monitorSeg = page.locator('[data-seg="monitor"]')
-    await monitorSeg.locator(".ui-segc__count").getByText("5", { exact: true }).waitFor()
-    assert.equal(await monitorSeg.getAttribute("data-bad"), "")
+    // Health Settings pane (#/settings/health)
+    await page.goto(base + "/test/fixtures/devices.html#/settings/health")
 
     // 1. Overview & KPI strip
     const overview = page.locator("[data-monitor-overview]")
@@ -189,13 +179,12 @@ try {
     assert.equal(healthCalls.length, callsBeforeRefresh + 1)
     assert.equal(await page.locator("[data-monitor-overview]").isVisible(), true)
 
-    // Healthy state on 15m removes pinned warnings, tab badge, and overview attention row
+    // Healthy state on 15m removes pinned warnings
     healthStatus = 200
     mode = "healthy"
     await page.locator('[data-monitor-window] [data-window="15m"]').click()
     await page.locator('[data-monitor-overview][data-monitor-status="healthy"]').waitFor()
     assert.equal(await page.locator("[data-monitor-warnings]").count(), 0)
-    assert.equal(await monitorSeg.locator(".ui-segc__count").count(), 0)
 
     // 390px mobile + dark mode: zero horizontal overflow and mobile node cards appear
     await page.setViewportSize({ width: 390, height: 844 })
@@ -203,15 +192,10 @@ try {
     await page.locator('[data-monitor-node-card="local"]').waitFor()
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "monitor mobile has no horizontal overflow")
 
-    // Overview when healthy has no system-health row
-    await page.locator('[data-seg="overview"]').click()
-    await page.locator("[data-devices-overview]").waitFor()
-    assert.equal(await page.locator('[data-attention-row="system-health"]').count(), 0)
-
     await ctx.close()
   }
 
-  // 2. Non-owner access gate: monitor tab hidden, direct hash falls back to overview, zero /api/system/health calls
+  // 2. Non-owner access gate: #/settings/health renders SettingsFallback forbidden, zero /api/system/health calls
   {
     const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
     const page = await ctx.newPage()
@@ -233,9 +217,8 @@ try {
       if (p === "/api/access") return json(route, { tokens: [], clients: [], current: "c1", route: "lan", hub: { version: HUB } })
       return json(route, {}, 404)
     })
-    await page.goto(base + "/test/fixtures/devices.html?member#/devices/monitor")
-    await page.locator("[data-devices-overview]").waitFor()
-    assert.equal(await page.locator('[data-seg="monitor"]').count(), 0)
+    await page.goto(base + "/test/fixtures/devices.html?member#/settings/health")
+    await page.locator('[data-settings-fallback="forbidden"]').waitFor()
     assert.equal(await page.locator("[data-monitor-overview]").count(), 0)
     assert.equal(healthRequests, 0, "non-owner never requests /api/system/health")
     assert.equal(healthWatchRequests, 0, "non-owner never requests /api/system/health-watch")
@@ -300,7 +283,7 @@ try {
       if (p === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 60, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 24, outbound_consecutive_fails: 3, outbound_failure_window_hours: 24, disk_low_bytes: 42949672960, disk_floor_bytes: 10737418240, disk_hysteresis_bytes: 2147483648, node_offline_mins: 15, node_version_grace_mins: 30, orphan_min_age_secs: 120, orphan_scan_every_sweeps: 5 } })
       return json(route, {}, 404)
     })
-    await page.goto(base + "/test/fixtures/devices.html#/devices/monitor")
+    await page.goto(base + "/test/fixtures/devices.html#/settings/health")
     await page.locator('[data-monitor-overview][data-monitor-status="healthy"]').waitFor()
     const body = await page.locator("body").innerText()
     assert.match(body, /All systems healthy/)

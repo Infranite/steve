@@ -1,5 +1,5 @@
 // Browser E2E test for colocated local Node drain & switch-now on #/settings/mydevices/nodes/local/version,
-// Overview/NodeDetail action parity, owner-only button visibility, and non-draining useNow(false) clock updates.
+// NodeDetail action parity, owner-only button visibility, and non-draining useNow(false) clock updates.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -96,6 +96,8 @@ async function wireRoutes(page) {
     if (p === "/api/node-context") return json(route, { owner_context: "off" })
     if (p === "/api/node-tags") return json(route, { tags: {} })
     if (p === "/api/access") return json(route, { tokens: [], clients: [], current: null })
+    if (p === "/api/vault/status") return json(route, { initialized: false })
+    if (p === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: HUB, web_version: HUB })
     if (p === "/api/system/health") return json(route, { status: "ok", warnings: [] })
     if (p === "/api/system/health-watch") return json(route, { swept_at: NOW, active: [], recent_reclaims: [], thresholds: { sweep_interval_secs: 60, channel_inbound_silence_hours: 24, channel_startup_grace_hours: 24, outbound_consecutive_fails: 3, outbound_failure_window_hours: 24, disk_low_bytes: 42949672960, disk_floor_bytes: 10737418240, disk_hysteresis_bytes: 2147483648, node_offline_mins: 15, node_version_grace_mins: 30, orphan_min_age_secs: 120, orphan_scan_every_sweeps: 5 } })
     return json(route, {}, 404)
@@ -148,15 +150,13 @@ try {
   const naturalOverviewText = await ownerPage.locator('[data-node-action="upgradeRunning"]').innerText()
   assert.ok(!naturalOverviewText.includes("被强制中断") && !naturalOverviewText.includes("结果未知"), `natural drained overview must not show interruption copy: ${naturalOverviewText}`)
 
-  // 2. Owner also sees switch action on Overview and NodeDetail Overview while draining
+  // 2. Owner also sees switch action on NodeDetail Overview while draining
   localUpdating = { ...localUpdating, running: 2, switching: false }
   await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"] [data-node-action-run="switchUpgradeNow"]').waitFor()
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
-  await ownerPage.locator('[data-attention-switch-local]').waitFor()
   await ownerPage.close()
 
-  // 3. Non-owner (?member) never sees the "立即切换" button on Version tab, NodeDetail Overview, or Overview
+  // 3. Non-owner (?member) never sees the "立即切换" button on Version tab or NodeDetail Overview
   const memberPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 960 } })
   memberPage.setDefaultTimeout(12_000)
   await wireRoutes(memberPage)
@@ -170,13 +170,9 @@ try {
   await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices/nodes/local")
   await memberPage.locator('[data-node-action="upgradeRunning"]').waitFor()
   assert.equal(await memberPage.locator('[data-node-action-run="switchUpgradeNow"]').count(), 0, "member must not see switchUpgradeNow action")
-
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/overview")
-  await memberPage.locator('[data-attention-row="local"]').waitFor()
-  assert.equal(await memberPage.locator('[data-attention-switch-local]').count(), 0, "member must not see overview switch-now button")
   await memberPage.close()
 
-  // 4. Non-draining useNow(false) must NOT freeze timestamps at mount on OverviewTab
+  // 4. Non-draining useNow(false) must NOT freeze timestamps at mount on My devices
   localUpdating = null
   const clockBase = Date.now()
   offlineSince = clockBase - INITIAL_OFFLINE_MS
@@ -188,17 +184,17 @@ try {
   }, clockBase)
   await wireRoutes(clockPage)
 
-  await clockPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
-  const offlineRow = clockPage.locator('[data-attention-row="n-offline"]')
-  await offlineRow.waitFor()
-  const initialOfflineText = await offlineRow.innerText()
+  await clockPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
+  const offlineBadge = clockPage.locator('[data-node-row="n-offline"] [data-node-status="offline"]')
+  await offlineBadge.waitFor()
+  const initialOfflineText = await offlineBadge.innerText()
   assert.match(initialOfflineText, /1 分钟/, `expected initial ~1m offline duration, got: ${initialOfflineText}`)
 
   await clockPage.evaluate((delta) => { window.__nowShiftMs += delta }, CLOCK_SHIFT_MS)
   pollRev += 1
   await clockPage.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
   await clockPage.waitForFunction(() => {
-    const el = document.querySelector('[data-attention-row="n-offline"]')
+    const el = document.querySelector('[data-node-row="n-offline"] [data-node-status="offline"]')
     return el && /6 分钟/.test(el.textContent || "")
   })
   await clockPage.close()

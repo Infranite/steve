@@ -21,7 +21,7 @@ function Fixture() {
     return <><Toaster /><IntegrationsRoute id="ext_ws" /></>
   }
   if (mode === "account-sse") {
-    return <><Toaster /><AccountsRoute route="accounts" id="acc-1" /></>
+    return <><Toaster /><AccountsRoute route="#/settings/connections/accounts/acc-1" id="acc-1" /></>
   }
   return <><main data-fixture-state={state}>{state}</main><Toaster />{state === "open" && (mode === "multi" || mode === "multi-retry"
     ? <DisconnectDialog title="断开测试接入" name="测试接入" leaving={[{ id: "alpha", label: "用户身份", stops: "停止同步" }, { id: "beta", label: "机器人身份", stops: "停止收消息" }]} previewTimeoutMs={previewTimeoutMs} onClose={() => setState("closed")} onDone={() => setState("done")} />
