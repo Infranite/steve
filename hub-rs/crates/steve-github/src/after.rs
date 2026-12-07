@@ -3,10 +3,16 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use steve_modules::ApiError;
 use steve_store::outbox::{self, Applied, ConsumeError, Consumer, Event, Since};
 
 use crate::GitHub;
+use crate::ci_triage::{
+    AutoRerunOutcome, CI_AUTO_RERUN_GAVE_UP_NOTICE_CODE, CI_AUTO_RERUN_UNKNOWN_NOTICE_CODE,
+    GithubNoticeCode, GithubNoticeReason, NoticeMetric, OWNER_PR_AUTO_RERUN_MAX_UNKNOWN_ATTEMPTS,
+    auto_rerun_unknown_causal_key,
+};
 use crate::events::SignalEvent;
 use crate::sync::Effects;
 
@@ -14,37 +20,6 @@ pub const TOPIC: &str = "github.after";
 pub const VERSION: i64 = 1;
 /// Maximum characters retained in `github.ci_auto_rerun` signal summaries.
 const AUTO_RERUN_SUMMARY_MAX_CHARS: usize = 200;
-
-/// Typed outcome labels recorded for `steve_github_ci_auto_rerun_total`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutoRerunOutcome {
-    Done,
-    Reconciled,
-    Partial,
-    Failed,
-    Unknown,
-    SkippedStale,
-    BudgetExhausted,
-}
-
-impl AutoRerunOutcome {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Done => "done",
-            Self::Reconciled => "reconciled",
-            Self::Partial => "partial",
-            Self::Failed => "failed",
-            Self::Unknown => "unknown",
-            Self::SkippedStale => "skipped_stale",
-            Self::BudgetExhausted => "budget_exhausted",
-        }
-    }
-
-    pub(crate) fn record_metric(self) {
-        metrics::counter!("steve_github_ci_auto_rerun_total", "outcome" => self.as_str())
-            .increment(1);
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct After {
@@ -58,7 +33,8 @@ struct After {
     auto_reruns: Vec<AutoRerun>,
 }
 
-/// An automatic `rerun-failed-jobs` execution queued for an owner-opened PR on an infra failure.
+/// An automatic `rerun-failed-jobs` execution queued for a workspace user's PR on a platform
+/// infrastructure failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRerun {
     pub external_id: String,
@@ -71,6 +47,9 @@ pub struct AutoRerun {
     pub run_ids: Vec<i64>,
     pub budget_used: u64,
     pub budget_limit: u64,
+    pub prompt: steve_types::DecisionPrompt,
+    pub decision_payload: Value,
+    pub fail_key: String,
 }
 
 /// A comment or review on a PR linked to an item, for that item.
@@ -287,7 +266,7 @@ impl GitHub {
             })
             .map_err(|e| e.to_string())?;
 
-        if already_recorded || exec_opt.as_ref().is_some_and(|e| e.finished) {
+        if already_recorded {
             return Ok(());
         }
         if let Some(ref repo_row) = repo_opt
@@ -297,101 +276,40 @@ impl GitHub {
         }
 
         let now = self.now();
-        let stale = match (repo_opt.as_ref(), pr_opt.as_ref()) {
-            (Some(repo_row), Some(pr_row)) => {
-                !repo_row.enabled
-                    || pr_row.workspace_id != ws
-                    || pr_row.state != "open"
-                    || pr_row.head_sha != r.head_sha
-                    || pr_row.opened_by != "me"
+        if let Some(prev_exec) = exec_opt.as_ref() {
+            let resume_outcome = match prev_exec.outcome {
+                Some(
+                    o @ (AutoRerunOutcome::Done
+                    | AutoRerunOutcome::Reconciled
+                    | AutoRerunOutcome::SkippedStale),
+                ) => Some(o),
+                Some(AutoRerunOutcome::Unknown)
+                    if prev_exec.unknown_attempts >= OWNER_PR_AUTO_RERUN_MAX_UNKNOWN_ATTEMPTS
+                        || prev_exec
+                            .first_unknown_at
+                            .is_some_and(|t| now.saturating_sub(t) >= outbox::DEAD_AFTER_MS) =>
+                {
+                    Some(AutoRerunOutcome::Unknown)
+                }
+                _ => None,
+            };
+            if let Some(prev_outcome) = resume_outcome {
+                let summary = auto_rerun_summary(r, prev_outcome, prev_exec.done.len(), None);
+                self.finalize_auto_rerun(
+                    ws,
+                    connection,
+                    r,
+                    pr_opt.as_ref(),
+                    prev_outcome,
+                    &summary,
+                    prev_exec.done.clone(),
+                    None,
+                    now,
+                )
+                .await?;
+                return Ok(());
             }
-            _ => true,
-        };
-        if stale {
-            let summary = steve_i18n::t!(
-                "github.ci.auto_rerun_skipped_stale",
-                number = r.pr_number,
-                repo = r.repo_full_name
-            );
-            self.finalize_auto_rerun(
-                ws,
-                connection,
-                r,
-                pr_opt.as_ref(),
-                AutoRerunOutcome::SkippedStale,
-                &summary,
-                Vec::new(),
-                None,
-                now,
-            )
-            .await?;
-            return Ok(());
         }
-        let repo = repo_opt.expect("checked non-stale repo");
-
-        if r.run_ids.is_empty() {
-            let err = steve_i18n::t!("github.ci.rerun_no_runs");
-            let summary = steve_i18n::t!(
-                "github.ci.auto_rerun_failed",
-                number = r.pr_number,
-                repo = r.repo_full_name,
-                error = err,
-                used = r.budget_used,
-                limit = r.budget_limit
-            );
-            self.finalize_auto_rerun(
-                ws,
-                connection,
-                r,
-                pr_opt.as_ref(),
-                AutoRerunOutcome::Failed,
-                &summary,
-                Vec::new(),
-                Some(&err),
-                now,
-            )
-            .await?;
-            return Ok(());
-        }
-
-        let conn = match self.effect_conn(ws, &repo.connection_id) {
-            Ok(c) => c,
-            Err(f) => match f.why {
-                crate::effects::Why::Wait => return Err(f.message),
-                crate::effects::Why::Unknown => {
-                    AutoRerunOutcome::Unknown.record_metric();
-                    return Err(f.message);
-                }
-                crate::effects::Why::Refused | crate::effects::Why::Stuck => {
-                    let summary = steve_i18n::t!(
-                        "github.ci.auto_rerun_failed",
-                        number = r.pr_number,
-                        repo = r.repo_full_name,
-                        error = f.message,
-                        used = r.budget_used,
-                        limit = r.budget_limit
-                    );
-                    self.finalize_auto_rerun(
-                        ws,
-                        connection,
-                        r,
-                        pr_opt.as_ref(),
-                        AutoRerunOutcome::Failed,
-                        &summary,
-                        Vec::new(),
-                        Some(&f.message),
-                        now,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            },
-        };
-
-        let reconcile = exec_opt.as_ref().is_some_and(|e| e.tried);
-        let mut completed: std::collections::BTreeSet<i64> = exec_opt
-            .map(|e| e.done.into_iter().collect())
-            .unwrap_or_default();
 
         let update_exec = |f: &dyn Fn(&mut crate::ci_triage::OwnerPrAutoRerunExec)| {
             let ts = self.now();
@@ -421,6 +339,103 @@ impl GitHub {
             }
         };
 
+        let stale = match (repo_opt.as_ref(), pr_opt.as_ref()) {
+            (Some(repo_row), Some(pr_row)) => {
+                !repo_row.enabled
+                    || pr_row.workspace_id != ws
+                    || pr_row.state != "open"
+                    || pr_row.head_sha != r.head_sha
+                    || pr_row.opened_by != "me"
+            }
+            _ => true,
+        };
+        if stale {
+            update_exec(&|e| {
+                e.outcome = Some(AutoRerunOutcome::SkippedStale);
+            });
+            let summary = auto_rerun_summary(r, AutoRerunOutcome::SkippedStale, 0, None);
+            self.finalize_auto_rerun(
+                ws,
+                connection,
+                r,
+                pr_opt.as_ref(),
+                AutoRerunOutcome::SkippedStale,
+                &summary,
+                Vec::new(),
+                None,
+                now,
+            )
+            .await?;
+            return Ok(());
+        }
+        let repo = repo_opt.expect("checked non-stale repo");
+
+        if r.run_ids.is_empty() {
+            let err = steve_i18n::t!("github.ci.rerun_no_runs");
+            update_exec(&|e| {
+                e.outcome = Some(AutoRerunOutcome::Failed);
+            });
+            let summary = auto_rerun_summary(r, AutoRerunOutcome::Failed, 0, Some(&err));
+            self.finalize_auto_rerun(
+                ws,
+                connection,
+                r,
+                pr_opt.as_ref(),
+                AutoRerunOutcome::Failed,
+                &summary,
+                Vec::new(),
+                Some(&err),
+                now,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let conn = match self.effect_conn(ws, &repo.connection_id) {
+            Ok(c) => c,
+            Err(f) => match f.why {
+                crate::effects::Why::Wait => return Err(f.message),
+                crate::effects::Why::Unknown => {
+                    return self
+                        .handle_auto_rerun_unknown(
+                            ws,
+                            connection,
+                            r,
+                            pr_opt.as_ref(),
+                            Vec::new(),
+                            f.message,
+                            now,
+                        )
+                        .await;
+                }
+                crate::effects::Why::Refused | crate::effects::Why::Stuck => {
+                    update_exec(&|e| {
+                        e.outcome = Some(AutoRerunOutcome::Failed);
+                    });
+                    let summary =
+                        auto_rerun_summary(r, AutoRerunOutcome::Failed, 0, Some(&f.message));
+                    self.finalize_auto_rerun(
+                        ws,
+                        connection,
+                        r,
+                        pr_opt.as_ref(),
+                        AutoRerunOutcome::Failed,
+                        &summary,
+                        Vec::new(),
+                        Some(&f.message),
+                        now,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+        };
+
+        let reconcile = exec_opt.as_ref().is_some_and(|e| e.tried);
+        let mut completed: std::collections::BTreeSet<i64> = exec_opt
+            .map(|e| e.done.into_iter().collect())
+            .unwrap_or_default();
+
         match crate::accept::execute_rerun_failed_jobs(
             &conn,
             &r.repo_full_name,
@@ -442,21 +457,23 @@ impl GitHub {
         .await
         {
             crate::accept::RerunExecOutcome::Unknown { error } => {
-                update_exec(&|e| {
-                    e.error = Some(error.clone());
-                });
-                AutoRerunOutcome::Unknown.record_metric();
-                Err(error)
+                let done_list: Vec<i64> = completed.into_iter().collect();
+                self.handle_auto_rerun_unknown(
+                    ws,
+                    connection,
+                    r,
+                    pr_opt.as_ref(),
+                    done_list,
+                    error,
+                    now,
+                )
+                .await
             }
             crate::accept::RerunExecOutcome::Failed { error } => {
-                let summary = steve_i18n::t!(
-                    "github.ci.auto_rerun_failed",
-                    number = r.pr_number,
-                    repo = r.repo_full_name,
-                    error = error,
-                    used = r.budget_used,
-                    limit = r.budget_limit
-                );
+                update_exec(&|e| {
+                    e.outcome = Some(AutoRerunOutcome::Failed);
+                });
+                let summary = auto_rerun_summary(r, AutoRerunOutcome::Failed, 0, Some(&error));
                 self.finalize_auto_rerun(
                     ws,
                     connection,
@@ -476,36 +493,19 @@ impl GitHub {
                 reconciled,
                 partial_error,
             } => {
-                let (outcome, summary) = if let Some(ref err) = partial_error {
-                    (
-                        AutoRerunOutcome::Partial,
-                        steve_i18n::t!(
-                            "github.ci.auto_rerun_partial",
-                            number = r.pr_number,
-                            repo = r.repo_full_name,
-                            n = done.len(),
-                            error = err,
-                            used = r.budget_used,
-                            limit = r.budget_limit
-                        ),
-                    )
+                let outcome = if partial_error.is_some() {
+                    AutoRerunOutcome::Partial
+                } else if reconciled {
+                    AutoRerunOutcome::Reconciled
                 } else {
-                    (
-                        if reconciled {
-                            AutoRerunOutcome::Reconciled
-                        } else {
-                            AutoRerunOutcome::Done
-                        },
-                        steve_i18n::t!(
-                            "github.ci.auto_rerun_done",
-                            number = r.pr_number,
-                            repo = r.repo_full_name,
-                            n = done.len(),
-                            used = r.budget_used,
-                            limit = r.budget_limit
-                        ),
-                    )
+                    AutoRerunOutcome::Done
                 };
+                update_exec(&|e| {
+                    e.tried = true;
+                    e.done = done.clone();
+                    e.outcome = Some(outcome);
+                });
+                let summary = auto_rerun_summary(r, outcome, done.len(), partial_error.as_deref());
                 self.finalize_auto_rerun(
                     ws,
                     connection,
@@ -521,6 +521,108 @@ impl GitHub {
                 Ok(())
             }
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn handle_auto_rerun_unknown(
+        &self,
+        ws: &str,
+        connection: &str,
+        r: &AutoRerun,
+        pr_opt: Option<&steve_store::github::PrRow>,
+        done: Vec<i64>,
+        error: String,
+        now: i64,
+    ) -> Result<(), String> {
+        let item_id = pr_opt
+            .and_then(|p| p.item_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let causal_key = auto_rerun_unknown_causal_key(&r.pr_id, &r.external_id);
+        let (give_up, posted_unknown_notice) = self
+            .store()
+            .write(|tx| {
+                let mut repos = steve_store::github::Repositories::new(tx);
+                let mut attempts = 1u32;
+                let mut first_at = now;
+                if let Some(mut st) = repos.poll_state(&r.repo_id)?
+                    && crate::ci_triage::update_owner_pr_auto_rerun_exec(
+                        &mut st,
+                        &r.pr_id,
+                        &r.head_sha,
+                        &r.external_id,
+                        now,
+                        |exec| {
+                            exec.unknown_attempts = exec.unknown_attempts.saturating_add(1);
+                            let t = *exec.first_unknown_at.get_or_insert(now);
+                            exec.outcome = Some(AutoRerunOutcome::Unknown);
+                            attempts = exec.unknown_attempts;
+                            first_at = t;
+                        },
+                    )
+                {
+                    repos.set_poll_state(&r.repo_id, &st)?;
+                }
+                let give_up = attempts >= OWNER_PR_AUTO_RERUN_MAX_UNKNOWN_ATTEMPTS
+                    || now.saturating_sub(first_at) >= outbox::DEAD_AFTER_MS;
+                let mut posted_unknown_notice = false;
+                if attempts == 1 && !give_up {
+                    let text = steve_i18n::t!(
+                        "github.ci.auto_rerun_unknown",
+                        number = r.pr_number,
+                        repo = r.repo_full_name,
+                        error = error,
+                        used = r.budget_used,
+                        limit = r.budget_limit
+                    );
+                    let params = serde_json::json!({
+                        "repo": r.repo_full_name,
+                        "pr_number": r.pr_number,
+                        "head_sha": r.head_sha,
+                        "external_id": r.external_id,
+                        "error": error,
+                        "budget_used": r.budget_used,
+                        "budget_limit": r.budget_limit,
+                    });
+                    steve_store::thread::post_notice_with_causal_key(
+                        tx,
+                        ws,
+                        "system",
+                        "warn",
+                        &text,
+                        Some(CI_AUTO_RERUN_UNKNOWN_NOTICE_CODE),
+                        Some(&params),
+                        item_id.as_deref(),
+                        Some(&causal_key),
+                        false,
+                        now,
+                    )?;
+                    posted_unknown_notice = true;
+                }
+                Ok::<_, steve_store::StoreError>((give_up, posted_unknown_notice))
+            })
+            .map_err(|e| e.to_string())?;
+
+        if posted_unknown_notice {
+            NoticeMetric::emitted(GithubNoticeCode::CiAutoRerunUnknown).record();
+        }
+        if !give_up {
+            AutoRerunOutcome::Unknown.record_metric();
+            return Err(error);
+        }
+        let summary = auto_rerun_summary(r, AutoRerunOutcome::Unknown, done.len(), Some(&error));
+        self.finalize_auto_rerun(
+            ws,
+            connection,
+            r,
+            pr_opt,
+            AutoRerunOutcome::Unknown,
+            &summary,
+            done,
+            Some(&error),
+            now,
+        )
+        .await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -550,63 +652,9 @@ impl GitHub {
             "summary": summary,
             "error": error,
         });
-        let claimed = self
-            .store()
-            .write(|tx| {
-                if steve_store::link_repo::subject_for_object(
-                    tx,
-                    ws,
-                    "workspace",
-                    "from",
-                    "gh_auto_rerun",
-                    &link_key,
-                )?
-                .is_some()
-                {
-                    return Ok::<_, steve_store::StoreError>(false);
-                }
-                steve_store::base::links::Links(tx).add(
-                    ws,
-                    &steve_store::base::links::NewLink::new(
-                        steve_store::base::ObjRef::new("workspace", ws),
-                        "from",
-                        steve_store::base::ObjRef::new("gh_auto_rerun", &link_key),
-                        "github",
-                    ),
-                )?;
-                tx.audit(ws, "steve", "github.ci_auto_rerun", &r.pr_id, &detail)?;
-                if let Some(item_id) = pr
-                    .and_then(|p| p.item_id.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    steve_store::item_repo::add_timeline(tx, item_id, summary, now)?;
-                }
-                let mut repos = steve_store::github::Repositories::new(tx);
-                if let Some(mut st) = repos.poll_state(&r.repo_id)?
-                    && crate::ci_triage::update_owner_pr_auto_rerun_exec(
-                        &mut st,
-                        &r.pr_id,
-                        &r.head_sha,
-                        &r.external_id,
-                        now,
-                        |exec| {
-                            exec.audit_written = true;
-                            exec.outcome = Some(outcome_str.to_owned());
-                            exec.summary = Some(summary.to_owned());
-                            exec.error = error.map(ToOwned::to_owned);
-                            exec.finished = true;
-                        },
-                    )
-                {
-                    repos.set_poll_state(&r.repo_id, &st)?;
-                }
-                Ok(true)
-            })
-            .map_err(|e| e.to_string())?;
-        if !claimed {
-            return Ok(());
-        }
-        outcome.record_metric();
+        // Persist the PR timeline signal before claiming `gh_auto_rerun`: ingest deduplicates on
+        // `external_id`, so a transient ingest error retries cleanly via outbox without losing the
+        // owner's PR thread record.
         let ev = SignalEvent {
             type_key: "github.ci_auto_rerun".into(),
             external_id: format!("auto_rerun:{}", r.external_id),
@@ -630,13 +678,124 @@ impl GitHub {
             }),
             record_only: true,
         };
-        if let Err(err) = self.sink().ingest(ws, connection, ev).await {
-            tracing::warn!(
-                repo = %r.repo_full_name,
-                pr = r.pr_number,
-                error = %err,
-                "failed to record github.ci_auto_rerun signal event"
-            );
+        self.sink().ingest(ws, connection, ev).await?;
+
+        let item_id = pr
+            .and_then(|p| p.item_id.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let causal_key = auto_rerun_unknown_causal_key(&r.pr_id, &r.external_id);
+        let (claimed, closed_unknown, posted_gave_up) = self
+            .store()
+            .write(|tx| {
+                if steve_store::link_repo::subject_for_object(
+                    tx,
+                    ws,
+                    "workspace",
+                    "from",
+                    "gh_auto_rerun",
+                    &link_key,
+                )?
+                .is_some()
+                {
+                    return Ok::<_, steve_store::StoreError>((false, 0u64, false));
+                }
+                steve_store::base::links::Links(tx).add(
+                    ws,
+                    &steve_store::base::links::NewLink::new(
+                        steve_store::base::ObjRef::new("workspace", ws),
+                        "from",
+                        steve_store::base::ObjRef::new("gh_auto_rerun", &link_key),
+                        "github",
+                    ),
+                )?;
+                tx.audit(ws, "steve", "github.ci_auto_rerun", &r.pr_id, &detail)?;
+                if let Some(item_id) = item_id.as_deref() {
+                    steve_store::item_repo::add_timeline(tx, item_id, summary, now)?;
+                }
+                let closed_unknown = steve_store::thread::close_open_notices_by_causal_key(
+                    tx,
+                    ws,
+                    &causal_key,
+                    steve_store::notify::NoticeCloseReason::Recovered,
+                    now,
+                )?;
+                if outcome == AutoRerunOutcome::Failed
+                    && let Some(repo_row) = steve_store::github::repo_get(tx, &r.repo_id)?
+                {
+                    let mut card_payload = r.decision_payload.clone();
+                    if let Some(obj) = card_payload.as_object_mut()
+                        && let Some(err_str) = error
+                    {
+                        obj.insert("auto_rerun_error".into(), serde_json::json!(err_str));
+                    }
+                    crate::ci_triage::open_or_merge_ci_rerun_decision(
+                        tx,
+                        &repo_row,
+                        &r.prompt,
+                        &card_payload,
+                        &r.fail_key,
+                    )?;
+                }
+                let mut posted_gave_up = false;
+                if outcome == AutoRerunOutcome::Unknown {
+                    let gave_up_key = format!("{causal_key}:gave_up");
+                    let params = serde_json::json!({
+                        "repo": r.repo_full_name,
+                        "pr_number": r.pr_number,
+                        "head_sha": r.head_sha,
+                        "external_id": r.external_id,
+                        "error": error,
+                        "budget_used": r.budget_used,
+                        "budget_limit": r.budget_limit,
+                    });
+                    steve_store::thread::post_notice_with_causal_key(
+                        tx,
+                        ws,
+                        "system",
+                        "warn",
+                        summary,
+                        Some(CI_AUTO_RERUN_GAVE_UP_NOTICE_CODE),
+                        Some(&params),
+                        item_id.as_deref(),
+                        Some(&gave_up_key),
+                        false,
+                        now,
+                    )?;
+                    posted_gave_up = true;
+                }
+                let mut repos = steve_store::github::Repositories::new(tx);
+                if let Some(mut st) = repos.poll_state(&r.repo_id)?
+                    && crate::ci_triage::update_owner_pr_auto_rerun_exec(
+                        &mut st,
+                        &r.pr_id,
+                        &r.head_sha,
+                        &r.external_id,
+                        now,
+                        |exec| {
+                            exec.outcome = Some(outcome);
+                        },
+                    )
+                {
+                    repos.set_poll_state(&r.repo_id, &st)?;
+                }
+                Ok((true, closed_unknown, posted_gave_up))
+            })
+            .map_err(|e| e.to_string())?;
+        if !claimed {
+            return Ok(());
+        }
+        outcome.record_metric();
+        if closed_unknown > 0 {
+            NoticeMetric::closed(
+                GithubNoticeCode::CiAutoRerunUnknown,
+                GithubNoticeReason::Recovered,
+                closed_unknown,
+            )
+            .record();
+        }
+        if posted_gave_up {
+            NoticeMetric::emitted(GithubNoticeCode::CiAutoRerunGaveUp).record();
         }
         Ok(())
     }
@@ -644,6 +803,58 @@ impl GitHub {
     /// The outbox consumer of this module (registered by the Hub with its dispatcher).
     pub fn outbox_consumer(&self) -> Arc<dyn Consumer> {
         Arc::new(GitHubAfter { gh: self.clone() })
+    }
+}
+
+fn auto_rerun_summary(
+    r: &AutoRerun,
+    outcome: AutoRerunOutcome,
+    done_len: usize,
+    error: Option<&str>,
+) -> String {
+    match outcome {
+        AutoRerunOutcome::SkippedStale => steve_i18n::t!(
+            "github.ci.auto_rerun_skipped_stale",
+            number = r.pr_number,
+            repo = r.repo_full_name
+        ),
+        AutoRerunOutcome::Failed => steve_i18n::t!(
+            "github.ci.auto_rerun_failed",
+            number = r.pr_number,
+            repo = r.repo_full_name,
+            error = error.unwrap_or("request failed"),
+            used = r.budget_used,
+            limit = r.budget_limit
+        ),
+        AutoRerunOutcome::Partial => steve_i18n::t!(
+            "github.ci.auto_rerun_partial",
+            number = r.pr_number,
+            repo = r.repo_full_name,
+            n = done_len,
+            error = error.unwrap_or("partial failure"),
+            used = r.budget_used,
+            limit = r.budget_limit
+        ),
+        AutoRerunOutcome::Unknown => steve_i18n::t!(
+            "github.ci.auto_rerun_gave_up",
+            number = r.pr_number,
+            repo = r.repo_full_name,
+            error = error.unwrap_or("transient failure"),
+            used = r.budget_used,
+            limit = r.budget_limit
+        ),
+        AutoRerunOutcome::Done
+        | AutoRerunOutcome::Reconciled
+        | AutoRerunOutcome::BudgetExhausted => {
+            steve_i18n::t!(
+                "github.ci.auto_rerun_done",
+                number = r.pr_number,
+                repo = r.repo_full_name,
+                n = done_len,
+                used = r.budget_used,
+                limit = r.budget_limit
+            )
+        }
     }
 }
 

@@ -111,7 +111,7 @@ pub(crate) struct Effects {
     /// PR owner CI-failure chat notice outcomes recorded after commit.
     pub(crate) notice_metrics: Vec<&'static str>,
     /// Automatic owner-PR CI rerun reservation outcomes recorded after commit.
-    pub(crate) auto_rerun_metrics: Vec<crate::after::AutoRerunOutcome>,
+    pub(crate) auto_rerun_metrics: Vec<crate::ci_triage::AutoRerunOutcome>,
     /// Typed GitHub thread-notice lifecycle metrics recorded after commit.
     pub(crate) github_notice_metrics: Vec<crate::ci_triage::NoticeMetric>,
 }
@@ -2639,22 +2639,22 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiCardInvalidation, CiFailureOwner,
-            GithubNoticeCode, InfraNoticeCloseReason, NoticeMetric, OWNER_PR_AUTO_RERUN_BUDGET,
-            OwnedPrCiAction, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure,
+            AutoRerunOutcome, CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiCardInvalidation,
+            CiFailureOwner, GithubNoticeCode, InfraNoticeCloseReason, NoticeMetric,
+            OWNER_PR_AUTO_RERUN_BUDGET, OwnedPrCiAction, OwnedPrCiFacts, SignalCheckOutcome,
+            WriteCapability, build_ci_failure_prompt, cached_default_branch_head,
+            ci_failure_external_id_for_branch, ci_failure_external_id_for_pr, classify_ci_failure,
             classify_owned_pr_ci_notice_suppression, close_repo_infra_streak_notices,
             decide_owned_pr_ci_action, default_branch_infra_streak_causal_key,
             effective_required_checks, evaluate_checks_for_signal,
             evaluate_checks_for_signal_with_context, expire_stale_ci_decisions, filter_gate_checks,
-            has_emitted_ci_failure, is_sha_superseded, max_prior_run_reruns,
-            merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            has_emitted_ci_failure, is_auto_rerun_eligible_failure, is_sha_superseded,
+            max_prior_run_reruns, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
             owner_pr_auto_reruns_used, record_default_branch_infra_streak,
             record_emitted_ci_failure, reserve_owner_pr_auto_rerun, resolve_pr_owner,
             store_required_checks, update_default_branch_head,
         };
-        use steve_types::{CiFailureCategory, CiFailureTarget, CiSuggestedAction};
+        use steve_types::{CiFailureTarget, CiSuggestedAction};
 
         if sha.is_empty() {
             return Ok(());
@@ -2919,7 +2919,7 @@ impl GitHub {
                         CiFailureOwner::External {
                             owner: owner_name,
                             notify_owner,
-                            opened_by_owner,
+                            opened_by_workspace_user,
                         } => {
                             // Rule ④: PR already has an owner / external lane -> never open a new item.
                             ev.record_only = true;
@@ -2930,15 +2930,40 @@ impl GitHub {
                             );
                             let local_used = owner_pr_auto_reruns_used(&poll_state, &pr.id, sha);
                             let effective_used = local_used.max(prior_reruns);
-                            match decide_owned_pr_ci_action(
-                                opened_by_owner,
+                            let write_capability =
+                                match steve_modules::accounts::connections::may_write_in(
+                                    tx,
+                                    &repo.workspace_id,
+                                    &repo.connection_id,
+                                    Some(crate::adapters::WRITE_CAP),
+                                )
+                                .map_err(ApplyTxError::Api)?
+                                {
+                                    Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Never(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Disabled,
+                                    Ok(())
+                                    | Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Later(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Available,
+                                };
+                            let facts = OwnedPrCiFacts {
+                                opened_by_workspace_user,
                                 notify_owner,
-                                classification.category,
+                                category: classification.category,
+                                infra_reasons: &classification.infra_reasons,
                                 wants_rerun,
-                                effective_used,
-                            ) {
+                                write_capability,
+                                effective_reruns_used: effective_used,
+                            };
+                            match decide_owned_pr_ci_action(&facts) {
                                 OwnedPrCiAction::AutoRerun => {
-                                    let (reserved_dirty, budget_used) = reserve_owner_pr_auto_rerun(
+                                    let decision_payload = ev.payload.clone();
+                                    let budget_used = reserve_owner_pr_auto_rerun(
                                         &mut poll_state,
                                         &pr.id,
                                         sha,
@@ -2946,7 +2971,7 @@ impl GitHub {
                                         &external_id,
                                         now,
                                     );
-                                    poll_state_dirty |= reserved_dirty;
+                                    poll_state_dirty = true;
                                     if let Some(obj) = ev.payload.as_object_mut() {
                                         obj.insert(
                                             "auto_rerun".into(),
@@ -2967,15 +2992,23 @@ impl GitHub {
                                         run_ids: classification.rerun_run_ids.clone(),
                                         budget_used,
                                         budget_limit: OWNER_PR_AUTO_RERUN_BUDGET,
+                                        prompt: prompt.clone(),
+                                        decision_payload,
+                                        fail_key: fail_key.clone(),
                                     });
                                 }
                                 OwnedPrCiAction::AskOwnerRerun => {
-                                    if opened_by_owner
-                                        && classification.category
-                                            == CiFailureCategory::Infrastructure
+                                    if opened_by_workspace_user
+                                        && wants_rerun
+                                        && is_auto_rerun_eligible_failure(
+                                            classification.category,
+                                            &classification.infra_reasons,
+                                        )
+                                        && write_capability == WriteCapability::Available
+                                        && effective_used >= OWNER_PR_AUTO_RERUN_BUDGET
                                     {
                                         fx.auto_rerun_metrics
-                                            .push(crate::after::AutoRerunOutcome::BudgetExhausted);
+                                            .push(AutoRerunOutcome::BudgetExhausted);
                                     }
                                     open_or_merge_ci_rerun_decision(
                                         tx,
