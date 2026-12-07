@@ -2083,11 +2083,11 @@ pub struct Fresh {
 
 fn device_connected(st: &AppState) -> bool {
     st.node.as_ref().is_some_and(|node| {
-        node.connection_ready(
-            st.nodes
-                .as_ref()
-                .is_some_and(|s| s.registry.current("local").is_some()),
-        )
+        node.connection_ready(st.nodes.as_ref().is_some_and(|s| {
+            s.fleet
+                .link_snapshot(crate::wire::local_service::NODE_ID)
+                .linked()
+        }))
     })
 }
 
@@ -2607,7 +2607,12 @@ mod tests {
         };
 
         st.backend
-            .notices_post(steve_store::WS, "system", "info", "Notice", None, false)
+            .notices_post(
+                steve_store::WS,
+                "system",
+                steve_store::notify::NoticeClass::info(None),
+                "Notice",
+            )
             .unwrap();
 
         // Both members start with default awayH ("4") and independent initial notifySeen cursors.

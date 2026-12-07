@@ -146,7 +146,7 @@ export type RNodeUpgradeTransfer = { done: number; total: number; rate: number |
 /** automatic retry progress for failed staging transfers targeting the Hub's current build */
 export type RNodeUpgradeAutoRetry = { attempts: number; max_attempts: number; will_retry: boolean }
 /** what the Hub knows of a Node's build and whether it can upgrade it (`reason`: outdated | current | manual | unknown | hub_dev_build) */
-export type RNodeUpgrade = { build?: RBuild | null; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; rate_limit_bps?: number | null; auto_retry?: RNodeUpgradeAutoRetry | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
+export type RNodeUpgrade = { build?: RBuild | null; checked_at?: number | null; stale?: boolean; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; rate_limit_bps?: number | null; auto_retry?: RNodeUpgradeAutoRetry | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
 /** how a Node's latest link reached the Hub, as the Hub saw it arrive (kept while it is away; `linked` says whether it is up):
  * `route` where its machine is, `via` what it came through, `latency_ms` the latest round trip of a call while it is linked */
 export type RNodeLink = { route: "loopback" | "lan" | "tailnet" | "public" | "unknown"; tls: boolean; via: "direct" | "proxy" | "tailcat"; peer?: string; since: number; latency_ms: number | null; latency_at: number | null }

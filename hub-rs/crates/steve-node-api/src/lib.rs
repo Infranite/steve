@@ -106,7 +106,7 @@ pub use workspace::*;
 /// Any PR that increments `PROTOCOL` must include both `Protocol-Bump: <category> — <reason>`
 /// and `Upgrade:` trailers in its PR description (enforced by `ops/cut-release.py lint`), and
 /// update the baseline fixtures under `tests/fixtures/ordinary_compat/`.
-pub const PROTOCOL: u32 = 17;
+pub const PROTOCOL: u32 = 18;
 
 /// Ordinary WebSocket envelope size ceiling (288 KiB), shared across Node and Hub so answers
 /// bound themselves before crossing the wire.

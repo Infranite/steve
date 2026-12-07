@@ -614,13 +614,17 @@ impl LinkStatus {
     }
 }
 
-/// Initial retry delay between dial attempts, reset after any link closes cleanly.
+/// Initial retry delay between dial attempts, reset after any link step returns `Ok`.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 /// Maximum exponential backoff between dial attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 type Transport = (steve_node_wire::FrameSink, steve_node_wire::FrameStream);
 
+/// The fault last acknowledged (`noted`) by the Hub, and when.
+///
+/// Invariant: remembered only after receiving `noted` for a report, and forgotten on any
+/// completed handshake (`Normal` or `Upgrade`).
 #[derive(Default)]
 struct ToldFault(std::sync::Mutex<Option<(String, std::time::Instant)>>);
 
@@ -687,7 +691,8 @@ impl DialLoop<'_> {
                 let trust = self.trust_now.lock().unwrap().clone();
                 let on_linked = |mode| {
                     // Forget the last reported fault at handshake completion so any fault after
-                    // recovery is reported again inside RETELL (matching Hub's fleet.linked).
+                    // recovery is reported again inside RETELL (matching the Hub clearing failures
+                    // when installing any link).
                     self.told.forget();
                     // A Mode::Upgrade link can fetch an upgrade, but is not proof the new build is healthy.
                     if mode == steve_node_api::upgrade_v1::Mode::Normal {
@@ -1195,6 +1200,7 @@ mod tests {
 
     enum HubAction {
         FailAdmit(&'static str),
+        MalformedChallenge,
         AcceptReport,
         RejectReport,
         Link { proto: u32, close_code: u16 },
@@ -1266,10 +1272,23 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let node_pubkey = hub.node_pubkey;
                 let handle = tokio::spawn(async move {
+                    if matches!(action, HubAction::MalformedChallenge) {
+                        let frame = steve_node_api::upgrade_v1::Frame::ctl(
+                            "c",
+                            steve_node_api::upgrade_v1::CHALLENGE,
+                            0,
+                            serde_json::json!({ "unexpected": true }),
+                        );
+                        let _ = hub_end
+                            .send_frame(steve_node_wire::Frame::Text(frame.encode().unwrap()))
+                            .await;
+                        return;
+                    }
                     let (allow_key, admit_result, proto, close_after) = match action {
                         HubAction::FailAdmit(msg) => {
                             (true, Err(msg.to_string()), steve_node_api::PROTOCOL, None)
                         }
+                        HubAction::MalformedChallenge => unreachable!(),
                         HubAction::AcceptReport => (
                             true,
                             Err("unexpected hello on AcceptReport".to_string()),
@@ -1363,7 +1382,7 @@ mod tests {
     }
 
     struct TestNode {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         node: LocalNode,
         server: Arc<NodeServer<LocalNode>>,
         link: Arc<HubLink>,
@@ -1393,7 +1412,7 @@ mod tests {
             let server = NodeServer::new(Arc::new(node.clone()));
             let link = HubLink::new();
             Self {
-                _dir: dir,
+                dir,
                 node,
                 server,
                 link,
@@ -1423,7 +1442,7 @@ mod tests {
         }
 
         fn status_path(&self) -> &Path {
-            self._dir.path()
+            self.dir.path()
         }
     }
 
@@ -1432,6 +1451,9 @@ mod tests {
         const HUB_ID: &str = "hub-forget-retell";
         const STEP_SECS: Duration = Duration::from_secs(10);
         const ONE_SECOND: Duration = Duration::from_secs(1);
+
+        // Non-initial delay used to confirm a successful link resets backoff to INITIAL_BACKOFF.
+        const ELEVATED_BACKOFF: Duration = Duration::from_secs(8);
 
         let harness = TestNode::open(HUB_ID);
         let hub = ScriptedHub::new(
@@ -1456,7 +1478,7 @@ mod tests {
         let now = || clock.now();
         let connect = |_, _| hub.connect();
         let mut dial = harness.dial_loop();
-        dial.backoff = Duration::from_secs(8);
+        dial.backoff = ELEVATED_BACKOFF;
 
         dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
             .await
@@ -1632,29 +1654,75 @@ mod tests {
         assert_eq!(
             hub.reports().len(),
             3,
-            "Mode::Upgrade link must still clear told to match Hub fleet.linked"
+            "Mode::Upgrade link must still clear told because the Hub clears failures when installing any link"
         );
 
         hub.finish().await;
         harness.node.shutdown().await;
     }
 
-    #[test]
-    fn told_keeps_prior_fault_when_new_report_fails_and_serve_stays_send() {
-        let start = std::time::Instant::now();
-        let told = ToldFault::default();
-        assert!(told.should_report("fault-a", start));
-        told.remember("fault-a".to_string(), start);
-        let within = start + Duration::from_secs(10);
-        assert!(!told.should_report("fault-a", within));
-        assert!(told.should_report("fault-b", within));
-        // Simulates a failed report attempt for fault-b: caller does not invoke `remember`,
-        // keeping fault-a within RETELL while still retrying fault-b immediately.
-        assert!(!told.should_report("fault-a", within));
-        assert!(told.should_report("fault-b", within));
-        told.forget();
-        assert!(told.should_report("fault-a", within));
+    #[tokio::test]
+    async fn told_keeps_prior_fault_when_new_report_is_rejected() {
+        const HUB_ID: &str = "hub-keep-prior-fault";
+        const STEP_SECS: Duration = Duration::from_secs(10);
+        const INTERNAL_FAULT: &str = "internal: the hub could not decide; dial again";
+        const MALFORMED_FAULT: &str = "invalid: malformed challenge";
 
+        let harness = TestNode::open(HUB_ID);
+        let hub = ScriptedHub::new(
+            HUB_ID,
+            harness.id.public(),
+            vec![
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::MalformedChallenge,
+                HubAction::RejectReport,
+                HubAction::FailAdmit("store down"),
+                HubAction::MalformedChallenge,
+                HubAction::AcceptReport,
+            ],
+        );
+        let clock = FakeClock::new(std::time::Instant::now());
+        let now = || clock.now();
+        let connect = |_, _| hub.connect();
+        let mut dial = harness.dial_loop();
+
+        // 1. Internal fault is reported and acknowledged (`noted`), entering RETELL suppression.
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+        assert_eq!(hub.rejected_count(), 0);
+
+        // 2. A distinct handshake fault triggers a report that is rejected (`DENIED`).
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.rejected_count(), 1);
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+
+        // 3. The prior internal fault within RETELL stays suppressed because step 2 did not overwrite `told`.
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.rejected_count(), 1);
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+
+        // 4. Retrying the second fault still reports immediately because the rejected report was not remembered.
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT, MALFORMED_FAULT]);
+
+        hub.finish().await;
+        harness.node.shutdown().await;
+    }
+
+    #[test]
+    fn serve_future_is_send() {
         fn assert_future_send<F: std::future::Future + Send>(_f: F) {}
         fn assert_serve_send(node: LocalNode, p: &Pairing, id: &Identity, trust: &Trust) {
             assert_future_send(serve(node, p, id, trust));

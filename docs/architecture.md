@@ -64,11 +64,11 @@ Default directories and ports: `~/.steve` (Hub) and `~/.steve-node` (separate No
 
 ## Hub–Node protocol
 
-Communication between Hub and Node uses `steve-node-api` (`PROTOCOL = 17`, `EVENT_SCHEMA = 1`) over `steve-node-wire`:
+Communication between Hub and Node uses `steve-node-api` (`PROTOCOL = 18`, `EVENT_SCHEMA = 1`) over `steve-node-wire`:
 
 - **Outbound-only dial**: Every remote `steve-node` dials out to the Hub over a single bidirectional WebSocket (direct HTTPS/TLS or optional `tailcat` loopback listener on Hub port + 2). Pairing uses a one-time code and human fingerprint confirmation in **Devices**.
 - **Typed ports**:
-  - Hub → Node: `SessionExecutor` (including per-subtask `cancel_subtask`), `JobExecutor` (`Think` / `Research`), `ExecutionControl` (`operation`, `cancel`, `abandon`, `recover`, `resolve_permission`, `snapshot`, `streams`, `replay`, `acknowledge`), `WorkspaceExecutor` (execution-scoped file/delivery reads), and `Discovery` (capability probes, capacity limits, vitals, harness install/updates, self-upgrade, removal).
+  - Hub → Node: `SessionExecutor` (including per-subtask `cancel_subtask`), `JobExecutor` (`Think` / `Research`), `ExecutionControl` (`operation`, `cancel` (default `mode: immediate`; `mode: after_prompt` writes the opening prompt before sending `session/cancel`, and once `session/cancel` is written the Node concludes the attempt as `Cancelled` without retrying), `abandon`, `recover`, `resolve_permission`, `snapshot`, `streams`, `replay`, `acknowledge`), `WorkspaceExecutor` (execution-scoped file/delivery reads), and `Discovery` (capability probes, capacity limits, vitals, harness install/updates, self-upgrade, removal).
   - Node → Hub: `EventSink`, `HubTools`, `HubFiles` (including inline reply image capture before worktree cleanup), and `HubSecrets` (one-shot short-lived secret fetch by operation ID; never journaled or logged).
 - **Non-retrying failure semantics**: The transport never retries blindly. A failure before transmission returns `unavailable` (retry: `later`); a drop or timeout after transmission returns `outcome_unknown`, and the Hub reconciles against the Node's local execution journal once reconnected.
 - **Version-independent upgrades**: A permanent `upgrade_v1` control channel stays reachable even across protocol version mismatches so outdated Nodes can still be upgraded from the Hub.

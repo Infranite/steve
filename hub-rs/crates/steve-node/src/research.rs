@@ -336,7 +336,7 @@ impl LocalNode {
             .read(|t| t.op(op))
             .ok()
             .flatten()
-            .is_some_and(|o| o.cancel)
+            .is_some_and(|o| o.cancel.is_some())
         {
             Some(Stop::Cancel)
         } else if inner.closed.load(Ordering::SeqCst) {

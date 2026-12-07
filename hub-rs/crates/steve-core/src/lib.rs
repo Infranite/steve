@@ -437,12 +437,22 @@ impl Tx<'_> {
     /// Interrupt the session's running turn right away (the turn looked at now and stopped now);
     /// false if none runs. A backend that cannot tell is logged and counts as nothing stopped.
     pub(crate) fn stop_now(&self, sid: &str) -> bool {
-        match self.rt().cancel(sid) {
-            Ok(stop) => stop == Stop::Requested,
-            Err(e) => {
-                tracing::error!(session = sid, "stopping the turn: {e}");
-                false
-            }
+        finish_stop(sid, self.rt().cancel(sid))
+    }
+
+    /// Interrupt the session's running turn after its prompt is written (used when moving on to a
+    /// follow-up message rather than hard-stopping the task).
+    pub(crate) fn stop_after_prompt(&self, sid: &str) -> bool {
+        finish_stop(sid, self.rt().cancel_after_prompt(sid))
+    }
+}
+
+fn finish_stop(sid: &str, result: Result<Stop>) -> bool {
+    match result {
+        Ok(stop) => stop == Stop::Requested,
+        Err(e) => {
+            tracing::error!(session = sid, "stopping the turn: {e}");
+            false
         }
     }
 }

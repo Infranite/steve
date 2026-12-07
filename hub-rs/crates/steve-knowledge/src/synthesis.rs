@@ -292,7 +292,13 @@ pub fn maybe_emit_weekly_feed_summary(tx: &mut W<'_>, ws: &str, now: i64) -> Api
                 count = applied.len(),
                 files = files.len()
             );
-            steve_store::notify::notify_in(tx, ws, "memory_digest", "info", &text, None)?;
+            steve_store::notify::post_in(
+                tx,
+                ws,
+                "memory_digest",
+                steve_store::notify::NoticeClass::info(None),
+                &text,
+            )?;
             emitted = true;
         }
         Documents(tx).set_mark(ws, MARK_FEED, &now.to_string(), now)?;
@@ -321,7 +327,13 @@ pub fn maybe_emit_weekly_feed_summary(tx: &mut W<'_>, ws: &str, now: i64) -> Api
                 reverted = reverted,
                 total = total
             );
-            steve_store::notify::notify_in(tx, ws, "memory_health", "warn", &text, None)?;
+            steve_store::notify::post_in(
+                tx,
+                ws,
+                "memory_health",
+                steve_store::notify::NoticeClass::warn(None),
+                &text,
+            )?;
             Documents(tx).set_mark(ws, MARK_ALERT, &now.to_string(), now)?;
         }
     }

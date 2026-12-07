@@ -639,7 +639,7 @@ fn why_stop(
         .read(|t| t.op(op))
         .ok()
         .flatten()
-        .is_some_and(|o| o.cancel)
+        .is_some_and(|o| o.cancel.is_some())
     {
         Some(Stop::End(Outcome::Cancelled, None, "cancelled"))
     } else if now >= lim.deadline.0 {

@@ -29,7 +29,7 @@ use axum::Router;
 use axum::routing::{delete, get, post, put};
 use steve_store::{Store, StoreError};
 
-pub use fleet::{LinkAttempt, LinkFailureDiscardReason, NodeFleet};
+pub use fleet::{LinkAttempt, LinkFailure, LinkFailureDiscardReason, LinkSnapshot, NodeFleet};
 pub use registry::NodeRegistry;
 
 pub fn now() -> i64 {

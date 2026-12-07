@@ -10,7 +10,7 @@ use steve_types::{DomainEvent, WorkEvent};
 
 use crate::contract::{Q, Row};
 use crate::types::truthy;
-use crate::{Read, Result, StoreError, W, now, sha, uid};
+use crate::{NoticeContractError, Read, Result, StoreError, W, now, sha, uid};
 
 /// The main conversation space.
 pub const MAIN_SPACE: &str = "steve";
@@ -2615,63 +2615,6 @@ pub fn settle_delivery_ref(
 
 // ── Typed notices ────────────────────────────────────────────────────────────
 
-pub fn post_notice(
-    w: &mut W<'_>,
-    ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    post_notice_with_code(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        None,
-        None,
-        item_id,
-        post_host_line,
-        at,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn post_notice_with_code(
-    w: &mut W<'_>,
-    ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    code: Option<&str>,
-    params: Option<&Value>,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    let release_key = if kind == "release" {
-        item_id.map(|id| format!("release:{id}"))
-    } else {
-        None
-    };
-    post_notice_with_causal_key(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        code,
-        params,
-        item_id,
-        release_key.as_deref(),
-        post_host_line,
-        at,
-    )
-}
-
 /// Returns parsed `params` JSON of the latest open notice with `causal_key` in `ws`.
 pub fn open_notice_params_by_causal_key(
     r: &mut impl Read,
@@ -2706,13 +2649,25 @@ pub fn post_notice_with_causal_key(
     post_host_line: bool,
     at: i64,
 ) -> Result<ThreadNotice> {
-    let causal_key = explicit_causal_key.map(str::to_owned).or_else(|| {
+    let normalized_item_id = item_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_explicit_key = explicit_causal_key.map(str::trim).filter(|s| !s.is_empty());
+    if explicit_causal_key.is_some() && normalized_explicit_key.is_none() {
+        return Err(StoreError::InvalidNotice(
+            NoticeContractError::EmptyCausalKey,
+        ));
+    }
+    let causal_key = normalized_explicit_key.map(str::to_owned).or_else(|| {
         if kind == "release" {
-            item_id.map(|id| format!("release:{id}"))
+            normalized_item_id.map(|id| format!("release:{id}"))
         } else {
             None
         }
     });
+    if level == "fail" && normalized_item_id.is_none() && causal_key.is_none() {
+        return Err(StoreError::InvalidNotice(
+            NoticeContractError::ItemlessFailMissingCausalKey,
+        ));
+    }
 
     // A later notice with the same causal_key supersedes prior open notices and emits
     // WorkEvent::Message for their notification & conversation lines in the same transaction.
@@ -2765,7 +2720,14 @@ pub fn post_notice_with_causal_key(
         }
         let meta = json!({ "notice": Value::Object(notice) });
         Some(insert_message(
-            w, ws, MAIN_SPACE, "steve", text, item_id, &meta, at,
+            w,
+            ws,
+            MAIN_SPACE,
+            "steve",
+            text,
+            normalized_item_id,
+            &meta,
+            at,
         )?)
     } else {
         None
@@ -2795,13 +2757,19 @@ pub fn post_notice_with_causal_key(
                 host_message_id.as_deref().into(),
                 kind.into(),
                 level.into(),
-                item_id.into(),
+                normalized_item_id.into(),
                 text.into(),
                 code.into(),
                 params_json.as_deref().into(),
                 at.into(),
             ]),
     )?;
+    metrics::counter!(
+        "steve_thread_notices_total",
+        "code" => crate::notify::metric_code(code),
+        "outcome" => "posted",
+    )
+    .increment(1);
     w.emit(DomainEvent::from(WorkEvent::Message {
         id: id.clone().into(),
         ws: ws.into(),
@@ -2815,7 +2783,7 @@ pub fn post_notice_with_causal_key(
         host_message_id,
         kind: kind.into(),
         level: level.into(),
-        item_id: item_id.map(Into::into),
+        item_id: normalized_item_id.map(Into::into),
         text: text.into(),
         code: code.map(Into::into),
         params: params.cloned(),
@@ -2913,31 +2881,31 @@ pub fn close_notice(
     Ok(inserted > 0)
 }
 
-/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
-/// corresponding notification/main-space events in the same transaction.
+/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
+/// [`crate::notify::NoticeCloseReason`], emitting events and metrics in the same transaction.
 pub fn close_open_notices_by_causal_key(
     w: &mut W<'_>,
     ws: &str,
     causal_key: &str,
-    closed_by: &str,
+    reason: crate::notify::NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
-    let open: Vec<(String, Option<String>)> = w.all(
+    let open: Vec<(String, Option<String>, Option<String>)> = w.all(
         Query::select()
-            .columns(["id", "host_message_id"])
+            .columns(["id", "host_message_id", "code"])
             .from("thread_notices")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("causal_key").eq(causal_key))
             .and_where(Expr::col("closed_at").is_null()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let mut closed = 0u64;
-    for (id, host_mid) in open {
+    for (id, host_mid, code) in open {
         let n = w.exec(
             Query::update()
                 .table("thread_notices")
                 .value("closed_at", at)
-                .value("closed_by", closed_by)
+                .value("closed_by", reason.as_str())
                 .and_where(Expr::col("id").eq(&id))
                 .and_where(Expr::col("closed_at").is_null()),
         )?;
@@ -2945,6 +2913,14 @@ pub fn close_open_notices_by_causal_key(
             continue;
         }
         closed += 1;
+        if let Some(outcome) = reason.metric_outcome() {
+            metrics::counter!(
+                "steve_thread_notices_total",
+                "code" => crate::notify::metric_code(code.as_deref()),
+                "outcome" => outcome,
+            )
+            .increment(1);
+        }
         if let Some(mid) = host_mid {
             w.emit(DomainEvent::from(WorkEvent::Message {
                 id: mid.into(),

@@ -20,7 +20,7 @@ use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
 use steve_hub::nodes::upgrade::{LiveFleet, Timing, Upgrades};
-use steve_hub::nodes::{self, NodeRegistry, NodeService, api_router, node_router, now};
+use steve_hub::nodes::{self, NodeService, api_router, node_router, now};
 use steve_node_api::upgrade_bridge::ARTIFACT_PREFIX;
 use steve_node_wire::{Identity, identity};
 use steve_store::Store;
@@ -766,7 +766,6 @@ async fn range_requests_return_206_exact_bytes_etag_and_record_http_progress() {
         h.fleet.data_dir().to_path_buf(),
         Arc::new(LiveFleet {
             fleet: h.fleet.clone(),
-            registry: Arc::new(NodeRegistry::default()),
         }),
         Timing::from_vars(|_| None),
         None,
@@ -782,7 +781,14 @@ async fn range_requests_return_206_exact_bytes_etag_and_record_http_progress() {
         .read(|c| store_nodes::upgrade_get(c, op2))
         .unwrap()
         .unwrap();
-    let viewed = up.view(&node_row, "notify", Some(&op_row), None, None);
+    let viewed = up.view(
+        &node_row,
+        "notify",
+        Some(&op_row),
+        None,
+        &h.fleet.link_snapshot(node.as_str()),
+        None,
+    );
     assert_eq!(viewed["transfer"]["path"], "http");
     assert_eq!(viewed["transfer"]["done"], payload.len() as u64);
     assert_eq!(viewed["transfer"]["restarts"], 1);
@@ -1368,7 +1374,6 @@ async fn owner_cancel_and_rate_limit_endpoints_enforce_ownership_and_bounds() {
         h.fleet.data_dir().to_path_buf(),
         Arc::new(LiveFleet {
             fleet: h.fleet.clone(),
-            registry: h.svc.registry.clone(),
         }),
         Timing::from_vars(|_| None),
         None,
