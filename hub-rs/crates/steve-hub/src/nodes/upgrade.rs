@@ -576,7 +576,7 @@ impl Upgrades {
     }
 
     /// Corrects a stale settled failure/unknown upgrade record when the Node reports running that
-    /// exact target build (version and commit; version-only when the recorded commit is blank).
+    /// exact target build (version and commit).
     async fn reconcile_observed(&self, node: &str, build: &BuildIdentity) {
         let (store, node_id, version, commit, at) = (
             self.store.clone(),
@@ -3520,40 +3520,6 @@ mod tests {
         assert_eq!(latest.operation_id, "nup_failed_010");
         assert_eq!(latest.phase, "failed");
         assert_eq!(latest.error.as_deref(), Some("switch timed out"));
-
-        // A commit-less (dev/legacy) record retains version-only reconciliation behavior.
-        let legacy_row = UpgradeRow {
-            operation_id: "nup_legacy_090".into(),
-            node_id: "n_a".into(),
-            version: "0.9.0".into(),
-            commit_sha: String::new(),
-            target: TARGET.into(),
-            from_version: Some("0.8.0".into()),
-            artifact: format!("{ARTIFACT_PREFIX}nup_legacy_090"),
-            file: String::new(),
-            sha256: String::new(),
-            size: 0,
-            requested_by: "u".into(),
-            force: false,
-            phase: "failed".into(),
-            error: Some("legacy timeout".into()),
-            failure: None,
-            created: 500,
-            updated: 600,
-        };
-        f.store
-            .write(|tx| store_nodes::upgrade_insert(tx, &legacy_row))
-            .unwrap();
-        f.fleet.node.set_build(Some(build("0.9.0", 'c')));
-        let _ = f.up.look("n_a").await.expect("probe succeeds");
-        let latest = f
-            .store
-            .read(|c| store_nodes::upgrade_latest(c, "n_a"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(latest.operation_id, "nup_legacy_090");
-        assert_eq!(latest.phase, "succeeded");
-        assert_eq!(latest.error, None);
     }
 
     #[tokio::test]
@@ -4219,12 +4185,6 @@ mod tests {
         );
         up4.settle(row4).await;
         assert_eq!(up4.row("nup_settle_obs").await.unwrap().phase, "succeeded");
-
-        // 4. Dev/legacy row without commit_sha keeps version-only match.
-        let (_d5, _s5, _b5, _disc5, up5, row5) =
-            make("nup_settle_dev", build("0.25.0", 'a'), "", "staged");
-        up5.settle(row5).await;
-        assert_eq!(up5.row("nup_settle_dev").await.unwrap().phase, "succeeded");
 
         // 5. Hub restarted while draining -> settle derives Draining step from row.phase.
         let (_d6, _s6, _b6, _disc6, up6, mut row6) = make(

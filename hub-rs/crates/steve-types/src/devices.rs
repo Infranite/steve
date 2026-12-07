@@ -655,10 +655,9 @@ impl LocalServicePid {
 }
 
 /// Whether an observed local Node build `(version, commit)` matches the target Hub build
-/// `(target_version, target_commit)`. Mirrors remote-Node `upgrade_build_matches`: when
-/// `target_commit` is absent or blank (a development build without compiled-in release identity),
-/// falls back to version-only matching; when `target_commit` is non-empty, an absent or blank
-/// observed `commit` (for example a legacy two-line `service.pid`) fails closed (`false`).
+/// `(target_version, target_commit)`. When `target_commit` is absent or blank (a development Hub
+/// without compiled-in release identity), only the version is compared; otherwise an absent or blank
+/// observed `commit` (a two-line `service.pid` from a development Node) fails closed (`false`).
 pub fn local_build_matches(
     version: Option<&str>,
     commit: Option<&str>,
@@ -674,7 +673,7 @@ pub fn local_build_matches(
     commit.map(str::trim).filter(|c| !c.is_empty()) == Some(target_commit)
 }
 
-/// Status of the colocated local service Node while draining and waiting to replace an older build.
+/// Status of the colocated local service Node while draining and waiting to be replaced by the Hub's build.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LocalNodeUpdating {
