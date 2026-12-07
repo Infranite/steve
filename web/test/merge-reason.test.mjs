@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import * as ui from "../src/i18n/index.ts"
 import { decisionText } from "../src/i18n/decision.ts"
+import { isAmbiguousNamesakeExpired } from "../src/decision-options.ts"
 import { formatMergePartyDetails, formatMergeProposalReason } from "../src/people/merge-reason.ts"
 
 await ui.languageReady
@@ -150,4 +151,30 @@ test("decisionText localizes party_merge prompt in zh-CN and en", async () => {
     await inLang("en", () => decisionText(said)),
     "sarah.c.design@gmail.com may be Sarah Chen",
   )
+})
+
+test("isAmbiguousNamesakeExpired detects expired ambiguous_namesake results only", () => {
+  assert.equal(
+    isAmbiguousNamesakeExpired({
+      status: "expired",
+      result: { expired: true, reason: "ambiguous_namesake" },
+    }),
+    true,
+  )
+  assert.equal(
+    isAmbiguousNamesakeExpired({
+      status: "expired",
+      result: { dropped: true },
+    }),
+    false,
+  )
+  assert.equal(
+    isAmbiguousNamesakeExpired({
+      status: "decided",
+      result: { reason: "ambiguous_namesake" },
+    }),
+    false,
+  )
+  assert.equal(isAmbiguousNamesakeExpired({ status: "expired", result: "ambiguous_namesake" }), false)
+  assert.equal(isAmbiguousNamesakeExpired(null), false)
 })

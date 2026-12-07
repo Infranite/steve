@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
+
 use sea_query::{
     CommonTableExpression, Cond, Expr, ExprTrait, Func, JoinType, LikeExpr, Order, Query,
     SelectStatement, UnionType, WithClause,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     Contacts, Read, Result, W,
@@ -470,9 +473,15 @@ impl Contacts<'_, W<'_>> {
     }
 }
 
-/// Canonical comparison key for human contact names and aliases (Unicode trim + lowercase).
+/// Canonical comparison key for human contact names and aliases
+/// (Unicode NFC, whitespace collapsed via `split_whitespace`, and lowercase).
 pub fn normalize_human_name(raw: &str) -> String {
-    raw.trim().to_lowercase()
+    raw.nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Typed outcome of matching a normalized human name across active non-bot/non-virtual contacts.
@@ -481,6 +490,26 @@ pub enum NameMatch {
     None,
     One(Box<Party>),
     Many,
+}
+
+/// Per-request index mapping normalized human names and aliases to active non-bot/non-virtual
+/// contact IDs in one workspace.
+#[derive(Debug, Default)]
+pub struct ActiveHumanNameIndex {
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl ActiveHumanNameIndex {
+    /// Returns `true` when at least one active human contact outside `exclude_ids` matches `raw_name`.
+    pub fn has_match_excluding(&self, raw_name: &str, exclude_ids: &[&str]) -> bool {
+        let key = normalize_human_name(raw_name);
+        if key.is_empty() {
+            return false;
+        }
+        self.by_name
+            .get(&key)
+            .is_some_and(|ids| ids.iter().any(|id| !exclude_ids.contains(&id.as_str())))
+    }
 }
 
 /// Filters of the contact list. Zero limit returns no rows; a negative limit returns every match.
@@ -782,19 +811,10 @@ impl<C: Read> Contacts<'_, C> {
         self.0.all(&q, party)
     }
 
-    /// Matches `raw_name` across active non-bot/non-virtual contacts in `ws` (all visibility
-    /// scopes, including `unconfirmed` and `"me"`, skipping `exclude_ids`) using Unicode
-    /// trim + lowercase on names and aliases.
-    pub fn match_active_human_name(
+    fn active_human_name_rows(
         &mut self,
         ws: &str,
-        raw_name: &str,
-        exclude_ids: &[&str],
-    ) -> Result<NameMatch> {
-        let key = normalize_human_name(raw_name);
-        if key.is_empty() {
-            return Ok(NameMatch::None);
-        }
+    ) -> Result<Vec<(String, String, Option<String>)>> {
         let mut q = Query::select();
         q.from("parties")
             .columns(["id", "name", "aliases"])
@@ -806,9 +826,48 @@ impl<C: Read> Contacts<'_, C> {
                     .is_not_in(["bot", "virtual"]),
             )
             .order_by("id", Order::Asc);
-        let rows: Vec<(String, String, Option<String>)> = self
-            .0
-            .all(&q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        self.0
+            .all(&q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    }
+
+    /// Builds a per-request index of active non-bot/non-virtual human contacts' normalized names
+    /// and aliases in `ws` (including `unconfirmed` and `"me"`).
+    pub fn active_human_name_index(&mut self, ws: &str) -> Result<ActiveHumanNameIndex> {
+        let rows = self.active_human_name_rows(ws)?;
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, name, aliases_raw) in rows {
+            let mut keys = HashSet::new();
+            let primary = normalize_human_name(&name);
+            if !primary.is_empty() {
+                keys.insert(primary);
+            }
+            for alias in json_or::<Vec<String>>(aliases_raw, Vec::new()) {
+                let key = normalize_human_name(&alias);
+                if !key.is_empty() {
+                    keys.insert(key);
+                }
+            }
+            for key in keys {
+                by_name.entry(key).or_default().push(id.clone());
+            }
+        }
+        Ok(ActiveHumanNameIndex { by_name })
+    }
+
+    /// Matches `raw_name` across active non-bot/non-virtual contacts in `ws` (all visibility
+    /// scopes, including `unconfirmed` and `"me"`, skipping `exclude_ids`) using Unicode
+    /// NFC, collapsed whitespace, and lowercase on names and aliases.
+    pub fn match_active_human_name(
+        &mut self,
+        ws: &str,
+        raw_name: &str,
+        exclude_ids: &[&str],
+    ) -> Result<NameMatch> {
+        let key = normalize_human_name(raw_name);
+        if key.is_empty() {
+            return Ok(NameMatch::None);
+        }
+        let rows = self.active_human_name_rows(ws)?;
         let mut matched_id: Option<String> = None;
         for (id, name, aliases_raw) in rows {
             if exclude_ids.contains(&id.as_str()) {
@@ -844,9 +903,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db.sqlite"), NoPublisher).unwrap();
         store.ensure_workspace().unwrap();
-        let (real_id, unc_id) = store
+        let real_id = store
             .write(|w| {
-                let mut real = NewParty::new("contact", "  \u{3000}Élodie Martin ", "usr_a");
+                let mut real = NewParty::new("contact", "  \u{3000}Élodie   Martin ", "usr_a");
                 real.contact_kind = Some("real".into());
                 real.visibility = Visibility::Private;
                 let p_real = w.contacts().insert("default", &real)?;
@@ -870,10 +929,9 @@ mod tests {
                         .and_where(Expr::col("id").eq(m.id)),
                 )?;
 
-                Ok::<_, crate::StoreError>((p_real.id, String::new()))
+                Ok::<_, crate::StoreError>(p_real.id)
             })
             .unwrap();
-        let _ = unc_id;
 
         assert!(matches!(
             store
@@ -951,5 +1009,43 @@ mod tests {
                 .unwrap(),
             NameMatch::One(_)
         ));
+    }
+
+    #[test]
+    fn normalize_human_name_applies_nfc_whitespace_collapse_and_lowercase() {
+        // NFD combining acute accent matches NFC + fullwidth spaces collapse + lowercase
+        assert_eq!(
+            normalize_human_name("  \u{3000}E\u{0301}LODIE\u{3000}\t\n  Martin  "),
+            "élodie martin"
+        );
+        assert_eq!(
+            normalize_human_name("\u{3000}陈\u{3000}\u{3000}莎 "),
+            "陈 莎"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db.sqlite"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let (p1, p2) = store
+            .write(|w| {
+                let mut a = NewParty::new("contact", "E\u{0301}lodie   Martin", "usr_a");
+                a.contact_kind = Some("real".into());
+                let pa = w.contacts().insert("default", &a)?;
+
+                let mut b = NewParty::new("contact", "陈  莎", "usr_a");
+                b.contact_kind = Some("real".into());
+                b.aliases = vec!["\u{3000}Sarah\tChen ".into()];
+                let pb = w.contacts().insert("default", &b)?;
+                Ok::<_, crate::StoreError>((pa.id, pb.id))
+            })
+            .unwrap();
+
+        let index = store
+            .read(|r| r.contacts().active_human_name_index("default"))
+            .unwrap();
+        assert!(index.has_match_excluding("Élodie Martin", &[]));
+        assert!(!index.has_match_excluding("Élodie Martin", &[p1.as_str()]));
+        assert!(index.has_match_excluding("sarah   chen", &[p1.as_str()]));
+        assert!(!index.has_match_excluding("sarah chen", &[p2.as_str()]));
     }
 }

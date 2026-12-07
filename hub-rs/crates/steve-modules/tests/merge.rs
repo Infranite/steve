@@ -978,7 +978,7 @@ async fn propose_if_me_rejects_unverified_129_me_party_and_unverified_email_acco
 }
 
 #[tokio::test]
-async fn creating_second_namesake_expires_open_name_proposal_but_keeps_me_email_proposal() {
+async fn creating_third_namesake_expires_open_name_proposal_but_keeps_me_email_proposal() {
     let t = env();
     let r = app(&t);
     let org = id(&ok(
@@ -1221,4 +1221,83 @@ async fn split_restoring_namesake_blocks_open_name_proposal() {
         .unwrap()
         .unwrap();
     assert_eq!(p_from.status, "active");
+}
+
+#[tokio::test]
+async fn alias_match_with_ambiguous_primary_name_suppresses_proposal_and_decision() {
+    let t = env();
+    let r = app(&t);
+    let acme = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Acme", "domains": ["acme.com"] }),
+    )
+    .await);
+    let globex = id(&ok(
+        &r,
+        "POST",
+        "/orgs",
+        json!({ "name": "Globex", "domains": ["globex.com"] }),
+    )
+    .await);
+
+    // X is named "陈莎" with alias "Sarah Chen" at Acme; Y is also named "陈莎" at Globex.
+    let x = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "陈莎", "aliases": ["Sarah Chen"], "org_id": acme }),
+    )
+    .await);
+    let y = id(&ok(
+        &r,
+        "POST",
+        "/contacts",
+        json!({ "name": "陈莎", "org_id": globex }),
+    )
+    .await);
+
+    let seen = t
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                "mail",
+                "sarah@acme.com",
+                &Hints {
+                    display_name: Some("Sarah Chen".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+
+    assert!(
+        seen.proposal.is_none(),
+        "alias match when primary name has another namesake must suppress proposal"
+    );
+    assert_ne!(seen.party_id, x);
+    assert_ne!(seen.party_id, y);
+
+    let acc = t
+        .store()
+        .read(|r| steve_store::Accounts(r).get(&seen.account_id))
+        .unwrap()
+        .unwrap();
+    assert!(
+        acc.verified,
+        "suppressed proposal must leave account verified"
+    );
+
+    let pending = ok(&r, "GET", "/merges", Value::Null).await;
+    assert_eq!(pending["proposals"].as_array().unwrap().len(), 0);
+    assert_eq!(fixture::open_proposal_count(t.store()).unwrap(), 0);
+    let open_decisions = t
+        .store()
+        .read(|r| steve_store::decision_repo::open_count(r, WS))
+        .unwrap();
+    assert_eq!(open_decisions, 0);
 }

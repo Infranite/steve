@@ -368,6 +368,8 @@ export default {
     ignoredOne: "Ignored {{name}}",
     ignore: "Ignore",
     mergedSplit: "Merged into {{name}}. You can split it back from {{name}}'s page",
+    expiredAmbiguous: "Another person with the same name appeared, so this suggestion was expired",
+    expiredGeneric: "This merge suggestion has expired",
     maybe: "might be",
     notedNotSame: "Noted: not the same person",
   },

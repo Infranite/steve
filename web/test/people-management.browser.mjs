@@ -41,6 +41,10 @@ await page.route(`${base}/api/**`, async route => {
  }
  let data = [], status = 200; const method = route.request().method(), body = method === 'PATCH' || method === 'POST' ? route.request().postDataJSON() : null
  if (u.pathname === '/api/merges') data = {proposals:mergeProposals,unconfirmed:pending}
+ else if (u.pathname === '/api/decisions/dec_mp_2' && method === 'POST') {
+  mergeProposals = mergeProposals.filter(x => x.id !== 'mp_2')
+  data = { id: 'dec_mp_2', revision: 2, status: 'expired', kind: 'propose', subject_type: 'party_merge', result: { expired: true, reason: 'ambiguous_namesake' } }
+ }
  else if (u.pathname.startsWith('/api/contacts/p') && method === 'PATCH') { const id = u.pathname.split('/').at(-1); if (id === 'p0' && fail) { status=500; data={error:'模拟失败'}; fail=false } else { pending=pending.filter(x=>x.id!==id); data={ok:true} } }
  else if (u.pathname === '/api/me/contact') data = contact
  else if (u.pathname === '/api/orgs/o1') { if(method==='PATCH') { if(orgFail) {orgFail=false; status=500; data={error:'模拟保存失败'} } else {assert.equal(body.kind,undefined); org={...org,...body}; data=org} } else data=org }
@@ -67,6 +71,13 @@ try {
  assert.equal(await sameNameCard.locator('[data-merge-side="from"] img').count(), 1)
  assert.equal(await sameNameCard.locator('[data-merge-side="into"] img').count(), 1)
  await fits()
+ // Ambiguous-namesake race expiry on ProposalCard shows specific human message (never "已合并")
+ await Promise.all([
+  page.waitForResponse(r => r.url().endsWith('/api/decisions/dec_mp_2') && r.request().method() === 'POST'),
+  sameNameCard.locator('[data-merge-yes]').click(),
+ ])
+ await page.locator('.ui-tsc__title', { hasText: '出现了另一个同名的人，这条建议已作废' }).waitFor()
+ assert.equal(await page.getByText('已合并', { exact: false }).count(), 0)
  await page.getByLabel('联系人筛选',{exact:true}).click(); await page.getByRole('option',{name:'未知用户',exact:true}).click()
  await page.getByRole('button',{name:'全选筛选结果（120）'}).click()
  await page.getByRole('button',{name:'忽略所选（120）'}).click()
@@ -124,5 +135,13 @@ try {
  assert.equal(await mergeCard.locator('[data-merge-no]').isVisible(), true)
  await fits()
  await page.setViewportSize({width:390,height:844}); await fits()
- assert.deepEqual(errors,[]); console.log('PASS: 125 contacts, typed ProposalCard + PeopleDecisionBody, filtered selection, partial failure/retry, zero results, org save retry/self kind, contact edit/jobs, 390px/1280px layout')
+ // Ambiguous-namesake race expiry on Inbox party_merge DecisionCard shows specific human message (not generic "已过期" / "已合并")
+ await Promise.all([
+  page.waitForResponse(r => r.url().endsWith('/api/decisions/dec_mp_2') && r.request().method() === 'POST'),
+  mergeCard.locator('[data-merge-yes]').click(),
+ ])
+ await page.locator('.ui-tsc__title', { hasText: '出现了另一个同名的人，这条建议已作废' }).waitFor()
+ assert.equal(await page.getByText('已合并', { exact: false }).count(), 0)
+ assert.equal(await page.getByText('已过期', { exact: true }).count(), 0)
+ assert.deepEqual(errors,[]); console.log('PASS: 125 contacts, typed ProposalCard + PeopleDecisionBody, expired ambiguous feedback, filtered selection, partial failure/retry, zero results, org save retry/self kind, contact edit/jobs, 390px/1280px layout')
 } catch(e) { console.error(await page.locator("body").innerText(),errors); throw e } finally {await browser.close()}

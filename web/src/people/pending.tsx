@@ -11,7 +11,11 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { go, Group, Row, SectionLabel, Segmented, Empty } from "@/ui"
 import { nameOf, people, type Contact, type MergeProposal, type PendingContact } from "@/api/people"
 import type { MergePartyCard } from "@/gen/MergePartyCard"
-import { formatMergePartyDetails, formatMergeProposalReason } from "./merge-reason"
+import { isAmbiguousNamesakeExpired } from "@/decision-options"
+import {
+  formatMergePartyDetails,
+  formatMergeProposalReason,
+} from "./merge-reason"
 import { matchesRawHandle } from "@/people/identities"
 import { tm, toast } from "@/store"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -63,7 +67,7 @@ export function PendingContacts() {
   const selectedSet = new Set(sel)
   return (
     <div className="flex flex-col gap-6" data-pending>
-      {ms.length > 0 && <section><SectionLabel>{t("people:pending.sameHead", { n: ms.length })}</SectionLabel><div className="flex flex-col gap-3">{ms.map((m) => <ProposalCard key={m.id} m={m} />)}</div></section>}
+      {ms.length > 0 && <section><SectionLabel>{t("people:pending.sameHead", { n: ms.length })}</SectionLabel><div className="flex flex-col gap-3">{ms.map((m) => <ProposalCard key={m.id} m={m} onChanged={onRowChanged} />)}</div></section>}
       {unk.length > 0 && <section data-unknown-list>
         <SectionLabel right={bulk && <Segmented size="sm" value={order} onChange={(v) => { corder = v; setOrder(v) }} options={[["active", t("people:pending.order.active")], ["space", t("people:pending.order.space")]] as const} />}>{t("people:pending.judgeHead", { n: unk.length })}</SectionLabel>
         {bulk && <><div className="mb-3 flex flex-wrap items-center gap-2">
@@ -201,11 +205,38 @@ function MergePartySummary({
 
 /* a proposal is answered through its decision when it has one (the Hub's handler merges and closes the card in 待处理);
  * without one, “合并” is the manual merge and “不是同一个人” has nothing to record, so it is not offered */
-function ProposalCard({ m }: { m: MergeProposal }) {
+function ProposalCard({ m, onChanged }: { m: MergeProposal; onChanged?: () => void }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
-  const run = async (p: Promise<unknown>, ok: string) => { setBusy(true); await act(p, ok); setBusy(false) }
-  const merge = () => run(m.decision_id ? api.decide(m.decision_id, "merge") : people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
+  const run = async (p: Promise<unknown>, ok: string) => {
+    setBusy(true)
+    try {
+      await act(p, ok)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const merge = async () => {
+    if (!m.decision_id) {
+      await run(people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await act(api.decide(m.decision_id, "merge"))
+      if (!res) return
+      if (isAmbiguousNamesakeExpired(res)) {
+        toast(t("people:pending.expiredAmbiguous"))
+      } else if (res.status === "expired") {
+        toast(t("people:pending.expiredGeneric"))
+      } else {
+        toast(t("people:pending.mergedSplit", { name: m.into.name }))
+      }
+      onChanged?.()
+    } finally {
+      setBusy(false)
+    }
+  }
   const reasonText = formatMergeProposalReason(m.reason)
   return (
     /* who might be whom and why on the left, the answer on the right: stacked cleanly on narrow widths */

@@ -1,6 +1,7 @@
 import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
+import { Toaster } from "../../src/components/ui/toaster"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { PendingContacts } from "../../src/people/pending"
 import { OrgView } from "../../src/people/org"
@@ -95,6 +96,7 @@ void mountFixture(
                   ? <ContactView id="c1" />
                   : <PendingContacts />}
       </main>
+      <Toaster />
     </SidebarProvider>
   </TooltipProvider>,
 )

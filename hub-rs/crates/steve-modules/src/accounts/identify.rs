@@ -16,8 +16,9 @@ use serde_json::json;
 use steve_store::base::links::{self, NewLink};
 use steve_store::base::{DecisionKind, ObjRef, Viewer, Visibility};
 use steve_store::{
-    Accounts, Connections, ContactMerges, Contacts, DecisionRows, MatchRules, MergeProposals,
-    NameMatch, NewDecision, NewMergeProposal, Systems, W, normalize_human_name, uid,
+    Accounts, ActiveHumanNameIndex, Connections, ContactMerges, Contacts, DecisionRows, MatchRules,
+    MergeProposals, NameMatch, NewDecision, NewMergeProposal, Systems, W, normalize_human_name,
+    uid,
 };
 use steve_types::{
     AvatarRef, DecisionPrompt, MergePartyCard, MergeProposalReason, PartyMergePrompt,
@@ -42,6 +43,7 @@ enum NameProposalOutcome {
     Proposed,
     SuppressedAmbiguous,
     SuppressedTargetIsMe,
+    HiddenOnPending,
     ExpiredOnNamesake,
 }
 
@@ -51,6 +53,7 @@ impl NameProposalOutcome {
             Self::Proposed => "proposed",
             Self::SuppressedAmbiguous => "suppressed_ambiguous",
             Self::SuppressedTargetIsMe => "suppressed_target_is_me",
+            Self::HiddenOnPending => "hidden_on_pending",
             Self::ExpiredOnNamesake => "expired_on_namesake",
         }
     }
@@ -62,6 +65,10 @@ fn record_name_outcome(outcome: NameProposalOutcome) {
         "outcome" => outcome.as_str()
     )
     .increment(1);
+}
+
+pub(crate) fn record_name_proposal_hidden_on_pending() {
+    record_name_outcome(NameProposalOutcome::HiddenOnPending);
 }
 
 /// What the caller saw besides the handle.
@@ -291,10 +298,17 @@ pub fn identify(
     }
 
     // 3. a fuzzy clue: workspace-wide unique human name + same organization → proposal;
-    //    2+ active human namesakes → suppress proposal; 4. else unconfirmed contact.
+    //    2+ active human namesakes (including the target contact's primary name) → suppress proposal;
+    // 4. else unconfirmed contact.
     let viewer = Viewer::bare(ws, actor);
-    let clue = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
+    let mut clue = same_name(w, &viewer, &display_name, org.as_deref(), hints)?;
     let contact = new_contact(w, ws, actor, &name, org.as_deref(), hints)?;
+    if let Some((into, reason)) = clue.as_ref()
+        && is_name_proposal_ambiguous(w, ws, &contact.id, &into.id, reason)?
+    {
+        record_name_outcome(NameProposalOutcome::SuppressedAmbiguous);
+        clue = None;
+    }
     let (verified, confidence) = if clue.is_some() {
         (false, PROPOSAL_CONFIDENCE)
     } else {
@@ -606,7 +620,7 @@ fn same_name(
     hints: &Hints,
 ) -> ApiResult<Option<(Party, MergeProposalReason)>> {
     let trimmed = display_name.trim();
-    if trimmed.chars().count() < MIN_FUZZY_NAME_CHARS {
+    if normalize_human_name(trimmed).chars().count() < MIN_FUZZY_NAME_CHARS {
         return Ok(None);
     }
     let p = match Contacts::new(w).match_active_human_name(&viewer.ws, trimmed, &[])? {
@@ -663,16 +677,7 @@ fn same_name(
     Ok(why.map(|reason| (p, reason)))
 }
 
-/// Whether a name-based proposal (`SameNameSameOrg` / `SignatureSameOrg`) has become ambiguous
-/// because at least one active human contact other than `(from_id, into_id)` now matches its
-/// normalized display name or target contact name. Unique-ID proposals always return `false`.
-pub(crate) fn is_name_proposal_ambiguous(
-    r: &mut impl steve_store::Read,
-    ws: &str,
-    from_id: &str,
-    into_id: &str,
-    reason: &MergeProposalReason,
-) -> ApiResult<bool> {
+fn proposal_name_keys(reason: &MergeProposalReason) -> BTreeSet<String> {
     let names: [&str; 2] = match reason {
         MergeProposalReason::SameNameSameOrg {
             display_name,
@@ -686,15 +691,34 @@ pub(crate) fn is_name_proposal_ambiguous(
         } => [display_name.as_str(), contact_name.as_str()],
         MergeProposalReason::VerifiedSelfHandle { .. }
         | MergeProposalReason::ExternalHandleMatch { .. }
-        | MergeProposalReason::MeEmail { .. } => return Ok(false),
+        | MergeProposalReason::MeEmail { .. } => return BTreeSet::new(),
     };
-    let mut checked = BTreeSet::new();
-    let exclude = [from_id, into_id];
+    let mut keys = BTreeSet::new();
     for raw in names {
         let key = normalize_human_name(raw);
-        if key.chars().count() < MIN_FUZZY_NAME_CHARS || !checked.insert(key.clone()) {
-            continue;
+        if key.chars().count() >= MIN_FUZZY_NAME_CHARS {
+            keys.insert(key);
         }
+    }
+    keys
+}
+
+/// Whether a name-based proposal (`SameNameSameOrg` / `SignatureSameOrg`) has become ambiguous
+/// because at least one active human contact other than `(from_id, into_id)` now matches its
+/// normalized display name or target contact name. Unique-ID proposals always return `false`.
+pub(crate) fn is_name_proposal_ambiguous(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    from_id: &str,
+    into_id: &str,
+    reason: &MergeProposalReason,
+) -> ApiResult<bool> {
+    let keys = proposal_name_keys(reason);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let exclude = [from_id, into_id];
+    for key in keys {
         if !matches!(
             Contacts::new(r).match_active_human_name(ws, &key, &exclude)?,
             NameMatch::None
@@ -703,6 +727,19 @@ pub(crate) fn is_name_proposal_ambiguous(
         }
     }
     Ok(false)
+}
+
+/// Same ambiguity rule evaluated against a preloaded per-request [`ActiveHumanNameIndex`].
+pub(crate) fn is_name_proposal_ambiguous_in_index(
+    index: &ActiveHumanNameIndex,
+    from_id: &str,
+    into_id: &str,
+    reason: &MergeProposalReason,
+) -> bool {
+    let exclude = [from_id, into_id];
+    proposal_name_keys(reason)
+        .iter()
+        .any(|key| index.has_match_excluding(key, &exclude))
 }
 
 /// A new `unconfirmed` contact, with a `works_at` link when the organization is known.

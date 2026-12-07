@@ -360,6 +360,8 @@ export default {
     ignoredOne: "已忽略 {{name}}",
     ignore: "忽略",
     mergedSplit: "已合并到 {{name}}，可以在 {{name}} 的页面里拆回",
+    expiredAmbiguous: "出现了另一个同名的人，这条建议已作废",
+    expiredGeneric: "这条合并建议已过期",
     maybe: "可能是",
     notedNotSame: "已记下：不是同一个人",
   },

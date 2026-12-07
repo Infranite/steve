@@ -718,14 +718,16 @@ pub fn split(m: &Modules, ports: &Ports, who: &Caller, id: &str) -> ApiResult<()
         .write(|tx| split_tx(tx, &ports.hooks, &viewer, &who.me, id))
 }
 
-/// `GET /merges`: open proposals whose two contacts are still active and visible, and the unconfirmed
-/// contacts.
+/// `GET /merges`: open proposals whose two contacts are still active and visible (filtering out
+/// name-based proposals rendered ambiguous by another active namesake across the workspace), and
+/// the unconfirmed contacts.
 pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
     let (viewer, _) = svc::start(m, who)?;
     m.store.read::<_, steve_store::StoreError>(|r| {
         Ok((|| {
             let platforms = crate::accounts::service::PlatformResolver::load(r, &viewer.ws)?;
             let rows = MergeProposals(r).pending(&viewer.ws)?;
+            let mut name_index: Option<steve_store::ActiveHumanNameIndex> = None;
             let mut proposals = Vec::new();
             for row in rows {
                 let (id, f, i, account, reason, decision_id) = (
@@ -742,10 +744,23 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 ) else {
                     continue;
                 };
-                if crate::accounts::identify::is_name_proposal_ambiguous(
-                    r, &viewer.ws, &f.id, &i.id, &reason,
-                )? {
-                    continue;
+                if matches!(
+                    reason,
+                    steve_types::MergeProposalReason::SameNameSameOrg { .. }
+                        | steve_types::MergeProposalReason::SignatureSameOrg { .. }
+                ) {
+                    let index = match name_index.as_mut() {
+                        Some(idx) => idx,
+                        None => name_index.insert(
+                            steve_store::Contacts::new(r).active_human_name_index(&viewer.ws)?,
+                        ),
+                    };
+                    if crate::accounts::identify::is_name_proposal_ambiguous_in_index(
+                        index, &f.id, &i.id, &reason,
+                    ) {
+                        crate::accounts::identify::record_name_proposal_hidden_on_pending();
+                        continue;
+                    }
                 }
                 let acc_row = match account {
                     Some(a) => steve_store::Accounts(r).get(&a)?,
@@ -921,26 +936,22 @@ fn proposal(tx: &mut W<'_>, id: &str) -> ApiResult<Option<(String, String, Strin
 
 impl DecisionHandler for PartyMerge {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
-        let (ws, from, into, status) = proposal(tx, &d.subject_id)?
-            .filter(|p| p.0 == cx.ws)
+        let prop = MergeProposals(tx)
+            .get_one(&d.subject_id)?
+            .filter(|p| p.ws == cx.ws)
             .ok_or_else(|| ApiError::not_found("合并提议"))?;
-        if status != "open" {
+        if prop.status != "open" {
             return Err(ApiError::conflict(steve_i18n::t!(
                 "modules.merge.proposal_handled"
             )));
         }
+        let (ws, from, into, reason) = (prop.ws, prop.from, prop.into, prop.reason);
         let mut result = decisions::choice_result(cx);
         match cx.choice {
             "merge" => {
-                if let Some(prop) = MergeProposals(tx).get_one(&d.subject_id)?
-                    && crate::accounts::identify::is_name_proposal_ambiguous(
-                        tx,
-                        &ws,
-                        &from,
-                        &into,
-                        &prop.reason,
-                    )?
-                {
+                if crate::accounts::identify::is_name_proposal_ambiguous(
+                    tx, &ws, &from, &into, &reason,
+                )? {
                     set_proposal(tx, &d.subject_id, "expired")?;
                     crate::accounts::identify::record_name_proposal_expired();
                     return Ok(DecisionOutcome::Expired(json!({

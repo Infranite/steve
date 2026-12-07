@@ -141,7 +141,10 @@ pub use memory_index::{
 pub use merge_proposals::{
     ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
 };
-pub use party_rows::{ContactQuery, NameMatch, NewParty, Party, PartyPatch, normalize_human_name};
+pub use party_rows::{
+    ActiveHumanNameIndex, ContactQuery, NameMatch, NewParty, Party, PartyPatch,
+    normalize_human_name,
+};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;

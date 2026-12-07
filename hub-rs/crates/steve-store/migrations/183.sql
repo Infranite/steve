@@ -173,8 +173,7 @@ SELECT a.workspace_id,
        json_object(
          'from_party_id', a.party_id,
          'to_party_id', 'ct_detach_' || a.id,
-         'source', a.source,
-         'migration', 183
+         'source', a.source
        )
   FROM accounts a
   JOIN parties dp
