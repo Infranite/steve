@@ -1635,6 +1635,19 @@ pub enum LocalPolicyRpcResponse {
 /// Requester sentinel stored in `node_upgrades.requested_by` when auto-upgrade initiates a run.
 pub const NODE_UPGRADE_REQUESTER_HUB: &str = "hub";
 
+/// Lower bound for per-Node Hub-enforced upgrade download pacing (`64 KiB/s`): bounds total
+/// archive transfer duration so even a large (~93 MB) release finishes within ~25 minutes instead
+/// of stalling for hours when throttling is configured.
+pub const NODE_UPGRADE_RATE_LIMIT_MIN_BPS: i64 = 64 * 1024;
+
+/// Upper bound for per-Node Hub-enforced upgrade download pacing (`1 GiB/s`): bounds virtual-clock
+/// pacing arithmetic while covering full LAN throughput before disabling throttling (`None`).
+pub const NODE_UPGRADE_RATE_LIMIT_MAX_BPS: i64 = 1024 * 1024 * 1024;
+
+/// Maximum non-abandoned attempts per `(node_id, version, commit_sha)` (including the initial run
+/// and manual retries; under `auto`, at most two automatic retries follow the first failure).
+pub const NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS: usize = 3;
+
 /// Delivery channel carrying an upgrade archive to a Node during `staging`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1824,6 +1837,52 @@ impl NodeUpgradeFailure {
             expected_sha256: None,
             actual_sha256: None,
             detail: None,
+        }
+    }
+
+    /// Whether a failed upgrade stopped during `staging` due to a transfer interruption eligible
+    /// for automatic retry under the `auto` policy.
+    pub fn is_auto_retryable_transfer_failure(&self) -> bool {
+        if self.switched || self.step != NodeUpgradeStep::Staging {
+            return false;
+        }
+        match self.code {
+            NodeUpgradeFailureCode::StageStall => true,
+            NodeUpgradeFailureCode::DownloadStall => match self.transient_error {
+                None
+                | Some(
+                    NodeUpgradeTransientError::TunnelFailed
+                    | NodeUpgradeTransientError::ConnectFailed
+                    | NodeUpgradeTransientError::ReadTimeout
+                    | NodeUpgradeTransientError::RateLimited
+                    | NodeUpgradeTransientError::ServerError
+                    | NodeUpgradeTransientError::StreamInterrupted,
+                ) => true,
+                Some(NodeUpgradeTransientError::TlsError | NodeUpgradeTransientError::Unknown) => {
+                    false
+                }
+            },
+            NodeUpgradeFailureCode::PrepareFailed
+            | NodeUpgradeFailureCode::StageRefused
+            | NodeUpgradeFailureCode::UnpackTimeout
+            | NodeUpgradeFailureCode::DownloadFailed
+            | NodeUpgradeFailureCode::ClockSkew
+            | NodeUpgradeFailureCode::AuthRefused
+            | NodeUpgradeFailureCode::StageConflict
+            | NodeUpgradeFailureCode::RedirectRefused
+            | NodeUpgradeFailureCode::LocalStorage
+            | NodeUpgradeFailureCode::ChecksumMismatch
+            | NodeUpgradeFailureCode::SizeMismatch
+            | NodeUpgradeFailureCode::UnpackFailed
+            | NodeUpgradeFailureCode::DrainTimeout
+            | NodeUpgradeFailureCode::SwitchRefused
+            | NodeUpgradeFailureCode::SwitchUnknown
+            | NodeUpgradeFailureCode::RolledBack
+            | NodeUpgradeFailureCode::RollbackFailedHealth
+            | NodeUpgradeFailureCode::HubRestarted
+            | NodeUpgradeFailureCode::HubRestartedUnknown
+            | NodeUpgradeFailureCode::NodeFailed
+            | NodeUpgradeFailureCode::Unknown => false,
         }
     }
 }
@@ -2261,5 +2320,97 @@ mod login_shell_path_tests {
             NodeUpgradeFailureCode::LocalStorage.metric_label(),
             "local_storage"
         );
+    }
+
+    #[test]
+    fn auto_retryable_transfer_failure_classification_is_exhaustive() {
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MIN_BPS, 64 * 1024);
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MAX_BPS, 1024 * 1024 * 1024);
+        assert_eq!(NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS, 3);
+
+        let all_codes = [
+            NodeUpgradeFailureCode::PrepareFailed,
+            NodeUpgradeFailureCode::StageRefused,
+            NodeUpgradeFailureCode::StageStall,
+            NodeUpgradeFailureCode::UnpackTimeout,
+            NodeUpgradeFailureCode::DownloadStall,
+            NodeUpgradeFailureCode::DownloadFailed,
+            NodeUpgradeFailureCode::ClockSkew,
+            NodeUpgradeFailureCode::AuthRefused,
+            NodeUpgradeFailureCode::StageConflict,
+            NodeUpgradeFailureCode::RedirectRefused,
+            NodeUpgradeFailureCode::LocalStorage,
+            NodeUpgradeFailureCode::ChecksumMismatch,
+            NodeUpgradeFailureCode::SizeMismatch,
+            NodeUpgradeFailureCode::UnpackFailed,
+            NodeUpgradeFailureCode::DrainTimeout,
+            NodeUpgradeFailureCode::SwitchRefused,
+            NodeUpgradeFailureCode::SwitchUnknown,
+            NodeUpgradeFailureCode::RolledBack,
+            NodeUpgradeFailureCode::RollbackFailedHealth,
+            NodeUpgradeFailureCode::HubRestarted,
+            NodeUpgradeFailureCode::HubRestartedUnknown,
+            NodeUpgradeFailureCode::NodeFailed,
+            NodeUpgradeFailureCode::Unknown,
+        ];
+        for code in all_codes {
+            let failure = NodeUpgradeFailure::new(NodeUpgradeStep::Staging, code, false);
+            let expected = matches!(
+                code,
+                NodeUpgradeFailureCode::StageStall | NodeUpgradeFailureCode::DownloadStall
+            );
+            assert_eq!(
+                failure.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for {code:?}"
+            );
+        }
+
+        let transient_cases = [
+            (None, true),
+            (Some(NodeUpgradeTransientError::TunnelFailed), true),
+            (Some(NodeUpgradeTransientError::ConnectFailed), true),
+            (Some(NodeUpgradeTransientError::ReadTimeout), true),
+            (Some(NodeUpgradeTransientError::RateLimited), true),
+            (Some(NodeUpgradeTransientError::ServerError), true),
+            (Some(NodeUpgradeTransientError::StreamInterrupted), true),
+            (Some(NodeUpgradeTransientError::TlsError), false),
+            (Some(NodeUpgradeTransientError::Unknown), false),
+        ];
+        for (transient, expected) in transient_cases {
+            let mut f = NodeUpgradeFailure::new(
+                NodeUpgradeStep::Staging,
+                NodeUpgradeFailureCode::DownloadStall,
+                false,
+            );
+            f.transient_error = transient;
+            assert_eq!(
+                f.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for transient {transient:?}"
+            );
+        }
+
+        let switched = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            true,
+        );
+        assert!(!switched.is_auto_retryable_transfer_failure());
+
+        for non_staging_step in [
+            NodeUpgradeStep::Preparing,
+            NodeUpgradeStep::Draining,
+            NodeUpgradeStep::Switching,
+            NodeUpgradeStep::Linking,
+            NodeUpgradeStep::Unknown,
+        ] {
+            let f = NodeUpgradeFailure::new(
+                non_staging_step,
+                NodeUpgradeFailureCode::StageStall,
+                false,
+            );
+            assert!(!f.is_auto_retryable_transfer_failure());
+        }
     }
 }

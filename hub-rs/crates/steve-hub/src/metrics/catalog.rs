@@ -1017,6 +1017,46 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_reconcile_total",
+        Count,
+        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, store_error, status_error, status_timeout, abandon_error, abandon_timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_rpc_total",
+        Count,
+        "Best-effort abandon switch RPCs sent to Nodes across upgrade termination paths. Labels: site (cancel, drain_timeout, switch_refused, settle, phase_write), outcome (ok, error, timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_auto_retries_total",
+        Count,
+        "Automatic Node upgrade retries evaluated after staging transfer failures. Label: outcome (started, start_failed, exhausted).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_errors_total",
+        Count,
+        "Filesystem errors encountered while removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_reclaimed_bytes_total",
+        Bytes,
+        "Bytes reclaimed by removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_removed_total",
+        Count,
+        "Unreferenced Node upgrade bundles removed by cleanup trigger. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_runs_total",
+        Count,
+        "Executions of unreferenced Node upgrade bundle cleanup. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_cancel_total",
+        Count,
+        "Owner requests handled by POST /api/nodes/{id}/upgrade/cancel. Label: outcome (ok, forbidden, not_upgrading, switching, not_cancellable, off, error).",
+    ),
+    MetricSpec::counter(
         "steve_hub_node_upgrade_http_phase_check_errors_total",
         Count,
         "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
@@ -1046,6 +1086,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_upgrade_stage_failures_total",
         Count,
         "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_throttle_wait_seconds",
+        Seconds,
+        Buckets::Default,
+        "Per-chunk pacing delay applied when a Node has a Hub upgrade download rate limit configured. Label: path (http, link).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_throttled_bytes_total",
+        Bytes,
+        "Archive bytes paced under a per-Node Hub upgrade download rate limit. Label: path (http, link).",
     ),
     MetricSpec::counter(
         "steve_hub_node_upgrade_transfer_bytes_total",

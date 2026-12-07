@@ -126,6 +126,10 @@ export type ConversationMessage = { id: string; author: "me" | "steve"; text: st
 /** a device's room for sessions as the Hub keeps to it: running now, at most `max` (its saved concurrent-turn limit, 1–256), the rest waiting */
 /** the most a device may be set to run at once */
 export const SESSIONS_MAX = 256
+/** Lower bound for per-Node Hub-enforced upgrade download rate limit (64 KB/s). */
+export const NODE_UPGRADE_RATE_LIMIT_MIN_BPS = 64 * 1024
+/** Upper bound for per-Node Hub-enforced upgrade download rate limit (1 GB/s). */
+export const NODE_UPGRADE_RATE_LIMIT_MAX_BPS = 1024 * 1024 * 1024
 export type RDevice = { id: string; name: string; roles: string[]; os: string; version: string; status: string; max_sessions: number; seen: number; created: number; revision?: number; node_id?: string | null; can_configure?: boolean; connected?: boolean | null; config_reason?: string; eligibility?: { state: "eligible" | "ineligible" | "unknown"; reason: string }; occupancy?: number | null; running?: number; waiting?: number }
 /** one directory of a Node's machine, for choosing a project's directory: `path` and `parent` show the home directory as `~`;
  *  `denied`: it exists but the Hub is not allowed to read it */
@@ -139,6 +143,7 @@ export type RNodeUpgradeRun = {
   version: string
   from_version?: string | null
   phase: string
+  cancelled_from?: string | null
   error?: string | null
   failure?: NodeUpgradeFailure | null
   requested_by: string
@@ -150,8 +155,10 @@ export type RNodeUpgradeRun = {
 }
 /** live archive transfer progress during `staging`, kept in memory on the Hub */
 export type RNodeUpgradeTransfer = { done: number; total: number; rate: number | null; last_byte_at: number | null; path: NodeUpgradeTransferPath | null; restarts: number }
+/** automatic retry progress for failed staging transfers targeting the Hub's current build */
+export type RNodeUpgradeAutoRetry = { attempts: number; max_attempts: number; will_retry: boolean }
 /** what the Hub knows of a Node's build and whether it can upgrade it (`reason`: outdated | current | manual | unknown | hub_dev_build) */
-export type RNodeUpgrade = { build?: RBuild | null; checked_at?: number | null; stale?: boolean; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
+export type RNodeUpgrade = { build?: RBuild | null; checked_at?: number | null; stale?: boolean; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; rate_limit_bps?: number | null; auto_retry?: RNodeUpgradeAutoRetry | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
 /** how a Node's latest link reached the Hub, as the Hub saw it arrive (kept while it is away; `linked` says whether it is up):
  * `route` where its machine is, `via` what it came through, `latency_ms` the latest round trip of a call while it is linked */
 export type RNodeLink = { route: "loopback" | "lan" | "tailnet" | "public" | "unknown"; tls: boolean; via: "direct" | "proxy" | "tailcat"; peer?: string; since: number; latency_ms: number | null; latency_at: number | null }
@@ -618,6 +625,11 @@ export const api = {
   nodeOwnerContext: (id: string, owner_context: "inherit" | "on" | "off") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/context`, { owner_context }),
   nodeUpgradePolicy: (id: string, policy: RUpgradePolicy | "") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/upgrade_policy`, { policy }),
   upgradeNode: (id: string, force = false) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade`, { force }),
+  /** cancels an active pre-switch Node upgrade, marks it `abandoned`, and preserves any partial download */
+  cancelNodeUpgrade: (id: string) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade/cancel`, {}),
+  /** sets or clears (`null`) the Hub-enforced download rate limit for a paired Node in bytes/sec */
+  setNodeUpgradeRateLimit: (id: string, bytes_per_sec: number | null) =>
+    put<{ bytes_per_sec: number | null }>(`/nodes/${encodeURIComponent(id)}/upgrade/rate-limit`, { bytes_per_sec }),
   /** the Node's upgrade under way stops waiting for its running sessions and switches now; never starts one */
   switchNodeUpgrade: (id: string) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade/switch`, {}),
   /** `drain_secs`: how long an upgrade waits for running turns; `health_secs`: how long the new release has to link before the Node goes back */
