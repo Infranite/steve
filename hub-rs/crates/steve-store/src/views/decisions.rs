@@ -72,11 +72,25 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         "tool_call" | "secret_use" | "connection" => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
-        "mail_draft" | "gh_pr_open" | "gh_issue_open" | "gh_pr_merge" | "gh_comment"
-        | "gh_ci_rerun" | "release" => true,
+        "mail_draft"
+        | "gh_pr_open"
+        | "gh_issue_open"
+        | "gh_pr_merge"
+        | "gh_comment"
+        | steve_types::GH_CI_RERUN
+        | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
         "design_implementation" | "question" | "action" => true,
-        "item" => matches!(d.kind.as_str(), "accept" | "propose" | "ask" | "approve"),
+        "item" => match d.kind.as_str() {
+            "propose" => match &d.question {
+                Said::Key {
+                    template: DecisionPrompt::BotNoticeProposal(p),
+                } => p.bot_notices == steve_types::BotNotices::Item,
+                _ => true,
+            },
+            "accept" | "ask" | "approve" => true,
+            _ => false,
+        },
         // Bot creation / placement decisions
         "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
         // Failures & stalls
@@ -97,13 +111,13 @@ fn tier(
 ) -> (DecisionTier, Option<FoldReason>) {
     let chat = d.subject_type == ABOUT_CHAT_MESSAGE;
     let draft = chat && d.kind == "approve";
-    if chat && (d.kind == "fail" || starred || recovery) {
-        (DecisionTier::Decide, None)
-    } else if matches!(
+    if matches!(
         d.status,
         DecisionStatus::Expired | DecisionStatus::Superseded
     ) {
         (DecisionTier::Folded, Some(FoldReason::Expired))
+    } else if chat && (d.kind == "fail" || starred || recovery) {
+        (DecisionTier::Decide, None)
     } else if replied {
         (DecisionTier::Folded, Some(FoldReason::Replied))
     } else if draft && unsendable {
@@ -492,7 +506,7 @@ mod tests {
             ("approve", "gh_issue_open"),
             ("approve", "gh_pr_merge"),
             ("approve", "gh_comment"),
-            ("propose", "gh_ci_rerun"),
+            ("propose", steve_types::GH_CI_RERUN),
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
@@ -561,6 +575,51 @@ mod tests {
         assert_eq!(
             tier(&expired, false, false, false, false, true),
             (DecisionTier::Folded, Some(FoldReason::Expired)),
+        );
+
+        let mut expired_chat_fail = sample("fail", ABOUT_CHAT_MESSAGE);
+        expired_chat_fail.status = DecisionStatus::Expired;
+        assert_eq!(
+            tier(&expired_chat_fail, false, false, false, false, false),
+            (DecisionTier::Folded, Some(FoldReason::Expired)),
+        );
+    }
+
+    #[test]
+    fn bot_notice_proposal_tiers_only_item_mode_as_decide() {
+        let prompt = |mode: steve_types::BotNotices| {
+            DecisionPrompt::BotNoticeProposal(Box::new(steve_types::BotNoticeProposalPrompt {
+                space_id: "sp_1".into(),
+                space_name: "Ops".into(),
+                sender_id: "bot_1".into(),
+                sender_name: "DeployBot".into(),
+                kind_key: "alert".into(),
+                link_host: None,
+                template: None,
+                bot_notices: mode,
+                total_count: 1,
+                first_at: 10,
+                last_at: 10,
+                recent: vec![],
+            }))
+        };
+
+        let mut auto_card = sample("propose", "item");
+        auto_card.question = Said::Key {
+            template: prompt(steve_types::BotNotices::Auto),
+        };
+        assert_eq!(
+            tier(&auto_card, false, false, false, false, false),
+            (DecisionTier::Folded, Some(FoldReason::LowPriority)),
+        );
+
+        let mut item_card = sample("propose", "item");
+        item_card.question = Said::Key {
+            template: prompt(steve_types::BotNotices::Item),
+        };
+        assert_eq!(
+            tier(&item_card, false, false, false, false, false),
+            (DecisionTier::Decide, None),
         );
     }
 }

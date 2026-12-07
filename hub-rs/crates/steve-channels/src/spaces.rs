@@ -144,39 +144,7 @@ pub fn reply_as_you(r: &mut impl steve_store::Read, space: &str) -> ChannelResul
         .unwrap_or_default())
 }
 
-/// What a bot's message in a space becomes on your own account (migration 097
-/// `space_prefs.bot_notices`). A bot is never answered there (`collab` aside); this only says
-/// whether its notice reaches you as a proposed item ([`crate::decide::bot_notice`]). Decided by the
-/// message's structure and this setting, never by its words.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BotNotices {
-    /// In a private chat with the bot, a notice that carries an action link (a card button or a
-    /// clickable block that opens a page) becomes a proposed item; anything else is recorded.
-    #[default]
-    Auto,
-    /// Every message the bot sends here becomes a proposed item (your allowlist of bots whose
-    /// notices are work).
-    Item,
-    /// Recorded only.
-    Record,
-}
-
-impl BotNotices {
-    pub const ALL: [BotNotices; 3] = [Self::Auto, Self::Item, Self::Record];
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Item => "item",
-            Self::Record => "record",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.code() == s)
-    }
-}
+use steve_types::BotNotices;
 
 /// Writes what a bot's message in a space becomes (no revision: the callers write theirs).
 pub fn write_bot_notices(

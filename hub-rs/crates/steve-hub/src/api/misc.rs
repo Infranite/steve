@@ -1322,10 +1322,19 @@ pub async fn settings_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    settings_patch_with_schema(st, c, b, steve_types::settings::schema()).await
+}
+
+async fn settings_patch_with_schema(
+    st: AppState,
+    c: Ctx,
+    b: Bytes,
+    schema: &steve_types::settings::WorkspaceSettingsSchema,
+) -> ApiResult {
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
-    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting(&p) {
+    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting_in(schema, &p) {
         let msg = steve_i18n::t!("hub.settings.owner_only");
         let (ws, me) = (c.ws.clone(), c.me.clone());
         let owner = st
@@ -1352,13 +1361,13 @@ pub async fn settings_patch(
     let mut away_hours: Option<String> = None;
     for (key, val) in &p {
         let s = crate::js::string(val);
-        if !steve_types::settings::allowed(key, &s) {
+        if !schema.allowed(key, &s) {
             return Err(ApiError::bad_request(steve_i18n::t!(
                 "hub.settings.bad_key",
                 key = key
             )));
         }
-        if steve_types::settings::is_member_scoped(key) {
+        if schema.is_member_scoped(key) {
             match key.as_str() {
                 steve_types::settings::AWAY_HOURS_KEY => away_hours = Some(s),
                 _ => {
@@ -2863,7 +2872,7 @@ mod tests {
         let err = settings_patch(
             State(st.clone()),
             Extension(owner_cx.clone()),
-            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
         )
         .await
         .unwrap_err()
@@ -2915,7 +2924,7 @@ mod tests {
         let ok_resp = settings_patch(
             State(st.clone()),
             Extension(owner_cx.clone()),
-            Bytes::from_static("{\"awayH\":\"0\",\"quiet\":\"关闭\"}".as_bytes()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
         )
         .await
         .unwrap();
@@ -2927,12 +2936,22 @@ mod tests {
                 .as_deref(),
             Some("0")
         );
+        let invalid = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static("{\"quiet\":\"关闭\"}".as_bytes()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
         assert_eq!(
             st.backend
                 .settings_all(steve_store::WS)
                 .unwrap()
                 .get("quiet"),
-            Some(&json!("关闭"))
+            Some(&json!("off"))
         );
         assert_eq!(audit_count(), baseline_audits + 1);
         let mut committed_settings_events = 0usize;
@@ -3025,5 +3044,69 @@ mod tests {
         .unwrap_err()
         .into_response();
         assert_eq!(notify_err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn schema_editor_alone_gates_settings_patch_without_allowlists() {
+        let (_dir, st, owner_cx) = test_app_state();
+        let member_id = st
+            .backend
+            .raw_store()
+            .users()
+            .create("schema-member", "Member", None, "member")
+            .unwrap();
+        let member_cx = Ctx {
+            user: serde_json::from_value(json!({"id": member_id, "role": "member"})).unwrap(),
+            me: member_id,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        let mut schema = steve_types::settings::schema().clone();
+        schema.items.push(steve_types::settings::SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: steve_types::settings::SettingScope::Workspace,
+            editor: steve_types::settings::SettingEditor::WorkspaceOwner,
+            labels: None,
+        });
+
+        let denied = settings_patch_with_schema(
+            st.clone(),
+            member_cx,
+            Bytes::from_static(br#"{"customGuard":"on"}"#),
+            &schema,
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .contains_key("customGuard"),
+            "rejected customGuard must not persist"
+        );
+
+        let allowed = settings_patch_with_schema(
+            st.clone(),
+            owner_cx,
+            Bytes::from_static(br#"{"customGuard":"on"}"#),
+            &schema,
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(
+            st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .get("customGuard"),
+            Some(&json!("on"))
+        );
     }
 }

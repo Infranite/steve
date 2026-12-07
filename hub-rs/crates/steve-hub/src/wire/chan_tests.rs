@@ -3053,15 +3053,59 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
         &["retry", "discard"],
     );
 
+    // Replacing `chan_messages.decision_id` automatically expires the prior open fail card.
+    let expired_old = h
+        .store
+        .read(|r| DecisionRows(r).get(&dec_old.id))
+        .unwrap()
+        .expect("old decision exists");
+    assert_eq!(expired_old.status, DecisionStatus::Expired);
+    assert_eq!(
+        expired_old.result["expire_reason"],
+        "chan_message_decision_replaced"
+    );
+    assert!(
+        h.core
+            .decision_command(
+                &owner,
+                &dec_old.id,
+                Some(dec_old.revision),
+                DecisionCommand::Dismiss,
+            )
+            .is_err()
+    );
+
+    // Also keep regression coverage for an unlinked open superseded fail card: dismissing it
+    // closes only that card cleanly without touching `cm_superseded` or `dec_new`.
+    let dec_unlinked = h
+        .store
+        .write(|w| -> steve_store::Result<steve_store::Decision> {
+            DecisionRows(w).open(&steve_store::NewDecision {
+                workspace_id: WS.into(),
+                kind: steve_store::base::DecisionKind::Fail.code().into(),
+                subject_type: SUBJECT_MESSAGE.into(),
+                subject_id: "cm_superseded".into(),
+                question: "Status for cm_superseded (unlinked)".into(),
+                draft: Some("Draft for cm_superseded".into()),
+                options: Some(vec!["retry".into(), "discard".into()]),
+                requested_by: "steve".into(),
+                source: Some(steve_store::DecisionSource::Revision {
+                    revision: "fail:cm_superseded:unlinked".into(),
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+
     let dismissed_old = h
         .core
         .decision_command(
             &owner,
-            &dec_old.id,
-            Some(dec_old.revision),
+            &dec_unlinked.id,
+            Some(dec_unlinked.revision),
             DecisionCommand::Dismiss,
         )
-        .expect("dismiss superseded fail card");
+        .expect("dismiss unlinked superseded fail card");
     assert_eq!(dismissed_old.status, DecisionStatus::Dismissed);
     assert_eq!(dismissed_old.result["dismissed"], true);
     assert_eq!(dismissed_old.undo, None);
@@ -3097,7 +3141,7 @@ async fn chan_message_fail_dismiss_superseded_card_closes_without_touching_newer
 
     let undo_old = h.core.decision_command(
         &owner,
-        &dec_old.id,
+        &dec_unlinked.id,
         Some(dismissed_old.revision),
         DecisionCommand::Undo,
     );

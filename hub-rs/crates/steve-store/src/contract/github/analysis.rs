@@ -32,6 +32,25 @@ pub const ANALYSIS_APPROVAL_ACTOR: &str = "github_analysis";
 /// `subject_type` of “may this bot post this comment” (subject = the `ghp_…` or `ghi_…`).
 pub const COMMENT_SUBJECT_TYPE: &str = "gh_comment";
 
+/// SQL `EXISTS` predicate matching `items` rows (aliased or named as `item_alias`) that carry a
+/// structured `github_analysis` report link in the same workspace.
+///
+/// Matches the leading primary-key prefix `(workspace_id, subject_type, subject_id, predicate)`
+/// of `links`. Uses literal `SELECT 1` (`Expr::cust("1")`) instead of a bound integer parameter
+/// so Postgres does not infer `$n` as `text`.
+pub(crate) fn has_analysis_report_link(item_alias: &'static str) -> Expr {
+    Expr::exists(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("links", "al")
+            .and_where(Expr::col(("al", "workspace_id")).equals((item_alias, "workspace_id")))
+            .and_where(Expr::col(("al", "subject_type")).eq("item"))
+            .and_where(Expr::col(("al", "subject_id")).equals((item_alias, "id")))
+            .and_where(Expr::col(("al", "predicate")).eq(ANALYSIS_RESULT_PREDICATE))
+            .take(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisSubject {
     pub kind: AnalysisReportKind,

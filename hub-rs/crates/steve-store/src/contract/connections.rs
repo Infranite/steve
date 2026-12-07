@@ -1,4 +1,4 @@
-use sea_query::{Expr, ExprTrait, Func, Order, Query};
+use sea_query::{Expr, ExprTrait, Func, Order, Query, SelectStatement};
 
 use crate::contract::{Json, Row};
 use crate::{Read, Result};
@@ -103,17 +103,11 @@ impl<'a, C: Read> Connections<'a, C> {
         if adapters.is_empty() {
             return Ok(false);
         }
-        let found: Option<i64> = self.0.one(
-            Query::select()
-                .expr(Expr::cust("1"))
-                .from("connections")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("adapter").is_in(adapters.iter().copied()))
-                .and_where(Expr::col("status").ne("revoked"))
-                .limit(1),
-            |r| r.get(0),
-        )?;
-        Ok(found.is_some())
+        // Discard the dummy literal column so PostgreSQL INT4 (`SELECT 1`) is never decoded as INT8.
+        Ok(self
+            .0
+            .one(&has_active_adapter_query(ws, adapters), |_| Ok(()))?
+            .is_some())
     }
 
     /// Distinct workspaces where at least one of `adapters` has a non-revoked connection.
@@ -162,6 +156,18 @@ impl<'a, C: Read> Connections<'a, C> {
             .order_by_columns([("created", Order::Asc), ("id", Order::Asc)])
             .take()
     }
+}
+
+pub(crate) fn has_active_adapter_query(ws: &str, adapters: &[&str]) -> SelectStatement {
+    Query::select()
+        // Literal `1` avoids an untyped bound `$n` parameter in PostgreSQL SELECT lists.
+        .expr(Expr::cust("1"))
+        .from("connections")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("adapter").is_in(adapters.iter().copied()))
+        .and_where(Expr::col("status").ne("revoked"))
+        .limit(1)
+        .take()
 }
 
 /// The `github_app` connection of an App in a workspace, with its installation id.

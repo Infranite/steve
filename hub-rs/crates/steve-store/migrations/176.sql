@@ -1,11 +1,5 @@
--- 176: close open unkeyed item-less failure notices (#1125).
--- Identifies pre-existing unkeyed rows strictly by structural columns; closes (never deletes) so
--- audit history stays intact while main-conversation host lines collapse automatically.
--- Idempotent: re-running after closed_at is populated touches zero rows.
-UPDATE thread_notices
-SET closed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000,
-    closed_by = 'cleanup'
-WHERE closed_at IS NULL
-  AND level = 'fail'
-  AND (item_id IS NULL OR TRIM(item_id) = '')
-  AND (causal_key IS NULL OR TRIM(causal_key) = '');
+-- 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
+-- Removing the row restores the default 23:00 – 08:00 window until a workspace owner re-saves "off".
+DELETE FROM settings
+WHERE key = 'quiet'
+  AND (value IS NULL OR value NOT IN ('"23:00 – 08:00"', '"22:00 – 09:00"', '"off"'));

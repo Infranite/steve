@@ -2640,7 +2640,7 @@ impl Channels {
 fn build_bot_notice_prompt(
     plan: &Plan,
     kind: &crate::decide::BotNoticeKind,
-    setting: crate::spaces::BotNotices,
+    setting: steve_types::BotNotices,
     url: Option<String>,
     summary: String,
     now: i64,
@@ -2653,7 +2653,7 @@ fn build_bot_notice_prompt(
         kind_key: kind.key.clone(),
         link_host: kind.link_host.clone(),
         template: kind.template.clone(),
-        bot_notices: setting.code().to_owned(),
+        bot_notices: setting,
         total_count: 1,
         first_at: now,
         last_at: now,
@@ -2872,9 +2872,9 @@ impl Channels {
                                         &plan_for_tx.space_id,
                                     )?
                                     .as_deref()
-                                    .and_then(spaces::BotNotices::parse)
+                                    .and_then(steve_types::BotNotices::parse)
                                     .unwrap_or_default();
-                                if cur_setting == spaces::BotNotices::Record {
+                                if cur_setting == steve_types::BotNotices::Record {
                                     return Ok(false);
                                 }
                                 let Some(decision) =
@@ -3495,7 +3495,7 @@ mod tests {
             kind_key: "alert".into(),
             link_host: None,
             template: None,
-            bot_notices: "auto".into(),
+            bot_notices: steve_types::BotNotices::Auto,
             total_count: 1,
             first_at: 0,
             last_at: 0,

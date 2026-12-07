@@ -1,5 +1,6 @@
 import { isResearchSnapshot, liveRunFromSnapshot, researchEvent, researchProgressEvent } from "@/thread/chat-progress"
 export type { LiveRun } from "@/thread/chat-progress"
+import { MEMBER_SCOPED_SETTINGS, settingRequiresWorkspaceOwner } from "@/settings-access"
 import type { ThreadLiveThought, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { debounceMax } from "./live-utils"
 import { appendTranscript, getTranscript, recoverTranscripts, resetTranscripts, useTranscripts } from "./data/transcript"
@@ -24,7 +25,6 @@ import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificatio
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemAnalysisReport, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
-import { WORKSPACE_SETTINGS_SCHEMA } from "./gen/settings-schema"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -146,6 +146,8 @@ export const WACT: Record<string, string> = live(WAIT_TYPES, (k) => t(`core:wait
 /** what a card asks of you, in a line: `审批：推送到 main` */
 /** the card asking you whether to merge a change no independent review passed (only you answer it) */
 export const GITHUB_PR_MERGE = "gh_pr_merge"
+/** `decisions.subject_type` for GitHub CI infrastructure rerun proposals */
+export const GITHUB_CI_RERUN = "gh_ci_rerun"
 export const waitLine = (w: Wait) => t("core:wait.line", { kind: w.subject === "tool_call" ? t("core:wait.tool") : w.subject === "release" ? t("core:wait.release") : w.subject === GITHUB_PR_MERGE ? t("core:wait.prMerge") : WT[w.type] ?? t("core:wait.other"), q: w.q })
 /* the name a harness's runtime reports (an adapter of one's own included), when the Hub listed it */
 export const runtimeName = (h: string): string | undefined => runtimes().find((r) => r.id === h)?.name ?? shell()?.harnessNames?.[h]
@@ -713,16 +715,9 @@ function proposalTarget(p: ProposalTargetCarrier | null | undefined) {
   return p.targetRef ?? (typeof p.target === "object" && p.target !== null ? p.target : undefined)
 }
 
-export const WORKSPACE_OWNER_SETTINGS = new Set(["quiet", "noExecutor"])
+export { MEMBER_SCOPED_SETTINGS }
 export const touchesWorkspaceOwnerSetting = (patch: Record<string, unknown> | null | undefined) =>
-  !!patch && Object.keys(patch).some((k) => WORKSPACE_OWNER_SETTINGS.has(k))
-type WorkspaceSettingSchemaEntry = { readonly key: string; readonly scope: string }
-export const MEMBER_SCOPED_SETTINGS: ReadonlySet<string> = new Set(
-  (Object.values(WORKSPACE_SETTINGS_SCHEMA) as ReadonlyArray<ReadonlyArray<WorkspaceSettingSchemaEntry>>)
-    .flat()
-    .filter((spec) => spec.scope === "member")
-    .map((spec) => spec.key),
-)
+  !!patch && Object.keys(patch).some((k) => settingRequiresWorkspaceOwner(k))
 export const touchesMemberScopedSetting = (patch: Record<string, unknown> | null | undefined) =>
   !!patch && Object.keys(patch).some((k) => MEMBER_SCOPED_SETTINGS.has(k))
 export const UNATTRIBUTED_DRAFT_CREATORS = new Set(["", "me", "steve", "Steve"])
@@ -1608,7 +1603,8 @@ export async function discardOut(decision: string) {
   finally { st.pendingActions.delete(key); emit() }
 }
 /** take one card out of 待处理 without answering it (the item's first one unless `decision` says which);
- *  undoable from the toast or from 已处理, except a tool permission, which this denies */
+ *  undoable from the toast or from 已处理, except tool permissions (denied) and `propose/item` cards
+ *  (cancels the proposed item cycle when not yet started, not undoable) */
 export async function dismiss(id: string, decision?: string) {
   const { w } = cardOf(id, decision); if (!w) return
   const view = decisionView(w.decision); if (!view) return
@@ -1620,7 +1616,8 @@ export async function dismiss(id: string, decision?: string) {
     unlockClosed()
     if (!d) return
     const isRejectedChannelReply = w.subject === "chan_message" && (w.type === "approve" || (w.type === "fail" && d.result?.choice === "discard"))
-    const msgKey = w.subject === "tool_call" ? "core:toast.dismissedTool" : isRejectedChannelReply ? "core:toast.dismissedReply" : "core:toast.dismissed"
+    const isCancelledProposal = w.subject === "item" && w.type === "propose" && d.result?.item_cancelled === true
+    const msgKey = w.subject === "tool_call" ? "core:toast.dismissedTool" : isRejectedChannelReply ? "core:toast.dismissedReply" : isCancelledProposal ? "core:toast.dismissedPropose" : "core:toast.dismissed"
     const undoable = w.subject !== "tool_call" && canUndoDecisionAnswer(d, decisionView(w.decision))
     toast(t(msgKey), undoable ? { action: { label: t("core:toast.undo"), onClick: () => void decisionCall(undone(w.decision, d.revision), id ? t("core:toast.backToPending", { id }) : t("core:toast.backToPendingIt")) } } : undefined)
   } finally {
