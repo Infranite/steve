@@ -11,9 +11,11 @@ use std::collections::HashSet;
 
 use steve_modules::{ApiError, ApiResult, Modules, Tier};
 use steve_store::knowledge::{
-    Documents, MemoryEntries, MemoryKind, MemoryRevisions, Observations, SourceRole, SourceRow,
+    Documents, MemoryEntries, MemoryKind, MemoryRevisions, Observations, RevisionStatus,
+    SourceRole, SourceRow,
 };
 use steve_store::{Read, W};
+use steve_types::ProfileSynthesisRefreshStatus;
 
 use crate::memory_file::{self, parse_memory_file, read_memory_file_from_disk};
 use crate::policy::{DAY_MS, MemorySettings};
@@ -127,14 +129,55 @@ pub async fn maybe_refresh_overview(
         });
     }
 
+    let outcome = run_overview_synthesis(m, source, rel_path, now, true).await?;
+    Ok(OverviewRefreshResult {
+        trigger,
+        model_called: outcome.model_called,
+        input_tokens: outcome.input_tokens,
+        output_tokens: outcome.output_tokens,
+        updated: outcome.updated,
+    })
+}
+
+/// Explicit `"update now"` overview synthesis trigger (#1208): bypasses the dirty-count and
+/// stale-age thresholds, feeds only active atomic blocks, and enforces owner-protection/tombstone
+/// rules without failing if the model backend is unavailable.
+pub async fn refresh_overview_now(
+    m: &Modules,
+    source: &SourceRow,
+    rel_path: &str,
+    now: i64,
+) -> ApiResult<ProfileSynthesisRefreshStatus> {
+    if source.role != SourceRole::Memory || source.paused {
+        return Ok(ProfileSynthesisRefreshStatus::Skipped);
+    }
+    let outcome = run_overview_synthesis(m, source, rel_path, now, false).await?;
+    Ok(outcome.status)
+}
+
+struct SynthesisRunOutcome {
+    model_called: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    updated: bool,
+    status: ProfileSynthesisRefreshStatus,
+}
+
+async fn run_overview_synthesis(
+    m: &Modules,
+    source: &SourceRow,
+    rel_path: &str,
+    now: i64,
+    propagate_gateway_err: bool,
+) -> ApiResult<SynthesisRunOutcome> {
     // Read ONLY active atomic blocks from disk (never old `## Overview` prose).
     let Some(raw_md) = read_memory_file_from_disk(source, rel_path)? else {
-        return Ok(OverviewRefreshResult {
-            trigger: OverviewTrigger::SkipNoChange,
+        return Ok(SynthesisRunOutcome {
             model_called: false,
             input_tokens: 0,
             output_tokens: 0,
             updated: false,
+            status: ProfileSynthesisRefreshStatus::Unchanged,
         });
     };
     let parsed = parse_memory_file(rel_path, &raw_md);
@@ -151,12 +194,12 @@ pub async fn maybe_refresh_overview(
             "reason" => "no_change"
         )
         .increment(1);
-        return Ok(OverviewRefreshResult {
-            trigger: OverviewTrigger::SkipNoChange,
+        return Ok(SynthesisRunOutcome {
             model_called: false,
             input_tokens: 0,
             output_tokens: 0,
             updated: false,
+            status: ProfileSynthesisRefreshStatus::Unchanged,
         });
     }
 
@@ -164,13 +207,26 @@ pub async fn maybe_refresh_overview(
         "Write a concise 2-4 sentence overview for `{rel_path}` strictly summarizing ONLY the atomic facts/rules below. Do not invent anything not listed.\n\n{}",
         atomic_bullets.join("\n")
     );
-    let answer = steve_modules::gateway::tagged(
+    let answer = match steve_modules::gateway::tagged(
         "memory_overview",
         &source.workspace_id,
         m.gateway.run(Tier::Fast, &prompt, crate::extract::TIMEOUT),
     )
     .await
-    .map_err(|e| ApiError::Internal(format!("gateway: {e}")))?;
+    {
+        Ok(ans) => ans,
+        Err(e) if !propagate_gateway_err => {
+            tracing::warn!("profile overview synthesis unavailable: {e}");
+            return Ok(SynthesisRunOutcome {
+                model_called: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                updated: false,
+                status: ProfileSynthesisRefreshStatus::Unavailable,
+            });
+        }
+        Err(e) => return Err(ApiError::Internal(format!("gateway: {e}"))),
+    };
 
     let input_tokens: u64 = answer
         .usage
@@ -200,33 +256,51 @@ pub async fn maybe_refresh_overview(
 
     let overview = answer.text.trim().to_string();
     if overview.is_empty() {
-        return Ok(OverviewRefreshResult {
-            trigger,
+        return Ok(SynthesisRunOutcome {
             model_called: true,
             input_tokens,
             output_tokens,
             updated: false,
+            status: ProfileSynthesisRefreshStatus::Unchanged,
         });
     }
 
     let src = source.clone();
     let rel = rel_path.to_string();
-    let updated = m
+    let subj_type = parsed.subject_type.clone();
+    let subj_id = parsed.subject_id.clone();
+    let (updated, status) = m
         .blocking(move |m| {
             m.store.write(|tx| {
+                if memory_file::matches_tombstone(
+                    tx,
+                    &src.workspace_id,
+                    &subj_type,
+                    &subj_id,
+                    &overview,
+                )? {
+                    return Ok::<_, ApiError>((false, ProfileSynthesisRefreshStatus::Tombstoned));
+                }
                 let rev =
                     memory_file::apply_overview_refresh(tx, &src, &rel, &overview, "steve", now)?;
-                Ok::<_, ApiError>(rev.is_some())
+                let status = match rev.as_ref() {
+                    Some(r) if r.status == RevisionStatus::Proposed => {
+                        ProfileSynthesisRefreshStatus::Proposed
+                    }
+                    Some(_) => ProfileSynthesisRefreshStatus::Updated,
+                    None => ProfileSynthesisRefreshStatus::Unchanged,
+                };
+                Ok((rev.is_some(), status))
             })
         })
         .await?;
 
-    Ok(OverviewRefreshResult {
-        trigger,
+    Ok(SynthesisRunOutcome {
         model_called: true,
         input_tokens,
         output_tokens,
         updated,
+        status,
     })
 }
 

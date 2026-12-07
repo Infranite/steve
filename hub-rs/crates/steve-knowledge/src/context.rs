@@ -239,10 +239,17 @@ pub fn owner_personal_mems(
     if let Some(me) = me_party.as_deref() {
         me_anchors.push(ObjRef::new("party", me));
     }
+    let profile_header = if !viewer.is_service() && !viewer.user.is_empty() {
+        crate::profile::build_prompt_header(c, ws, &viewer.user, now)?
+    } else {
+        None
+    };
+    let mem_budget =
+        L1_ME_MAX_CHARS.saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 2));
     let mut me_hits = if me_anchors.is_empty() {
         Vec::new()
     } else {
-        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
+        anchor_mems(c, viewer, &me_anchors, mem_budget, multi_member, now)?
     };
     for (i, h) in me_hits.iter_mut().enumerate() {
         h.n = i + 1;
@@ -261,6 +268,9 @@ pub fn owner_personal_mems(
 
     let build_user = |hits: &[Hit]| -> String {
         let mut parts = Vec::new();
+        if let Some(ref header) = profile_header {
+            parts.push(header.clone());
+        }
         if !address.is_empty() {
             parts.push(address.clone());
         }
@@ -437,10 +447,20 @@ pub fn chat_context(
     {
         me_anchors.push(ObjRef::new("party", &me));
     }
+    let profile_header = if !multi_member && !viewer.is_service() && !viewer.user.is_empty() {
+        crate::profile::build_prompt_header(c, &viewer.ws, &viewer.user, now)?
+    } else {
+        None
+    };
+    let mem_budget = L1_ME_MAX_CHARS.saturating_sub(
+        profile_header
+            .as_ref()
+            .map_or(0, |h| h.chars().count() + 1),
+    );
     let rules = if me_anchors.is_empty() {
         Vec::new()
     } else {
-        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
+        anchor_mems(c, viewer, &me_anchors, mem_budget, multi_member, now)?
     };
     let mut q = Query::new(kb.store(), viewer, &query, Purpose::Chat);
     q.k = CHAT_K;
@@ -454,13 +474,29 @@ pub fn chat_context(
     } else {
         None
     };
-    if hits.is_empty() && !found.semantic_down && address.is_none() {
+    if hits.is_empty() && !found.semantic_down && address.is_none() && profile_header.is_none() {
         return Ok(None);
     }
     // keywords only: said even when nothing was found, so “no knowledge” is not taken as the whole
-    let mut text = render_snippets(CHAT_HEAD, CHAT_RULES, "", &hits);
+    let mut text = if hits.is_empty() && !found.semantic_down {
+        String::new()
+    } else {
+        render_snippets(CHAT_HEAD, CHAT_RULES, "", &hits)
+    };
     if let Some(name) = address {
-        text = format!("对本人说话时称呼：{name}。对外介绍使用对外称呼，不沿用内部昵称。\n{text}");
+        let addr_line = format!("对本人说话时称呼：{name}。对外介绍使用对外称呼，不沿用内部昵称。");
+        if text.is_empty() {
+            text = addr_line;
+        } else {
+            text = format!("{addr_line}\n{text}");
+        }
+    }
+    if let Some(header) = profile_header {
+        if text.is_empty() {
+            text = header;
+        } else {
+            text = format!("{header}\n{text}");
+        }
     }
     if found.semantic_down {
         if !text.is_empty() {

@@ -1127,3 +1127,77 @@ fn channel_error_converts_into_steve_types_error() {
         }
     );
 }
+
+#[tokio::test]
+async fn conformance_rejects_control_chars_and_undeclared_work_location() {
+    use steve_channel_api::{DirectorySpec, OrgMemberProfile, WorkLocation};
+
+    let cfg = ConformanceConfig::default();
+
+    // 1. Control character inside work_location must fail conformance.
+    let bad_chars = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+    let mut tenant = bad_chars.hello().await.expect("hello").tenant;
+    tenant.verified_domains = vec!["example.com".to_owned()];
+    bad_chars.set_tenant(
+        tenant.clone(),
+        Some(OrgMemberProfile {
+            department_chain: Vec::new(),
+            title: Some("Staff Engineer".to_owned()),
+            work_location: Some(WorkLocation {
+                city: Some("Zurich\nPromptInject".to_owned()),
+                region: None,
+                country_code: Some("CH".to_owned()),
+                site: None,
+            }),
+            manager_id: None,
+            active: true,
+        }),
+    );
+    let harness = FakeDriverHarness::new(bad_chars.clone(), cfg.peer.clone());
+    let report = ConformanceSuite::run(&bad_chars, Some(&harness), &cfg).await;
+    assert!(!report.is_certified(), "control chars must fail");
+    let failed_names: Vec<&str> = report.failures().into_iter().map(|c| c.name).collect();
+    assert!(
+        failed_names.contains(&"tenant_classification_and_account_key")
+            && failed_names.contains(&"directory_self_context_bounded"),
+        "expected directory validation failures, got {failed_names:?}"
+    );
+
+    // 2. Sending work_location without declaring `provides_work_location: true` fails conformance.
+    let undeclared = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+    let mut caps = undeclared.hello().await.expect("hello").capabilities;
+    caps.directory = CapabilityState::available(DirectorySpec {
+        supports_self_context: true,
+        supports_people_lookup: true,
+        supports_department_list: true,
+        supports_department_members: true,
+        supports_search: true,
+        provides_reporting_line: true,
+        provides_work_location: false,
+        max_page_limit: 50,
+    });
+    undeclared.set_capabilities(caps);
+    let h2 = FakeDriverHarness::new(undeclared.clone(), cfg.peer.clone());
+    let report2 = ConformanceSuite::run(&undeclared, Some(&h2), &cfg).await;
+    assert!(!report2.is_certified(), "undeclared work_location must fail");
+    let failed_names2: Vec<&str> = report2.failures().into_iter().map(|c| c.name).collect();
+    assert!(
+        failed_names2.contains(&"directory_self_context_bounded")
+            && failed_names2.contains(&"tenant_classification_and_account_key"),
+        "expected capability honesty failure, got {failed_names2:?}"
+    );
+
+    // 3. Clearing work_location when `provides_work_location` is false passes conformance.
+    undeclared.set_tenant(
+        tenant,
+        Some(OrgMemberProfile {
+            department_chain: Vec::new(),
+            title: Some("Staff Engineer".to_owned()),
+            work_location: None,
+            manager_id: None,
+            active: true,
+        }),
+    );
+    let report3 = ConformanceSuite::run(&undeclared, Some(&h2), &cfg).await;
+    report3.assert_certified();
+}

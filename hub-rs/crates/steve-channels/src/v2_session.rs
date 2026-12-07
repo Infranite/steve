@@ -25,7 +25,9 @@ use steve_modules::accounts::{
     tenant_org_in_system,
 };
 use steve_store::connections::v2::{self as conn_v2, SaveConnectionV2Outcome};
-use steve_store::{channel_positions, channel_spaces, connections};
+use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
+use steve_store::{Accounts, channel_positions, channel_spaces, connections};
+use steve_types::{ProfileFactOrigin, ProfileFieldClass, ProfileFieldWriter, ProfileWorkLocation};
 use tokio_util::sync::CancellationToken;
 
 use crate::Channels;
@@ -395,6 +397,7 @@ fn sync_enterprise_handshake_org(
     ws: &str,
     connection_id: &str,
     hello: &ChannelHello,
+    now_ms: i64,
 ) -> Option<String> {
     if hello.tenant.kind != TenantKind::Enterprise {
         return None;
@@ -440,6 +443,11 @@ fn sync_enterprise_handshake_org(
             return None;
         }
     };
+    let provides_work_location = hello
+        .capabilities
+        .directory
+        .spec()
+        .is_some_and(|d| d.provides_work_location);
     enrich_owner_org_profile(
         w,
         ch,
@@ -448,10 +456,14 @@ fn sync_enterprise_handshake_org(
         &owner.account,
         &org_id,
         hello.self_org_profile.as_ref(),
+        provides_work_location,
+        None,
+        now_ms,
     );
     Some(org_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enrich_owner_org_profile(
     w: &mut steve_store::W<'_>,
     ch: &Channels,
@@ -460,6 +472,9 @@ fn enrich_owner_org_profile(
     account_id: &str,
     org_id: &str,
     profile: Option<&OrgMemberProfile>,
+    provides_work_location: bool,
+    manager_name: Option<&str>,
+    now_ms: i64,
 ) {
     let dept = profile.and_then(|p| format_dept_chain(&p.department_chain));
     let title = profile
@@ -467,6 +482,7 @@ fn enrich_owner_org_profile(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let has_title_or_dept = title.is_some() || dept.is_some();
     let e = Enrichment {
         org_id: Some(org_id.to_owned()),
         dept,
@@ -480,6 +496,148 @@ fn enrich_owner_org_profile(
             account = account_id,
             "v2 owner org enrichment failed: {err}"
         );
+    }
+
+    let is_owner_contact = Accounts(w)
+        .get(account_id)
+        .ok()
+        .flatten()
+        .and_then(|acc| w.contacts().current_party(&acc.party_id).ok().flatten())
+        .is_some_and(|party| party.status == "active" && party.kind == "contact");
+    if !is_owner_contact {
+        return;
+    }
+
+    if has_title_or_dept {
+        metrics::counter!(
+            "steve_profile_field_updates_total",
+            "class" => ProfileFieldClass::Deterministic.as_str(),
+            "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+        )
+        .increment(1);
+    }
+
+    if let Some(p) = profile {
+        let dept_chain: Vec<String> = p
+            .department_chain
+            .iter()
+            .map(|d| d.name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !dept_chain.is_empty()
+            && let Ok(value_json) = serde_json::to_string(&dept_chain)
+        {
+            match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+                workspace_id: ws.to_owned(),
+                user_id: actor.to_owned(),
+                field: ProfileFactKey::DirectoryDepartmentChain,
+                origin_class: ProfileFactOrigin::DirectorySync,
+                value_json,
+                computed_at: now_ms,
+                sample_days: 0,
+                updated_at: now_ms,
+            }) {
+                Ok(true) => {
+                    metrics::counter!(
+                        "steve_profile_field_updates_total",
+                        "class" => ProfileFieldClass::Deterministic.as_str(),
+                        "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                    )
+                    .increment(1);
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!("directory dept chain profile fact failed: {err}"),
+            }
+        }
+
+        if provides_work_location {
+            let clean_loc = p.work_location.as_ref().and_then(|loc| {
+                let converted = ProfileWorkLocation {
+                    city: loc.city.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                    region: loc.region.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                    country_code: loc.country_code.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                    site: loc.site.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                };
+                (!converted.is_empty()).then_some(converted)
+            });
+            match clean_loc {
+                Some(loc) => {
+                    if let Ok(value_json) = serde_json::to_string(&loc) {
+                        match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+                            workspace_id: ws.to_owned(),
+                            user_id: actor.to_owned(),
+                            field: ProfileFactKey::DirectoryWorkLocation,
+                            origin_class: ProfileFactOrigin::DirectorySync,
+                            value_json,
+                            computed_at: now_ms,
+                            sample_days: 0,
+                            updated_at: now_ms,
+                        }) {
+                            Ok(true) => {
+                                metrics::counter!(
+                                    "steve_profile_field_updates_total",
+                                    "class" => ProfileFieldClass::Deterministic.as_str(),
+                                    "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                                )
+                                .increment(1);
+                            }
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!("directory work_location fact failed: {err}"),
+                        }
+                    }
+                }
+                None => {
+                    match ProfileFacts(w).delete_if_not_owner_explicit(
+                        ws,
+                        actor,
+                        ProfileFactKey::DirectoryWorkLocation,
+                    ) {
+                        Ok(true) => {
+                            metrics::counter!(
+                                "steve_profile_field_updates_total",
+                                "class" => ProfileFieldClass::Deterministic.as_str(),
+                                "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                            )
+                            .increment(1);
+                        }
+                        Ok(false) => {}
+                        Err(err) => tracing::warn!("clear directory work_location fact failed: {err}"),
+                    }
+                }
+            }
+        } else if p.work_location.is_some() {
+            tracing::warn!(
+                account = account_id,
+                "directory plugin emitted work_location without provides_work_location capability; ignoring"
+            );
+        }
+    }
+
+    if let Some(mgr) = manager_name.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(value_json) = serde_json::to_string(mgr)
+    {
+        match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+            workspace_id: ws.to_owned(),
+            user_id: actor.to_owned(),
+            field: ProfileFactKey::DirectoryManager,
+            origin_class: ProfileFactOrigin::DirectorySync,
+            value_json,
+            computed_at: now_ms,
+            sample_days: 0,
+            updated_at: now_ms,
+        }) {
+            Ok(true) => {
+                metrics::counter!(
+                    "steve_profile_field_updates_total",
+                    "class" => ProfileFieldClass::Deterministic.as_str(),
+                    "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                )
+                .increment(1);
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!("directory manager profile fact failed: {err}"),
+        }
     }
 }
 
@@ -655,7 +813,7 @@ pub async fn register_v2_driver(
             let conn_caps = conn_row.map(|rc| rc.caps).unwrap_or_default();
             let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
             let org_party_id = if directory_enabled {
-                sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello)
+                sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello, now)
             } else if hello.tenant.kind == TenantKind::Enterprise {
                 existing.org_party_id.clone()
             } else {
@@ -906,6 +1064,18 @@ pub async fn sync_enterprise_directory_anchor(
             &bound.hello().capabilities,
             now,
         )?;
+        let provides_work_location = bound
+            .hello()
+            .capabilities
+            .directory
+            .spec()
+            .is_some_and(|d| d.provides_work_location);
+        let manager_name = ctx
+            .manager_chain
+            .first()
+            .and_then(|m| m.principal.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         enrich_owner_org_profile(
             w,
             ch,
@@ -914,6 +1084,9 @@ pub async fn sync_enterprise_directory_anchor(
             &owner.account,
             &org_id,
             Some(&ctx.self_profile),
+            provides_work_location,
+            manager_name,
+            now,
         );
         let own_key = ctx
             .tenant

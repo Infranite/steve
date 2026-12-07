@@ -78,6 +78,7 @@ mod party_rows;
 mod passkey_rows;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
 pub(crate) mod read_models;
@@ -141,6 +142,12 @@ pub use memory_index::{
 pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
 pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
+pub use profile::{
+    DirectoryIdentityRow, ProfileActivityEvent, ProfileFactKey, ProfileFactRow, ProfileFacts,
+    ProfileSourceExclusions, STEVE_CHAT_SOURCE_ID, activity_events_since,
+    list_profile_data_sources, query_current_focus, query_directory_identity, query_recent_results,
+    workspace_member_count,
+};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
 pub use run_rows::{NewRun, NewStep, RunOutcomeMeta, RunRow, RunRows, RunStep, StartupRecord};

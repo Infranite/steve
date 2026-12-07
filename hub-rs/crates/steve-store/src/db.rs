@@ -378,6 +378,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/181.sql"),
     // 182: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
     include_str!("../migrations/182.sql"),
+    // 184: private owner profile derived cache (`profile_facts`) and source exclusions (#1208).
+    include_str!("../migrations/184.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

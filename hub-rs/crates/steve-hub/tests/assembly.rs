@@ -826,6 +826,7 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "outbox.dispatch",
         "plugins.supervise",
         "prices.sync",
+        "profile_facts_refresh",
         "stats.refresh",
         "storage.retention",
     ];

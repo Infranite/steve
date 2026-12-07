@@ -1,0 +1,1008 @@
+//! Integration tests for `#1208` Attention P4: private owner profile, directory sync,
+//! owner controls over synthesized lines & overrides, 9d vs 20d online hours, source exclusion,
+//! multi-member privacy isolation, Bot prompt header budget, and metrics.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, header};
+use chrono::Datelike;
+use serde_json::{Value, json};
+use steve_channel_api::{CapabilityState, DirectorySpec, MessageContent, TenantInfo, WorkLocation};
+use steve_channels::fake::channel::FakeChannel;
+use steve_channels::fake::v2::{delegated_user_capabilities, full_bot_capabilities};
+use steve_hub::api::AppState;
+use steve_hub::bus::Bus;
+use steve_hub::config::Config;
+use steve_knowledge::context::{L1_ME_MAX_CHARS, owner_personal_mems};
+use steve_knowledge::profile::{build_prompt_header, refresh_member_profile_facts};
+use steve_modules::accounts::{Enrichment, TenantHint, enrich, tenant_org_in_system};
+use steve_modules::gateway::{Gateway, GatewayError, GatewayOut, Tier};
+use steve_modules::{Caller, Modules, Registry};
+use steve_store::base::Viewer;
+use steve_store::channel_message_repo::v2::{SentOutboundV2, record_sent_v2};
+use steve_store::channel_spaces::by_chat;
+use steve_store::channel_spaces::registration::{Space as RegSpace, create as create_space};
+use steve_store::connections::v2::save_state as save_conn_v2;
+use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
+use steve_store::{Members, Store, WS};
+use steve_types::{PROFILE_HEADER_MAX_CHARS, ProfileFactOrigin, ProfileWorkLocation};
+use tower::ServiceExt as _;
+
+static NEXT_PORT: AtomicU16 = AtomicU16::new(19_820);
+
+struct ScriptedGateway {
+    reply: Mutex<String>,
+}
+
+#[async_trait]
+impl Gateway for ScriptedGateway {
+    async fn run(
+        &self,
+        _tier: Tier,
+        _prompt: &str,
+        _timeout: Duration,
+    ) -> Result<GatewayOut, GatewayError> {
+        let text = self.reply.lock().unwrap().clone();
+        Ok(GatewayOut {
+            text,
+            model: "fixture-fast".into(),
+            ..GatewayOut::default()
+        })
+    }
+}
+
+struct TestEnv {
+    _home: tempfile::TempDir,
+    app: axum::Router,
+    cookie: String,
+    store: Store,
+    modules: Modules,
+    gateway: Arc<ScriptedGateway>,
+    owner_id: String,
+    port: u16,
+}
+
+async fn send_req(
+    app: &axum::Router,
+    port: u16,
+    cookie: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, axum::http::HeaderMap, Value) {
+    let mut b = Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).expect("method"))
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{port}"));
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    let body = if let Some(v) = body {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(&v).expect("json body"))
+    } else {
+        Body::empty()
+    };
+    let mut req = b.body(body).expect("request");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], port))));
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let text = String::from_utf8_lossy(&bytes);
+    (
+        status,
+        headers,
+        serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())),
+    )
+}
+
+impl TestEnv {
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let (status, _, v) =
+            send_req(&self.app, self.port, Some(&self.cookie), method, path, body).await;
+        (status, v)
+    }
+
+    async fn call_with_cookie(
+        &self,
+        cookie: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let (status, _, v) =
+            send_req(&self.app, self.port, Some(cookie), method, path, body).await;
+        (status, v)
+    }
+}
+
+async fn start_env() -> TestEnv {
+    steve_modules::net::forbid_in_this_process();
+    let home = tempfile::tempdir().expect("tmp");
+    let h = home.path().to_path_buf();
+    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    assert_ne!(port, 8440);
+    let mut vars: HashMap<String, String> = HashMap::new();
+    for (k, v) in [
+        ("HOME", h.display().to_string()),
+        ("STEVE_HOME", h.join("steve").display().to_string()),
+        ("STEVE_PORT", port.to_string()),
+        ("STEVE_HOST", "127.0.0.1".into()),
+        ("STEVE_PUBLIC_URL", format!("http://127.0.0.1:{port}")),
+        ("STEVE_DEV_LOGIN", "1".into()),
+        ("STEVE_REPO", "/nonexistent".into()),
+        ("STEVE_VAULT_KEYSTORE", "file".into()),
+        ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+        ("STEVE_NO_RESUME", "1".into()),
+        ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+        ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+    ] {
+        vars.insert(k.into(), v);
+    }
+    let vars = Arc::new(vars);
+    let get = {
+        let vars = vars.clone();
+        move |k: &str| vars.get(k).cloned()
+    };
+    let cfg = Arc::new(Config::from_vars(&get).expect("config"));
+    for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+        std::fs::create_dir_all(d).expect("dirs");
+    }
+    let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    )));
+    let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get)).expect("wire");
+    let orig_mods = w.modules.expect("modules");
+    let store = orig_mods.store.clone();
+    let gateway = Arc::new(ScriptedGateway {
+        reply: Mutex::new("Initial synthesized overview of the owner.".to_owned()),
+    });
+    let mods = Modules::new(store.clone(), gateway.clone(), Registry::default());
+    let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
+        .with_modules(Some(mods.clone()))
+        .with_health_watch(w.health_watch);
+
+    let b = st.backend.clone();
+    tokio::task::spawn_blocking(move || b.ensure_workspace())
+        .await
+        .expect("join")
+        .expect("ensure workspace");
+    st.domain.seed().await.expect("seed");
+
+    let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
+    let (status, headers, body) = send_req(&app, port, None, "GET", "/auth/dev", None).await;
+    assert!(
+        status == 200 || status == 302 || status == 303,
+        "dev login failed: {status} {body}"
+    );
+    let cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("steve_session="))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string())
+        .expect("session cookie");
+
+    let owner_id = store
+        .read(|r| Members::new(r).owner(WS))
+        .expect("read owner")
+        .expect("owner present");
+
+    TestEnv {
+        _home: home,
+        app,
+        cookie,
+        store,
+        modules: mods,
+        gateway,
+        owner_id,
+        port,
+    }
+}
+
+fn utc_day_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
+    chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .unwrap()
+        .and_hms_opt(hour, min, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis()
+}
+
+fn ensure_owner_channel_and_space(
+    store: &Store,
+    owner_id: &str,
+    space_ext: &str,
+    space_name: &str,
+    now_ms: i64,
+) -> (String, String, String) {
+    let (conn_id, _party_id) =
+        FakeChannel::seed_connection(store, &Caller::new(WS, owner_id), Some("alex_handle"))
+            .expect("seed connection");
+    store
+        .write(|w| {
+            let acc_id = steve_store::Connections(w)
+                .get(&conn_id)?
+                .expect("connection row")
+                .account_id;
+            let sys = steve_store::Accounts(w)
+                .get(&acc_id)?
+                .expect("account row")
+                .system_id;
+            let _ = create_space(
+                w,
+                &RegSpace {
+                    ws: WS,
+                    system: &sys,
+                    connection: &conn_id,
+                    kind: "group",
+                    external: space_ext,
+                    name: space_name,
+                    member_count: 2,
+                    bot_count: Some(0),
+                    membership_verified_conn: Some(&conn_id),
+                    has_external: false,
+                    disclosure: "all",
+                    muted: false,
+                    platform: Some("example"),
+                    now: now_ms,
+                },
+            )?;
+            let spaces = by_chat(w, WS, space_ext)?;
+            let space_id = spaces
+                .into_iter()
+                .next()
+                .expect("created space")
+                .id;
+            Ok::<_, steve_store::StoreError>((conn_id, acc_id, space_id))
+        })
+        .expect("ensure space")
+}
+
+fn seed_proxy_messages(
+    store: &Store,
+    conn_id: &str,
+    acc_id: &str,
+    space_id: &str,
+    prefix: &str,
+    timestamps_and_texts: &[(i64, &str)],
+) {
+    store
+        .write(|w| {
+            for (idx, (ts, text)) in timestamps_and_texts.iter().enumerate() {
+                let content = MessageContent::text_only(*text);
+                record_sent_v2(
+                    w,
+                    &SentOutboundV2 {
+                        id: &format!("{prefix}_{idx}"),
+                        ws: WS,
+                        connection_id: conn_id,
+                        space_id,
+                        thread_key: None,
+                        reply_to_external: None,
+                        reply_to_message_id: None,
+                        sender_account_id: Some(acc_id),
+                        on_behalf: "proxy",
+                        content: &content,
+                        platform_id: Some(&format!("ext_{prefix}_{idx}")),
+                        source_id: None,
+                        sent_at: *ts,
+                    },
+                )?;
+            }
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed proxy messages");
+}
+
+#[tokio::test]
+async fn directory_fixture_populates_bot_prompt_header_under_300_chars_with_rules_and_prefs() {
+    let env = start_env().await;
+    let now = env.modules.clock.now();
+
+    let (conn_id, acc_id, space_id) =
+        ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_sp_eng", "Platform Chat", now);
+
+    // Seed enterprise directory capability (`provides_work_location = true`), works_at, timezone, and facts.
+    let mut caps = delegated_user_capabilities();
+    caps.directory = CapabilityState::available(DirectorySpec {
+        supports_self_context: true,
+        supports_people_lookup: true,
+        supports_department_list: false,
+        supports_department_members: false,
+        supports_search: false,
+        provides_reporting_line: true,
+        provides_work_location: true,
+        max_page_limit: 50,
+    });
+    let mut tenant = TenantInfo::enterprise("acme-realm", "Acme Labs");
+    tenant.verified_domains = vec!["acme.example".to_owned()];
+
+    env.store
+        .write(|w| {
+            let org_id = tenant_org_in_system(
+                w,
+                WS,
+                &env.owner_id,
+                "example_chat",
+                "Example Chat",
+                "v2_directory",
+                &TenantHint {
+                    key: "example_chat:acme-realm".to_owned(),
+                    own: true,
+                    name: Some("Acme Labs".to_owned()),
+                    seen_in: None,
+                },
+                &tenant.verified_domains,
+            )
+            .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))?;
+            let _ = save_conn_v2(
+                w,
+                WS,
+                &conn_id,
+                steve_channel_api::AccountMode::DelegatedUser,
+                &tenant,
+                Some(&org_id),
+                &caps,
+                now,
+            )?;
+            let _ = enrich(
+                w,
+                &[],
+                WS,
+                &env.owner_id,
+                &acc_id,
+                &Enrichment {
+                    org_id: Some(org_id),
+                    dept: Some("Engineering / Platform".to_owned()),
+                    title: Some("Staff Engineer".to_owned()),
+                    directory: true,
+                    source_label: Some("v2_directory".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))?;
+
+            ProfileFacts(w).upsert(&ProfileFactRow {
+                workspace_id: WS.to_owned(),
+                user_id: env.owner_id.clone(),
+                field: ProfileFactKey::DirectoryWorkLocation,
+                origin_class: ProfileFactOrigin::DirectorySync,
+                value_json: serde_json::to_string(&ProfileWorkLocation {
+                    city: Some("Zurich".to_owned()),
+                    region: None,
+                    country_code: Some("CH".to_owned()),
+                    site: None,
+                })
+                .unwrap(),
+                computed_at: now,
+                sample_days: 0,
+                updated_at: now,
+            })?;
+            ProfileFacts(w).upsert(&ProfileFactRow {
+                workspace_id: WS.to_owned(),
+                user_id: env.owner_id.clone(),
+                field: ProfileFactKey::DirectoryDepartmentChain,
+                origin_class: ProfileFactOrigin::DirectorySync,
+                value_json: serde_json::to_string(&vec![
+                    "Engineering".to_owned(),
+                    "Platform".to_owned(),
+                ])
+                .unwrap(),
+                computed_at: now,
+                sample_days: 0,
+                updated_at: now,
+            })?;
+            ProfileFacts(w).upsert(&ProfileFactRow {
+                workspace_id: WS.to_owned(),
+                user_id: env.owner_id.clone(),
+                field: ProfileFactKey::DirectoryManager,
+                origin_class: ProfileFactOrigin::DirectorySync,
+                value_json: serde_json::to_string("Maya Chen").unwrap(),
+                computed_at: now,
+                sample_days: 0,
+                updated_at: now,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed directory");
+
+    // Set owner name + timezone + seed 20 active weekdays within the last 28 days.
+    let (st_patch, _) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({
+                "name": { "value": "Alex Rivera" },
+                "timezone": "Europe/Zurich"
+            })),
+        )
+        .await;
+    assert_eq!(st_patch, 200);
+
+    let today_utc = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap()
+        .date_naive();
+    let mut events = Vec::new();
+    let mut day_cursor = today_utc;
+    let mut weekdays_seeded = 0usize;
+    while weekdays_seeded < 20 {
+        if !matches!(
+            day_cursor.weekday(),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        ) {
+            let y = day_cursor.year();
+            let m = day_cursor.month();
+            let d = day_cursor.day();
+            for hr in [9u32, 11, 14, 17, 19] {
+                events.push((utc_day_ms(y, m, d, hr, 0), "Let us ship the contract tests cleanly."));
+            }
+            weekdays_seeded += 1;
+        }
+        day_cursor = day_cursor.pred_opt().unwrap();
+    }
+    seed_proxy_messages(&env.store, &conn_id, &acc_id, &space_id, "eng", &events);
+
+    // Seed Rules & Preferences in `me.md`.
+    let (st1, _) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Never push directly to main without CI." })),
+        )
+        .await;
+    assert_eq!(st1, 200);
+    let (st2, _) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "preference", "text": "Keep pull request summaries concise with bullet points." })),
+        )
+        .await;
+    assert_eq!(st2, 200);
+
+    let (rst, refreshed) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(rst, 200);
+    assert_eq!(refreshed["profile"]["has_directory_plugin"], json!(true));
+    assert_eq!(refreshed["profile"]["title"]["value"], json!("Staff Engineer"));
+    assert_eq!(refreshed["profile"]["manager"]["value"], json!("Maya Chen"));
+    assert_eq!(
+        refreshed["profile"]["work_location"]["value"]["city"],
+        json!("Zurich")
+    );
+    assert_eq!(refreshed["profile"]["timezone"]["iana"], json!("Europe/Zurich"));
+    assert_eq!(refreshed["profile"]["online_hours"]["status"], json!("available"));
+
+    // Assemble real Bot personal context and verify header + rules + prefs all fit inside budget.
+    let (hits, prompt) = env
+        .store
+        .read(|r| {
+            owner_personal_mems(r, &Viewer::bare(WS, &env.owner_id), now)
+                .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))
+        })
+        .expect("owner_personal_mems");
+
+    let first_para = prompt.split("\n\n").next().unwrap_or("");
+    assert!(
+        first_para.chars().count() <= PROFILE_HEADER_MAX_CHARS,
+        "header too long: {first_para}"
+    );
+    assert!(first_para.starts_with("Owner: Alex Rivera"));
+    assert!(first_para.contains("Staff Engineer"));
+    assert!(first_para.contains("Engineering / Platform"));
+    assert!(first_para.contains("Zurich"));
+    assert!(first_para.contains("Europe/Zurich"));
+    assert!(first_para.contains("local time "));
+    assert!(first_para.contains("usually online: weekdays "));
+    assert!(!hits.is_empty());
+    assert!(prompt.contains("Never push directly to main without CI."));
+    assert!(prompt.contains("Keep pull request summaries concise with bullet points."));
+    assert!(
+        prompt.chars().count() <= L1_ME_MAX_CHARS + 500,
+        "unexpectedly huge prompt: {prompt}"
+    );
+    let _ = full_bot_capabilities();
+    let _ = WorkLocation::default();
+}
+
+#[tokio::test]
+async fn manual_profile_works_without_any_directory_plugin() {
+    let env = start_env().await;
+    let now = env.modules.clock.now();
+
+    let (st0, init) = env.call("GET", "/api/me/profile", None).await;
+    assert_eq!(st0, 200);
+    assert_eq!(init["has_directory_plugin"], json!(false));
+
+    let (st1, patched) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({
+                "name": { "value": "Jordan Lee" },
+                "title": { "value": "Product Lead" },
+                "department": { "chain": ["Product", "Core"] },
+                "manager": { "value": "Taylor Kim" },
+                "work_location": { "value": { "city": "Berlin", "country_code": "DE" } },
+                "timezone": "Europe/Berlin",
+                "online_hours": {
+                    "weekdays": { "start_minute": 570, "end_minute": 1110 }
+                },
+                "languages": {
+                    "shares": [{ "code": "en", "share_pct": 80, "message_count": 40 }]
+                },
+                "help_with": ["API design reviews"],
+                "interests": ["Distributed storage"]
+            })),
+        )
+        .await;
+    assert_eq!(st1, 200, "patch failed: {patched}");
+    assert_eq!(patched["name"]["value"], json!("Jordan Lee"));
+    assert_eq!(patched["name"]["overridden"], json!(true));
+    assert_eq!(patched["title"]["value"], json!("Product Lead"));
+    assert_eq!(patched["department"]["chain"], json!(["Product", "Core"]));
+    assert_eq!(patched["manager"]["value"], json!("Taylor Kim"));
+    assert_eq!(patched["work_location"]["value"]["city"], json!("Berlin"));
+    assert_eq!(patched["online_hours"]["status"], json!("owner_override"));
+    assert_eq!(patched["help_with"], json!(["API design reviews"]));
+    assert_eq!(patched["interests"], json!(["Distributed storage"]));
+
+    let (_, prompt) = env
+        .store
+        .read(|r| {
+            owner_personal_mems(r, &Viewer::bare(WS, &env.owner_id), now)
+                .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))
+        })
+        .unwrap();
+    assert!(prompt.contains("Jordan Lee"));
+    assert!(prompt.contains("Product Lead"));
+    assert!(prompt.contains("Berlin"));
+    assert!(prompt.contains("Europe/Berlin"));
+    assert!(prompt.contains("09:30\u{2013}18:30"));
+}
+
+#[tokio::test]
+async fn owner_controls_edit_proposes_and_delete_tombstones_survive_resynthesis() {
+    let env = start_env().await;
+
+    // Add a Rule so overview synthesis has active atomic content.
+    let (st, _) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Always attach reproducible check outputs." })),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // 1. Initial synthesis creates unpinned Overview.
+    *env.gateway.reply.lock().unwrap() =
+        "Engineer who insists on reproducible checks across every repository.".to_owned();
+    let (st1, res1) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": true })),
+        )
+        .await;
+    assert_eq!(st1, 200, "refresh1: {res1}");
+    assert_eq!(res1["synthesis_status"], json!("updated"));
+    let ov = &res1["profile"]["who_i_am"][0];
+    let ov_id = ov["id"].as_str().unwrap().to_owned();
+    assert_eq!(ov["pinned"], json!(false));
+
+    // 2. Owner edits the synthesized line -> origin_class=owner_edited and pinned=true.
+    let (st2, edited) = env
+        .call(
+            "PATCH",
+            &format!("/api/me/profile/lines/{ov_id}"),
+            Some(json!({ "text": "Systems engineer focused on verifiable contracts." })),
+        )
+        .await;
+    assert_eq!(st2, 200, "patch line: {edited}");
+    assert_eq!(edited["who_i_am"][0]["origin_class"], json!("owner_edited"));
+    assert_eq!(edited["who_i_am"][0]["pinned"], json!(true));
+    assert_eq!(
+        edited["who_i_am"][0]["text"],
+        json!("Systems engineer focused on verifiable contracts.")
+    );
+
+    // 3. Re-running synthesis must NOT overwrite; instead creates a proposal.
+    *env.gateway.reply.lock().unwrap() =
+        "Staff builder focused on automated release verification.".to_owned();
+    let (st3, res3) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": true })),
+        )
+        .await;
+    assert_eq!(st3, 200);
+    assert_eq!(res3["synthesis_status"], json!("proposed"));
+    assert_eq!(
+        res3["profile"]["who_i_am"][0]["text"],
+        json!("Systems engineer focused on verifiable contracts.")
+    );
+    let proposals = res3["profile"]["who_i_am"][0]["pending_proposals"]
+        .as_array()
+        .unwrap();
+    assert_eq!(proposals.len(), 1);
+    let prop_id = proposals[0]["id"].as_str().unwrap().to_owned();
+
+    // Dismissing clears proposal while keeping owner's text.
+    let (st4, dismissed) = env
+        .call(
+            "POST",
+            &format!("/api/me/profile/proposals/{prop_id}/dismiss"),
+            None,
+        )
+        .await;
+    assert_eq!(st4, 200);
+    assert!(
+        dismissed["who_i_am"][0]["pending_proposals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        dismissed["who_i_am"][0]["text"],
+        json!("Systems engineer focused on verifiable contracts.")
+    );
+
+    // Re-run synthesis with new candidate and apply it -> updates text!
+    *env.gateway.reply.lock().unwrap() =
+        "Platform maintainer prioritizing verifiable releases.".to_owned();
+    let (st5, res5) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": true })),
+        )
+        .await;
+    assert_eq!(st5, 200);
+    let prop2_id = res5["profile"]["who_i_am"][0]["pending_proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st6, applied) = env
+        .call(
+            "POST",
+            &format!("/api/me/profile/proposals/{prop2_id}/apply"),
+            None,
+        )
+        .await;
+    assert_eq!(st6, 200, "apply proposal: {applied}");
+    assert_eq!(
+        applied["who_i_am"][0]["text"],
+        json!("Platform maintainer prioritizing verifiable releases.")
+    );
+
+    // 4. Delete the line -> re-running synthesis with the same text must keep it deleted!
+    let (st7, deleted) = env
+        .call("DELETE", &format!("/api/me/profile/lines/{ov_id}"), None)
+        .await;
+    assert_eq!(st7, 200);
+    assert!(deleted["who_i_am"].as_array().unwrap().is_empty());
+
+    let (st8, res8) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": true })),
+        )
+        .await;
+    assert_eq!(st8, 200);
+    assert_eq!(res8["synthesis_status"], json!("tombstoned"));
+    assert!(res8["profile"]["who_i_am"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn online_hours_nine_vs_twenty_days_override_and_source_exclusion() {
+    let env = start_env().await;
+    let now = env.modules.clock.now();
+    let today = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap()
+        .date_naive();
+
+    let (conn_id, acc_id, sp_work) =
+        ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_work", "Work Space", now);
+    let (_, _, sp_side) =
+        ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_side", "Side Space", now);
+
+    // Actually `sp_work` and `sp_side` may belong to separate seeded connections; let's collect each space's acc/conn cleanly!
+    let (sp_side_conn, sp_side_acc) = env
+        .store
+        .read(|r| {
+            let s = steve_store::channel_spaces::get(r, &sp_side)?.expect("side space");
+            let c = steve_store::Connections(r)?
+                .get(&s.connection_id)?
+                .expect("side conn");
+            Ok::<_, steve_store::StoreError>((s.connection_id, c.account_id))
+        })
+        .unwrap();
+
+    // Seed 9 active days in `sp_work`, plus 11 separate weekdays in `sp_side`.
+    let mut work_events = Vec::new();
+    let mut side_events = Vec::new();
+    let mut cursor = today;
+    let mut seeded = 0usize;
+    while seeded < 20 {
+        if !matches!(cursor.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+            let y = cursor.year();
+            let m = cursor.month();
+            let d = cursor.day();
+            if seeded < 9 {
+                for hr in [9u32, 12, 17] {
+                    work_events.push((utc_day_ms(y, m, d, hr, 0), "Morning review update."));
+                }
+            } else {
+                for hr in [10u32, 14, 18] {
+                    side_events.push((utc_day_ms(y, m, d, hr, 0), "Design sync notes."));
+                }
+            }
+            seeded += 1;
+        }
+        cursor = cursor.pred_opt().unwrap();
+    }
+
+    seed_proxy_messages(&env.store, &conn_id, &acc_id, &sp_work, "wrk", &work_events);
+
+    let (s9, r9) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(s9, 200);
+    assert_eq!(r9["profile"]["online_hours"]["status"], json!("not_enough_data"));
+    assert_eq!(r9["profile"]["online_hours"]["sample_days"], json!(9));
+    let header9 = r9["profile"]["prompt_header_preview"].as_str().unwrap_or("");
+    assert!(!header9.contains("usually online:"));
+
+    seed_proxy_messages(
+        &env.store,
+        &sp_side_conn,
+        &sp_side_acc,
+        &sp_side,
+        "sid",
+        &side_events,
+    );
+    let (s20, r20) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(s20, 200);
+    assert_eq!(r20["profile"]["online_hours"]["status"], json!("available"));
+    assert_eq!(r20["profile"]["online_hours"]["sample_days"], json!(20));
+    assert!(r20["profile"]["online_hours"]["windows"]["weekdays"].is_object());
+
+    // Source exclusion: excluding `sp_side` drops active days back below 10 while keeping `sp_side` listed!
+    let (sx, rx) = env
+        .call(
+            "PUT",
+            "/api/me/profile/sources",
+            Some(json!({
+                "kind": "channel_space",
+                "source_id": sp_side,
+                "excluded": true
+            })),
+        )
+        .await;
+    assert_eq!(sx, 200);
+    assert_eq!(rx["online_hours"]["status"], json!("not_enough_data"));
+    assert_eq!(rx["online_hours"]["sample_days"], json!(9));
+    let sources = rx["data_sources"].as_array().unwrap();
+    let excluded_entry = sources
+        .iter()
+        .find(|s| s["source_id"] == sp_side)
+        .expect("excluded source stays listed");
+    assert_eq!(excluded_entry["excluded"], json!(true));
+    assert_eq!(excluded_entry["message_count"], json!(33));
+
+    // Owner override stops recomputation until explicitly cleared.
+    let (sov, rov) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({
+                "online_hours": {
+                    "weekdays": { "start_minute": 540, "end_minute": 1080 }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(sov, 200);
+    assert_eq!(rov["online_hours"]["status"], json!("owner_override"));
+
+    let (sr, rr) = env
+        .call(
+            "POST",
+            "/api/me/profile/refresh",
+            Some(json!({ "include_synthesis": false })),
+        )
+        .await;
+    assert_eq!(sr, 200);
+    assert_eq!(rr["profile"]["online_hours"]["status"], json!("owner_override"));
+    assert_eq!(
+        rr["profile"]["online_hours"]["windows"]["weekdays"],
+        json!({ "start_minute": 540, "end_minute": 1080 })
+    );
+
+    // Clear override -> falls back to recomputed (currently `not_enough_data` since `sp_side` excluded).
+    let (scl, rcl) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({ "online_hours": { "clear_override": true } })),
+        )
+        .await;
+    assert_eq!(scl, 200);
+    assert_eq!(rcl["online_hours"]["status"], json!("not_enough_data"));
+}
+
+#[tokio::test]
+async fn multi_member_workspace_isolates_profile_and_blocks_non_owner_memory_edits() {
+    let env = start_env().await;
+
+    let (st1, _) = env
+        .call(
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Owner private negotiating floor." })),
+        )
+        .await;
+    assert_eq!(st1, 200);
+    let (st2, _) = env
+        .call(
+            "PATCH",
+            "/api/me/profile/fields",
+            Some(json!({ "help_with": ["Owner confidential topic"] })),
+        )
+        .await;
+    assert_eq!(st2, 200);
+
+    // Seed second non-owner workspace member + session cookie using Store repos.
+    let member_b = env
+        .store
+        .users()
+        .create("member_b", "Sam Patel", Some("sam@example.invalid"), "member")
+        .expect("create member_b");
+    let token_b = "tok_member_b_secret";
+    env.store
+        .auth_sessions()
+        .create(&member_b, token_b, 86_400_000)
+        .expect("create member_b session");
+    let cookie_b = format!("steve_session={token_b}");
+
+    let (sb_get, vb_get) = env
+        .call_with_cookie(&cookie_b, "GET", "/api/me/profile", None)
+        .await;
+    assert_eq!(sb_get, 200);
+    assert_eq!(vb_get["user_id"], json!(member_b));
+    assert_eq!(vb_get["name"]["value"], json!("Sam Patel"));
+    assert_eq!(vb_get["can_edit_memory"], json!(false));
+    assert!(vb_get["rules"].as_array().unwrap().is_empty());
+    assert!(vb_get["help_with"].as_array().unwrap().is_empty());
+
+    let (sb_post, _) = env
+        .call_with_cookie(
+            &cookie_b,
+            "POST",
+            "/api/me/profile/lines",
+            Some(json!({ "section": "rule", "text": "Unauthorized write attempt." })),
+        )
+        .await;
+    assert_eq!(sb_post, 403);
+}
+
+#[test]
+fn all_four_profile_metrics_record_under_local_recorder() {
+    use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+
+    #[derive(Default)]
+    struct CountingRecorder {
+        names: Mutex<Vec<String>>,
+    }
+    struct NoopCounter;
+    impl metrics::CounterFn for NoopCounter {
+        fn increment(&self, _: u64) {}
+        fn absolute(&self, _: u64) {}
+    }
+    struct NoopGauge;
+    impl metrics::GaugeFn for NoopGauge {
+        fn increment(&self, _: f64) {}
+        fn decrement(&self, _: f64) {}
+        fn set(&self, _: f64) {}
+    }
+    struct NoopHist;
+    impl metrics::HistogramFn for NoopHist {
+        fn record(&self, _: f64) {}
+    }
+    impl Recorder for CountingRecorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            self.names.lock().unwrap().push(key.name().to_owned());
+            Counter::from_arc(Arc::new(NoopCounter))
+        }
+        fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+            self.names.lock().unwrap().push(key.name().to_owned());
+            Gauge::from_arc(Arc::new(NoopGauge))
+        }
+        fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
+            self.names.lock().unwrap().push(key.name().to_owned());
+            Histogram::from_arc(Arc::new(NoopHist))
+        }
+    }
+
+    let rec = CountingRecorder::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    metrics::with_local_recorder(&rec, || {
+        rt.block_on(async {
+            let env = start_env().await;
+            let now = env.modules.clock.now();
+            refresh_member_profile_facts(&env.store, WS, &env.owner_id, now).unwrap();
+
+            let (st, _) = send_req(
+                &env.app,
+                env.port,
+                Some(&env.cookie),
+                "PATCH",
+                "/api/me/profile/fields",
+                Some(json!({ "title": { "value": "Principal Engineer" } })),
+            )
+            .await;
+            assert_eq!(st, 200);
+
+            let header = env
+                .store
+                .read(|r| {
+                    build_prompt_header(r, WS, &env.owner_id, now)
+                        .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))
+                })
+                .unwrap();
+            assert!(header.is_some());
+        });
+    });
+
+    let seen = rec.names.lock().unwrap();
+    for expected in [
+        "steve_profile_facts_compute_seconds",
+        "steve_profile_field_updates_total",
+        "steve_profile_header_chars",
+        "steve_profile_owner_overrides_total",
+    ] {
+        assert!(
+            seen.iter().any(|n| n == expected),
+            "missing metric {expected} in {seen:?}"
+        );
+    }
+}
