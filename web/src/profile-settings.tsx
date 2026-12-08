@@ -1,27 +1,46 @@
-/* 设置 · 我的 · 个人资料 (#/settings/profile, settings-profile-1512.png).
+/* 设置 · 我的 · 个人资料 (#/settings/profile, #1208 Private Owner Profile).
  *
- * Uses the user's real contact card (`GET /me/contact`, `PATCH /attrs/:id`, `POST /parties/:id/attrs`,
- * `PUT/DELETE /contacts/:id/avatar`) and the single global timezone setting (`UserTimezoneControl`).
- * Avatar, call, call_external and Steve's reply language are stored per workspace (Appendix A);
- * time zone applies across every workspace. */
+ * Combines the workspace contact card (`GET /me/contact`), the user's single global time zone setting
+ * (`UserTimezoneControl`), and the derived, strictly private owner profile (`GET /api/me/profile`).
+ * Preserves the exact `"party"`-scoped SSE invalidation contract verified by `settings-panes.browser.mjs`. */
 import { useEffect, useRef, useState } from "react"
 import { ContactRoundIcon } from "lucide-react"
-import { useT } from "@/i18n"
+import { Trans } from "react-i18next"
+import { memberActor } from "@/actor"
 import { nameOf, people, type Attr, type Contact } from "@/api/people"
-import { useHubQuery } from "@/data/use-hub-query"
-import { useMe } from "@/mine"
-import { currentWorkspaceRole, isWorkspaceOwnerRole, st, useShellStore } from "@/store"
-import { AvatarEdit } from "@/people/avatar-edit"
-import { act } from "@/people/common"
-import { ScopeHint } from "@/settings-shell"
-import { SetSelect } from "@/settings-controls"
-import { UserTimezoneControl } from "@/timezone"
+import {
+  profileApi,
+  type PrivateProfileView,
+  type ProfileFieldsPatch,
+  type ProfileLinePatch,
+  type ProfileLineSection,
+  type ProfileSourceKind,
+} from "@/api/profile"
+import { ActorAvatar } from "@/components/actor-avatar"
+import { Badge } from "@/components/affect/badge-clean"
 import { Button } from "@/components/ui/button"
 import { TextField } from "@/components/ui/input"
+import { useHubQuery } from "@/data/use-hub-query"
+import { useT } from "@/i18n"
+import { useMe } from "@/mine"
+import { AvatarEdit } from "@/people/avatar-edit"
+import { act } from "@/people/common"
+import { ProfileEvidencePopover } from "@/profile/evidence-popover"
+import {
+  DataSourcesSection,
+  FocusAndResultsSection,
+  OwnerWrittenSection,
+  PrivateProfileHeaderCard,
+  ScheduleAndLanguagesSection,
+  synthesisStatusLabel,
+  WorkIdentitySection,
+} from "@/profile/facts-sections"
+import { SynthesizedProfileSection } from "@/profile/synthesized-section"
+import { SetSelect } from "@/settings-controls"
+import { ScopeHint } from "@/settings-shell"
+import { currentWorkspaceRole, isWorkspaceOwnerRole, st, toast, useShellStore, useUserTimezone } from "@/store"
+import { UserTimezoneControl } from "@/timezone"
 import { Chevron, Loading, Meta, Notice, Panel, Row, Section, Tile, go } from "@/ui"
-import { ActorAvatar } from "@/components/actor-avatar"
-import { memberActor } from "@/actor"
-import { Trans } from "react-i18next"
 
 const LANG_UNSET = "__unset__"
 const BUILTIN_LANG_CODES = ["zh-CN", "en"] as const
@@ -143,23 +162,49 @@ export function ProfileSettingsPane() {
   useShellStore()
   const t = useT()
   const me = useMe()
+  const tz = useUserTimezone()
   const avatarWrapRef = useRef<HTMLDivElement>(null)
   const knownTargetId = me?.party_id ?? st.me?.party_id ?? null
   const contactIdRef = useRef<string | null>(knownTargetId)
+  const partyEventFilter = (e: { type: string; id?: string }) => {
+    if (e.type !== "party") return false
+    const targetId = contactIdRef.current ?? st.me?.party_id ?? null
+    return targetId !== null && e.id === targetId
+  }
+
   const { data: contact, error, loading, reload } = useHubQuery(
     ["people", "contact", "me"],
     () => people.contact("me"),
     {
       events: ["party"],
-      filter: (e) => {
-        if (e.type !== "party") return false
-        const targetId = contactIdRef.current ?? st.me?.party_id ?? null
-        return targetId !== null && e.id === targetId
-      },
+      filter: partyEventFilter,
     },
   )
   contactIdRef.current = contact?.id ?? knownTargetId
+
+  const profileQuery = useHubQuery(
+    ["profile", "me"],
+    () => profileApi.get(),
+    {
+      events: ["party"],
+      filter: partyEventFilter,
+    },
+  )
+
   const [langBusy, setLangBusy] = useState(false)
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const busyRef = useRef(false)
+
+  const prevTzRef = useRef<string | undefined>(tz?.effective)
+  const reloadProfile = profileQuery.reload
+  useEffect(() => {
+    const cur = tz?.effective
+    if (prevTzRef.current !== undefined && cur && prevTzRef.current !== cur) {
+      void reloadProfile()
+    }
+    prevTzRef.current = cur
+  }, [tz?.effective, reloadProfile])
 
   useEffect(() => {
     const focusTz = () => {
@@ -173,6 +218,75 @@ export function ProfileSettingsPane() {
     return () => window.removeEventListener("hashchange", focusTz)
   }, [loading])
 
+  const mutateProfile = async (
+    run: () => Promise<PrivateProfileView>,
+    successMsg?: string,
+  ): Promise<boolean> => {
+    if (busyRef.current) return false
+    busyRef.current = true
+    setProfileBusy(true)
+    try {
+      const next = await act(run(), successMsg)
+      if (!next) return false
+      profileQuery.set(next)
+      return true
+    } finally {
+      busyRef.current = false
+      setProfileBusy(false)
+    }
+  }
+
+  const handlePatchFields = async (patch: ProfileFieldsPatch): Promise<boolean> => {
+    const ok = await mutateProfile(() => profileApi.patchFields(patch), t("common:state.saved"))
+    if (ok && patch.name !== undefined) void reload()
+    return ok
+  }
+
+  const handleCreateLine = (section: ProfileLineSection, text: string) =>
+    mutateProfile(() => profileApi.createLine({ section, text }), t("common:state.saved"))
+
+  const handlePatchLine = (entryId: string, body: ProfileLinePatch) =>
+    mutateProfile(() => profileApi.patchLine(entryId, body), t("common:state.saved"))
+
+  const handleDeleteLine = (entryId: string) =>
+    mutateProfile(() => profileApi.deleteLine(entryId), t("common:state.saved"))
+
+  const handleApplyProposal = (revisionId: string) =>
+    mutateProfile(() => profileApi.applyProposal(revisionId), t("common:state.saved"))
+
+  const handleDismissProposal = (revisionId: string) =>
+    mutateProfile(() => profileApi.dismissProposal(revisionId), t("common:state.saved"))
+
+  const handleRevertRevision = async (revisionId: string) => {
+    await mutateProfile(() => profileApi.revertRevision(revisionId), t("common:state.saved"))
+  }
+
+  const handleToggleSource = async (kind: ProfileSourceKind, sourceId: string, excluded: boolean) => {
+    await mutateProfile(() => profileApi.putSources({ kind, source_id: sourceId, excluded }), t("common:state.saved"))
+  }
+
+  const handleRefreshProfile = async () => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setRefreshing(true)
+    setProfileBusy(true)
+    try {
+      const res = await act(profileApi.refresh({ include_synthesis: true }))
+      if (!res) return
+      profileQuery.set(res.profile)
+      toast(
+        t("manage:profile.updatedToast", {
+          facts: res.facts_updated,
+          status: synthesisStatusLabel(t, res.synthesis_status),
+        }),
+      )
+    } finally {
+      busyRef.current = false
+      setProfileBusy(false)
+      setRefreshing(false)
+    }
+  }
+
   const wsName = st.workspace?.name
   const wsRole = currentWorkspaceRole()
   const roles: string[] = []
@@ -185,7 +299,8 @@ export function ProfileSettingsPane() {
     roles.push(wsName ? t("core:sidebar.role.wsMember", { ws: wsName }) : t("core:sidebar.role.member"))
   }
 
-  const displayName = contact ? nameOf(contact) : (me?.name || st.me?.name || t("views:more.me"))
+  const profile = profileQuery.data
+  const displayName = profile?.name.value || (contact ? nameOf(contact) : (me?.name || st.me?.name || t("views:more.me")))
   const callAttr = latestAttr(contact, "call")
   const extAttr = latestAttr(contact, "call_external")
   const langAttr = latestAttr(contact, "lang")
@@ -203,14 +318,23 @@ export function ProfileSettingsPane() {
     if (next === LANG_UNSET) {
       if (langAttr) {
         const ok = await act(people.deleteAttr(langAttr.id), t("common:state.saved"))
-        if (ok) void reload()
+        if (ok) {
+          void reload()
+          void profileQuery.reload()
+        }
       }
     } else if (langAttr) {
       const ok = await act(people.patchAttr(langAttr.id, { value: next, status: "confirmed" }), t("common:state.saved"))
-      if (ok) void reload()
+      if (ok) {
+        void reload()
+        void profileQuery.reload()
+      }
     } else {
       const ok = await act(people.addAttr(contact.id, { key: "lang", label: t("manage:profile.lang"), value: next }), t("common:state.saved"))
-      if (ok) void reload()
+      if (ok) {
+        void reload()
+        void profileQuery.reload()
+      }
     }
     setLangBusy(false)
   }
@@ -249,6 +373,134 @@ export function ProfileSettingsPane() {
         </div>
       </Panel>
 
+      {/* Private profile summary, Bot prompt preview, directory/computed/synthesized/derived sections */}
+      {profileQuery.loading && !profile ? (
+        <Loading />
+      ) : profile ? (
+        <>
+          <PrivateProfileHeaderCard
+            profile={profile}
+            refreshing={refreshing}
+            busy={profileBusy}
+            onRefresh={() => void handleRefreshProfile()}
+          />
+          <WorkIdentitySection
+            profile={profile}
+            busy={profileBusy}
+            onPatchFields={handlePatchFields}
+          />
+        </>
+      ) : profileQuery.error ? (
+        <Notice tone="attention" role="alert" data-profile-private-error>
+          {t("manage:profile.loadFailed", { error: profileQuery.error.message })}
+        </Notice>
+      ) : null}
+
+      {/* Single global time zone control */}
+      <Section label={t("manage:profile.tzSection")} note={t("manage:profile.tzNote")}>
+        <Panel>
+          <Row
+            title={
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span>{t("manage:profile.tzTitle")}</span>
+                <Badge size="sm" tone="neutral">
+                  {t("manage:profile.classDeterministic")}
+                </Badge>
+                {profile && (
+                  <ProfileEvidencePopover
+                    triggerId="fact:timezone"
+                    source={{
+                      kind: "deterministic",
+                      field: "timezone",
+                      origin: profile.timezone.configured ? "owner_explicit" : null,
+                      overridden: profile.timezone.configured,
+                      sourceLabel: profile.timezone.iana,
+                      updatedAt: null,
+                    }}
+                  />
+                )}
+              </span>
+            }
+            sub={
+              <span className="flex flex-col gap-1">
+                {profile?.timezone.local_time && (
+                  <span className="text-foreground" data-profile-tz-local>
+                    {t("manage:profile.tzLiveLocal", { time: profile.timezone.local_time })}
+                  </span>
+                )}
+                <ScopeHint kind="user">{t("manage:profile.allWs")}</ScopeHint>
+              </span>
+            }
+            className="flex-col items-stretch gap-3 [&>[data-slot=item-actions]]:w-full"
+          >
+            <UserTimezoneControl hideScopeNote />
+          </Row>
+        </Panel>
+      </Section>
+
+      {profile && (
+        <>
+          <ScheduleAndLanguagesSection
+            profile={profile}
+            busy={profileBusy}
+            onPatchFields={handlePatchFields}
+          />
+          <SynthesizedProfileSection
+            section="overview"
+            label={t("manage:profile.synthesisWhoSection")}
+            note={t("manage:profile.synthesisWhoNote")}
+            lines={profile.who_i_am}
+            canEditMemory={profile.can_edit_memory}
+            busy={profileBusy}
+            onCreateLine={handleCreateLine}
+            onPatchLine={handlePatchLine}
+            onDeleteLine={handleDeleteLine}
+            onApplyProposal={handleApplyProposal}
+            onDismissProposal={handleDismissProposal}
+            onRevertRevision={handleRevertRevision}
+          />
+          <SynthesizedProfileSection
+            section="preference"
+            label={t("manage:profile.synthesisCommSection")}
+            note={t("manage:profile.synthesisCommNote")}
+            lines={profile.how_i_communicate}
+            canEditMemory={profile.can_edit_memory}
+            busy={profileBusy}
+            onCreateLine={handleCreateLine}
+            onPatchLine={handlePatchLine}
+            onDeleteLine={handleDeleteLine}
+            onApplyProposal={handleApplyProposal}
+            onDismissProposal={handleDismissProposal}
+            onRevertRevision={handleRevertRevision}
+          />
+          <SynthesizedProfileSection
+            section="rule"
+            label={t("manage:profile.synthesisRulesSection")}
+            note={t("manage:profile.synthesisRulesNote")}
+            lines={profile.rules}
+            canEditMemory={profile.can_edit_memory}
+            busy={profileBusy}
+            onCreateLine={handleCreateLine}
+            onPatchLine={handlePatchLine}
+            onDeleteLine={handleDeleteLine}
+            onApplyProposal={handleApplyProposal}
+            onDismissProposal={handleDismissProposal}
+            onRevertRevision={handleRevertRevision}
+          />
+          <FocusAndResultsSection profile={profile} />
+          <OwnerWrittenSection
+            profile={profile}
+            busy={profileBusy}
+            onPatchFields={handlePatchFields}
+          />
+          <DataSourcesSection
+            profile={profile}
+            busy={profileBusy}
+            onToggleSource={handleToggleSource}
+          />
+        </>
+      )}
+
       {/* Address & language (per-workspace contact card facts) */}
       {loading && !contact ? (
         <Loading />
@@ -262,7 +514,10 @@ export function ProfileSettingsPane() {
               title={t("manage:profile.call")}
               sub={t("manage:profile.callSub")}
               wsName={wsName}
-              onSaved={() => void reload()}
+              onSaved={() => {
+                void reload()
+                void profileQuery.reload()
+              }}
             />
             <InlineProfileTextRow
               contactId={contact.id}
@@ -271,7 +526,10 @@ export function ProfileSettingsPane() {
               title={t("manage:profile.callExternal")}
               sub={t("manage:profile.callExternalSub")}
               wsName={wsName}
-              onSaved={() => void reload()}
+              onSaved={() => {
+                void reload()
+                void profileQuery.reload()
+              }}
             />
             <Row
               title={t("manage:profile.lang")}
@@ -306,19 +564,6 @@ export function ProfileSettingsPane() {
           {t("manage:profile.loadFailed", { error: error.message })}
         </Notice>
       ) : null}
-
-      {/* Single global time zone control (Appendix A & D) */}
-      <Section label={t("manage:profile.tzSection")} note={t("manage:profile.tzNote")}>
-        <Panel>
-          <Row
-            title={t("manage:profile.tzTitle")}
-            sub={<ScopeHint kind="user">{t("manage:profile.allWs")}</ScopeHint>}
-            className="flex-col items-stretch gap-3 [&>[data-slot=item-actions]]:w-full"
-          >
-            <UserTimezoneControl hideScopeNote />
-          </Row>
-        </Panel>
-      </Section>
 
       {/* Link to the full contact card for secondary facts, linked accounts and memories */}
       <Panel>

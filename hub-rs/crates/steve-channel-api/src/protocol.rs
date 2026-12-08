@@ -210,6 +210,7 @@
 //!     },
 //!     "self_org_profile": {
 //!       "title": "Automation Bot",
+//!       "work_location": { "city": "Zurich", "country_code": "CH" },
 //!       "department_chain": [{ "id": "dept_root", "name": "Engineering" }],
 //!       "active": true
 //!     },
@@ -317,7 +318,7 @@
 //! | `interactivity` | `InteractivitySpec` | `card_actions`, `slash_commands`, `ack_deadline_ms`, `supports_in_place_card_update` |
 //! | `signals` | `SignalSpec` | `receives_typing`, `can_send_typing`, `supports_pin_events`, `can_open_direct_space` |
 //! | `native_links` | `NativeLinkSpec` | `space_links`, `thread_links`, `message_links` |
-//! | `directory` | `DirectorySpec` | `supports_self_context`, `supports_people_lookup`, `supports_department_list`, `supports_department_members`, `supports_search`, `provides_reporting_line`, `max_page_limit` |
+//! | `directory` | `DirectorySpec` | `supports_self_context`, `supports_people_lookup`, `supports_department_list`, `supports_department_members`, `supports_search`, `provides_reporting_line`, `provides_work_location`, `max_page_limit` |
 //! | `live_turn` | `LiveTurnSpec` | `supports_streaming_updates`, `supports_structured_process`, `supports_stop_action`, `supports_approval_prompt`, `supports_human_input_form`, `supports_proactive_notify`, `stream_update_interval_ms`, `max_card_answer_chars` |
 //!
 //! ### 3.4 Capability Honesty and Dynamic Updates

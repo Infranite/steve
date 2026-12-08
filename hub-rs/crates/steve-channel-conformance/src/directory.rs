@@ -39,12 +39,21 @@ pub async fn run(
             tenant_issues.push("personal tenant must not declare self_org_profile".to_owned());
         }
     }
+    let dir_spec = hello.capabilities.directory.spec();
+
+    // Enforce capability-gated `work_location` honesty on `hello.self_org_profile`.
     if let Some(org) = &hello.self_org_profile {
         if hello.tenant.kind != TenantKind::Enterprise {
             tenant_issues.push("self_org_profile only valid for enterprise tenant".to_owned());
         }
         if let Err(err) = org.validate() {
             tenant_issues.push(format!("self_org_profile invalid: {err}"));
+        }
+        if !dir_spec.is_some_and(|d| d.provides_work_location) && org.work_location.is_some() {
+            tenant_issues.push(
+                "self_org_profile.work_location must be empty when directory.provides_work_location is false"
+                    .to_owned(),
+            );
         }
     }
     let (plugin_id, _mode, realm, self_id) = hello.account_identity_key();
@@ -72,7 +81,6 @@ pub async fn run(
             .cloned()
             .unwrap_or(CapabilityGapReason::PlatformUnsupported)
     };
-    let dir_spec = hello.capabilities.directory.spec();
 
     // 2. `directory.self_context`: bounded upward manager chain (loop-free), bounded direct
     //    reports, valid org profiles, and matching tenant classification.
@@ -97,6 +105,14 @@ pub async fn run(
                 }
                 if let Err(e) = ctx.self_profile.validate() {
                     errs.push(format!("ctx.self_profile invalid: {e}"));
+                }
+                if !dir_spec.is_some_and(|d| d.provides_work_location)
+                    && ctx.self_profile.work_location.is_some()
+                {
+                    errs.push(
+                        "ctx.self_profile.work_location must be empty when directory.provides_work_location is false"
+                            .to_owned(),
+                    );
                 }
                 if ctx.manager_chain.len() > MAX_REPORTING_CHAIN_HOPS {
                     errs.push(format!(
