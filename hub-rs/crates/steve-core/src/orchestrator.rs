@@ -2342,10 +2342,18 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
-        let integration_base = p
+        let integration_base: Option<String> = p
             .as_ref()
             .and_then(|proj| proj.default_branch.as_deref())
-            .map(str::trim)
+            .map(|raw| {
+                raw.chars()
+                    .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(steve_types::MAX_GIT_BRANCH_NAME_LEN)
+                    .collect::<String>()
+            })
             .filter(|s| !s.is_empty());
         lines.push(format!(
             "Working directory: {}{}.",
@@ -2353,7 +2361,7 @@ impl Tx<'_> {
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
-                .map(|b| match integration_base {
+                .map(|b| match integration_base.as_deref() {
                     Some(base) => format!(
                         " (git worktree on branch {b} branched from origin/{base}; commit your work there, do not touch {base})"
                     ),

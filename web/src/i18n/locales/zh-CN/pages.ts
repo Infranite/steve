@@ -629,6 +629,7 @@ export default {
     integrationBranchRepoDefault: "跟随仓库默认（{{branch}}）",
     integrationBranchRepoDefaultUnlinked: "跟随关联仓库默认分支",
     integrationBranchClear: "恢复仓库默认",
+    integrationBranchOwnerOnly: "只有工作空间所有者能修改集成分支。",
     release: "发布",
     releaseWith: "验收通过后可以申请发布：",
     releaseNone: "没有配置发布动作；事项验收后就结束",

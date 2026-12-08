@@ -101,9 +101,8 @@ impl PromptContext for GhPromptContext {
                         let project_branch = project
                             .default_branch
                             .as_deref()
-                            .map(str::trim)
-                            .filter(|b| !b.is_empty())
-                            .map(|b| sanitize_prompt_field(b, MAX_PROMPT_DEFAULT_BRANCH_CHARS));
+                            .map(|b| sanitize_prompt_field(b, MAX_PROMPT_DEFAULT_BRANCH_CHARS))
+                            .filter(|b| !b.is_empty());
                         let summary = match project_branch.as_deref() {
                             Some(integration) if integration != default_branch => format!(
                                 "integration branch: {integration}, branch from origin/{integration}; repository default branch: {default_branch}"
@@ -528,6 +527,39 @@ mod tests {
                 .any(|c| c.is_control() || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')),
             "{:?}",
             injected.task_context
+        );
+
+        // Control-character-only default_branch becomes empty after sanitization and falls back to repo default.
+        store
+            .projects()
+            .patch(
+                &prj.id,
+                &steve_store::ProjectPatch {
+                    default_branch: Some(Some("\u{0000}\n\r\t ".into())),
+                    ..Default::default()
+                },
+                "usr_dev",
+            )
+            .unwrap();
+        let control_only = GhPromptContext.session(&store, "default", &item).unwrap();
+        assert!(
+            control_only
+                .task_context
+                .contains("default branch: main, branch from origin/main"),
+            "{}",
+            control_only.task_context
+        );
+        assert!(
+            !control_only.task_context.contains("origin/;"),
+            "{}",
+            control_only.task_context
+        );
+        assert!(
+            control_only
+                .task_context
+                .contains("Target `main` in `steve_github_open_pr`"),
+            "{}",
+            control_only.task_context
         );
 
         // Clearing project default_branch falls back to the repository default branch.

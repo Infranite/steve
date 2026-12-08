@@ -23,7 +23,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { errMsg } from "@/knowledge/fields"
 import { MetaLink } from "@/knowledge/origin"
 import { fmtMs, fmtN, fmtPct, fmtUsd } from "@/stats/format"
-import { botName, closedSt, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
+import { botName, closedSt, isWorkspaceOwner, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
 import { Blank, BotName, Card, closeSheet, DiscChevron, DISC_TRIGGER, Empty, Fact, Figure, go, Group, Loading, Meta, openSheet, Page, Panel, Pill, Row, Section, Segmented } from "@/ui"
 import { itemShowsPlan, ItemRowExport as ItemRow, Select } from "@/view-shared"
 import { cn } from "cn"
@@ -252,6 +252,7 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
 
 function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => void }) {
   const t = useT()
+  const wsOwner = isWorkspaceOwner()
   const repo = gh ? projectRepo(gh, p.id) : undefined
   const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
   const [branch, setBranch] = useState(p.default_branch ?? "")
@@ -301,7 +302,7 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
                 <Input
                   id="proj-integration-branch"
                   data-proj-integration-branch
-                  disabled={branchSaving}
+                  disabled={!wsOwner || branchSaving}
                   className="min-w-0 flex-1 rounded-lg font-mono text-[13px] sm:max-w-72"
                   value={branch}
                   onChange={(e) => { setBranch(e.target.value); if (branchErr) setBranchErr("") }}
@@ -310,7 +311,7 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="sm"
-                    disabled={branchSaving || !branchDirty}
+                    disabled={!wsOwner || branchSaving || !branchDirty}
                     onClick={() => void saveBranch(trimmedBranch || null)}
                     data-proj-integration-branch-save
                   >
@@ -320,7 +321,7 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
                     <Button
                       size="sm"
                       variant="ghost"
-                      disabled={branchSaving}
+                      disabled={!wsOwner || branchSaving}
                       onClick={() => {
                         if (p.default_branch != null) {
                           void saveBranch(null)
@@ -336,6 +337,11 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
                   )}
                 </div>
               </div>
+              {!wsOwner && (
+                <p className="type-footnote text-muted-foreground" data-proj-integration-branch-owner-only>
+                  {t("pages:projects.integrationBranchOwnerOnly")}
+                </p>
+              )}
               {branchErr && (
                 <p role="alert" data-proj-integration-branch-error className="type-footnote text-destructive">
                   {branchErr}

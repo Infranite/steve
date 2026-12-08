@@ -746,13 +746,14 @@ async fn open_pr(
             None => Ok::<_, ApiError>(None),
         })
         .map_err(internal)?;
+    const NO_SHELL_PR_BYPASS_HINT: &str = "Do not push branches or create PRs via shell (git push / gh pr create); retry steve_github_open_pr with an existing branch or ask the user.";
     let (target_base, base_source) = match explicit_base {
         Some(raw) => {
             let candidate = raw.trim();
             if let Err(err) = steve_types::validate_git_branch_name(candidate) {
                 accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
                 return Err(format!(
-                    "Invalid base branch {raw:?}: {err}. Pass a bare branch name without origin/ or refs/ prefixes."
+                    "Invalid base branch {raw:?}: {err} (error: invalid_base). Pass a bare branch name without origin/ or refs/ prefixes. {NO_SHELL_PR_BYPASS_HINT}"
                 ));
             }
             (
@@ -765,7 +766,7 @@ async fn open_pr(
                 if let Err(err) = steve_types::validate_git_branch_name(&project_branch) {
                     accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
                     return Err(format!(
-                        "Project integration branch {project_branch:?} is invalid ({err}). Update project settings or pass an explicit valid `base`."
+                        "Project integration branch {project_branch:?} is invalid ({err}) (error: invalid_base). Update project settings or pass an explicit valid `base`. {NO_SHELL_PR_BYPASS_HINT}"
                     ));
                 }
                 (project_branch, steve_types::PullRequestBaseSource::Project)
@@ -775,7 +776,7 @@ async fn open_pr(
                 if let Err(err) = steve_types::validate_git_branch_name(default_branch) {
                     accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
                     return Err(format!(
-                        "Linked repository default branch {default_branch:?} is invalid ({err})."
+                        "Linked repository default branch {default_branch:?} is invalid ({err}) (error: invalid_base). {NO_SHELL_PR_BYPASS_HINT}"
                     ));
                 }
                 (
@@ -796,21 +797,24 @@ async fn open_pr(
     if base_source != steve_types::PullRequestBaseSource::RepoDefault {
         let conn = gh.conn(&cx.ws, &r.connection_id).map_err(|e| {
             accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
-            format!("GitHub connection for {} is unavailable: {e}", r.full_name)
+            format!(
+                "GitHub connection for {} is unavailable: {e} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
+                r.full_name
+            )
         })?;
         match accept::check_remote_branch_exists(&conn, &r.full_name, &target_base).await {
             Ok(()) => {}
             Err(accept::CheckRemoteBranchError::NotFound) => {
                 accept::record_pr_open_error(accept::OpenPrErrorKind::UnknownBase);
                 return Err(format!(
-                    "Base branch '{target_base}' does not exist in {} on GitHub. Choose an existing branch (or update the project's integration branch setting).",
+                    "Base branch '{target_base}' does not exist in {} on GitHub (error: unknown_base). Choose an existing branch (or update the project's integration branch setting). {NO_SHELL_PR_BYPASS_HINT}",
                     r.full_name
                 ));
             }
             Err(accept::CheckRemoteBranchError::Api(err)) => {
                 accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
                 return Err(format!(
-                    "Could not verify base branch '{target_base}' in {}: {err}",
+                    "Could not verify base branch '{target_base}' in {}: {err} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
                     r.full_name
                 ));
             }

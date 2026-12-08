@@ -111,14 +111,10 @@ pub(crate) fn record_pr_open_error(kind: OpenPrErrorKind) {
         .increment(1);
 }
 
-/// Percent-encode a GitHub branch path segment-by-segment so slash-namespaced branches
-/// (`release/v2`) keep `'/'` path separators while reserved bytes (`#`, `?`, `%`) are escaped.
+/// Percent-encode a GitHub branch path as a single path segment (`/` -> `%2F`) so slash-namespaced
+/// branches or reserved bytes never collide with GitHub REST sub-routes (e.g., `main/protection`).
 pub(crate) fn encode_branch_path(branch: &str) -> String {
-    branch
-        .split('/')
-        .map(encode_uri_component)
-        .collect::<Vec<_>>()
-        .join("/")
+    encode_uri_component(branch)
 }
 
 /// Percent-encode an arbitrary query component (including `'/'`).
@@ -1596,10 +1592,11 @@ mod tests {
     }
 
     #[test]
-    fn encode_branch_path_preserves_slashes_and_escapes_reserved_bytes() {
+    fn encode_branch_path_percent_encodes_slashes_and_reserved_bytes() {
         assert_eq!(encode_branch_path("main"), "main");
-        assert_eq!(encode_branch_path("release/v2"), "release/v2");
-        assert_eq!(encode_branch_path("feat/a#1%2"), "feat/a%231%252");
+        assert_eq!(encode_branch_path("release/v2"), "release%2Fv2");
+        assert_eq!(encode_branch_path("main/protection"), "main%2Fprotection");
+        assert_eq!(encode_branch_path("feat#1?x=1%20"), "feat%231%3Fx%3D1%2520");
         assert_eq!(
             encode_query_component("org:release/v2"),
             "org%3Arelease%2Fv2"

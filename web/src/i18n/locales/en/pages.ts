@@ -652,6 +652,7 @@ export default {
     integrationBranchRepoDefault: "Repo default ({{branch}})",
     integrationBranchRepoDefaultUnlinked: "Follow linked repository default",
     integrationBranchClear: "Use repo default",
+    integrationBranchOwnerOnly: "Only the workspace owner can change the integration branch.",
     release: "Release",
     releaseWith: "After acceptance you can request a release: ",
     releaseNone: "No release action set; an item ends once accepted",

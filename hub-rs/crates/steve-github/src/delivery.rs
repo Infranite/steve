@@ -62,7 +62,7 @@ pub(crate) async fn declare(
     let mut refs = Vec::with_capacity(sources.len());
     for (repo, pr) in &sources {
         let frozen = gh
-            .freeze(repo, pr)
+            .freeze(repo, pr, &item)
             .await
             .ok_or_else(|| ApiError::conflict("cannot verify the pull request range"))?;
         refs.push(frozen);
@@ -291,9 +291,9 @@ impl GitHub {
         })
     }
 
-    async fn freeze(&self, repo: &RepoRow, pr: &PrRow) -> Option<DeliveryRef> {
+    async fn freeze(&self, repo: &RepoRow, pr: &PrRow, item_id: &str) -> Option<DeliveryRef> {
         let (expected_target, require_repo_default) =
-            self.expected_delivery_target(repo, pr.item_id.as_deref())?;
+            self.expected_delivery_target(repo, pr.item_id.as_deref().or(Some(item_id)))?;
         let conn = self.conn(&repo.workspace_id, &repo.connection_id).ok()?;
         let path = format!("/repos/{}", repo.full_name);
         let live = pull(&conn, &path, pr.number).await?;
@@ -359,7 +359,7 @@ impl GitHub {
                 .read(|r| repository(r, workspace, &expected.repository))
                 .ok()??;
             let (expected_target, require_repo_default) =
-                self.expected_delivery_target(&repo, None)?;
+                self.expected_delivery_target(&repo, Some(baseline.item.as_str()))?;
             let conn = self.conn(workspace, &repo.connection_id).ok()?;
             let path = format!("/repos/{}", repo.full_name);
             let live = pull(&conn, &path, expected.number).await?;
@@ -411,7 +411,7 @@ impl GitHub {
         })
     }
 
-    pub(crate) async fn verify_deliveries(&self) {
+    pub async fn verify_deliveries(&self) {
         let pending = match self.store().read(|r| item_delivery::pending(r)) {
             Ok(pending) => pending,
             Err(error) => {

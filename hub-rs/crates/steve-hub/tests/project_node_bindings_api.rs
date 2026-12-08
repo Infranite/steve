@@ -2113,4 +2113,71 @@ async fn patch_project_default_branch_validates_persists_and_clears() {
         s, 400,
         "non-git project must reject default_branch: {err_dir}"
     );
+
+    // 6. Non-owner workspace member cannot set or clear integration branch (403).
+    let bob_token = "tok_bob_default_branch";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_default_branch",
+        "Bob",
+        &[steve_store::WS],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+    let (s, err_bob_set) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set default_branch: {err_bob_set}"
+    );
+    let (s, err_bob_clear) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not clear default_branch: {err_bob_clear}"
+    );
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch,
+        None,
+        "rejected non-owner patch must not alter default_branch"
+    );
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &bob_id)
+        .unwrap();
+
+    // 7. Audit trail records both `project.default_branch.update` and `project.default_branch.clear`.
+    let (s, audit_page) = hub.call("GET", "/api/audit?limit=50", None).await;
+    assert_eq!(s, 200, "{audit_page}");
+    let entries = audit_page["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.update" && a["target"] == proj.id),
+        "missing project.default_branch.update audit: {audit_page}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.clear" && a["target"] == proj.id),
+        "missing project.default_branch.clear audit: {audit_page}"
+    );
 }

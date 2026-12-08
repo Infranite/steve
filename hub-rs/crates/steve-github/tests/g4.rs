@@ -3202,6 +3202,12 @@ async fn open_pr_explicit_base_overrides_project_branch_including_slash_branch()
     answer(&h, &dec2, "yes", "").await;
     let n2 = q(&h, Inspect::GhPrsNumber2, &[&id2]).as_i64().unwrap() as u64;
     assert_eq!(h.fake.pull(REPO, n2).unwrap().base_ref, "release/v2");
+    assert!(
+        !h.fake
+            .calls_to("GET", &format!("/repos/{REPO}/branches/release%2Fv2"))
+            .is_empty(),
+        "branch check must percent-encode slashes as %2F"
+    );
     assert_eq!(
         metrics_rec.metric_count("steve_github_pr_open_total", "base_source", "explicit"),
         2
@@ -3258,7 +3264,8 @@ async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_p
     let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
     let c = cx(Some(&id), BOT);
 
-    // 1. Syntax-invalid bases must fail with InvalidBase without opening an approval card.
+    // 1. Syntax-invalid bases must fail with InvalidBase, include typed error code & anti-bypass directive,
+    //    and never open an approval card.
     for bad in ["", "origin/main", "refs/heads/main", "bad..branch"] {
         let err = tool(
             &h,
@@ -3268,7 +3275,12 @@ async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_p
         )
         .await
         .expect_err("invalid base");
-        assert!(err.contains("Invalid base branch"), "{bad:?} => {err}");
+        assert!(
+            err.contains("Invalid base branch")
+                && err.contains("(error: invalid_base)")
+                && err.contains("Do not push branches or create PRs via shell"),
+            "{bad:?} => {err}"
+        );
     }
     assert!(open_decision(&h, accept::PR_OPEN).is_none());
     assert_eq!(
@@ -3280,7 +3292,8 @@ async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_p
         4
     );
 
-    // 2. Unknown remote base must fail with UnknownBase without opening an approval card.
+    // 2. Unknown remote base must fail with UnknownBase without opening an approval card,
+    //    and `main/protection` must be `%2F`-encoded so it never collides with REST sub-routes.
     let err = tool(
         &h,
         &c,
@@ -3289,18 +3302,77 @@ async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_p
     )
     .await
     .expect_err("unknown remote branch");
-    assert!(err.contains("does not exist"), "{err}");
+    assert!(
+        err.contains("(error: unknown_base)")
+            && err.contains("Do not push branches or create PRs via shell"),
+        "{err}"
+    );
     assert!(open_decision(&h, accept::PR_OPEN).is_none());
+    let protection_err = tool(
+        &h,
+        &c,
+        mcp::OPEN_PR,
+        json!({"title": "subroute", "body": "subroute", "base": "main/protection"}),
+    )
+    .await
+    .expect_err("main/protection must fail as missing branch rather than hitting sub-route");
+    assert!(
+        protection_err.contains("(error: unknown_base)")
+            && protection_err.contains("Do not push branches or create PRs via shell"),
+        "{protection_err}"
+    );
+    assert!(
+        !h.fake
+            .calls_to("GET", &format!("/repos/{REPO}/branches/main%2Fprotection"))
+            .is_empty(),
+        "must send encoded %2F path segment for main/protection"
+    );
+    assert!(
+        h.fake
+            .calls_to("GET", &format!("/repos/{REPO}/branches/main/protection"))
+            .is_empty(),
+        "must never hit unencoded /branches/main/protection sub-route"
+    );
     assert_eq!(
         metrics_rec.metric_count(
             "steve_github_pr_open_errors_total",
             "error_kind",
             "unknown_base"
         ),
+        2
+    );
+
+    // 3. Upstream 5xx during remote branch verification fails explicitly with RemoteCheckFailed.
+    h.fake.fail_next_on(
+        &format!("/repos/{REPO}/branches/"),
+        steve_github::fake::Fault::Status {
+            status: 502,
+            message: "Bad Gateway".into(),
+        },
+    );
+    let remote_err = tool(
+        &h,
+        &c,
+        mcp::OPEN_PR,
+        json!({"title": "upstream", "body": "upstream", "base": "staging"}),
+    )
+    .await
+    .expect_err("remote 502 must error");
+    assert!(
+        remote_err.contains("(error: remote_check_failed)")
+            && remote_err.contains("Do not push branches or create PRs via shell"),
+        "{remote_err}"
+    );
+    assert_eq!(
+        metrics_rec.metric_count(
+            "steve_github_pr_open_errors_total",
+            "error_kind",
+            "remote_check_failed"
+        ),
         1
     );
 
-    // 3. Branch deleted after approval card is issued: clicking yes must abort BEFORE pushing.
+    // 4. Branch deleted after approval card is issued: clicking yes must abort BEFORE pushing.
     tool(
         &h,
         &c,
@@ -3324,6 +3396,152 @@ async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_p
             "error_kind",
             "unknown_base"
         ),
-        2
+        3
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delivery_verified_uses_item_project_integration_branch_when_repo_unlinked() {
+    #[derive(Default)]
+    struct RecordingCore(Mutex<Vec<steve_types::DeliveryProof>>);
+
+    #[async_trait]
+    impl steve_github::ItemCore for RecordingCore {
+        async fn delivery_verified(&self, proof: steve_types::DeliveryProof) -> Result<(), String> {
+            self.0.lock().expect("lock").push(proof);
+            Ok(())
+        }
+    }
+
+    let h = setup().await;
+    let core = Arc::new(RecordingCore::default());
+    h.gh.set_core(core.clone());
+    seed_remote_branch(&h, "staging");
+    h.env
+        .store()
+        .projects()
+        .patch(
+            PROJECT,
+            &steve_store::ProjectPatch {
+                default_branch: Some(Some("staging".into())),
+                ..Default::default()
+            },
+            ME,
+        )
+        .expect("patch project default_branch");
+
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    tool(
+        &h,
+        &cx(Some(&id), BOT),
+        mcp::OPEN_PR,
+        json!({"title": "feat: verify item integration branch", "body": "Body"}),
+    )
+    .await
+    .expect("open_pr");
+    let (dec_id, _, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
+    answer(&h, &dec_id, "yes", "").await;
+
+    let base_sha = git(h.work.path(), &["rev-parse", "main"]);
+    let head_sha = git(h.work.path(), &["rev-parse", BRANCH]);
+    let bare = h.fake.bare_remote(REPO).expect("bare");
+    // Land BRANCH's commit onto `staging` on the remote bare repo.
+    git(
+        h.work.path(),
+        &[
+            "push",
+            "-q",
+            &bare.display().to_string(),
+            &format!("{BRANCH}:staging"),
+        ],
+    );
+    h.fake.set_compare(
+        REPO,
+        &base_sha,
+        &head_sha,
+        json!({"status": "ahead", "merge_base_commit": {"sha": base_sha}}),
+    );
+
+    let repo_id = q(&h, Inspect::GhReposId, &[])
+        .as_str()
+        .expect("repo id")
+        .to_string();
+    let pr_id = h
+        .env
+        .store()
+        .read(|r| steve_store::github::prs(r, WS, None, false, Some(&id)))
+        .unwrap()
+        .pop()
+        .expect("pr row")
+        .id;
+    let me = caller(WS, ME);
+    // Detach `gh_repos.project_id` so only `item.project_id` (`baseline.item`) points to PROJECT.
+    let (s, patched_repo) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"project_id": Value::Null})),
+    )
+    .await;
+    assert_eq!(s, 200, "unlink repo project_id: {patched_repo}");
+
+    let it = h.env.store().items().get(&id).unwrap().unwrap();
+    let (s, refs) = call(
+        &h.api,
+        Some(&me),
+        "PUT",
+        &format!("/github/items/{id}/delivery"),
+        Some(&json!({
+            "cycle": it.cycle,
+            "revision": it.cas_revision,
+            "pulls": [pr_id],
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "declare delivery: {refs}");
+    assert_eq!(refs[0]["target"], "staging");
+
+    let closing_item = h.env.store().items().get(&id).unwrap().unwrap();
+    let scope_rev = h
+        .env
+        .store()
+        .read(|r| steve_store::item_delivery::scope(r, &id))
+        .unwrap();
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::lifecycle_write_in(
+                tx,
+                &closing_item.id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closing,
+                    cycle: closing_item.cycle,
+                    delivery_revision: closing_item.delivery_revision,
+                    closing: Some(steve_types::CloseRequest {
+                        kind: steve_types::CloseKind::Complete,
+                        reason: "done".into(),
+                        by: ME.into(),
+                        at: 1,
+                        frozen_revision: closing_item.delivery_revision,
+                        scope_revision: scope_rev,
+                        accepted: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .expect("enter accepted closing phase");
+
+    h.gh.verify_deliveries().await;
+    let proofs = core.0.lock().expect("lock").clone();
+    assert_eq!(
+        proofs.len(),
+        1,
+        "verified() must resolve project integration branch from baseline.item even when gh_repos.project_id is NULL"
+    );
+    assert_eq!(proofs[0].pulls[0].target_head, head_sha);
+    assert_eq!(proofs[0].baseline.refs[0].target, "staging");
 }
