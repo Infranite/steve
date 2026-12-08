@@ -23,9 +23,8 @@ use crate::workspace::{
     AuditedShadowGitDir, HOST_GIT_STRIP_ENV, HostGitConfine, HostGitOutcome,
     LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval, REVIEW_WORKTREES_SUBDIR, ShadowBuildOptions,
     common_git_dir, discover_git_root_within, ensure_protected_node_subdir,
-    record_host_git_metrics,
-    record_host_git_security_refusal, run_untrusted_readonly_git_raw, sync_shadow_packed_refs,
-    verify_and_remove_linked_worktree, warn_if_host_git_unconfined,
+    record_host_git_metrics, record_host_git_security_refusal, run_untrusted_readonly_git_raw,
+    sync_shadow_packed_refs, verify_and_remove_linked_worktree, warn_if_host_git_unconfined,
 };
 
 /// Confined host context for standalone/test callers of [`cache_dirs_in`],
