@@ -76,7 +76,7 @@ pub(super) fn rearm_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM item_deps d LEFT JOIN items p ON p.id=d.dep_id WHERE d.item_id=?
          AND (p.id IS NULL OR p.phase<>'closed' OR p.outcome IS NOT 'completed'))",
         [item],|r|r.get(0))?;
-    if i.is_closed() || i.archived || !open {
+    if i.is_closed() || i.phase == steve_types::ItemPhase::Closing || i.archived || !open {
         return Ok(());
     }
     let at = now();
@@ -118,6 +118,37 @@ pub(super) fn rearm_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
             &json!({"superseded":"前置事项已变化"}),
             crate::decision_repo::DecisionChange::Expire,
             None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Clears any lingering `waiting` row for the current cycle of a `closing` item once it has no
+/// remaining open prerequisites, because `check_blocked` / `dependency_tick` skip non-running
+/// phases and a leftover `waiting` row would otherwise wedge `item_dependencies_completion_gate`.
+pub(super) fn clear_closing_wait_if_unblocked_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
+    let Some(i) = one(
+        tx.conn,
+        "SELECT * FROM items WHERE id=?",
+        [item],
+        Item::from_row,
+    )?
+    else {
+        return Ok(());
+    };
+    if i.phase != steve_types::ItemPhase::Closing {
+        return Ok(());
+    }
+    let open: bool = tx.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item_deps d LEFT JOIN items p ON p.id=d.dep_id WHERE d.item_id=?
+         AND (p.id IS NULL OR p.phase<>'closed' OR p.outcome IS NULL OR p.outcome<>'completed'))",
+        [item],
+        |r| r.get(0),
+    )?;
+    if !open {
+        tx.conn.execute(
+            "DELETE FROM item_dependency_waits WHERE item_id=? AND cycle=? AND state='waiting'",
+            params![item, i.cycle],
         )?;
     }
     Ok(())

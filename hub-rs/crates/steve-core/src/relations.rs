@@ -1,17 +1,106 @@
-//! Internal typed relation helpers used during PR 1 routing/supplement/offer delivery.
-//! Full CRUD HTTP/Core APIs and retype transactions land in PR 3.
+//! Typed item relationships (`blocks` prerequisites, symmetric `relates`, and directional `from`
+//! origins): domain validation, single-write-transaction storage calls, blocking-gate integration,
+//! localized timeline entries, and metrics.
 
-use crate::Core;
-use crate::Tx;
 use crate::error::{CoreError, Result};
 use crate::lifecycle::deps_open;
+use crate::{Core, Tx};
 use serde_json::Value;
-use steve_types::ItemRelationKind;
+use steve_store::{AddBlocksOutcome, RetypeRelationOutcome};
+use steve_types::{ItemRelation, ItemRelationDirection, ItemRelationKind};
+
+fn bounded_source(source: &str) -> &'static str {
+    match source.trim() {
+        "structured" => "structured",
+        "model" => "model",
+        _ => "manual",
+    }
+}
+
+fn record_relation_metric(action: &'static str, kind: ItemRelationKind, source: &str) {
+    metrics::counter!(
+        "steve_item_relation_total",
+        "action" => action,
+        "kind" => kind.as_str(),
+        "source" => bounded_source(source),
+    )
+    .increment(1);
+}
 
 impl Core {
+    /// Lists all typed relations attached to `item_id` within `ws` (only `kind == "task"` items).
+    pub fn item_relations(&self, ws: &str, item_id: &str) -> Result<Vec<ItemRelation>> {
+        let item = self.tx().own_task(ws, item_id)?;
+        Ok(self.store().item_relations().list(ws, &item.id)?)
+    }
+
+    /// Adds or updates a typed relation on `item_id` toward `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        reason: &str,
+        source: &str,
+        actor: &str,
+        extra_props: Option<Value>,
+    ) -> Result<()> {
+        self.tx().add_item_relation(
+            ws,
+            item_id,
+            target,
+            kind,
+            reason,
+            source,
+            actor,
+            extra_props,
+        )
+    }
+
+    /// Removes a typed relation from `item_id` toward `target` (or incoming `dependent -> item_id`).
+    pub fn remove_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        direction: ItemRelationDirection,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx()
+            .remove_item_relation(ws, item_id, target, kind, direction, actor)
+    }
+
+    /// Atomically converts an existing typed relation to `to_kind`, preserving reason and source unless overridden.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retype_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        from_kind: ItemRelationKind,
+        to_kind: ItemRelationKind,
+        direction: ItemRelationDirection,
+        reason_override: Option<&str>,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx().retype_item_relation(
+            ws,
+            item_id,
+            target,
+            from_kind,
+            to_kind,
+            direction,
+            reason_override,
+            actor,
+        )
+    }
+
     /// Applies structured/model typed relations onto a newly created or supplemented item,
-    /// skipping self-links and downgrading cyclic `blocks` links to `relates` instead of failing. bridge-guard-exception: graph edge relaxation
-    pub(crate) fn apply_item_relations(
+    /// skipping self-links and relaxing cyclic `blocks` links to `relates` instead of failing.
+    pub fn apply_item_relations(
         &self,
         ws: &str,
         item_id: &str,
@@ -22,39 +111,36 @@ impl Core {
             if target == item_id {
                 continue;
             }
-            // Evaluate in a binding first so the temporary `Tx` lock drops before retrying on `DepCycle`.
-            let res = self
-                .tx()
-                .attach_routing_relation(ws, item_id, target, *kind, reason, source, None);
-            match res {
-                Ok(()) => {}
-                Err(CoreError::DepCycle) if *kind == ItemRelationKind::Blocks => {
+            if let Err(err) =
+                self.add_item_relation(ws, item_id, target, *kind, reason, source, actor, None)
+            {
+                if matches!(err, CoreError::DepCycle) && *kind == ItemRelationKind::Blocks {
                     tracing::warn!(
                         ws,
                         item = item_id,
                         target,
-                        "blocking relation would cycle; downgrading to relates" // bridge-guard-exception: graph edge relaxation
+                        error = %err,
+                        "blocking relation would cycle; relaxing to relates"
                     );
-                    let rel_res = self.tx().attach_routing_relation(
+                    if let Err(rel_err) = self.add_item_relation(
                         ws,
                         item_id,
                         target,
                         ItemRelationKind::Relates,
                         reason,
                         source,
+                        actor,
                         None,
-                    );
-                    if let Err(rel_err) = rel_res {
+                    ) {
                         tracing::warn!(
                             ws,
                             item = item_id,
                             target,
                             error = %rel_err,
-                            "failed to attach downgraded relates link" // bridge-guard-exception: graph edge relaxation
+                            "failed to attach relaxed relates link"
                         );
                     }
-                }
-                Err(err) => {
+                } else {
                     tracing::warn!(
                         ws,
                         item = item_id,
@@ -65,7 +151,6 @@ impl Core {
                     );
                 }
             }
-            let _ = actor;
         }
     }
 }
@@ -105,7 +190,7 @@ impl Tx<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attach_routing_relation(
+    pub(crate) fn add_item_relation(
         &mut self,
         ws: &str,
         item_id: &str,
@@ -113,6 +198,7 @@ impl Tx<'_> {
         kind: ItemRelationKind,
         reason: &str,
         source: &str,
+        actor: &str,
         extra_props: Option<Value>,
     ) -> Result<()> {
         let _ = self.own_task(ws, item_id)?;
@@ -125,27 +211,43 @@ impl Tx<'_> {
         if item_id == target && !allows_self_reopen {
             return Err(CoreError::Status(
                 400,
-                steve_i18n::t!("core.error.invalid", fields = "refs"),
+                steve_i18n::t!("core.relation.self_forbidden"),
             ));
         }
         let db = self.db().clone();
-        let source_clean = match source.trim() {
-            "structured" => "structured",
-            "model" => "model",
-            _ => "manual",
-        };
+        let source_clean = bounded_source(source);
         match kind {
             ItemRelationKind::Blocks => {
-                match db.dep_add_checked_with_meta(item_id, target, reason.trim(), source_clean) {
-                    Ok(_) => self.apply_block_side_effects(item_id)?,
-                    Err(CoreError::Store(steve_store::StoreError::DepCycle)) => {
-                        return Err(CoreError::DepCycle);
+                match db.item_relations().add_blocks_checked(
+                    ws,
+                    item_id,
+                    target,
+                    reason,
+                    source_clean,
+                )? {
+                    AddBlocksOutcome::Cycle => return Err(CoreError::DepCycle),
+                    AddBlocksOutcome::Added => {
+                        db.timeline_add(
+                            item_id,
+                            actor,
+                            "sys",
+                            &steve_i18n::t!("core.relation.added_blocks", target = target),
+                            None,
+                        )?;
+                        record_relation_metric("add", kind, source_clean);
+                        self.apply_block_side_effects(item_id)?;
                     }
-                    Err(e) => return Err(e),
+                    AddBlocksOutcome::MetaUpdated => {
+                        record_relation_metric("add", kind, source_clean);
+                        self.apply_block_side_effects(item_id)?;
+                    }
+                    AddBlocksOutcome::Unchanged => {
+                        self.apply_block_side_effects(item_id)?;
+                    }
                 }
             }
             ItemRelationKind::Relates | ItemRelationKind::From => {
-                db.item_relations().upsert_link(
+                let changed = db.item_relations().upsert_link(
                     ws,
                     item_id,
                     target,
@@ -154,8 +256,164 @@ impl Tx<'_> {
                     source_clean,
                     extra_props,
                 )?;
+                if changed {
+                    if !allows_self_reopen {
+                        let msg = if kind == ItemRelationKind::Relates {
+                            steve_i18n::t!("core.relation.added_relates", target = target)
+                        } else {
+                            steve_i18n::t!("core.relation.added_from", target = target)
+                        };
+                        db.timeline_add(item_id, actor, "sys", &msg, None)?;
+                    }
+                    record_relation_metric("add", kind, source_clean);
+                }
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn remove_item_relation(
+        &mut self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        direction: ItemRelationDirection,
+        actor: &str,
+    ) -> Result<()> {
+        if item_id == target {
+            let msg_text = if kind == ItemRelationKind::From {
+                steve_i18n::t!("core.relation.reopen_remove_forbidden")
+            } else {
+                steve_i18n::t!("core.relation.self_forbidden")
+            };
+            return Err(CoreError::Status(400, msg_text));
+        }
+        let _ = self.own_task(ws, item_id)?;
+        let _ = self.own_task(ws, target)?;
+        let (subject, object) = match direction {
+            ItemRelationDirection::Outgoing => (item_id, target),
+            ItemRelationDirection::Incoming => (target, item_id),
+        };
+        let db = self.db().clone();
+        match kind {
+            ItemRelationKind::Blocks => {
+                if db.dep_remove(subject, object)? {
+                    db.timeline_add(
+                        subject,
+                        actor,
+                        "sys",
+                        &steve_i18n::t!("core.relation.removed_blocks", target = object),
+                        None,
+                    )?;
+                    self.check_blocked(subject)?;
+                    record_relation_metric("remove", kind, "manual");
+                }
+            }
+            ItemRelationKind::Relates => {
+                if db.item_relations().remove_link(
+                    ws,
+                    subject,
+                    object,
+                    ItemRelationKind::Relates,
+                )? {
+                    db.timeline_add(
+                        item_id,
+                        actor,
+                        "sys",
+                        &steve_i18n::t!("core.relation.removed_relates", target = target),
+                        None,
+                    )?;
+                    record_relation_metric("remove", kind, "manual");
+                }
+            }
+            ItemRelationKind::From => {
+                if db
+                    .item_relations()
+                    .remove_link(ws, subject, object, ItemRelationKind::From)?
+                {
+                    db.timeline_add(
+                        subject,
+                        actor,
+                        "sys",
+                        &steve_i18n::t!("core.relation.removed_from", target = object),
+                        None,
+                    )?;
+                    record_relation_metric("remove", kind, "manual");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retype_item_relation(
+        &mut self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        from_kind: ItemRelationKind,
+        to_kind: ItemRelationKind,
+        direction: ItemRelationDirection,
+        reason_override: Option<&str>,
+        actor: &str,
+    ) -> Result<()> {
+        if item_id == target {
+            let msg_text = if from_kind == ItemRelationKind::From {
+                steve_i18n::t!("core.relation.reopen_retype_forbidden")
+            } else {
+                steve_i18n::t!("core.relation.self_forbidden")
+            };
+            return Err(CoreError::Status(400, msg_text));
+        }
+        let _ = self.own_task(ws, item_id)?;
+        let _ = self.own_task(ws, target)?;
+
+        let db = self.db().clone();
+        match db.item_relations().retype(
+            ws,
+            item_id,
+            target,
+            from_kind,
+            to_kind,
+            direction,
+            reason_override,
+        )? {
+            RetypeRelationOutcome::NotFound => Err(CoreError::Status(
+                404,
+                steve_i18n::t!("core.relation.not_found"),
+            )),
+            RetypeRelationOutcome::Cycle => Err(CoreError::DepCycle),
+            RetypeRelationOutcome::Noop => Ok(()),
+            RetypeRelationOutcome::Retyped {
+                effective_source,
+                unblocked_item,
+                blocked_item,
+                subject_item,
+                object_item,
+            } => {
+                let target_id = object_item.as_str();
+                let tl_msg = match to_kind {
+                    ItemRelationKind::Blocks => {
+                        steve_i18n::t!("core.relation.retyped_blocks", target = target_id)
+                    }
+                    ItemRelationKind::Relates => {
+                        steve_i18n::t!("core.relation.retyped_relates", target = target_id)
+                    }
+                    ItemRelationKind::From => {
+                        steve_i18n::t!("core.relation.retyped_from", target = target_id)
+                    }
+                };
+                db.timeline_add(&subject_item, actor, "sys", &tl_msg, None)?;
+                record_relation_metric("retype", to_kind, &effective_source);
+                if let Some(blocked) = blocked_item {
+                    self.apply_block_side_effects(&blocked)?;
+                }
+                if let Some(unblocked) = unblocked_item {
+                    self.check_blocked(&unblocked)?;
+                }
+                Ok(())
+            }
+        }
     }
 }
