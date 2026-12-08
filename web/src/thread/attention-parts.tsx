@@ -313,7 +313,7 @@ export function formatStepStateLabel(
     case "waiting_on": {
       const party =
         waits.find((w) => w.wait.kind === "party" && w.wait.ref === state.value)?.label ||
-        state.value
+        t("pages:chatTodos.steveGoal.unknownParty")
       return t("pages:chatTodos.steveGoal.stepState.waiting_on", { party })
     }
     case "done":

@@ -550,6 +550,7 @@ export default {
       needsYou_one: "needs you: {{count}}",
       needsYou_other: "needs you: {{count}}",
       cancelled: "Cancelled",
+      unknownParty: "contact",
       expandSteps: "Expand steps and wake-up log",
       collapseSteps: "Collapse steps and wake-up log",
       stepsEmpty: "No steps yet",

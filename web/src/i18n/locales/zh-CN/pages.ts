@@ -529,6 +529,7 @@ export default {
       stuck: "卡住",
       needsYou_other: "等你 {{count}} 项",
       cancelled: "已取消",
+      unknownParty: "对方",
       expandSteps: "展开步骤与唤醒记录",
       collapseSteps: "收起步骤与唤醒记录",
       stepsEmpty: "暂无拆解步骤",

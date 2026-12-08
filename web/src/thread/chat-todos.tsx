@@ -404,7 +404,7 @@ function SteveGoalRowItem({
   tz?: string | null
   expanded: boolean
   logEntries?: readonly GoalLogEntry[]
-  onToggleExpand: (goalId: string, inlineLog?: GoalLogEntry[]) => void
+  onToggleExpand: (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => void
   onSelect: (row: ChatTodoRow) => void
   onFirstAction?: () => void
 }) {
@@ -422,7 +422,7 @@ function SteveGoalRowItem({
           : "bg-blue"
   const previewText = sg.previewStep?.text ?? ""
   const resolvedTz = resolveTodayTz(tz)
-  const entries = (logEntries ?? row.todo?.goal_log ?? []).slice(0, 5)
+  const entries = (logEntries ?? row.todo?.goal_log ?? []).slice(-5).reverse()
 
   return (
     <div
@@ -481,7 +481,7 @@ function SteveGoalRowItem({
               e.preventDefault()
               e.stopPropagation()
               onFirstAction?.()
-              onToggleExpand(sg.goalId, row.todo?.goal_log)
+              onToggleExpand(sg.goalId, row.todo?.updated, row.todo?.goal_log)
             }}
             className="flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -620,8 +620,8 @@ function AttentionRowItem({
   now: number
   tz?: string | null
   goalExpanded?: boolean
-  goalLogs?: Record<string, GoalLogEntry[]>
-  onToggleGoal?: (goalId: string, inlineLog?: GoalLogEntry[]) => void
+  goalLogs?: Record<string, { updated: number; entries: GoalLogEntry[] }>
+  onToggleGoal?: (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => void
   formatTime: (time: ChatTodoTime, now: number) => string
   onSelect: (row: ChatTodoRow) => void
   onFirstAction?: () => void
@@ -634,8 +634,12 @@ function AttentionRowItem({
         now={now}
         tz={tz}
         expanded={Boolean(goalExpanded)}
-        logEntries={goalLogs?.[row.steveGoal.goalId]}
-        onToggleExpand={(goalId, inlineLog) => onToggleGoal?.(goalId, inlineLog)}
+        logEntries={
+          row.todo?.goal_log !== undefined
+            ? row.todo.goal_log
+            : goalLogs?.[row.steveGoal.goalId]?.entries
+        }
+        onToggleExpand={(goalId, updated, inlineLog) => onToggleGoal?.(goalId, updated, inlineLog)}
         onSelect={onSelect}
         onFirstAction={onFirstAction}
       />
@@ -845,10 +849,86 @@ function AttentionSectionsList({
   onFirstAction?: () => void
 }) {
   const t = useT()
+  const wsId = useShellSelector(() => st.workspace?.id ?? "")
   const [expandedGoals, setExpandedGoals] = useState<ReadonlySet<string>>(() => new Set())
-  const [goalLogs, setGoalLogs] = useState<Record<string, GoalLogEntry[]>>({})
+  const [goalLogs, setGoalLogs] = useState<
+    Record<string, { updated: number; entries: GoalLogEntry[] }>
+  >({})
+  const mountedRef = useRef(true)
+  const wsIdRef = useRef(wsId)
+  const inFlightRef = useRef<Map<string, number>>(new Map())
+  const goalUpdatedRef = useRef<Map<string, number>>(new Map())
 
-  const toggleGoal = (goalId: string, inlineLog?: GoalLogEntry[]) => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    wsIdRef.current = wsId
+    inFlightRef.current.clear()
+    goalUpdatedRef.current.clear()
+    setExpandedGoals(new Set())
+    setGoalLogs({})
+  }, [wsId])
+
+  goalUpdatedRef.current.clear()
+  for (const g of snapshot.groups) {
+    for (const row of g.visibleRows) {
+      if (row.steveGoal && row.todo) goalUpdatedRef.current.set(row.steveGoal.goalId, row.todo.updated)
+    }
+    for (const row of g.foldedUrgent) {
+      if (row.steveGoal && row.todo) goalUpdatedRef.current.set(row.steveGoal.goalId, row.todo.updated)
+    }
+  }
+
+  const fetchGoalLog = (goalId: string, expectedUpdated: number) => {
+    if (inFlightRef.current.get(goalId) === expectedUpdated) return
+    const reqWs = wsIdRef.current
+    inFlightRef.current.set(goalId, expectedUpdated)
+    todosApi.get(goalId).then(
+      (detail) => {
+        if (inFlightRef.current.get(goalId) === expectedUpdated) {
+          inFlightRef.current.delete(goalId)
+        }
+        if (!mountedRef.current || wsIdRef.current !== reqWs) return
+        if (detail.kind !== "goal" || detail.id !== goalId) return
+        const latestUpdated = goalUpdatedRef.current.get(goalId)
+        if (latestUpdated !== undefined && latestUpdated > expectedUpdated) return
+        const entries = (detail as Goal).goal_log ?? []
+        const storedUpdated = Math.max(detail.updated ?? expectedUpdated, expectedUpdated)
+        setGoalLogs((prev) => ({
+          ...prev,
+          [goalId]: { updated: storedUpdated, entries },
+        }))
+      },
+      () => {
+        if (inFlightRef.current.get(goalId) === expectedUpdated) {
+          inFlightRef.current.delete(goalId)
+        }
+      },
+    )
+  }
+
+  useEffect(() => {
+    if (expandedGoals.size === 0) return
+    for (const g of snapshot.groups) {
+      for (const row of [...g.visibleRows, ...g.foldedUrgent]) {
+        const goalId = row.steveGoal?.goalId
+        const todo = row.todo
+        if (!goalId || !todo || !expandedGoals.has(goalId)) continue
+        if (todo.goal_log !== undefined) continue
+        const cached = goalLogs[goalId]
+        if (!cached || cached.updated < todo.updated) {
+          fetchGoalLog(goalId, todo.updated)
+        }
+      }
+    }
+  }, [wsId, expandedGoals, snapshot, goalLogs])
+
+  const toggleGoal = (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => {
     const opening = !expandedGoals.has(goalId)
     setExpandedGoals((prev) => {
       const next = new Set(prev)
@@ -856,16 +936,10 @@ function AttentionSectionsList({
       else next.add(goalId)
       return next
     })
-    if (opening && inlineLog === undefined && goalLogs[goalId] === undefined) {
-      todosApi.get(goalId).then(
-        (detail) => {
-          const logs = (detail as Goal).goal_log ?? []
-          setGoalLogs((prev) => ({ ...prev, [goalId]: logs }))
-        },
-        () => {
-          /* keep inline steps visible even if log fetch fails */
-        },
-      )
+    const targetUpdated = updated ?? 0
+    const cached = goalLogs[goalId]
+    if (opening && inlineLog === undefined && (!cached || cached.updated < targetUpdated)) {
+      fetchGoalLog(goalId, targetUpdated)
     }
   }
   const hasDone = snapshot.doneTodayCount > 0

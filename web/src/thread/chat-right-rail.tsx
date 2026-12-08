@@ -361,7 +361,7 @@ function MatterRightHeader({
             <ArrowUpRightIcon className="size-3.5 shrink-0" aria-hidden />
           </a>
         )}
-        {!isStandaloneDecision && (
+        {!isStandaloneDecision && !todoIsSteveGoal && (
           <Button
             variant="ghost"
             size="icon-sm"
@@ -914,7 +914,7 @@ function SteveGoalRightOverview({ todo }: { todo: Todo }) {
     setGoalDetail(null)
     todosApi.get(todo.id).then(
       (detail) => {
-        if (active && detail.kind === "goal") {
+        if (active && detail.kind === "goal" && detail.id === todo.id) {
           setGoalDetail(detail as Goal)
         }
       },
@@ -927,7 +927,8 @@ function SteveGoalRightOverview({ todo }: { todo: Todo }) {
     }
   }, [todo.id, todo.updated])
 
-  const summary: GoalSummary = goalDetail?.goal_summary ??
+  const activeDetail = goalDetail?.id === todo.id ? goalDetail : null
+  const summary: GoalSummary = activeDetail?.goal_summary ??
     todo.goal_summary ?? {
       goal_id: todo.id,
       done_steps: todo.progress?.done ?? 0,
@@ -938,7 +939,8 @@ function SteveGoalRightOverview({ todo }: { todo: Todo }) {
       top_state: { state: "not_started" },
       steps: [],
     }
-  const logEntries = goalDetail?.goal_log ?? todo.goal_log ?? []
+  const rawLogEntries = activeDetail?.goal_log ?? todo.goal_log ?? []
+  const logEntries = [...rawLogEntries].reverse()
   const exceptionBadge = goalSummaryExceptionBadge(t, summary)
   const todayStr = dayIn(now, resolvedTz)
 
@@ -1094,7 +1096,7 @@ function SessionOrTodoFallbackOverview({
 
   if (todo) {
     if (isSteveGoal(todo)) {
-      return <SteveGoalRightOverview todo={todo} />
+      return <SteveGoalRightOverview key={todo.id} todo={todo} />
     }
     const excerpt = todo.sources?.find((s) => s.excerpt)?.excerpt || todo.due_quote || ""
     return (
