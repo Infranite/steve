@@ -6,7 +6,7 @@ import { QueryClient, useInfiniteQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 import { api, revOf } from "@/api"
 import { decisionText } from "@/i18n/decision"
-import type { DecisionView, Envelope, ItemView, MessageView, PageOf, Patch, SessionView, View, ViewKind } from "@/gen"
+import type { DecisionView, Envelope, Epoch, ItemView, MessageView, PageOf, Patch, SessionView, View, ViewKind } from "@/gen"
 import { HOT, ViewTable, type ChangeSet } from "./table"
 
 export const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false, refetchOnWindowFocus: false } } })
@@ -79,7 +79,9 @@ function finishMerge(change: ChangeSet, allowCatalog = true) {
 let etag: string | undefined
 /** the stream's cursor of the last snapshot read */
 let cursor: string | null = null
-/** Highest workspace revision applied via the ordered SSE patch stream in the current `scope`. */
+/** Hub stream epoch of the last applied snapshot; changes reset `streamRev` across restarts. */
+let snapshotEpoch: Epoch | null = null
+/** Highest workspace revision completed (trailing `!frame.more` patch) in the current scope & epoch. */
 let streamRev = 0
 const streamRevListeners = new Set<() => void>()
 export const viewsCursor = () => cursor
@@ -127,6 +129,10 @@ export async function loadViews(): Promise<void> {
   const snap = await api.snapshot(KINDS.join(","), etag)
   if (s !== scope) return
   if (snap) {
+    if (snap.snapshot.epoch !== snapshotEpoch) {
+      snapshotEpoch = snap.snapshot.epoch
+      streamRev = 0
+    }
     etag = snap.etag; cursor = snap.snapshot.cursor
     const updatedPage = !!(snap.snapshot.views.message && messagePageState() === INITIAL_PAGE)
     if (updatedPage) {
@@ -157,7 +163,7 @@ export function resetViews() {
   openLists.clear()
   workCache.clear()
   displayed = undefined
-  scope++; etag = undefined; cursor = null; streamRev = 0
+  scope++; etag = undefined; cursor = null; snapshotEpoch = null; streamRev = 0
   views.reset()
   bumpSettled()
   notifyMessagePage()
@@ -200,29 +206,37 @@ export function applyPatch(frame: Envelope<Patch>) {
     if (op.op === "remove" || !op.view || !HOT[kind](op.view) || (before && !HOT[kind](before))) coldChanged.add(kind)
   }
   const change = views.mergePatch(frame.rev, frame.ops)
-  if (frame.rev > streamRev) streamRev = frame.rev
+  const revAdvanced = !frame.more && frame.rev > streamRev
+  if (revAdvanced) streamRev = frame.rev
   finishMerge(change, frame.ops.some((op) => op.type !== "message"))
-  streamRevListeners.forEach((f) => f())
+  if (revAdvanced) streamRevListeners.forEach((f) => f())
   if (applied.length < 500) applied.push(performance.now() - t0)
   for (const kind of coldChanged) void qc.invalidateQueries({ queryKey: coldKey(kind) })
 }
 
 /** After a command: until the views hold its revision (from its answer's `x-steve-rev`), then the answer. A patch
  * normally brings it within a frame; after a second, the views it changed are read by id instead.
- * Because `projection/flush.rs` flushes every dirty view in a workspace sequentially up to `frame.rev`,
- * advancing `streamRev >= rev` guarantees multi-commit commands (where one endpoint changed in an earlier
- * commit than the final `x-steve-rev`) and hash-deduplicated endpoints do not wait out the 1s fallback. */
-export async function settle<T>(answer: T, kind: ViewKind, ids: string[]): Promise<T> {
+ * Callers with multi-commit commands (where one endpoint changed in an earlier commit than the final `x-steve-rev`)
+ * or hash-deduplicated endpoints may opt into `allowStreamRev` to resolve once a trailing (`!frame.more`) patch
+ * frame reaches `rev` within the same snapshot epoch. */
+export async function settle<T>(
+  answer: T,
+  kind: ViewKind,
+  ids: string[],
+  opts?: { allowStreamRev?: boolean },
+): Promise<T> {
   const rev = revOf(answer)
-  const ready = () => streamRev >= rev || ids.every((id) =>
+  const allowStreamRev = opts?.allowStreamRev === true
+  const ready = () => (allowStreamRev && streamRev >= rev) || ids.every((id) =>
     Math.max(views.rows.get(`${kind}:${id}`)?.rev ?? 0, views.tomb.get(`${kind}:${id}`) ?? 0) >= rev)
   if (!rev || ready()) return answer
   const s = scope
   const caught = await new Promise<boolean>((done) => {
-    const check = () => { if (s !== scope || ready()) { clearTimeout(timer); off(); streamRevListeners.delete(check); done(true) } }
-    const timer = setTimeout(() => { off(); streamRevListeners.delete(check); done(false) }, 1000)
+    const cleanup = () => { clearTimeout(timer); off(); if (allowStreamRev) streamRevListeners.delete(check) }
+    const check = () => { if (s !== scope || ready()) { cleanup(); done(true) } }
+    const timer = setTimeout(() => { cleanup(); done(false) }, 1000)
     const off = views.subscribeAll(check)
-    streamRevListeners.add(check)
+    if (allowStreamRev) streamRevListeners.add(check)
   })
   if (!caught && s === scope && ids.length) {
     const r = await api.views(kind, ids).catch(() => null)

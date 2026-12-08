@@ -1824,7 +1824,7 @@ async function relationCall<T>(id: string, target: string, p: Promise<T>) {
   try {
     const r = await p
     const endpoints = id === target ? [id] : [id, target]
-    await settle(r, "item", endpoints)
+    await settle(r, "item", endpoints, { allowStreamRev: true })
     for (const itemId of endpoints) void qc.invalidateQueries({ queryKey: detailKey(itemId) })
     return r
   } catch (e) { fail(e); return undefined }

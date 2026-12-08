@@ -897,6 +897,18 @@ fn decode_relation_props(raw: &str) -> (Option<String>, Option<i64>, Option<i64>
     (reason, prev_cycle, new_cycle)
 }
 
+fn canonical_link_endpoints<'a>(
+    kind: ItemRelationKind,
+    subj: &'a str,
+    obj: &'a str,
+) -> (&'a str, &'a str) {
+    if kind == ItemRelationKind::Relates && obj < subj {
+        (obj, subj)
+    } else {
+        (subj, obj)
+    }
+}
+
 fn find_relation_in(
     conn: &rusqlite::Connection,
     ws: &str,
@@ -912,22 +924,13 @@ fn find_relation_in(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ),
         ItemRelationKind::Relates => {
-            let fwd = one(
+            let (subj, obj) = canonical_link_endpoints(kind, subj, obj);
+            let found = one(
                 conn,
                 "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
                 [ws, subj, obj],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )?;
-            let found = if fwd.is_some() {
-                fwd
-            } else {
-                one(
-                    conn,
-                    "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-                    [ws, obj, subj],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )?
-            };
             Ok(found.map(|(props_raw, source)| {
                 let (reason, _, _) = decode_relation_props(&props_raw);
                 (reason.unwrap_or_default(), source)
@@ -982,29 +985,14 @@ fn upsert_link_in(
     };
     let ts = now();
 
-    let (mut subj, mut obj) = if kind == ItemRelationKind::Relates && target < item {
-        (target, item)
-    } else {
-        (item, target)
-    };
+    let (subj, obj) = canonical_link_endpoints(kind, item, target);
 
-    let mut existing: Option<(String, String)> = one(
+    let existing: Option<(String, String)> = one(
         tx.conn,
         "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
         [ws, subj, predicate, obj],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if existing.is_none() && kind == ItemRelationKind::Relates && subj != obj {
-        existing = one(
-            tx.conn,
-            "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-            [ws, obj, subj],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if existing.is_some() {
-            std::mem::swap(&mut subj, &mut obj);
-        }
-    }
     let changed = match existing {
         None => {
             let mut props_map = extra_map;
@@ -1040,14 +1028,19 @@ fn upsert_link_in(
             } else if !reason.is_empty() {
                 next_map.insert("reason".into(), Value::String(reason.to_owned()));
             }
-            if next_map == old_map && source == old_source {
+            let next_source = if source == "manual" {
+                old_source.as_str()
+            } else {
+                source
+            };
+            if next_map == old_map && next_source == old_source {
                 false
             } else {
                 let next_props = to_json(&Value::Object(next_map))?;
                 tx.conn.execute(
                     "UPDATE links SET props = ?5, source = ?6, created = ?7
                      WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
-                    params![ws, subj, predicate, obj, next_props, source, ts],
+                    params![ws, subj, predicate, obj, next_props, next_source, ts],
                 )?;
                 true
             }
@@ -1076,16 +1069,11 @@ fn delete_link_in(
             ));
         }
     };
-    let mut removed = tx.conn.execute(
+    let (subj, obj) = canonical_link_endpoints(kind, subj, obj);
+    let removed = tx.conn.execute(
         "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
         params![ws, subj, predicate, obj],
     )?;
-    if kind == ItemRelationKind::Relates {
-        removed += tx.conn.execute(
-            "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-            params![ws, obj, subj],
-        )?;
-    }
     Ok(removed > 0)
 }
 
@@ -2567,6 +2555,86 @@ mod tests {
             .unwrap();
         assert_eq!(block_meta.source, "structured");
         assert_eq!(block_meta.reason.as_deref(), Some("updated"));
+
+        // Cross-kind retype of a `manual` edge onto an existing `structured` `Relates` edge
+        // preserves `structured` source, and canonical `(min, max)` single-row lookup/delete works from either order.
+        let (lo_bc, hi_bc) = if b < c {
+            (b.as_str(), c.as_str())
+        } else {
+            (c.as_str(), b.as_str())
+        };
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(
+                    WS,
+                    hi_bc,
+                    lo_bc,
+                    ItemRelationKind::Relates,
+                    "orig rel",
+                    "structured",
+                    None
+                )
+                .unwrap()
+        );
+        let stored_bc: (String, String) = store
+            .read_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT subject_id, object_id FROM links WHERE workspace_id=?1 AND predicate='related' AND ((subject_id=?2 AND object_id=?3) OR (subject_id=?3 AND object_id=?2))",
+                    [WS, lo_bc, hi_bc],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_bc, (lo_bc.to_owned(), hi_bc.to_owned()));
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(
+                    WS,
+                    hi_bc,
+                    lo_bc,
+                    ItemRelationKind::From,
+                    "from manual",
+                    "manual",
+                    None
+                )
+                .unwrap()
+        );
+        let merged_rel = store
+            .item_relations()
+            .retype(
+                WS,
+                hi_bc,
+                lo_bc,
+                ItemRelationKind::From,
+                ItemRelationKind::Relates,
+                ItemRelationDirection::Outgoing,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(merged_rel, RetypeRelationOutcome::Retyped { .. }));
+        let rel_meta = store
+            .item_relations()
+            .list(WS, hi_bc)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.item_id.as_str() == lo_bc && r.kind == ItemRelationKind::Relates)
+            .unwrap();
+        assert_eq!(rel_meta.source, "structured");
+        assert_eq!(rel_meta.reason.as_deref(), Some("from manual"));
+        assert!(
+            store
+                .item_relations()
+                .remove_link(WS, hi_bc, lo_bc, ItemRelationKind::Relates)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .item_relations()
+                .remove_link(WS, lo_bc, hi_bc, ItemRelationKind::Relates)
+                .unwrap()
+        );
 
         // 9. Closing item: adding/removing/retyping Blocks never leaves a stuck `waiting` row
         //    that would wedge `item_dependencies_completion_gate`.
