@@ -30,7 +30,8 @@ fn pending_command_match(
         return Ok(None);
     };
     // once per message; and only while your account is still in the chat
-    if steve_store::channel_message_repo::trigger::has_command_turn(r, ws, message_id)?
+    if space.status != "active"
+        || steve_store::channel_message_repo::trigger::has_command_turn(r, ws, message_id)?
         || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn)?
     {
         return Ok(None);

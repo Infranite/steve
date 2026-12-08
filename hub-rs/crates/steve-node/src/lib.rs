@@ -3804,6 +3804,14 @@ impl WorkspaceExecutor for LocalNode {
                         workspace::target(&self.0.roots(), at)?;
                     }
                 }
+                PrepareKind::RemoteGit {
+                    remote_url,
+                    branch,
+                    base,
+                } => {
+                    self.require_project_ops("prepare_remote_git")?;
+                    workspace::validate_remote_git_prepare(remote_url, branch, base.as_deref())?;
+                }
                 PrepareKind::Scratch => {}
             }
             t.reserve(&c.body.resource, &c.id)?;
@@ -3867,6 +3875,46 @@ impl WorkspaceExecutor for LocalNode {
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
+                PrepareKind::RemoteGit {
+                    remote_url,
+                    branch,
+                    base,
+                } => match me.require_project_ops("prepare_remote_git") {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        let mirror_key = workspace::remote_mirror_path(&home, remote_url);
+                        let lock = me.repo_lock(&mirror_key);
+                        let _g = lock.lock().await;
+                        let (h2, op2, name2, url2, br2, base2) = (
+                            home.clone(),
+                            op.clone(),
+                            name.clone(),
+                            remote_url.clone(),
+                            branch.clone(),
+                            base.clone(),
+                        );
+                        let inner = me.0.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let homes =
+                                (inner.cfg.acp.steve_home.as_path(), inner.cfg.home.as_path());
+                            workspace::prepare_remote_git_workspace(
+                                &h2,
+                                &op2,
+                                &name2,
+                                &url2,
+                                &br2,
+                                base2.as_deref(),
+                                &inner.confine,
+                                homes,
+                                Some(inner.cfg.acp.user_home.as_path()),
+                            )
+                        })
+                        .await
+                        .map_err(|e| Error::new(Code::Internal, e.to_string()))
+                        .and_then(|r| r)
+                        .map(|(p, actual_branch)| (p, None, Some(actual_branch)))
+                    }
+                },
             };
             let resource = body.resource.clone();
             if me
@@ -5522,8 +5570,10 @@ impl Discovery for LocalNode {
                 }
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
+                    f.push(FEATURE_REMOTE_GIT_WORKSPACE.into());
                 } else if ceiling.exec {
                     f.push(FEATURE_REMOTE_PROJECT_OPS.into());
+                    f.push(FEATURE_REMOTE_GIT_WORKSPACE.into());
                 }
                 if self.0.research.is_enabled() && jobs_cap > 0 {
                     f.push(FEATURE_RESEARCH_JOBS.into());

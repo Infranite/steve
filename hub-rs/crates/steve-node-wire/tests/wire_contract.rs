@@ -673,3 +673,47 @@ async fn repo_access_check_is_capability_gated_and_round_trips_over_wire() {
     assert_eq!(denied.reason, Some(RepoAccessFailureCode::AuthFailed));
     assert_eq!(denied.detail.as_deref(), Some("authentication required"));
 }
+
+#[tokio::test]
+async fn remote_git_prepare_workspace_is_capability_gated_fail_closed() {
+    let fake = FakeNode::new("n_remote_git");
+    let w = wire(fake.clone(), 1);
+    let prepare_cmd = cmd(
+        "op_remote_git_1",
+        Prepare {
+            resource: "item:it_remote_git".into(),
+            kind: PrepareKind::RemoteGit {
+                remote_url: "https://github.com/org/repo.git".into(),
+                branch: "steve/it_remote_git".into(),
+                base: Some("main".into()),
+            },
+        },
+    );
+    // Node without FEATURE_REMOTE_GIT_WORKSPACE fails closed before wire send.
+    let err = w
+        .remote
+        .prepare_workspace(prepare_cmd.clone())
+        .await
+        .expect_err("node without capability must fail closed for RemoteGit");
+    assert_eq!(err.code, Code::Unsupported);
+
+    // Once FEATURE_REMOTE_GIT_WORKSPACE is advertised, prepare_workspace succeeds over wire.
+    fake.set_features(vec![FEATURE_REMOTE_GIT_WORKSPACE.into()]);
+    let w2 = wire(fake.clone(), 2);
+    let receipt = w2
+        .remote
+        .prepare_workspace(prepare_cmd)
+        .await
+        .expect("capable node accepts RemoteGit prepare");
+    match receipt.state {
+        Observed::Finished {
+            outcome: Outcome::Succeeded,
+            result: Some(OperationResult::Workspace(view)),
+            ..
+        } => {
+            assert_eq!(view.branch.as_deref(), Some("steve/it_remote_git"));
+            assert!(view.usable);
+        }
+        other => panic!("unexpected receipt state: {other:?}"),
+    }
+}

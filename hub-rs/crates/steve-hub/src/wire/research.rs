@@ -141,22 +141,66 @@ impl ResearchAdapter {
         self
     }
 
-    fn request(&self, q: &ResearchRequest) -> r::ResearchRequest {
+    /// Batch-fetch active `"local"` `directory` binding paths for unarchived projects in `q.ws`
+    /// off the async runtime.
+    async fn load_local_project_paths(&self, q: &ResearchRequest) -> HashMap<String, String> {
+        let mut ids: Vec<String> = q
+            .project
+            .iter()
+            .chain(q.readable.iter())
+            .map(|p| p.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let store = self.db.store().clone();
+        let ws = q.ws.clone();
+        let run = q.run.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.read(|r| steve_store::projects::active_local_directory_paths(r, &ws, &ids))
+        })
+        .await
+        {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(e)) => {
+                tracing::warn!(run = %run, error = %e, "research: failed loading local project binding paths");
+                HashMap::new()
+            }
+            Err(e) => {
+                tracing::warn!(run = %run, error = %e, "research: local project binding path lookup task failed");
+                HashMap::new()
+            }
+        }
+    }
+
+    fn request(
+        &self,
+        q: &ResearchRequest,
+        local_paths: &HashMap<String, String>,
+    ) -> r::ResearchRequest {
         let skip = q.history.len().saturating_sub(10);
+        let local_readable: Vec<(String, String, String)> = q
+            .readable
+            .iter()
+            .filter_map(|p| {
+                let path = local_paths.get(&p.id)?.clone();
+                Some((p.name.clone(), path, p.description.clone()))
+            })
+            .collect();
         let prompt = r::prompt::render(&r::PromptInput {
             bot: q.main.name.clone(),
             style: format!("{}\n{}", q.main.persona, q.main.rules)
                 .trim()
                 .to_string(),
             context: q.context.clone(),
-            dirs: q
-                .readable
+            dirs: local_readable
                 .iter()
-                .filter(|p| p.device_id == "hub")
-                .map(|p| r::DirInfo {
-                    name: p.name.clone(),
-                    path: p.path.clone(),
-                    description: p.description.clone(),
+                .map(|(name, path, description)| r::DirInfo {
+                    name: name.clone(),
+                    path: path.clone(),
+                    description: description.clone(),
                 })
                 .collect(),
             recent: q.history[skip..]
@@ -175,7 +219,11 @@ impl ResearchAdapter {
             full: q.full,
             brief: q.brief.clone(),
         });
-        let cwd = q.project.as_ref().map(|p| PathBuf::from(&p.path));
+        let cwd = q
+            .project
+            .as_ref()
+            .and_then(|p| local_paths.get(&p.id))
+            .map(PathBuf::from);
         /* a follow-up continues the earlier session: the question alone is the prompt. One that has
         to start over asks the whole prompt, so it keeps the rules, the access and the brief */
         let (prompt, resume) = match &q.resume {
@@ -191,11 +239,9 @@ impl ResearchAdapter {
         };
         let mut req = r::ResearchRequest::new(prompt);
         req.resume = resume;
-        req.add_dirs = q
-            .readable
-            .iter()
-            .filter(|p| p.device_id == "hub")
-            .map(|p| PathBuf::from(&p.path))
+        req.add_dirs = local_readable
+            .into_iter()
+            .map(|(_, path, _)| PathBuf::from(path))
             .filter(|p| Some(p) != cwd.as_ref())
             .collect();
         req.cwd = cwd;
@@ -292,10 +338,13 @@ impl ResearchAdapter {
         q: &ResearchRequest,
         sink: &dyn ResearchSink,
     ) -> ResearchOutcome {
-        if q.project.as_ref().is_some_and(|p| p.device_id != "hub") {
+        let local_paths = self.load_local_project_paths(q).await;
+        if let Some(p) = q.project.as_ref()
+            && !local_paths.contains_key(&p.id)
+        {
             return ResearchOutcome {
                 end: RunEnd::Failed,
-                error: Some("这个项目位于另一节点，当前研究不能读取其目录".into()),
+                error: Some(steve_i18n::t!("hub.research.project_remote_only")),
                 ..Default::default()
             };
         }
@@ -351,7 +400,7 @@ impl ResearchAdapter {
                 };
             }
         };
-        let req = self.request(q);
+        let req = self.request(q, &local_paths);
         let needs_roots = req.cwd.is_some() || !req.add_dirs.is_empty();
         let roots = if needs_roots {
             match (node.roots)() {
