@@ -188,13 +188,14 @@ impl Core {
                     prev = prev_cycle,
                     next = reopened.cycle
                 );
-                let _ = tx.attach_routing_relation(
+                let _ = tx.add_item_relation(
                     ws,
                     id,
                     id,
                     ItemRelationKind::From,
                     &reopen_reason,
                     ref_source.as_str(),
+                    actor,
                     Some(json!({
                         "prev_cycle": prev_cycle,
                         "new_cycle": reopened.cycle,
@@ -464,13 +465,14 @@ impl Core {
                             prev = prev_cycle,
                             next = reopened.cycle
                         );
-                        let _ = tx.attach_routing_relation(
+                        let _ = tx.add_item_relation(
                             ws,
                             item_id,
                             item_id,
                             ItemRelationKind::From,
                             &reason,
                             "structured",
+                            actor,
                             Some(json!({
                                 "prev_cycle": prev_cycle,
                                 "new_cycle": reopened.cycle,
@@ -561,13 +563,14 @@ impl Core {
 
                 if !already {
                     let from_reason = steve_i18n::t!("core.relation.from_cancelled", id = item_id);
-                    let _ = self.tx().attach_routing_relation(
+                    let _ = self.add_item_relation(
                         ws,
                         &new_item.id,
                         item_id,
                         ItemRelationKind::From,
                         &from_reason,
                         "structured",
+                        actor,
                         None,
                     );
                     if !extra_rels.is_empty() {

@@ -390,7 +390,6 @@ const RATIONALE: &[Entry] = &[
     e(Fs, "steve-core/src/config.rs", Hub, "locates Hub-host `gh`, running executable's own Steve checkout, and compares configured `STEVE_REPO`"),
     e(Fs, "steve-core/src/workspace.rs", Hub, "`is_disposable_dir` checks Hub-owned backup staging directories for regenerable cache directories"),
     e(Fs, "steve-hub/src/admin/routes.rs", Hub, "reports the Hub's own SQLite database file size in `/admin/status`"),
-    e(Fs, "steve-hub/src/extension.rs", Hub, "resolves `<STEVE_HOME>/current` when syncing the Hub's own service definition on boot"),
     e(Fs, "steve-hub/src/upgrades/install.rs", Hub, "classifies the Hub's own installation/checkout layout and signing identity"),
     e(Fs, "steve-hub/src/upgrades/maintenance.rs", Hub, "resolves the Hub's own executable path for maintenance CLI commands"),
     e(Fs, "steve-install/src/main.rs", Hub, "operator CLI resolves its own executable bundle and `<home>/current` / `<home>/releases`"),
