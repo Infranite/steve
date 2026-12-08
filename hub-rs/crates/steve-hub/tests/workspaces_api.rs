@@ -197,3 +197,29 @@ async fn the_owner_reads_where_the_database_and_its_copies_are() {
     assert_eq!(v["last"], Value::Null, "{v}");
     assert_eq!(v["repository"], Value::Null, "{v}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubmitted_inventory_endpoint_requires_auth_and_returns_report_for_owner() {
+    let e = start(true).await;
+    let unauth = e
+        .http
+        .get(format!("{}/api/system/workspaces/unsubmitted", e.base))
+        .send()
+        .await
+        .expect("unauth request");
+    assert!(
+        unauth.status().as_u16() == 401 || unauth.status().as_u16() == 403,
+        "unexpected unauth status: {}",
+        unauth.status()
+    );
+
+    let (s, v) = e
+        .call("GET", "/api/system/workspaces/unsubmitted", None)
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["scanned_items"], 0, "{v}");
+    assert_eq!(v["excluded_landed"], 0, "{v}");
+    assert_eq!(v["excluded_waived"], 0, "{v}");
+    assert_eq!(v["entries"], Value::Array(vec![]), "{v}");
+    assert!(v["measured_at"].as_i64().is_some(), "{v}");
+}

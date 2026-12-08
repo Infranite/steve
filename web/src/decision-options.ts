@@ -8,6 +8,7 @@ export const OPTION_IDS = {
   wf_run: ["retry", "revise", "cancel", "single_session", "add_budget"],
   project_node_access_alert: ["recheck", "unbind"],
   project_node_binding_proposal: ["confirm", "reject"],
+  unpushed_commits: ["open_pr", "discard"],
 } as const satisfies Record<string, readonly string[]>
 
 /** the subject's options are ids with labels of their own */
@@ -21,7 +22,7 @@ export function optionKey(subject: string, option: string): string | undefined {
 
 /** the options answered with your own words instead of a button: on a message handed over to you, how to reply
  * (the field's send button: the composer drafts with your words) */
-export const WORDS_OPTIONS: Record<string, readonly string[]> = { chan_message: ["instruct"] }
+export const WORDS_OPTIONS: Record<string, readonly string[]> = { chan_message: ["instruct"], unpushed_commits: ["discard"] }
 /** the options that send your typed words along with the click (“按原文发”); their button needs words */
 export const WITH_WORDS: Record<string, readonly string[]> = { chan_message: ["verbatim"] }
 

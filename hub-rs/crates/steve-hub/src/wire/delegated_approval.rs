@@ -249,6 +249,57 @@ impl DelegatedApprovalWorker {
             return ok.is_none();
         }
 
+        if category == DelegatedApprovalCategory::Acceptance
+            && let Some(item_id) = d.item_id.as_deref()
+        {
+            let guard_res = self.core.branch_delivery_guard_async(item_id).await;
+            let blocked_reason: Option<String> = match guard_res {
+                Ok(
+                    steve_core::BranchDeliveryGuard::NotApplicable
+                    | steve_core::BranchDeliveryGuard::Clear,
+                ) => None,
+                Ok(steve_core::BranchDeliveryGuard::UnpushedWithoutPr(s)) => Some(format!(
+                    "branch `{}` has {} unpushed commit(s) and no corresponding PR",
+                    s.branch, s.unpushed_commits
+                )),
+                Ok(steve_core::BranchDeliveryGuard::UnpushedAheadOfPr {
+                    summary: s,
+                    pr_number,
+                    ..
+                }) => Some(format!(
+                    "branch `{}` has {} unpushed commit(s) ahead of PR #{pr_number}",
+                    s.branch, s.unpushed_commits
+                )),
+                Ok(steve_core::BranchDeliveryGuard::VerificationUnavailable { branch, reason }) => {
+                    Some(format!(
+                        "branch `{branch}` push/PR verification failed ({reason})"
+                    ))
+                }
+                Err(e) => Some(format!("branch push/PR verification errored ({e})")),
+            };
+            if let Some(reason) = blocked_reason {
+                let record = DelegatedApprovalRecord {
+                    decision_id: d.id.clone(),
+                    item_id: d.item_id.clone(),
+                    category,
+                    outcome: DelegatedApprovalOutcome::BlockedRedLine,
+                    choice: None,
+                    confidence_pct: None,
+                    reason,
+                    rule_code: Some("unpushed_branch_without_pr".to_owned()),
+                    model: None,
+                    created_at: now,
+                };
+                let ok = self
+                    .record_guarded_attempt(ws, category, None, &record)
+                    .await;
+                if ok == Some(true) {
+                    record_eval_metric(category, DelegatedApprovalOutcome::BlockedRedLine);
+                }
+                return ok.is_none();
+            }
+        }
+
         let prompt = build_prompt(category, &d, &prompt_ctx, policy.min_confidence_pct);
         let started = Instant::now();
         let call = async {
@@ -2322,5 +2373,191 @@ mod tests {
         )
         .await;
         assert_eq!(st, 403);
+    }
+
+    struct FakeUnpushedNodeGit {
+        branch: String,
+        head_sha: String,
+        unpushed_commits: u32,
+    }
+
+    #[async_trait]
+    impl steve_core::node_git::NodeGit for FakeUnpushedNodeGit {
+        fn on_node(&self, _item: &str) -> bool {
+            false
+        }
+
+        async fn facts(
+            &self,
+            _item: &str,
+            _q: steve_core::node_git::Ask,
+        ) -> steve_node_api::ApiResult<steve_node_api::GitFacts> {
+            Err(steve_node_api::Error::new(
+                steve_node_api::Code::Invalid,
+                "not on item",
+            ))
+        }
+
+        async fn project_facts(
+            &self,
+            _project_id: &str,
+            q: steve_core::node_git::Ask,
+        ) -> steve_node_api::ApiResult<steve_node_api::GitFacts> {
+            let reads = q
+                .reads
+                .into_iter()
+                .map(|r| steve_node_api::GitReadFact {
+                    read: r,
+                    observed: self.head_sha.clone(),
+                    answer: steve_node_api::GitAnswer::BranchUnpushed {
+                        branch_exists: true,
+                        head_sha: Some(self.head_sha.clone()),
+                        has_remotes: true,
+                        unpushed_commits: self.unpushed_commits,
+                        landed_on_default: false,
+                        default_branch: Some("origin/main".into()),
+                        commits: vec![],
+                        files_changed: 2,
+                        insertions: 42,
+                        deletions: 3,
+                        changed_files: vec!["src/lib.rs".into()],
+                    },
+                })
+                .collect();
+            Ok(steve_node_api::GitFacts {
+                revision: steve_node_api::Revision::new("rev_fake_1").unwrap(),
+                head: self.head_sha.clone(),
+                branch: Some(self.branch.clone()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads,
+            })
+        }
+
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &steve_node_api::GitFacts,
+            _action: steve_node_api::GitAction,
+        ) -> steve_core::node_git::Applied {
+            steve_core::node_git::Applied::Failed(steve_node_api::Error::new(
+                steve_node_api::Code::Invalid,
+                "unused",
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_blocks_acceptance_red_line_when_branch_has_unpushed_commits_without_pr() {
+        let gw = MockGateway::new(|_| {
+            Ok(r#"{"action":"approve","choice":"pass","confidence_pct":98,"reason":"ok","requires_owner_action":false,"is_design_tradeoff":false,"has_external_side_effect":false,"answered_by_goal":true}"#.into())
+        });
+        let f = seed_worker(gw.clone());
+        let proj_path = f._dir.path().join("repo").to_string_lossy().into_owned();
+        let proj = f
+            .store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "SteveRepo".into(),
+                    description: String::new(),
+                    device_id: "hub".into(),
+                    path: proj_path,
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                    remote_url: None,
+                    default_branch: None,
+                },
+            )
+            .unwrap();
+        f.core.set_node_git(Arc::new(FakeUnpushedNodeGit {
+            branch: "steve/st-redline".into(),
+            head_sha: "deadbeef1234567890".into(),
+            unpushed_commits: 2,
+        }));
+        let worker = DelegatedApprovalWorker::new(f.store.clone(), f.core.clone());
+
+        f.core
+            .store()
+            .settings_set(
+                "default",
+                json!({"accDefault": "manual"}).as_object().unwrap(),
+                "owner",
+            )
+            .unwrap();
+        let (item_id, sess_id) = create_item_with_session(&f.store, "acc_unpushed");
+        f.store
+            .items()
+            .patch(
+                &item_id,
+                &steve_store::ItemPatch {
+                    project_id: Some(Some(proj.id.clone())),
+                    branch: Some(Some("steve/st-redline".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sess = f.store.sessions().get(&sess_id).unwrap().unwrap();
+        f.core
+            .tool_deliver(
+                &sess,
+                "Implemented locally",
+                &[],
+                &[steve_core::Check {
+                    name: "cargo test".into(),
+                    passed: true,
+                    operated: false,
+                    scope: None,
+                }],
+                &[],
+            )
+            .unwrap();
+        f.store
+            .sessions()
+            .patch(
+                &sess_id,
+                &steve_store::SessionPatch {
+                    status: Some("idle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let d_acc = f
+            .store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.item_id.as_deref() == Some(&item_id) && d.kind == "accept")
+            .expect("manual accept decision");
+
+        assert_eq!(worker.run_once().await, 1);
+        assert_eq!(
+            gw.call_count(),
+            0,
+            "red-line unpushed check must block before calling model"
+        );
+        let item = f.store.items().get(&item_id).unwrap().unwrap();
+        assert_ne!(item.phase.as_str(), "closed");
+
+        let d_after = f.store.decisions().get(&d_acc.id).unwrap().unwrap();
+        assert_eq!(d_after.status, DecisionStatus::Open);
+
+        let recent = f
+            .store
+            .read(|r| delegated_approval::recent(r, "default", 10))
+            .unwrap();
+        let row = recent
+            .iter()
+            .find(|r| r.decision_id == d_acc.id)
+            .expect("ledger row");
+        assert_eq!(row.outcome, DelegatedApprovalOutcome::BlockedRedLine);
+        assert_eq!(row.rule_code.as_deref(), Some("unpushed_branch_without_pr"));
     }
 }

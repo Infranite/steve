@@ -131,6 +131,13 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "unpushed_commits": return t("views:decision.unpushedCommits", {
+      branch: prompt.branch,
+      count: prompt.unpushed_commits,
+      files: prompt.files_changed,
+      insertions: prompt.insertions,
+      deletions: prompt.deletions,
+    })
     case "project_node_access_alert": {
       const node = formatProjectNodeName(prompt.node_id, prompt.node_name)
       const reason = projectNodeAccessReasonText(prompt.reason)

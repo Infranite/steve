@@ -486,6 +486,7 @@ function choiceLabel(d: DecisionView) {
   }
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
   if (d.subject_type === "space") return (r.choice ?? r.answer) === "record_only" ? t("channels:ruleSuggestion.recordOnly") : t("channels:ruleSuggestion.keep")
+  if (d.subject_type === "unpushed_commits" && r.choice === "discard" && r.text) return t("core:choice.unpushedDiscard", { text: r.text })
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
@@ -1557,6 +1558,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   wf_run: OPTION_IDS.wf_run,
   project_node_access_alert: OPTION_IDS.project_node_access_alert,
   project_node_binding_proposal: OPTION_IDS.project_node_binding_proposal,
+  unpushed_commits: OPTION_IDS.unpushed_commits,
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {

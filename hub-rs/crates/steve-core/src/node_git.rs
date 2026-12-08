@@ -137,6 +137,29 @@ pub(crate) struct Want {
     pub branch: Option<String>,
 }
 
+/// Maximum commits fetched inside [`na::GitRead::BranchUnpushed`] for decision card formatting.
+pub(crate) const UNPUSHED_CARD_MAX_COMMITS: u32 = 5;
+
+/// Deterministic unpushed-commit and PR-check summary gathered from a Node for an item's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchUnpushedFacts {
+    pub branch: String,
+    pub branch_exists: bool,
+    pub head_sha: Option<String>,
+    pub has_remotes: bool,
+    pub unpushed_commits: u32,
+    pub landed_on_default: bool,
+    pub default_branch: Option<String>,
+    pub commits: Vec<na::CommitInfo>,
+    pub files_changed: u32,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub changed_files: Vec<String>,
+}
+
+pub(crate) type BranchUnpushedResult = std::result::Result<BranchUnpushedFacts, String>;
+pub(crate) type BranchUnpushedSlots = HashMap<String, (String, BranchUnpushedResult)>;
+
 /// What a gathering found in a git workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Seen {
@@ -151,6 +174,8 @@ pub(crate) struct Seen {
     pub changes: Option<bool>,
     /// The worktree has changes not committed (tracked or untracked), as `print` was taken.
     pub dirty: bool,
+    /// Deterministic unpushed-branch facts for `want.branch`, gathered in the same Node read.
+    pub branch_unpushed: Option<BranchUnpushedResult>,
 }
 
 /// A gathering's result: `Ok(None)` is no git checkout there; `Err` is can't tell now (the Node
@@ -207,22 +232,79 @@ where
     }
 }
 
-fn first_answer(f: &na::GitFacts) -> Option<&na::GitAnswer> {
-    f.reads.first().map(|r| &r.answer)
+fn parse_branch_unpushed_answer(branch: &str, f: &na::GitFacts) -> BranchUnpushedResult {
+    for r in &f.reads {
+        if let na::GitAnswer::BranchUnpushed {
+            branch_exists,
+            head_sha,
+            has_remotes,
+            unpushed_commits,
+            landed_on_default,
+            default_branch,
+            commits,
+            files_changed,
+            insertions,
+            deletions,
+            changed_files,
+        } = &r.answer
+        {
+            return Ok(BranchUnpushedFacts {
+                branch: branch.to_string(),
+                branch_exists: *branch_exists,
+                head_sha: head_sha.clone(),
+                has_remotes: *has_remotes,
+                unpushed_commits: *unpushed_commits,
+                landed_on_default: *landed_on_default,
+                default_branch: default_branch.clone(),
+                commits: commits.clone(),
+                files_changed: *files_changed,
+                insertions: *insertions,
+                deletions: *deletions,
+                changed_files: changed_files.clone(),
+            });
+        }
+    }
+    Err("Node returned unexpected answer to GitRead::BranchUnpushed".into())
+}
+
+async fn fetch_branch_unpushed_for_project(
+    port: &dyn NodeGit,
+    project_id: &str,
+    branch: &str,
+) -> BranchUnpushedResult {
+    let ask = Ask {
+        refs: vec![],
+        ranges: vec![],
+        fetch: false,
+        reads: vec![na::GitRead::BranchUnpushed {
+            branch: branch.to_string(),
+            max_commits: UNPUSHED_CARD_MAX_COMMITS,
+        }],
+        heads_only: true,
+    };
+    match port.project_facts(project_id, ask).await {
+        Ok(f) => parse_branch_unpushed_answer(branch, &f),
+        Err(e) => Err(e.safe_detail),
+    }
 }
 
 /// Gathers `want` for `item` through `port`.
 pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gathered {
     let mut refs = vec!["main".to_string()];
+    let mut reads = vec![na::GitRead::Fingerprint];
     if let Some(b) = &want.branch {
         refs.push(format!("refs/heads/{b}"));
+        reads.push(na::GitRead::BranchUnpushed {
+            branch: b.clone(),
+            max_commits: UNPUSHED_CARD_MAX_COMMITS,
+        });
     }
     let f = match port
         .facts(
             item,
             Ask {
                 refs,
-                reads: vec![na::GitRead::Fingerprint],
+                reads,
                 ..Default::default()
             },
         )
@@ -233,7 +315,14 @@ pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gather
         Err(e) if e.code == na::Code::Invalid => return Ok(None),
         Err(e) => return Err(e.safe_detail),
     };
-    let Some(na::GitAnswer::Fingerprint { tree, own }) = first_answer(&f) else {
+    let branch_unpushed = want
+        .branch
+        .as_deref()
+        .map(|b| parse_branch_unpushed_answer(b, &f));
+    let Some((tree, own)) = f.reads.iter().find_map(|r| match &r.answer {
+        na::GitAnswer::Fingerprint { tree, own } => Some((tree, own)),
+        _ => None,
+    }) else {
         return Err("the Node gave no fingerprint".into());
     };
     let print = match own {
@@ -249,6 +338,7 @@ pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gather
         moved,
         changes,
         dirty: f.dirty,
+        branch_unpushed,
     }))
 }
 
@@ -480,31 +570,61 @@ impl Core {
 
     /// Gathers an item's facts now, before a critical section that decides on them (a delivery
     /// freezing its result, a publish, an answered card). Never under the lock: the caller holds
-    /// none. Nothing for an item that is not on a Node.
+    /// none. When the item has no direct Node checkout, falls back to project-level `BranchUnpushed`.
     pub(crate) fn git_before(&self, item: &str) {
-        let Some((port, ask, want, deadline)) = self.prepare_git_before(item) else {
+        let Some(port) = self.node_git() else {
             return;
         };
-        let mut guard = GitBeforeGuard::new(self.clone(), item.to_string(), ask);
-        let item_owned = item.to_string();
-        let want_for_rpc = want.clone();
-        let Some(got) = block_on(async move {
-            match tokio::time::timeout(deadline, gather(&*port, &item_owned, want_for_rpc)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tracing::warn!(
-                        item = %item_owned,
-                        timeout_ms = deadline.as_millis() as u64,
-                        "node git_before timed out"
-                    );
-                    Err("timed out".into())
+        let mut need_project_fallback = !port.on_node(item);
+        if !need_project_fallback
+            && let Some((_, ask, want, deadline)) = self.prepare_git_before(item)
+        {
+            let mut guard = GitBeforeGuard::new(self.clone(), item.to_string(), ask);
+            let item_owned = item.to_string();
+            let want_for_rpc = want.clone();
+            let Some(got) = block_on(async move {
+                match tokio::time::timeout(deadline, gather(&*port, &item_owned, want_for_rpc))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::warn!(
+                            item = %item_owned,
+                            timeout_ms = deadline.as_millis() as u64,
+                            "node git_before timed out"
+                        );
+                        Err("timed out".into())
+                    }
                 }
+            }) else {
+                return;
+            };
+            if matches!(got, Ok(None)) {
+                need_project_fallback = true;
             }
-        }) else {
-            return;
-        };
-        self.finish_git_before(item, ask, want, got);
-        guard.disarm();
+            self.finish_git_before(item, ask, want, got);
+            guard.disarm();
+        }
+        if need_project_fallback {
+            let Some((proj_port, project_id, branch, deadline)) =
+                self.prepare_branch_unpushed_for_project(item)
+            else {
+                return;
+            };
+            let proj_for_rpc = project_id.clone();
+            let branch_for_rpc = branch.clone();
+            let Some(res) = block_on(async move {
+                tokio::time::timeout(
+                    deadline,
+                    fetch_branch_unpushed_for_project(&*proj_port, &proj_for_rpc, &branch_for_rpc),
+                )
+                .await
+                .unwrap_or_else(|_| Err("timed out".into()))
+            }) else {
+                return;
+            };
+            self.finish_branch_unpushed_for_project(item, branch, res);
+        }
     }
 
     /// Native async counterpart to [`Self::git_before`] so async callers never invoke `block_on`
@@ -513,36 +633,76 @@ impl Core {
     pub async fn git_before_async(&self, item: &str) {
         let core = self.clone();
         let item_owned = item.to_string();
-        let Some((port, ask, want, deadline, mut guard)) = tokio::task::spawn_blocking(move || {
+        let prep = tokio::task::spawn_blocking(move || {
+            let port = core.node_git()?;
+            if !port.on_node(&item_owned) {
+                return Some(None);
+            }
             let (port, ask, want, deadline) = core.prepare_git_before(&item_owned)?;
             let guard = GitBeforeGuard::new(core, item_owned, ask);
-            Some((port, ask, want, deadline, guard))
+            Some(Some((port, ask, want, deadline, guard)))
         })
         .await
         .ok()
-        .flatten() else {
-            return;
-        };
-        let got = match tokio::time::timeout(deadline, gather(&*port, item, want.clone())).await {
-            Ok(res) => res,
-            Err(_) => {
-                tracing::warn!(
-                    item,
-                    timeout_ms = deadline.as_millis() as u64,
-                    "node git_before_async timed out"
-                );
-                Err("timed out".into())
+        .flatten();
+        let mut need_project_fallback = match prep {
+            Some(None) => true,
+            None => return,
+            Some(Some((port, ask, want, deadline, mut guard))) => {
+                let got = match tokio::time::timeout(deadline, gather(&*port, item, want.clone()))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::warn!(
+                            item,
+                            timeout_ms = deadline.as_millis() as u64,
+                            "node git_before_async timed out"
+                        );
+                        Err("timed out".into())
+                    }
+                };
+                let is_none = matches!(got, Ok(None));
+                let core = self.clone();
+                let item_owned = item.to_string();
+                let finished = tokio::task::spawn_blocking(move || {
+                    core.finish_git_before(&item_owned, ask, want, got);
+                })
+                .await
+                .is_ok();
+                if finished {
+                    guard.disarm();
+                }
+                is_none
             }
         };
-        let core = self.clone();
-        let item_owned = item.to_string();
-        let finished = tokio::task::spawn_blocking(move || {
-            core.finish_git_before(&item_owned, ask, want, got);
-        })
-        .await
-        .is_ok();
-        if finished {
-            guard.disarm();
+        if need_project_fallback {
+            let core = self.clone();
+            let item_owned = item.to_string();
+            let Some((port, project_id, branch, deadline)) =
+                tokio::task::spawn_blocking(move || {
+                    core.prepare_branch_unpushed_for_project(&item_owned)
+                })
+                .await
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            need_project_fallback = false;
+            let _ = need_project_fallback;
+            let res = tokio::time::timeout(
+                deadline,
+                fetch_branch_unpushed_for_project(&*port, &project_id, &branch),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed out".into()));
+            let core = self.clone();
+            let item_owned = item.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                core.finish_branch_unpushed_for_project(&item_owned, branch, res);
+            })
+            .await;
         }
     }
 
@@ -684,6 +844,40 @@ impl Core {
         }
     }
 
+    fn prepare_branch_unpushed_for_project(
+        &self,
+        item: &str,
+    ) -> Option<(Arc<dyn NodeGit>, String, String, Duration)> {
+        let port = self.node_git()?;
+        let deadline = self.git_gather_timeout();
+        let t = self.tx();
+        let i = t.db().item(item).ok()??;
+        let branch = i
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())?;
+        let p = t.db().project(i.project_id.as_deref()).ok()??;
+        if p.kind != "git" {
+            return None;
+        }
+        Some((port, p.id, branch.to_string(), deadline))
+    }
+
+    fn finish_branch_unpushed_for_project(
+        &self,
+        item: &str,
+        branch: String,
+        res: BranchUnpushedResult,
+    ) {
+        let mut t = self.tx();
+        if let Some(slot) = t.st.git.get_mut(item) {
+            slot.last = None;
+            slot.fresh = false;
+        }
+        t.st.branch_unpushed.insert(item.into(), (branch, res));
+    }
+
     fn finish_git_before(&self, item: &str, ask: u64, want: Want, got: Gathered) {
         let mut t = self.tx();
         let s = t.st.git.entry(item.into()).or_default();
@@ -692,6 +886,10 @@ impl Core {
         }
         /* only the newest ask makes them fresh; a gathering of an older one still running stays */
         if s.asked == ask {
+            if matches!(got, Ok(Some(ref seen)) if seen.branch_unpushed.is_some()) {
+                t.st.branch_unpushed.remove(item);
+            }
+            let s = t.st.git.entry(item.into()).or_default();
             s.last = Some((want, got));
             s.fresh = true;
         }
@@ -760,6 +958,44 @@ impl Tx<'_> {
                 s.asked += 1;
             }
         }
+        self.st.branch_unpushed.remove(item);
+    }
+
+    pub(crate) fn branch_unpushed_seen<'a>(
+        &'a self,
+        item: &Item,
+        seen: Option<&'a Seen>,
+    ) -> Option<std::result::Result<&'a BranchUnpushedFacts, &'a str>> {
+        let want_branch = item
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        if let Some(res) = seen.and_then(|s| s.branch_unpushed.as_ref())
+            && seen.and_then(|s| s.want.branch.as_deref()) == want_branch
+        {
+            return Some(res.as_ref().map_err(String::as_str));
+        }
+        if let Some(slot) = self.st.git.get(&item.id)
+            && let Some((want, got)) = &slot.last
+            && want.branch.as_deref() == want_branch
+        {
+            match got {
+                Ok(Some(s)) => {
+                    if let Some(res) = s.branch_unpushed.as_ref() {
+                        return Some(res.as_ref().map_err(String::as_str));
+                    }
+                }
+                Err(e) => return Some(Err(e.as_str())),
+                Ok(None) => {}
+            }
+        }
+        if let Some((b, res)) = self.st.branch_unpushed.get(&item.id)
+            && Some(b.as_str()) == want_branch
+        {
+            return Some(res.as_ref().map_err(String::as_str));
+        }
+        None
     }
 
     /// Starts a gathering for `i` (one at a time; one asked for while it runs runs after it).

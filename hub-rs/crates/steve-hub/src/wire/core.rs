@@ -1582,6 +1582,14 @@ impl CoreDomain {
         let r = self.core.disk_report_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let r = self
+            .core
+            .closed_unsubmitted_report_async()
+            .await
+            .map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
         let r = self.core.reclaim_workspaces_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
