@@ -501,3 +501,46 @@ fn one_brief_per_member_and_day() {
     e.round(local(2027, 2, 3, 8, 45));
     assert_eq!(e.notes().len(), 1);
 }
+
+#[test]
+fn morning_brief_includes_steve_working_on_section() {
+    let e = env();
+    let goal_id = e.add(ME, "Publish release pipeline", |t| {
+        t.kind = "goal";
+        t.assignee = steve_types::TodoAssignee::Steve;
+    });
+    e.e.store()
+        .write(|tx| {
+            todo::create(
+                tx,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Run canary smoke tests",
+                    kind: "todo",
+                    parent: Some(&goal_id),
+                    assignee: steve_types::TodoAssignee::Steve,
+                    source: "you",
+                    writer: ME,
+                    ..Default::default()
+                },
+                now(),
+            )
+        })
+        .unwrap();
+
+    let body =
+        e.e.store()
+            .read(|c| {
+                let zone = todo::Zone::for_user(c, WS, Some(ME))?;
+                let agenda = brief::day_agenda(c, WS, ME, zone, now())?;
+                assert_eq!(agenda.steve_goals.len(), 1);
+                assert_eq!(agenda.steve_goals[0].total, 1);
+                assert!(agenda.goals.is_empty());
+                Ok::<_, steve_store::StoreError>(brief::render(&agenda))
+            })
+            .unwrap();
+
+    assert!(body.contains("Steve 在推进") || body.contains("Steve is working on"));
+    assert!(body.contains("Publish release pipeline · 0/1"));
+}

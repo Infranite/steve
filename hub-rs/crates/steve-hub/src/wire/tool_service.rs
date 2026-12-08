@@ -274,6 +274,7 @@ pub(super) async fn call_research_builtin(
         bot_id: "steve".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     };
     match target {
         steve_knowledge::steward::LIST => {

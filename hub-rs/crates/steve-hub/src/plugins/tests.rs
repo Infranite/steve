@@ -8202,6 +8202,7 @@ async fn preauthorized_plugin_install_runs_directly_leaves_trace_and_toggling_of
         bot_id: "steve".into(),
         item_id: Some(item_id.clone()),
         session_id: Some("ses_plug".into()),
+        turn_cause: Default::default(),
     };
 
     // 1. Default policy (plugin_install = true): installs directly without opening any card and
@@ -8525,6 +8526,7 @@ async fn plugin_install_effects_recover_interrupted_running_on_restart_and_cap_r
         bot_id: "steve".into(),
         item_id: Some(item_id.clone()),
         session_id: Some("ses_plug_rec".into()),
+        turn_cause: Default::default(),
     };
 
     // 1. Simulate a Hub crash mid-install (`state = "running"`, 0ms elapsed) and verify immediate
@@ -8739,6 +8741,7 @@ async fn preauthorized_plugin_install_blocks_silent_downgrade_and_hardens_decisi
         bot_id: "steve".into(),
         item_id: Some(item_id.clone()),
         session_id: Some("ses_downgrade".into()),
+        turn_cause: Default::default(),
     };
 
     // 1. Fresh install 0.1.0 and forward upgrade to 0.2.0 both succeed under pre-authorization.

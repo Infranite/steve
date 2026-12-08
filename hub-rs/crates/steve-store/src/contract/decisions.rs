@@ -363,6 +363,13 @@ impl DecisionRows<'_, W<'_>> {
         }
         let d = crate::repo::must(self.get(&id)?)?;
         emit(self.0, &d);
+        crate::goals::maybe_emit_decision_watch(
+            self.0,
+            &d.workspace_id,
+            &d.id,
+            d.item_id.as_deref(),
+            true,
+        )?;
         self.0
             .diagnostic(crate::diagnostics::decision_event(&d, "created", None));
         record_transition("created", started.elapsed().as_secs_f64());
@@ -553,6 +560,13 @@ impl DecisionRows<'_, W<'_>> {
                 Some(decision.status.as_str()),
             ));
             emit(self.0, &d);
+            crate::goals::maybe_emit_decision_watch(
+                self.0,
+                &d.workspace_id,
+                &d.id,
+                d.item_id.as_deref(),
+                reopening,
+            )?;
             record_transition(operation, started.elapsed().as_secs_f64());
         }
         Ok(n > 0)

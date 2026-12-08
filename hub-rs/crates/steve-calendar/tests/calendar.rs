@@ -546,6 +546,7 @@ async fn cursor_changes_one_meeting_in_two_calendars_settings_and_tools() {
         bot_id: "agent".into(),
         item_id: None,
         session_id: Some("s1".into()),
+        ..Default::default()
     };
     let out: Value = serde_json::from_str(
         &tools::call(
@@ -1935,6 +1936,7 @@ async fn paused_source_keeps_19_calendars_and_events_read_only_and_resumes_immed
         bot_id: "agent".into(),
         item_id: None,
         session_id: Some("s_paused".into()),
+        ..Default::default()
     };
     let tool_ev: Value = serde_json::from_str(
         &tools::call(&h.cal, &cx, tools::GET, &json!({"event": sample_ev_id}))
@@ -2130,6 +2132,7 @@ async fn call_scoped_isolates_connections_and_rejects_other_people() {
         bot_id: "steve".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     };
     let scope_a = tools::CalendarReadScope {
         allowed_connections: Some(std::collections::HashSet::from([conn_a.clone()])),

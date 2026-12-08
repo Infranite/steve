@@ -120,7 +120,7 @@ pub fn handles(name: &str) -> bool {
 }
 
 /// The session a tool call comes from, resolved by steve-mcp from the bearer token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpCx {
     pub ws: String,
     /// Authenticated execution principal: a live member id, or `svc:<workspace>` for service work.
@@ -130,6 +130,7 @@ pub struct McpCx {
     pub bot_id: String,
     pub item_id: Option<String>,
     pub session_id: Option<String>,
+    pub turn_cause: steve_types::TurnCause,
 }
 
 /// Runs one tool. `Ok` is the result text, `Err` the `isError` text (the same convention as steve-mcp's

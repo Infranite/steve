@@ -1280,10 +1280,11 @@ impl GitHub {
                 "PR requires at least one completed check with conclusion `success` before pre-authorized merge",
             ));
         }
+        let effective_base = live_pr_base_ref(&live_pr.body, &pr.base_ref);
         let required = crate::ci_triage::effective_required_checks(
             &r.poll_state,
             &Settings::of(&r.settings).required_checks,
-            &pr.base_ref,
+            effective_base,
         );
         let missing_required: Vec<&str> = required
             .iter()
@@ -2057,18 +2058,22 @@ pub(crate) fn merge_ready(pr: &PrRow) -> bool {
         && pr.mergeable.as_deref() == Some("clean")
 }
 
+/// Picks a non-empty, validated `base.ref` from a live GitHub pull-request response, falling back
+/// to the locally cached base branch when absent or invalid.
+fn live_pr_base_ref<'a>(body: &'a Value, fallback: &'a str) -> &'a str {
+    body["base"]["ref"]
+        .as_str()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && steve_types::validate_git_branch_name(b).is_ok())
+        .unwrap_or(fallback)
+}
+
 /// Merges only the head shown when the owner opened the approval.
 struct PrMergeDecisions(Slot);
 
 impl DecisionHandler for PrMergeDecisions {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
         let gh = self.0.need()?;
-        let pr = steve_store::github::pr_get(tx, &d.subject_id)?
-            .filter(|p| p.workspace_id == cx.ws)
-            .ok_or_else(|| ApiError::not_found("PR"))?;
-        if pr.state != "open" {
-            return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
-        }
         if cx.choice != "yes" && cx.choice != "no" {
             return Err(ApiError::invalid("choice"));
         }
@@ -2077,21 +2082,29 @@ impl DecisionHandler for PrMergeDecisions {
                 "only the owner can answer a pull request merge card",
             ));
         }
-        if pr.item_id != d.item_id {
-            return Err(ApiError::conflict("pull request association changed"));
-        }
+        let pr =
+            steve_store::github::pr_get(tx, &d.subject_id)?.filter(|p| p.workspace_id == cx.ws);
         if cx.choice == "yes" {
+            let pr = pr.as_ref().ok_or_else(|| ApiError::not_found("PR"))?;
+            if pr.state != "open" {
+                return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
+            }
+            if pr.item_id != d.item_id {
+                return Err(ApiError::conflict("pull request association changed"));
+            }
             if let Some(item) = d.item_id.as_deref()
                 && steve_store::item_repo::open_cycle(tx, cx.ws, item)?.is_none()
             {
                 return Err(ApiError::conflict("item cycle is closed"));
             }
-            if !merge_ready(&pr) || pr.head_sha != d.draft {
+            if !merge_ready(pr) || pr.head_sha != d.draft {
                 return Err(ApiError::conflict(steve_i18n::t!("github.pr.new_commits")));
             }
         }
         let mut out = choice_result(cx);
-        out["sha"] = json!(pr.head_sha);
+        if let Some(pr) = pr.as_ref() {
+            out["sha"] = json!(pr.head_sha);
+        }
         if cx.choice == "yes" || d.session_id.is_some() {
             effects::queue(tx, &gh, cx.ws, &d.id, effects::MERGE)?;
         }
@@ -2588,5 +2601,30 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[test]
+    fn live_pr_base_ref_prefers_valid_live_base_and_falls_back() {
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "release/v2" } }), "main"),
+            "release/v2"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "  main  " } }), "dev"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "" } }), "main"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "origin/main" } }), "main"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "bad..ref" } }), "main"),
+            "main"
+        );
+        assert_eq!(live_pr_base_ref(&json!({}), "main"), "main");
     }
 }

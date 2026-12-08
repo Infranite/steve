@@ -114,16 +114,22 @@ fn compatible(
 }
 
 /// Enforce Project <-> Node binding rules for one execution Node.
-/// Only `status = 'active'` bindings are eligible; on `"local"`, directory mode requires a valid
-/// absolute path; remote checkout preparation lands in a follow-up PR and fails closed here so a
-/// project item never silently falls back to Scratch or `"local"`.
+/// Only `status = 'active'` bindings are eligible:
+/// - `directory` requires a valid path (`root_id` on `"local"`, `remote_dir_root_path` on remote Nodes).
+/// - `remote_git` requires a non-empty `projects.remote_url`, and when `check_caps` is set, fails
+///   closed unless the Node advertises [`steve_node_api::Capabilities::supports_remote_git_workspace`]
+///   (returning [`Reason::Pending`] while a remote Node's capabilities are not yet known).
+#[allow(clippy::too_many_arguments)]
 fn project_binding_blocker(
     c: &mut impl Read,
     ws: &str,
     project_id: &str,
     archived: bool,
     project_ws: &str,
+    remote_url: Option<&str>,
     node: &str,
+    node_caps: Option<&steve_node_api::Capabilities>,
+    check_caps: bool,
 ) -> steve_store::Result<Option<Reason>> {
     if archived || project_ws != ws {
         return Ok(Some(Reason::Project));
@@ -131,33 +137,54 @@ fn project_binding_blocker(
     let Some(binding) = steve_store::projects::active_binding(c, ws, project_id, node)? else {
         return Ok(Some(Reason::ProjectNodeUnbound));
     };
-    if node == "local" {
-        let valid_local = binding.mode == steve_types::ProjectNodeBindingMode::Directory
-            && binding
-                .path
-                .as_deref()
-                .is_some_and(|p| node_binding::root_id(std::path::Path::new(p)).is_some());
-        if !valid_local {
-            return Ok(Some(Reason::Project));
+    match binding.mode {
+        steve_types::ProjectNodeBindingMode::Directory => {
+            let valid = binding.path.as_deref().is_some_and(|p| {
+                if node == "local" {
+                    node_binding::root_id(std::path::Path::new(p)).is_some()
+                } else {
+                    node_binding::remote_dir_root_path(p).is_some()
+                }
+            });
+            if !valid {
+                return Ok(Some(Reason::Project));
+            }
         }
-    } else {
-        // Remote project checkout preparation lands in PR 4; fail closed instead of running in Scratch.
-        return Ok(Some(Reason::Project));
+        steve_types::ProjectNodeBindingMode::RemoteGit => {
+            if remote_url.map(str::trim).is_none_or(str::is_empty) {
+                return Ok(Some(Reason::Project));
+            }
+            if check_caps {
+                match node_caps {
+                    Some(caps) if caps.supports_remote_git_workspace() => {}
+                    Some(_) => return Ok(Some(Reason::Project)),
+                    None if node != "local" => return Ok(Some(Reason::Pending)),
+                    None => {}
+                }
+            }
+        }
     }
     Ok(None)
 }
 
 /// Public read-only eligibility helper mirroring [`project_binding_blocker`] so dispatch prompts
 /// and `steve_nodes_list` only advertise `(project, node)` pairs that execution can actually run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn can_execute_project_binding(
     c: &mut impl Read,
     ws: &str,
     project_id: &str,
     archived: bool,
     project_ws: &str,
+    remote_url: Option<&str>,
     node: &str,
+    node_caps: Option<&steve_node_api::Capabilities>,
+    check_caps: bool,
 ) -> steve_store::Result<bool> {
-    Ok(project_binding_blocker(c, ws, project_id, archived, project_ws, node)?.is_none())
+    Ok(project_binding_blocker(
+        c, ws, project_id, archived, project_ws, remote_url, node, node_caps, check_caps,
+    )?
+    .is_none())
 }
 
 /// Structural constraints shared by preflight and the binding transaction: authorization, the
@@ -176,7 +203,17 @@ fn node_blocker(
         let Some(proj) = steve_store::projects::project(c, ws, &pid)? else {
             return Ok(Some(Reason::Project));
         };
-        if let Some(reason) = project_binding_blocker(c, ws, &pid, proj.archived, ws, node)? {
+        if let Some(reason) = project_binding_blocker(
+            c,
+            ws,
+            &pid,
+            proj.archived,
+            ws,
+            proj.remote_url.as_deref(),
+            node,
+            None,
+            false,
+        )? {
             return Ok(Some(reason));
         }
     }
@@ -520,6 +557,20 @@ impl RoutedRuntime {
         })
     }
 
+    /// Cached live capabilities for `node` (`local` or a connected paired remote Node), if known.
+    pub(crate) fn node_capabilities(&self, node: &str) -> Option<steve_node_api::Capabilities> {
+        if node == "local" {
+            return self
+                .node
+                .as_ref()
+                .and_then(|n| n.node().cached_capabilities());
+        }
+        let id = NodeId::new(node).ok()?;
+        let remote = self.fleet.as_ref()?.remote(&id);
+        remote.generation()?;
+        remote.cached_capabilities()
+    }
+
     pub(super) fn assess_node(
         &self,
         ws: &str,
@@ -534,12 +585,27 @@ impl RoutedRuntime {
         if node != "local" && !self.store.read(|r| node_binding::node_takes(r, node, ws))? {
             return Ok(Some(Reason::Unauthorized));
         }
-        if let Some(p) = project
-            && let Some(reason) = self.store.read(|r| {
-                project_binding_blocker(r, ws, &p.id, p.archived, &p.workspace_id, node)
-            })?
-        {
-            return Ok(Some(reason));
+        if let Some(p) = project {
+            let caps = self.node_capabilities(node);
+            if let Some(reason) = self.store.read(|r| {
+                project_binding_blocker(
+                    r,
+                    ws,
+                    &p.id,
+                    p.archived,
+                    &p.workspace_id,
+                    p.remote_url.as_deref(),
+                    node,
+                    caps.as_ref(),
+                    true,
+                )
+            })? {
+                // Do not mask an offline remote Node as `Pending` simply because live
+                // capabilities are unavailable while disconnected; let `self.report` classify Offline.
+                if reason != Reason::Pending || self.dispatch_probe_target(node).is_some() {
+                    return Ok(Some(reason));
+                }
+            }
         }
         let reason = self.report(node, choice, Some(mode)).0;
         // The Hub supervises its own Node. While its coordinator catches up, a binding is
@@ -756,15 +822,22 @@ impl RoutedRuntime {
                         .map_err(|_| Reason::Local)
                 })
             } else {
-                node_binding::scoped_remote_plan(&self.store, session, mode.as_deref())
-                    .ok_or(Reason::Project)
-                    .and_then(|plan| {
-                        NodeId::new((*node).clone())
-                            .ok()
-                            .and_then(|id| self.fleet.as_ref()?.start(&id))
-                            .map(|rt| (rt, plan))
-                            .ok_or(Reason::Offline)
-                    })
+                let caps = self.node_capabilities(node);
+                node_binding::remote_plan(
+                    &self.store,
+                    node,
+                    session,
+                    mode.as_deref(),
+                    caps.as_ref(),
+                )
+                .map_err(|_| Reason::Project)
+                .and_then(|plan| {
+                    NodeId::new((*node).clone())
+                        .ok()
+                        .and_then(|id| self.fleet.as_ref()?.start(&id))
+                        .map(|rt| (rt, plan))
+                        .ok_or(Reason::Offline)
+                })
             };
             let (rt, plan) = match planned {
                 Ok(p) => p,
@@ -1142,6 +1215,124 @@ mod tests {
         assert_eq!(paused.1, NodeBotEligibilityReason::Paused);
         assert_eq!(paused.4, NodeBotEligibilityAction::ResumeNode);
         assert_eq!(paused.5.as_deref(), Some("nod_remote"));
+    }
+
+    #[test]
+    fn offline_remote_node_with_remote_git_binding_reports_offline_not_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
+                .unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_users_and_workspace_members(
+            &store, "me", "me",
+        )
+        .unwrap();
+        store
+            .write::<_, StoreError>(|tx| {
+                let code = "pair-nod_remote";
+                steve_store::nodes::create_pairing_as(tx, code, "me", 1, 9999, true)?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    code,
+                    &steve_store::nodes::NewNode {
+                        node_id: "nod_remote",
+                        name: "RemoteBox",
+                        pubkey: &[3u8; 32],
+                        fingerprint: "nod_remote",
+                    },
+                    2,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let proj = store
+            .projects()
+            .create(
+                steve_store::WS,
+                &steve_store::NewProject {
+                    name: "PortableGit".into(),
+                    path: String::new(),
+                    kind: "git".into(),
+                    device_id: String::new(),
+                    worktree: true,
+                    remote_url: Some("https://github.com/org/portable.git".into()),
+                    default_branch: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .write::<_, StoreError>(|w| {
+                steve_store::projects::upsert_binding(
+                    w,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &proj.id,
+                        workspace_id: steve_store::WS,
+                        node_id: "nod_remote",
+                        status: steve_types::ProjectNodeBindingStatus::Active,
+                        mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                        path: None,
+                        access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: Some(100),
+                        next_check_at: Some(10_000),
+                        proposed_by: None,
+                        proposed_reason: None,
+                        decision_id: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let bot = store
+            .bots()
+            .create(
+                steve_store::WS,
+                &steve_store::NewBot {
+                    name: "RemoteDev".into(),
+                    harness: "claude-code".into(),
+                    default_project: Some(proj.id.clone()),
+                    ..Default::default()
+                },
+                "me",
+            )
+            .unwrap()
+            .unwrap();
+        let host = std::sync::Arc::new(super::super::core::HubHost {
+            store: store.clone(),
+            data_dir: dir.path().to_path_buf(),
+            core: Default::default(),
+            flow: Default::default(),
+            approval: Default::default(),
+            local_node: Default::default(),
+        });
+        let routed = super::super::core::RoutedRuntime {
+            node: None,
+            fleet: None,
+            store: store.clone(),
+            host,
+            workspaces: super::super::workspaces::Workspaces::new(store, None, None, vec![]),
+            worktrees: None,
+            dispatch_harnesses: None,
+        };
+        let choice = HarnessChoice {
+            harness: "claude-code".into(),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(
+            routed
+                .assess_node(steve_store::WS, Some(&proj), "nod_remote", &choice, "ask")
+                .unwrap(),
+            Some(Reason::Offline)
+        );
+        let view = routed
+            .node_dispatch(steve_store::WS, "me", "nod_remote")
+            .unwrap();
+        let row = view.bots.iter().find(|b| b.bot_id == bot.id).unwrap();
+        assert_eq!(row.reason_code, NodeBotEligibilityReason::NodeOffline);
     }
 }
 

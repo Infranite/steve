@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::contract::decisions::{DecisionChange, DecisionRows};
-use crate::{Read, Result, StoreError, W, now};
+use crate::{NewProject, Project, ProjectPatch, Read, Release, Result, StoreError, W, now, uid};
 use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde_json::json;
 use steve_types::{
@@ -83,6 +83,499 @@ pub struct UpsertProjectNodeBinding<'a> {
     pub proposed_by: Option<&'a str>,
     pub proposed_reason: Option<&'a str>,
     pub decision_id: Option<&'a str>,
+}
+
+const PROJECT_COLUMNS: [&str; 17] = [
+    "id",
+    "workspace_id",
+    "name",
+    "description",
+    "device_id",
+    "path",
+    "kind",
+    "worktree",
+    "default_bot",
+    "release",
+    "archived",
+    "created",
+    "updated",
+    "remote_url",
+    "default_branch",
+    "review_skill_id",
+    "pre_merge_checks",
+];
+
+fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
+    let release_raw: Option<String> = r.get(9)?;
+    let release = match release_raw.as_deref() {
+        None | Some("") => None,
+        Some(raw) => serde_json::from_str::<Option<Release>>(raw)?,
+    };
+    let pre_merge_raw: Option<String> = r.get(16)?;
+    let pre_merge_checks = match pre_merge_raw.as_deref().map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+            StoreError::Storage(format!("corrupt project pre_merge_checks JSON: {e}"))
+        })?,
+    };
+    Ok(Project {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        name: r.get(2)?,
+        description: r.get(3)?,
+        device_id: r.get(4)?,
+        path: r.get(5)?,
+        kind: r.get(6)?,
+        worktree: r.get::<i64>(7)? != 0,
+        default_bot: r.get(8)?,
+        release,
+        archived: r.get::<i64>(10)? != 0,
+        created: r.get(11)?,
+        updated: r.get(12)?,
+        remote_url: r.get(13)?,
+        default_branch: r.get(14)?,
+        review_skill_id: r.get(15)?,
+        pre_merge_checks,
+    })
+}
+
+/// Fetch one full [`Project`] row inside the caller's transaction or read snapshot.
+pub fn get(c: &mut impl Read, id: &str) -> Result<Option<Project>> {
+    c.one(
+        Query::select()
+            .columns(PROJECT_COLUMNS)
+            .from("projects")
+            .and_where(Expr::col("id").eq(id)),
+        project_from_row,
+    )
+}
+
+/// Create a project and its initial `active` `directory` binding (when `path` and `device_id`
+/// specify a checkout) inside the caller's write transaction, emitting `ConfigEvent::Project`.
+pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
+    let (id, t) = (uid("prj"), now());
+    let release = p.release.as_ref().map(crate::repo::to_json).transpose()?;
+    let remote_url = p
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_branch = p
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let review_skill_id = p
+        .review_skill_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pre_merge_checks = crate::repo::to_json(&p.pre_merge_checks)?;
+    w.exec(
+        Query::insert()
+            .into_table("projects")
+            .columns([
+                "id",
+                "workspace_id",
+                "name",
+                "description",
+                "device_id",
+                "path",
+                "kind",
+                "worktree",
+                "default_bot",
+                "release",
+                "remote_url",
+                "default_branch",
+                "review_skill_id",
+                "pre_merge_checks",
+                "created",
+                "updated",
+            ])
+            .values_panic([
+                id.as_str().into(),
+                ws.into(),
+                p.name.as_str().into(),
+                p.description.as_str().into(),
+                p.device_id.as_str().into(),
+                p.path.as_str().into(),
+                p.kind.as_str().into(),
+                i64::from(p.worktree).into(),
+                p.default_bot.as_deref().into(),
+                release.as_deref().into(),
+                remote_url.into(),
+                default_branch.into(),
+                review_skill_id.into(),
+                pre_merge_checks.as_str().into(),
+                t.into(),
+                t.into(),
+            ]),
+    )?;
+    if !p.path.is_empty()
+        && let Some(node_id) = crate::types::project_checkout_node(&p.device_id)
+    {
+        w.exec(
+            Query::insert()
+                .into_table("project_node_bindings")
+                .columns([
+                    "project_id",
+                    "workspace_id",
+                    "node_id",
+                    "status",
+                    "mode",
+                    "path",
+                    "access_status",
+                    "created",
+                    "updated",
+                ])
+                .values_panic([
+                    id.as_str().into(),
+                    ws.into(),
+                    node_id.into(),
+                    ProjectNodeBindingStatus::Active.as_str().into(),
+                    ProjectNodeBindingMode::Directory.as_str().into(),
+                    p.path.as_str().into(),
+                    ProjectNodeAccessStatus::Unknown.as_str().into(),
+                    t.into(),
+                    t.into(),
+                ]),
+        )?;
+    }
+    let created =
+        get(w, &id)?.ok_or_else(|| StoreError::Storage("project missing after create".into()))?;
+    w.emit(ConfigEvent::Project {
+        ws: ws.into(),
+        id: id.into(),
+    });
+    Ok(created)
+}
+
+/// Apply `p` to project `id` inside the caller's single SQL write transaction, recording the
+/// revision row, synchronizing checkout bindings, superseding open decisions when archived or
+/// cleared, invalidating `remote_git` bindings when target changes, and emitting
+/// `ConfigEvent::Project`.
+pub fn patch_in(w: &mut W<'_>, id: &str, p: &ProjectPatch, author: &str) -> Result<Project> {
+    let cur = get(w, id)?.ok_or(StoreError::NotFound("没有这个项目"))?;
+    let release: Option<Option<String>> = match &p.release {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(r)) => Some(Some(crate::repo::to_json(r)?)),
+    };
+    let trimmed_opt = |v: &Option<Option<String>>| -> Option<Option<String>> {
+        v.as_ref().map(|inner| {
+            inner
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let remote_url = trimmed_opt(&p.remote_url);
+    let default_branch = trimmed_opt(&p.default_branch);
+    let review_skill_id = trimmed_opt(&p.review_skill_id);
+    let pre_merge_checks = p
+        .pre_merge_checks
+        .as_ref()
+        .map(crate::repo::to_json)
+        .transpose()?;
+    let ts = now();
+    let mut upd = Query::update();
+    upd.table("projects");
+    let mut has_changes = false;
+    if let Some(v) = &p.name {
+        upd.value("name", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = &p.description {
+        upd.value("description", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = &p.device_id {
+        upd.value("device_id", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = &p.path {
+        upd.value("path", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = &p.kind {
+        upd.value("kind", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = p.worktree {
+        upd.value("worktree", i64::from(v));
+        has_changes = true;
+    }
+    if let Some(v) = &p.default_bot {
+        upd.value("default_bot", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &release {
+        upd.value("release", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = p.archived {
+        upd.value("archived", i64::from(v));
+        has_changes = true;
+    }
+    if let Some(v) = &remote_url {
+        upd.value("remote_url", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &default_branch {
+        upd.value("default_branch", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &review_skill_id {
+        upd.value("review_skill_id", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &pre_merge_checks {
+        upd.value("pre_merge_checks", v.as_str());
+        has_changes = true;
+    }
+    let mut cleared_node_id: Option<String> = None;
+    if has_changes {
+        upd.value("updated", ts).and_where(Expr::col("id").eq(id));
+        w.exec(&upd)?;
+        if let Some(new_path) = p.path.as_deref()
+            && let Some(node_id) = crate::types::project_checkout_node(
+                p.device_id.as_deref().unwrap_or(&cur.device_id),
+            )
+        {
+            if new_path.is_empty() {
+                w.exec(
+                    Query::delete()
+                        .from_table("project_node_bindings")
+                        .and_where(Expr::col("project_id").eq(id))
+                        .and_where(Expr::col("node_id").eq(node_id))
+                        .and_where(
+                            Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()),
+                        ),
+                )?;
+                cleared_node_id = Some(node_id.to_owned());
+            } else {
+                w.exec(
+                    Query::update()
+                        .table("project_node_bindings")
+                        .value("path", new_path)
+                        .value("updated", ts)
+                        .and_where(Expr::col("project_id").eq(id))
+                        .and_where(Expr::col("node_id").eq(node_id))
+                        .and_where(
+                            Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()),
+                        ),
+                )?;
+            }
+        }
+    }
+    let rev_stmt =
+        crate::contract::audit::revision_statement(&cur.workspace_id, "project", id, 0, p, author)?;
+    w.exec(&rev_stmt)?;
+    let updated =
+        get(w, id)?.ok_or_else(|| StoreError::Storage("project missing after patch".into()))?;
+    if let Some(node_id) = cleared_node_id.as_deref() {
+        supersede_binding_decisions(
+            w,
+            &cur.workspace_id,
+            id,
+            node_id,
+            None,
+            "project_path_cleared",
+            Some(author),
+        )?;
+    }
+    if !cur.archived && p.archived == Some(true) {
+        close_archived_project_decisions(w, &cur.workspace_id, id, Some(author))?;
+    }
+    if updated.remote_url != cur.remote_url || updated.default_branch != cur.default_branch {
+        invalidate_remote_git_bindings_on_target_change(
+            w,
+            &cur.workspace_id,
+            id,
+            updated.remote_url.as_deref(),
+            Some(author),
+        )?;
+    }
+    w.emit(ConfigEvent::Project {
+        ws: cur.workspace_id.into(),
+        id: id.into(),
+    });
+    Ok(updated)
+}
+
+/// Active local directory path on `"local"` for `project_id`, if bound cleanly to the Hub Node.
+pub fn active_local_directory_path(c: &mut impl Read, project_id: &str) -> Result<Option<String>> {
+    c.one(
+        Query::select()
+            .column("path")
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").eq("local"))
+            .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str()))
+            .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col("path").is_not_null())
+            .and_where(Expr::col("path").ne("")),
+        |r| r.get(0),
+    )
+}
+
+/// Batch lookup of active `"local"` `directory` binding paths for unarchived projects belonging
+/// to `ws` whose IDs are in `project_ids`.
+pub fn active_local_directory_paths(
+    c: &mut impl Read,
+    ws: &str,
+    project_ids: &[String],
+) -> Result<HashMap<String, String>> {
+    if project_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String)> = c.all(
+        Query::select()
+            .columns([("b", "project_id"), ("b", "path")])
+            .from_as("project_node_bindings", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "projects",
+                "p",
+                Expr::col(("p", "id"))
+                    .eq(Expr::col(("b", "project_id")))
+                    .and(Expr::col(("p", "workspace_id")).eq(Expr::col(("b", "workspace_id")))),
+            )
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "archived")).eq(0_i64))
+            .and_where(Expr::col(("b", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("b", "project_id")).is_in(project_ids.iter().map(String::as_str)))
+            .and_where(Expr::col(("b", "node_id")).eq("local"))
+            .and_where(Expr::col(("b", "status")).eq(ProjectNodeBindingStatus::Active.as_str()))
+            .and_where(Expr::col(("b", "mode")).eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col(("b", "path")).is_not_null())
+            .and_where(Expr::col(("b", "path")).ne("")),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
+/// True when ANY non-archived project has an `active` or `invalid` `directory` binding on
+/// `node_id` pointing at `path` (after trimming trailing slashes), used across post-commit cleanup
+/// and rollback compensation so shared or surviving roots are never prematurely unregistered.
+pub fn has_active_project_using_dir(c: &mut impl Read, node_id: &str, path: &str) -> Result<bool> {
+    let target = path.trim_end_matches('/');
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let rows: Vec<Option<String>> = c.all(
+        Query::select()
+            .column(("b", "path"))
+            .from_as("project_node_bindings", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "projects",
+                "p",
+                Expr::col(("p", "id"))
+                    .eq(Expr::col(("b", "project_id")))
+                    .and(Expr::col(("p", "workspace_id")).eq(Expr::col(("b", "workspace_id")))),
+            )
+            .and_where(Expr::col(("p", "archived")).eq(0_i64))
+            .and_where(Expr::col(("b", "node_id")).eq(node_id))
+            .and_where(Expr::col(("b", "mode")).eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col(("b", "status")).is_in([
+                ProjectNodeBindingStatus::Active.as_str(),
+                ProjectNodeBindingStatus::Invalid.as_str(),
+            ]))
+            .and_where(Expr::col(("b", "path")).is_not_null())
+            .and_where(Expr::col(("b", "path")).ne("")),
+        |r| r.get(0),
+    )?;
+    Ok(rows
+        .into_iter()
+        .flatten()
+        .any(|p| p.trim_end_matches('/') == target))
+}
+
+/// Project ID in `ws` (other than `exclude_project_id`) owning an active directory binding or
+/// matching `projects` directory for `(node_id, canonical_path)` with trailing slashes trimmed.
+pub fn node_path_owner(
+    c: &mut impl Read,
+    ws: &str,
+    node_id: &str,
+    canonical_path: &str,
+    exclude_project_id: Option<&str>,
+) -> Result<Option<String>> {
+    let target = canonical_path.trim_end_matches('/');
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let mut proj_query = Query::select();
+    proj_query
+        .columns(["id", "path"])
+        .from("projects")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("path").ne(""));
+    if node_id == "local" {
+        proj_query.and_where(Expr::col("device_id").is_in(["hub", "local"]));
+    } else {
+        proj_query.and_where(Expr::col("device_id").eq(node_id));
+    }
+    if let Some(exclude) = exclude_project_id {
+        proj_query.and_where(Expr::col("id").ne(exclude));
+    }
+    let rows: Vec<(String, String)> = c.all(&proj_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if let Some((pid, _)) = rows
+        .into_iter()
+        .find(|(_, p)| p.trim_end_matches('/') == target)
+    {
+        return Ok(Some(pid));
+    }
+    let mut bind_query = Query::select();
+    bind_query
+        .columns(["project_id", "path"])
+        .from("project_node_bindings")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("node_id").eq(node_id))
+        .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
+        .and_where(Expr::col("status").is_in([
+            ProjectNodeBindingStatus::Active.as_str(),
+            ProjectNodeBindingStatus::Invalid.as_str(),
+        ]))
+        .and_where(Expr::col("path").is_not_null());
+    if let Some(exclude) = exclude_project_id {
+        bind_query.and_where(Expr::col("project_id").ne(exclude));
+    }
+    let bound_rows: Vec<(String, Option<String>)> =
+        c.all(&bind_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(bound_rows
+        .into_iter()
+        .find(|(_, p)| {
+            p.as_deref()
+                .is_some_and(|raw| raw.trim_end_matches('/') == target)
+        })
+        .map(|(pid, _)| pid))
+}
+
+/// Active (non-archived) project ID in `ws` (excluding `exclude_project_id`) whose `remote_url`
+/// matches `remote_url`.
+pub fn active_remote_owner(
+    c: &mut impl Read,
+    ws: &str,
+    remote_url: &str,
+    exclude_project_id: Option<&str>,
+) -> Result<Option<String>> {
+    let target = remote_url.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let mut q = Query::select();
+    q.column("id")
+        .from("projects")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("archived").eq(0_i64))
+        .and_where(Expr::col("remote_url").eq(target))
+        .limit(1);
+    if let Some(exclude) = exclude_project_id {
+        q.and_where(Expr::col("id").ne(exclude));
+    }
+    c.one(&q, |r| r.get(0))
 }
 
 /// All Node bindings for a workspace project, ordered with `"local"` first then by `node_id`.
@@ -319,40 +812,7 @@ pub fn local_path_owner(
     canonical_path: &str,
     exclude_project_id: Option<&str>,
 ) -> Result<Option<String>> {
-    let target = canonical_path.trim_end_matches('/');
-    let mut proj_query = Query::select();
-    proj_query
-        .columns(["id", "path"])
-        .from("projects")
-        .and_where(Expr::col("workspace_id").eq(ws))
-        .and_where(Expr::col("device_id").is_in(["hub", "local"]))
-        .and_where(Expr::col("path").ne(""));
-    if let Some(exclude) = exclude_project_id {
-        proj_query.and_where(Expr::col("id").ne(exclude));
-    }
-    let rows: Vec<(String, String)> = c.all(&proj_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if let Some((pid, _)) = rows
-        .into_iter()
-        .find(|(_, p)| p.trim_end_matches('/') == target)
-    {
-        return Ok(Some(pid));
-    }
-    let mut bind_query = Query::select();
-    bind_query
-        .columns(["project_id", "path"])
-        .from("project_node_bindings")
-        .and_where(Expr::col("workspace_id").eq(ws))
-        .and_where(Expr::col("node_id").eq("local"))
-        .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
-        .and_where(Expr::col("path").is_not_null());
-    if let Some(exclude) = exclude_project_id {
-        bind_query.and_where(Expr::col("project_id").ne(exclude));
-    }
-    let bound_rows: Vec<(String, String)> = c.all(&bind_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(bound_rows
-        .into_iter()
-        .find(|(_, p)| p.trim_end_matches('/') == target)
-        .map(|(pid, _)| pid))
+    node_path_owner(c, ws, "local", canonical_path, exclude_project_id)
 }
 
 /// Atomically remove all bindings on `(ws, project_id)` whose `node_id` is not in `visible_nodes`
@@ -451,8 +911,11 @@ pub struct UpdateProjectNodeBindingAccess<'a> {
     pub decision_id: Option<&'a str>,
 }
 
-/// Earliest `next_check_at` timestamp (ms) among non-archived `active` or `invalid` bindings.
-/// Returns `Some(0)` when any eligible binding has never been scheduled (`next_check_at IS NULL`).
+/// Earliest `next_check_at` timestamp (ms) among non-archived `active` bindings and scheduled
+/// `invalid` bindings (`next_check_at IS NOT NULL`).
+/// Returns `Some(0)` when any `active` binding has never been scheduled (`next_check_at IS NULL`).
+/// An `invalid` binding with `next_check_at IS NULL` requires explicit owner/admin re-verification
+/// and is excluded from automatic background checks.
 pub fn next_due_check_at(c: &mut impl Read) -> Result<Option<i64>> {
     let mut active_or_invalid = Query::select();
     active_or_invalid
@@ -467,16 +930,22 @@ pub fn next_due_check_at(c: &mut impl Read) -> Result<Option<i64>> {
                 .and(Expr::col(("p", "workspace_id")).eq(Expr::col(("b", "workspace_id")))),
         )
         .and_where(Expr::col(("p", "archived")).eq(0_i64))
-        .and_where(Expr::col(("b", "status")).is_in([
-            ProjectNodeBindingStatus::Active.as_str(),
-            ProjectNodeBindingStatus::Invalid.as_str(),
-        ]));
+        .and_where(
+            Expr::col(("b", "status"))
+                .eq(ProjectNodeBindingStatus::Active.as_str())
+                .or(Expr::col(("b", "status"))
+                    .eq(ProjectNodeBindingStatus::Invalid.as_str())
+                    .and(Expr::col(("b", "next_check_at")).is_not_null())),
+        );
     c.one(&active_or_invalid, |r| r.get::<Option<i64>>(0))
         .map(Option::flatten)
 }
 
-/// Up to `limit` non-archived `active`/`invalid` bindings whose `next_check_at` is `NULL` or
-/// `<= now_ms`, ordered oldest-due first.
+/// Up to `limit` non-archived bindings due for background access verification:
+/// - `active` bindings whose `next_check_at` is `NULL` (never scheduled) or `<= now_ms`
+/// - `invalid` bindings whose `next_check_at` is explicitly scheduled (`IS NOT NULL` and `<= now_ms`)
+/// Ordered oldest-due first. `invalid` bindings with `next_check_at IS NULL` require explicit
+/// owner/admin `POST /verify` or `PUT /nodes/{node_id}` re-confirmation.
 pub fn due_bindings_for_check(
     c: &mut impl Read,
     now_ms: i64,
@@ -509,8 +978,10 @@ pub fn due_bindings_for_check(
         ]))
         .and_where(
             Expr::col(("b", "next_check_at"))
-                .is_null()
-                .or(Expr::col(("b", "next_check_at")).lte(now_ms)),
+                .lte(now_ms)
+                .or(Expr::col(("b", "status"))
+                    .eq(ProjectNodeBindingStatus::Active.as_str())
+                    .and(Expr::col(("b", "next_check_at")).is_null())),
         )
         .order_by_expr(Expr::cust("COALESCE(b.next_check_at, 0)"), Order::Asc)
         .order_by(("b", "project_id"), Order::Asc)
@@ -704,6 +1175,71 @@ pub fn close_archived_project_decisions(
         totals.proposals += closed.proposals;
     }
     Ok(totals)
+}
+
+/// Atomically invalidate existing `remote_git` bindings (and drop open `proposed` ones) when a
+/// project's `remote_url` or `default_branch` changes so subsequent dispatch fails closed until an
+/// authorized owner or Hub administrator explicitly re-verifies or re-binds the target.
+/// Leaves `next_check_at = None` so background `run_due_checks` never silently probes or
+/// reactivates a changed target.
+pub fn invalidate_remote_git_bindings_on_target_change(
+    w: &mut W<'_>,
+    ws: &str,
+    project_id: &str,
+    next_remote_url: Option<&str>,
+    actor: Option<&str>,
+) -> Result<()> {
+    let remote_git_bindings: Vec<ProjectNodeBinding> = bindings(w, ws, project_id)?
+        .into_iter()
+        .filter(|b| b.mode == ProjectNodeBindingMode::RemoteGit)
+        .collect();
+    for b in remote_git_bindings {
+        let node_id = b.node_id.as_str();
+        let dec_id = b.decision_id.as_ref().map(|d| d.as_str());
+        if b.status == ProjectNodeBindingStatus::Proposed {
+            let _ = remove_binding(w, ws, project_id, node_id)?;
+        } else {
+            let (access_status, access_reason, access_detail) = if next_remote_url.is_none() {
+                (
+                    ProjectNodeAccessStatus::Denied,
+                    Some(ProjectNodeAccessReason::RemoteMissing),
+                    Some("project remote repository URL cleared"),
+                )
+            } else {
+                (
+                    ProjectNodeAccessStatus::Unknown,
+                    Some(ProjectNodeAccessReason::InvalidTarget),
+                    Some("project remote repository target changed; re-verify binding"),
+                )
+            };
+            let _ = update_binding_access(
+                w,
+                &UpdateProjectNodeBindingAccess {
+                    workspace_id: ws,
+                    project_id,
+                    node_id,
+                    status: ProjectNodeBindingStatus::Invalid,
+                    path: None,
+                    access_status,
+                    access_reason,
+                    access_detail,
+                    verified_at: None,
+                    next_check_at: None,
+                    decision_id: None,
+                },
+            )?;
+        }
+        let _ = supersede_binding_decisions(
+            w,
+            ws,
+            project_id,
+            node_id,
+            dec_id,
+            "remote_target_changed",
+            actor,
+        )?;
+    }
+    Ok(())
 }
 
 /// The columns of a project this module reads.

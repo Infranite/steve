@@ -17,7 +17,7 @@ import type { TagId } from "./TagId";
 import type { WaitContract } from "./WaitContract";
 import type { WorkspaceId } from "./WorkspaceId";
 
-export type ItemView = { placement?: PlacementExplanation, id: ItemId, ws: WorkspaceId, no: number, title: string, state: ItemState, cycle: number, revision: number, delivery_revision: number, delivery: Array<DeliveryRef>, bot_id?: BotId, project_id?: ProjectId, parent?: ItemParent, priority: string, star?: boolean, archived?: boolean, due?: string, snooze?: ItemSnooze, accept_mode?: string, design_gate?: boolean, source: ItemSourceKind, created: Millis, updated: Millis, plan_done?: number, plan_total?: number, goals: number, tags: Array<TagId>, deps?: Array<ItemId>, waits?: Array<ItemWait>, prerequisite_wait?: WaitContract, op_blockers?: Array<OperationBlocker>, detail_stamp: number, active_operations?: number, has_branch?: boolean, 
+export type ItemView = { placement?: PlacementExplanation, id: ItemId, ws: WorkspaceId, no: number, title: string, state: ItemState, cycle: number, revision: number, delivery_revision: number, delivery: Array<DeliveryRef>, bot_id?: BotId, project_id?: ProjectId, parent?: ItemParent, priority: string, star?: boolean, archived?: boolean, due?: string, snooze?: ItemSnooze, accept_mode?: string, design_gate?: boolean, source: ItemSourceKind, created: Millis, updated: Millis, plan_done?: number, plan_total?: number, goals: number, tags: Array<TagId>, deps?: Array<ItemId>, relations_count?: number, waits?: Array<ItemWait>, prerequisite_wait?: WaitContract, op_blockers?: Array<OperationBlocker>, detail_stamp: number, active_operations?: number, has_branch?: boolean, 
 /**
  * True when the item's title came from deterministic fallback and should be reviewed/renamed.
  */

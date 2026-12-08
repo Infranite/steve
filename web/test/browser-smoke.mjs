@@ -70,6 +70,7 @@ export const SMOKE = Object.freeze([
   "image-viewer",
   "item-card",
   "item-feed",
+  "item-relations",
   "item-rename",
   "item-state",
   "knowledge",

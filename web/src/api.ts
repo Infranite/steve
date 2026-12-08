@@ -16,6 +16,10 @@ import type {
   InstallNodeHarnessResponse,
   ItemGitFileDiffResponse,
   ItemGitResponse,
+  ItemRelation,
+  ItemRelationDirection,
+  ItemRelationInput,
+  ItemRelationKind,
   ItemReleaseStatus,
   ItemWorkflowResponse,
   LocalNodeUpdating,
@@ -104,7 +108,7 @@ export type DependencyWait = {
   waiting: boolean; wait_state: string | null; reason: string | null; active_turn: boolean
   can_register: boolean; register_blocker: string | null
 }
-export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]
+export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]; relations?: ItemRelation[]
   dependency_wait?: DependencyWait | null
   dispatch?: ItemDispatch
   /** outputs delivered as records of the work (self-check screenshots, logs): `{artifact id: "record"}` */
@@ -552,6 +556,11 @@ export const api = {
   dependencyWait: (id: string) => get<DependencyWait>(`/items/${id}/dependency-wait`),
   saveDependencyWait: (id: string, body: { expected_cycle: number; resume: DependencyWait["resume_override"]; reason: string }) => post<DependencyWait>(`/items/${id}/dependency-wait`, body),
   addDep: (id: string, dep: string) => post(`/items/${id}/deps`, { dep }), rmDep: (id: string, dep: string) => del(`/items/${id}/deps/${dep}`),
+  addItemRelation: (id: string, body: ItemRelationInput) => post(`/items/${encodeURIComponent(id)}/relations`, body),
+  retypeItemRelation: (id: string, target: string, body: { from_kind: ItemRelationKind; to_kind: ItemRelationKind; direction?: ItemRelationDirection; reason?: string }) =>
+    patch(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}`, body),
+  rmItemRelation: (id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") =>
+    del(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}?kind=${encodeURIComponent(kind)}&direction=${encodeURIComponent(direction)}`),
   snooze: (id: string, label: string | null, until: number | null) => post(`/items/${id}/snooze`, { label, until }),
   transcript: (id: string, before?: number, signal?: AbortSignal) =>
     get<RTranscriptPage>(`/sessions/${encodeURIComponent(id)}/events?align=turn${before == null ? "" : "&before=" + before}`, signal),

@@ -340,7 +340,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
     let mut covered_modules: BTreeSet<String> = BTreeSet::new();
 
     // Shared domain fixtures (parties, accounts, connection, space, item, repo, PR).
-    let (party_a, party_b, account_id, conn_id, space_id, _repo_id, pr_id, item_id, closed_item_id) =
+    let (party_a, party_b, account_id, conn_id, space_id, repo_id, pr_id, item_id, closed_item_id) =
         store
             .write(|tx| {
                 let p_a =
@@ -1014,6 +1014,357 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert!(
             queued.is_some(),
             "dismissing session-bound gh_pr_merge must queue effect to notify waiting session"
+        );
+
+        // Externally closed PR: non-owner gets 403 first (card stays Open); owner "yes" gets 409;
+        // owner "no" and Dismiss both resolve cleanly, populate `sha`, and wake waiting sessions.
+        let closed_pr_id = "ghp_accept_closed".to_string();
+        store
+            .write(|tx| {
+                upsert_pr(
+                    tx,
+                    &PrRow {
+                        id: closed_pr_id.clone(),
+                        workspace_id: ws.into(),
+                        repo_id: repo_id.clone(),
+                        number: 8,
+                        gh_id: 708,
+                        title: "Closed PR".into(),
+                        url: "https://github.com/acme/demo/pull/8".into(),
+                        state: "closed".into(),
+                        draft: false,
+                        head_ref: "feat/closed".into(),
+                        head_sha: "deadbeef".into(),
+                        base_ref: "main".into(),
+                        author_login: "bot".into(),
+                        author_account_id: None,
+                        opened_by: "steve".into(),
+                        body_excerpt: String::new(),
+                        checks_state: "success".into(),
+                        review_state: "approved".into(),
+                        mergeable: Some("clean".into()),
+                        item_id: Some(item_id.clone()),
+                        link_source: Some("steve".into()),
+                        created: now,
+                        updated: now,
+                        merged_at: None,
+                        closed_at: Some(now),
+                    },
+                )
+            })
+            .unwrap();
+        let d_closed_no = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_pr_merge".into(),
+                subject_id: closed_pr_id.clone(),
+                item_id: Some(item_id.clone()),
+                session_id: Some("ses_accept_closed_no".into()),
+                question: "Merge PR #8?".into(),
+                draft: Some("deadbeef".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "owner".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_pr_merge:closed:no".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let modules = h.w.modules.as_ref().expect("modules");
+        for choice in ["yes", "no"] {
+            let direct_err = steve_modules::decisions::resolve(
+                modules,
+                &member,
+                &d_closed_no.id,
+                d_closed_no.revision,
+                choice,
+                "",
+            )
+            .expect_err("handler must return 403 before closed-PR 409 check");
+            assert!(
+                matches!(direct_err, steve_modules::ApiError::Forbidden(_)),
+                "expected ApiError::Forbidden from PrMergeDecisions on closed PR ({choice}), got {direct_err:?}"
+            );
+            assert_eq!(
+                store
+                    .decisions()
+                    .get(&d_closed_no.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DecisionStatus::Open
+            );
+        }
+        for cmd in [
+            DecisionCommand::Resolve {
+                choice: "yes".into(),
+                text: String::new(),
+            },
+            DecisionCommand::Resolve {
+                choice: "no".into(),
+                text: String::new(),
+            },
+            DecisionCommand::Dismiss,
+        ] {
+            let err =
+                h.w.core
+                    .decision_command(&member, &d_closed_no.id, Some(d_closed_no.revision), cmd)
+                    .expect_err("non-owner must get 403 on closed PR merge card");
+            assert!(
+                matches!(
+                    err,
+                    steve_core::CoreError::Status(403, _)
+                        | steve_core::CoreError::Module(steve_modules::ApiError::Forbidden(_))
+                ),
+                "expected 403 Forbidden for non-owner on closed PR, got {err:?}"
+            );
+            assert_eq!(
+                store
+                    .decisions()
+                    .get(&d_closed_no.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DecisionStatus::Open
+            );
+        }
+        let owner_yes_closed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_closed_no.id,
+                    Some(d_closed_no.revision),
+                    DecisionCommand::Resolve {
+                        choice: "yes".into(),
+                        text: String::new(),
+                    },
+                )
+                .expect_err("owner yes must be rejected on closed PR");
+        assert!(
+            matches!(
+                owner_yes_closed,
+                steve_core::CoreError::Module(steve_modules::ApiError::Conflict(_))
+            ),
+            "expected 409 Conflict for owner yes on closed PR, got {owner_yes_closed:?}"
+        );
+        let resolved_closed_no =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_closed_no.id,
+                    Some(d_closed_no.revision),
+                    DecisionCommand::Resolve {
+                        choice: "no".into(),
+                        text: String::new(),
+                    },
+                )
+                .expect("owner no must settle closed PR merge card");
+        assert_eq!(resolved_closed_no.status, DecisionStatus::Resolved);
+        assert_eq!(resolved_closed_no.result["choice"], "no");
+        assert_eq!(resolved_closed_no.result["sha"], "deadbeef");
+        assert!(
+            store
+                .read(|r| steve_store::github::effect_of(r, &d_closed_no.id))
+                .unwrap()
+                .is_some(),
+            "owner no on session-bound closed PR must still queue wake effect"
+        );
+        let d_closed_dismiss = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_pr_merge".into(),
+                subject_id: closed_pr_id,
+                item_id: Some(item_id.clone()),
+                session_id: Some("ses_accept_closed_dismiss".into()),
+                question: "Merge PR #8?".into(),
+                draft: Some("deadbeef".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "owner".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_pr_merge:closed:dismiss".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let dismissed_closed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_closed_dismiss.id,
+                    Some(d_closed_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss must settle closed PR merge card");
+        assert_eq!(dismissed_closed.status, DecisionStatus::Resolved);
+        assert_eq!(dismissed_closed.result["choice"], "no");
+        assert_eq!(dismissed_closed.result["sha"], "deadbeef");
+        assert!(
+            store
+                .read(|r| steve_store::github::effect_of(r, &d_closed_dismiss.id))
+                .unwrap()
+                .is_some()
+        );
+
+        // Deleted/missing PR: non-owner gets 403 first (card stays Open); owner "yes" gets 404;
+        // owner "no" and Dismiss both resolve cleanly without `sha`, still queuing effect when
+        // session-bound.
+        let d_deleted_no = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_pr_merge".into(),
+                subject_id: "ghp_accept_deleted".into(),
+                item_id: Some(item_id.clone()),
+                session_id: Some("ses_accept_deleted_no".into()),
+                question: "Merge deleted PR?".into(),
+                draft: Some("cafe000".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "owner".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_pr_merge:deleted:no".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        for choice in ["yes", "no"] {
+            let direct_err = steve_modules::decisions::resolve(
+                modules,
+                &member,
+                &d_deleted_no.id,
+                d_deleted_no.revision,
+                choice,
+                "",
+            )
+            .expect_err("handler must return 403 before missing-PR 404 check");
+            assert!(
+                matches!(direct_err, steve_modules::ApiError::Forbidden(_)),
+                "expected ApiError::Forbidden from PrMergeDecisions on deleted PR ({choice}), got {direct_err:?}"
+            );
+            assert_eq!(
+                store
+                    .decisions()
+                    .get(&d_deleted_no.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DecisionStatus::Open
+            );
+        }
+        for cmd in [
+            DecisionCommand::Resolve {
+                choice: "yes".into(),
+                text: String::new(),
+            },
+            DecisionCommand::Resolve {
+                choice: "no".into(),
+                text: String::new(),
+            },
+            DecisionCommand::Dismiss,
+        ] {
+            let err =
+                h.w.core
+                    .decision_command(&member, &d_deleted_no.id, Some(d_deleted_no.revision), cmd)
+                    .expect_err("non-owner must get 403 on deleted PR merge card");
+            assert!(
+                matches!(
+                    err,
+                    steve_core::CoreError::Status(403, _)
+                        | steve_core::CoreError::Module(steve_modules::ApiError::Forbidden(_))
+                ),
+                "expected 403 Forbidden for non-owner on deleted PR, got {err:?}"
+            );
+            assert_eq!(
+                store
+                    .decisions()
+                    .get(&d_deleted_no.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                DecisionStatus::Open
+            );
+        }
+        let owner_yes_deleted =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_deleted_no.id,
+                    Some(d_deleted_no.revision),
+                    DecisionCommand::Resolve {
+                        choice: "yes".into(),
+                        text: String::new(),
+                    },
+                )
+                .expect_err("owner yes must return 404 on deleted PR");
+        assert!(
+            matches!(
+                owner_yes_deleted,
+                steve_core::CoreError::Module(steve_modules::ApiError::NotFound(_))
+            ),
+            "expected 404 NotFound for owner yes on deleted PR, got {owner_yes_deleted:?}"
+        );
+        let resolved_deleted_no =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_deleted_no.id,
+                    Some(d_deleted_no.revision),
+                    DecisionCommand::Resolve {
+                        choice: "no".into(),
+                        text: String::new(),
+                    },
+                )
+                .expect("owner no must settle deleted PR merge card");
+        assert_eq!(resolved_deleted_no.status, DecisionStatus::Resolved);
+        assert_eq!(resolved_deleted_no.result["choice"], "no");
+        assert!(resolved_deleted_no.result.get("sha").is_none());
+        assert!(
+            store
+                .read(|r| steve_store::github::effect_of(r, &d_deleted_no.id))
+                .unwrap()
+                .is_some(),
+            "owner no on session-bound deleted PR must still queue wake effect"
+        );
+        let d_deleted_dismiss = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_pr_merge".into(),
+                subject_id: "ghp_accept_deleted".into(),
+                item_id: Some(item_id.clone()),
+                question: "Merge deleted PR?".into(),
+                draft: Some("cafe000".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "owner".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_pr_merge:deleted:dismiss".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let dismissed_deleted =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_deleted_dismiss.id,
+                    Some(d_deleted_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss must settle deleted PR merge card");
+        assert_eq!(dismissed_deleted.status, DecisionStatus::Resolved);
+        assert_eq!(dismissed_deleted.result["choice"], "no");
+        assert!(dismissed_deleted.result.get("sha").is_none());
+        assert!(
+            store
+                .read(|r| steve_store::github::effect_of(r, &d_deleted_dismiss.id))
+                .unwrap()
+                .is_none(),
+            "session-less deleted PR dismiss does not need a wake effect"
         );
     }
 
@@ -1872,7 +2223,163 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
     }
 
-    // 19. plugin_install (module)
+    // 19. goal_proposal (module)
+    {
+        use steve_store::digest::Todos;
+        use steve_store::goals::{GoalProposals, NewGoalProposal};
+
+        covered_modules.insert(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into());
+        let gp_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Automate release verification",
+                    target_date: Some("2026-12-20"),
+                    matter_id: None,
+                    reason: Some("Repeated manual check"),
+                    now: 1000,
+                })
+            })
+            .unwrap();
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "propose".into(),
+                subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                subject_id: gp_id.clone(),
+                question: "Create Steve goal?".into(),
+                options: Some(vec!["accept".into(), "dismiss".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Record),
+                ..Default::default()
+            },
+        );
+        store
+            .write(|tx| GoalProposals(tx).set_decision(&gp_id, &d.id, 1001))
+            .unwrap();
+
+        // Non-owner member cannot resolve or dismiss another member's goal proposal.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller(ws, "member"),
+            &d.id,
+            d.revision,
+            "accept",
+            "",
+            "goal_proposal non-owner resolve",
+        );
+        let non_owner_dismiss = h.w.core.decision_command(
+            &caller(ws, "member"),
+            &d.id,
+            Some(d.revision),
+            DecisionCommand::Dismiss,
+        );
+        assert!(
+            non_owner_dismiss.is_err(),
+            "non-owner dismiss must be refused"
+        );
+
+        // Invalid choice is rejected explicitly rather than treated as silent rejection.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            d.revision,
+            "bogus",
+            "",
+            "goal_proposal invalid choice",
+        );
+
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "accept",
+            "dismiss",
+            "goal_proposal",
+        );
+        let accepted = store
+            .read(|r| GoalProposals(r).get(&gp_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.state, "accepted");
+        let created_goal_id = accepted.goal_id.as_deref().expect("goal_id persisted");
+        let created_goal = store
+            .read(|r| Todos(r).get(ws, created_goal_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created_goal.fields.kind, "goal");
+        assert_eq!(created_goal.fields.assignee, "steve");
+
+        // Non-owner cannot undo another member's settled goal proposal.
+        let settled_rev = store.decisions().get(&d.id).unwrap().unwrap().revision;
+        assert!(
+            h.w.core
+                .decision_command(
+                    &caller(ws, "member"),
+                    &d.id,
+                    Some(settled_rev),
+                    DecisionCommand::Undo,
+                )
+                .is_err(),
+            "non-owner undo must be refused"
+        );
+
+        // Owner Dismiss routes through GoalProposalDecisions and rejects proposal atomically.
+        let gp_dismiss_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Dismissed goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: 2000,
+                })
+            })
+            .unwrap();
+        let d_dismiss = store
+            .write(|tx| {
+                let (d, _) = DecisionRows(tx).open_in(&NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "propose".into(),
+                    subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                    subject_id: gp_dismiss_id.clone(),
+                    question: "Create dismissed goal?".into(),
+                    options: Some(vec!["accept".into(), "dismiss".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                })?;
+                GoalProposals(tx).set_decision(&gp_dismiss_id, &d.id, 2001)?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss");
+        assert_eq!(dismissed.status, DecisionStatus::Resolved);
+        let rejected = store
+            .read(|r| GoalProposals(r).get(&gp_dismiss_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.state, "rejected");
+        assert!(rejected.goal_id.is_none());
+    }
+
+    // 20. plugin_install (module)
     {
         covered_modules.insert("plugin_install".into());
         let d = open_with_dedupe(

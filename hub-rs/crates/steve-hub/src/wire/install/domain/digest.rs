@@ -1,5 +1,12 @@
 use super::*;
 
+install! { prepare(reg, _cx) [mut registry] => [registry] {
+    registry.decision(
+        steve_types::GOAL_PROPOSAL_SUBJECT_TYPE,
+        Box::new(steve_digest::goals::GoalProposalDecisions),
+    );
+}}
+
 install! { routes(reg, _cx) [mut module_routes] => [module_routes] {
     module_routes = module_routes.merge(steve_digest::routes());
 }}

@@ -2,7 +2,7 @@
 # One-way: new files and higher counts fail; tighten with STEVE_GUARD_BLESS=1 after removing code.
 1 AGENTS.md
 3 CONTRIBUTING.md
-49 docs/deployment.md
+46 docs/deployment.md
 2 hub-rs/crates/steve-acp/src/adapter/claude_code.rs
 1 hub-rs/crates/steve-acp/src/adapter/codex.rs
 1 hub-rs/crates/steve-acp/src/adapter/mod.rs
@@ -29,7 +29,6 @@
 1 hub-rs/crates/steve-github/src/sync.rs
 1 hub-rs/crates/steve-harness-spec/src/effort.rs
 1 hub-rs/crates/steve-hub/src/api/node_tags.rs
-1 hub-rs/crates/steve-hub/src/extension.rs
 1 hub-rs/crates/steve-hub/src/health_watch/config.rs
 60 hub-rs/crates/steve-hub/src/health_watch/inspect.rs
 1 hub-rs/crates/steve-hub/src/health_watch/mod.rs
@@ -40,15 +39,13 @@
 1 hub-rs/crates/steve-hub/src/plugins/audit.rs
 1 hub-rs/crates/steve-hub/src/plugins/install.rs
 10 hub-rs/crates/steve-hub/src/plugins/mod.rs
-2 hub-rs/crates/steve-hub/src/upgrades/cli.rs
 1 hub-rs/crates/steve-hub/src/upgrades/client.rs
 7 hub-rs/crates/steve-hub/src/upgrades/maintenance.rs
 1 hub-rs/crates/steve-hub/src/wire/acp_stats.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/apply.rs
 1 hub-rs/crates/steve-hub/src/wire/node_runtime/heads.rs
-5 hub-rs/crates/steve-install/src/release.rs
-34 hub-rs/crates/steve-install/src/service.rs
+3 hub-rs/crates/steve-install/src/release.rs
 6 hub-rs/crates/steve-install/src/service/boot.rs
 3 hub-rs/crates/steve-install/src/signing.rs
 2 hub-rs/crates/steve-knowledge/src/candidates.rs

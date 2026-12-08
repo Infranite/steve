@@ -45,7 +45,7 @@ export function QuickAdd({ goals, parent, kind = "todo", autoFocus, className, p
   const [text, setText] = useState(""), [skip, setSkip] = useState<Set<string>>(new Set()), [busy, setBusy] = useState(false)
   const ref = useRef<HTMLInputElement>(null)
   const now = Date.now()
-  const open = useMemo(() => goals.filter((g) => g.kind === "goal" && g.state === "open").map((g) => ({ id: g.id, text: g.text })), [goals])
+  const open = useMemo(() => goals.filter((g) => g.kind === "goal" && g.assignee !== "steve" && g.state === "open").map((g) => ({ id: g.id, text: g.text })), [goals])
   const q = useMemo(() => kind === "goal" ? { text: text.trim(), tokens: [] as Token[] } : parseQuick(text, now, parent ? [] : open, skip), [text, skip, open, parent, kind]) // eslint-disable-line react-hooks/exhaustive-deps
   const chip = (x: Token): ReactNode => {
     if (x.kind === "goal") return t("todos:quick.goal", { goal: x.goal!.text })

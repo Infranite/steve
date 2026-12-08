@@ -18,6 +18,7 @@ fn cx() -> McpCx {
         bot_id: "steve".into(),
         item_id: None,
         session_id: Some("digest-test".into()),
+        ..Default::default()
     }
 }
 fn env() -> TestEnv {
