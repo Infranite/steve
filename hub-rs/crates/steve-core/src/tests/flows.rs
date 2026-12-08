@@ -4606,6 +4606,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
 
     // 4. Remote-only directory & portable RemoteGit projects return empty cwd + worktree branch from planned_worktree/prepare_cwd.
     k.rt.st().on_created = None;
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
     let remote_only_proj = k
         .db()
         .store()
@@ -4645,6 +4646,49 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 default_branch: Some("main".into()),
             },
         )
+        .unwrap();
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::nodes::create_pairing_as(tx, "code-mbp", "u", 1, 9999, true)?;
+            steve_store::nodes::claim_pairing(
+                tx,
+                "code-mbp",
+                &steve_store::nodes::NewNode {
+                    node_id: "nod_mbp",
+                    name: "mbp",
+                    pubkey: &[0u8; 32],
+                    fingerprint: "nod_mbp",
+                },
+                2,
+            )?;
+            steve_store::bot_admin::set_bindings(
+                tx,
+                WS,
+                "dev",
+                &["local".into(), "nod_mbp".into()],
+            )?;
+            upsert_binding(
+                tx,
+                &UpsertProjectNodeBinding {
+                    project_id: &remote_git_proj.id,
+                    workspace_id: WS,
+                    node_id: "nod_mbp",
+                    status: ProjectNodeBindingStatus::Active,
+                    mode: ProjectNodeBindingMode::RemoteGit,
+                    path: None,
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(now()),
+                    next_check_at: Some(now() + 60_000),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
         .unwrap();
     for pid in [remote_only_proj.id, remote_git_proj.id] {
         let it = k
