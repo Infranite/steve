@@ -540,6 +540,7 @@ pub struct Session {
     pub import_key: Option<String>,
     pub reasoning_effort: steve_types::ReasoningEffort,
     pub effort_mapping: Option<steve_types::EffortMapping>,
+    pub cycle: i64,
 }
 
 impl Session {
@@ -548,6 +549,7 @@ impl Session {
             id: r.get("id")?,
             workspace_id: r.get("workspace_id")?,
             item_id: r.get("item_id")?,
+            cycle: r.get("cycle")?,
             no: r.get("no")?,
             bot_id: r.get("bot_id")?,
             harness: r.get("harness")?,

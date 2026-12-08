@@ -2327,6 +2327,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inline research routes that failed explicitly because no researcher runtime was mounted.",
     ),
     MetricSpec::counter(
+        "steve_thread_route_ref_rejected_total",
+        Count,
+        "Candidate item references rejected after workspace existence/ownership check. Labels: source (structured, model).",
+    ),
+    MetricSpec::histogram(
+        "steve_thread_route_split_tasks",
+        Count,
+        Buckets::Count,
+        "Number of distinct tasks produced when routing an item-creation message.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_route_total",
+        Count,
+        "Thread routing decisions by reference source and deterministic delivery mode. Labels: ref_source (structured, model, none), delivery (inline, item_single, item_multi_offer, supplement_active, supplement_new_cycle, cancelled_prompt, status, config, ask, reroute).",
+    ),
+    MetricSpec::counter(
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",

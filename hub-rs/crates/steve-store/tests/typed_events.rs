@@ -126,6 +126,7 @@ fn real_work_producers_keep_scope_through_mutation_and_deletion() {
             .create(&NewSession {
                 workspace_id: ws.clone(),
                 item_id: Some(item.id.clone()),
+                cycle: 1,
                 bot_id: Some(bot.id),
                 harness: "claude-code".into(),
                 cwd: "/tmp".into(),

@@ -461,6 +461,7 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: Some(item.id.clone()),
+            cycle: 0,
             bot_id: Some("steve".into()),
             harness: "test".into(),
             model: Some("test-model".into()),
@@ -555,6 +556,7 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: Some(closed_item.id.clone()),
+            cycle: 0,
             bot_id: Some("steve".into()),
             harness: "test".into(),
             model: None,
@@ -975,6 +977,7 @@ async fn item_wait_queued_matches_all_non_ended_sessions_and_updates_live() {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: Some(item.id.clone()),
+            cycle: 0,
             bot_id: Some("steve".into()),
             harness: "test".into(),
             model: None,
@@ -990,6 +993,7 @@ async fn item_wait_queued_matches_all_non_ended_sessions_and_updates_live() {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: Some(item.id.clone()),
+            cycle: 0,
             bot_id: Some("steve".into()),
             harness: "test".into(),
             model: None,

@@ -56,6 +56,7 @@ pub mod routes;
 pub mod settings;
 pub mod stats;
 pub mod stream;
+pub mod thread_routing;
 pub mod vault;
 pub mod view;
 pub mod wait;
@@ -155,6 +156,11 @@ pub use people::{
 };
 pub use profile::*;
 pub use stats::StatsEvent;
+pub use thread_routing::{
+    ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
+    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
+    ThreadRouteRefSource, ThreadSupplementSummary,
+};
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{
     ThreadLiveSnapshot, ThreadLiveThought, ThreadLiveTool, ThreadPlanEntry, ThreadPlanStatus,

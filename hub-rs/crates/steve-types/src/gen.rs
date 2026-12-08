@@ -407,6 +407,16 @@ fn bindings_match() {
         UpdateProfileSourceExclusionRequest,
         RefreshProfileRequest,
         RefreshProfileResponse,
+        ItemRelationKind,
+        OfferRelation,
+        ThreadRef,
+        ThreadRouteRefSource,
+        ThreadRouteDelivery,
+        ThreadCycleReopenState,
+        ThreadCycleReopen,
+        ThreadCancelledChoice,
+        ThreadCancelledRoute,
+        ThreadSupplementSummary,
     );
     let index = files
         .keys()

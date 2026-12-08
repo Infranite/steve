@@ -71,6 +71,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, Vec<String>, Vec<String>) {
                 cwd: ".".into(),
                 title: "usage".into(),
                 token: "test".into(),
+                ..Default::default()
             })
             .unwrap()
             .id;

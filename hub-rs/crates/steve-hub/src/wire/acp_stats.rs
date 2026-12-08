@@ -285,6 +285,7 @@ mod tests {
                 cwd: t.dir.path().display().to_string(),
                 title: "t".into(),
                 token: "tok".into(),
+                ..Default::default()
             })
             .unwrap()
             .id
