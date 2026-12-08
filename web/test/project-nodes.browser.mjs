@@ -152,7 +152,7 @@ async function runProjectFlow({ lang, theme, width, height }) {
     if (u.pathname === "/api/projects/prj_1/nodes/nod_free" && m === "PUT") {
       const body = req.postDataJSON()
       binds.push(["nod_free", body])
-      const active = makeBinding("nod_free", "active", "directory", { path: "/home/dev/code/app" })
+      const active = makeBinding("nod_free", "active", "directory", { path: "/srv/code/app" })
       nodesResp = {
         ...nodesResp,
         candidates: nodesResp.candidates.map((c) => (c.id === "nod_free" ? { ...c, bound: true, binding: active } : c)),
