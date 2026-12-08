@@ -1007,7 +1007,7 @@ impl DecisionHandler for GoalProposalDecisions {
         }
         if proposal.state != "open" {
             return Err(ApiError::conflict(steve_i18n::t!(
-                "modules.decision.already_handled"
+                "digest.todo.goal_proposal_already_handled"
             )));
         }
 

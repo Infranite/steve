@@ -560,6 +560,23 @@ pub struct DecisionView {
     pub owner_user: Option<String>,
 }
 
+impl DecisionView {
+    /// Whether this decision is scoped to a single workspace member.
+    /// Includes `goal_proposal` unconditionally so orphaned rows (missing ledger row) fail closed.
+    pub fn is_member_scoped(&self) -> bool {
+        self.owner_user.is_some() || self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE
+    }
+
+    /// Whether `user` may observe this decision view (fail-closed for `goal_proposal`).
+    pub fn is_visible_to(&self, user: Option<&str>) -> bool {
+        if self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE {
+            user.is_some() && self.owner_user.as_deref() == user
+        } else {
+            self.owner_user.as_deref().is_none_or(|u| Some(u) == user)
+        }
+    }
+}
+
 /// The text shown on a decision card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

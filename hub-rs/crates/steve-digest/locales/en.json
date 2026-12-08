@@ -87,6 +87,7 @@
   "digest.todo.goal_fields": "A goal has a target date, not a deadline, recurrence or parent goal",
   "digest.todo.goal_hand": "A goal is not handed to a Bot as a whole; split it and hand over its parts",
   "digest.todo.goal_limit": "At most %{max} active Steve goals are allowed at once",
+  "digest.todo.goal_proposal_already_handled": "This goal proposal has already been handled",
   "digest.todo.goal_proposal_question": "Should Steve track this goal: %{goal}",
   "digest.todo.has_children": "This goal still has todos under it, so it stays a goal",
   "digest.todo.item": "No such item",

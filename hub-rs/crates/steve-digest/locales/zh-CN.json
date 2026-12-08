@@ -87,6 +87,7 @@
   "digest.todo.goal_fields": "目标用目标日期，没有截止、重复或上级目标",
   "digest.todo.goal_hand": "目标不能整个交给 Bot，拆开后再交其中的事",
   "digest.todo.goal_limit": "最多同时推进 %{max} 个 Steve 目标",
+  "digest.todo.goal_proposal_already_handled": "这个目标提议已经处理过了",
   "digest.todo.goal_proposal_question": "要让 Steve 推进这个目标吗：%{goal}",
   "digest.todo.has_children": "这个目标下还有待办，不能改成普通待办",
   "digest.todo.item": "没有这个事项",

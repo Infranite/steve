@@ -168,7 +168,7 @@ async fn snapshot(
     }
     let mut out = snap.into_snapshot(st.bus.epoch(), &kinds);
     if let Some(decisions) = out.views.decision.as_mut() {
-        decisions.retain(|d| d.owner_user.as_deref().is_none_or(|u| u == c.me));
+        decisions.retain(|d| d.is_visible_to(Some(&c.me)));
     }
     if let Some(sessions) = out.views.session.as_mut() {
         enrich_sessions(&st, &c.ws, sessions).await?;
@@ -242,9 +242,7 @@ async fn by_id(
     })
     .await?;
     if k == ViewKind::Decision {
-        views.retain(
-            |v| matches!(v, View::Decision(d) if d.owner_user.as_deref().is_none_or(|u| u == c.me)),
-        );
+        views.retain(|v| matches!(v, View::Decision(d) if d.is_visible_to(Some(&c.me))));
     }
     if k == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;
@@ -363,9 +361,7 @@ async fn page(
         }
     }
     if kind == ViewKind::Decision {
-        views.retain(
-            |v| matches!(v, View::Decision(d) if d.owner_user.as_deref().is_none_or(|u| u == c.me)),
-        );
+        views.retain(|v| matches!(v, View::Decision(d) if d.is_visible_to(Some(&c.me))));
     }
     if kind == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;

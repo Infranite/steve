@@ -530,6 +530,33 @@ mod tests {
     }
 
     #[test]
+    fn goal_proposal_visibility_fails_closed_for_non_owners_and_orphans() {
+        let shared = sample("ask", "item");
+        assert!(!shared.is_member_scoped());
+        assert!(shared.is_visible_to(Some("u1")));
+        assert!(shared.is_visible_to(None));
+
+        let mut scoped_other = sample("ask", "item");
+        scoped_other.owner_user = Some("u1".into());
+        assert!(scoped_other.is_member_scoped());
+        assert!(scoped_other.is_visible_to(Some("u1")));
+        assert!(!scoped_other.is_visible_to(Some("u2")));
+        assert!(!scoped_other.is_visible_to(None));
+
+        let mut owned_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        owned_gp.owner_user = Some("u1".into());
+        assert!(owned_gp.is_member_scoped());
+        assert!(owned_gp.is_visible_to(Some("u1")));
+        assert!(!owned_gp.is_visible_to(Some("u2")));
+        assert!(!owned_gp.is_visible_to(None));
+
+        let orphan_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        assert!(orphan_gp.is_member_scoped());
+        assert!(!orphan_gp.is_visible_to(Some("u1")));
+        assert!(!orphan_gp.is_visible_to(None));
+    }
+
+    #[test]
     fn high_stakes_whitelist_decides_and_low_risk_kinds_fold() {
         for (kind, subject) in [
             ("approve", "tool_call"),

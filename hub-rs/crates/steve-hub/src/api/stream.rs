@@ -128,7 +128,7 @@ fn filter_patch_for_user(event: &Envelope<BusEvent>, user: Option<&str>) -> Patc
     let has_scoped_decision = patch.ops.iter().any(|op| {
         matches!(
             &op.view,
-            Some(steve_types::View::Decision(d)) if d.owner_user.is_some()
+            Some(steve_types::View::Decision(d)) if d.is_member_scoped()
         )
     });
     if !has_scoped_decision {
@@ -138,8 +138,7 @@ fn filter_patch_for_user(event: &Envelope<BusEvent>, user: Option<&str>) -> Patc
     cloned.ops.retain(|op| {
         !matches!(
             &op.view,
-            Some(steve_types::View::Decision(d))
-                if d.owner_user.as_deref().is_some_and(|u| Some(u) != user)
+            Some(steve_types::View::Decision(d)) if !d.is_visible_to(user)
         )
     });
     if cloned.ops.is_empty() {
