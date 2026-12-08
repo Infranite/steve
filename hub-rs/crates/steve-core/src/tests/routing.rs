@@ -7166,3 +7166,268 @@ fn apply_item_relations_relaxes_only_dep_cycle_not_other_errors() {
         "non-cycle errors must never downgrade to Relates links"
     );
 }
+
+#[tokio::test]
+async fn offer_flowback_relocation_preserves_offer_reply_to_for_single_batch_and_direct_items() {
+    use crate::thread::flowback::{FAR, Update, adopt, flow};
+    use steve_types::ThreadOffer;
+
+    let add_gap = |k: &Kit, prefix: &str| {
+        for i in 0..FAR {
+            k.db()
+                .message_add_in(
+                    WS,
+                    crate::thread::MAIN,
+                    "me",
+                    &format!("{prefix}-{i}"),
+                    None,
+                    &json!({}),
+                )
+                .unwrap();
+        }
+    };
+
+    // 1. Single proactive offer attached to Steve's reply to an unrelated greeting ("hi"):
+    //    relocating past FAR (twice, and after adopt onto a plain reply without meta.reply_to)
+    //    must preserve `offer_msg_id` while keeping `dispatch_by_item.origin_message_id` intact.
+    let k = Kit::new();
+    let single_reply = json!({
+        "thought": "",
+        "answer": "你好，有什么可以帮你的？",
+        "offers": [
+            {"title": "排查线上告警", "goal": "检查告警原因", "bot": "dev", "project": null}
+        ]
+    })
+    .to_string();
+    let sr = single_reply.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(sr.clone())
+        }
+    });
+    let single_origin = k.core.say(WS, "hi", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let single_offer_msg_id = ms[1].id.clone();
+    assert_eq!(ms[1].meta["origin"], json!(single_origin));
+
+    let handled = k
+        .core
+        .offer(WS, &single_offer_msg_id, true, None, None)
+        .unwrap();
+    let single_item = handled.item.unwrap().id;
+    let announce_id = handled.message_id;
+    let ti = k
+        .db()
+        .store()
+        .read(|r| steve_store::thread::dispatch_by_item(r, &single_item))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ti.origin_message_id, single_origin);
+    assert_eq!(ti.reply_message_id.as_deref(), Some(announce_id.as_str()));
+    assert_eq!(
+        k.db().message(&announce_id).unwrap().unwrap().meta["reply_to"],
+        json!(single_offer_msg_id)
+    );
+
+    add_gap(&k, "single-gap-1");
+    let moved1_id = flow(
+        k.db(),
+        &single_item,
+        Update {
+            kind: "deliver",
+            text: "已定位原因".into(),
+            decision: Some("dec_single_1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("first single-offer relocation");
+    let moved1 = k.db().message(&moved1_id).unwrap().unwrap();
+    assert_ne!(moved1.id, announce_id);
+    assert_eq!(moved1.meta["card_only"], true);
+    assert_eq!(moved1.meta["reply_to"], json!(single_offer_msg_id));
+    assert_ne!(moved1.meta["reply_to"], json!(single_origin));
+
+    add_gap(&k, "single-gap-2");
+    let moved2_id = flow(
+        k.db(),
+        &single_item,
+        Update {
+            kind: "fail",
+            text: "需要处理".into(),
+            decision: Some("dec_single_2".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("second single-offer relocation");
+    let moved2 = k.db().message(&moved2_id).unwrap().unwrap();
+    assert_eq!(moved2.meta["card_only"], true);
+    assert_eq!(moved2.meta["reply_to"], json!(single_offer_msg_id));
+
+    // Priority-2 fallback: if the latest visible host has no `meta.reply_to` (e.g. a later `adopt`),
+    // `resolve_reply_to` falls back to `ti.reply_message_id`'s `meta.reply_to` before `origin_message_id`.
+    let plain_adopt_id = k
+        .db()
+        .message_add_in(
+            WS,
+            crate::thread::MAIN,
+            "steve",
+            "收到补充信息。",
+            Some(&single_item),
+            &json!({"origin": "sup_1"}),
+        )
+        .unwrap();
+    adopt(k.db(), &single_item, &plain_adopt_id).unwrap();
+    add_gap(&k, "single-gap-3");
+    let moved3_id = flow(
+        k.db(),
+        &single_item,
+        Update {
+            kind: "ask",
+            text: "确认继续吗？".into(),
+            decision: Some("dec_single_3".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("priority-2 fallback relocation");
+    let moved3 = k.db().message(&moved3_id).unwrap().unwrap();
+    assert_eq!(moved3.meta["card_only"], true);
+    assert_eq!(moved3.meta["reply_to"], json!(single_offer_msg_id));
+
+    // 2. Batch offer acceptance -> relocate past FAR keeps `batch_offer_msg_id` on every item's card.
+    let batch_reply = json!({
+        "thought": "",
+        "answer": "拆两步来做。",
+        "offers": [
+            {"key": "a", "title": "步 A", "goal": "执行步 A", "bot": "dev", "project": null},
+            {"key": "b", "title": "步 B", "goal": "执行步 B", "bot": "dev", "project": null, "deps": ["a"]}
+        ]
+    })
+    .to_string();
+    let br = batch_reply.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(br.clone())
+        }
+    });
+    let base_count = k.db().messages(WS).unwrap().len();
+    let batch_origin = k.core.say(WS, "你好，顺便问一句", &[]).unwrap();
+    let ms = settle(&k, base_count + 2).await;
+    let batch_offer_msg_id = ms.last().unwrap().id.clone();
+
+    k.core
+        .offer_action(
+            WS,
+            &batch_offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "a".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "b".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    let offers_after: Vec<ThreadOffer> = serde_json::from_value(
+        k.db().message(&batch_offer_msg_id).unwrap().unwrap().meta["offers"].clone(),
+    )
+    .unwrap();
+    let item_a = offers_after[0].item.clone().unwrap();
+    let item_b = offers_after[1].item.clone().unwrap();
+    for item_id in [&item_a, &item_b] {
+        let bti = k
+            .db()
+            .store()
+            .read(|r| steve_store::thread::dispatch_by_item(r, item_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bti.origin_message_id, batch_origin);
+        let init_host = k
+            .db()
+            .message(bti.reply_message_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(init_host.meta["card_only"], true);
+        assert_eq!(init_host.meta["reply_to"], json!(batch_offer_msg_id));
+    }
+
+    add_gap(&k, "batch-gap");
+    let moved_a_id = flow(
+        k.db(),
+        &item_a,
+        Update {
+            kind: "deliver",
+            text: "A 完成".into(),
+            decision: Some("dec_ba".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("batch item A relocation");
+    let moved_b_id = flow(
+        k.db(),
+        &item_b,
+        Update {
+            kind: "fail",
+            text: "B 失败".into(),
+            decision: Some("dec_bb".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("batch item B relocation");
+    for moved_id in [moved_a_id, moved_b_id] {
+        let moved = k.db().message(&moved_id).unwrap().unwrap();
+        assert_eq!(moved.meta["card_only"], true);
+        assert_eq!(moved.meta["reply_to"], json!(batch_offer_msg_id));
+        assert_ne!(moved.meta["reply_to"], json!(batch_origin));
+    }
+
+    // 3. Direct user-created item (announcement has no meta.reply_to) still falls back to `ti.origin_message_id`.
+    router(&k, |_| {
+        json!({
+            "kind": "item",
+            "confidence": 0.95,
+            "signals": ["deliverable"],
+            "title": "直接建单",
+            "goal": "直接执行",
+            "bot": "dev",
+            "project": null
+        })
+    });
+    let base_count = k.db().messages(WS).unwrap().len();
+    let direct_origin = k.core.say(WS, "直接建个事项修一下登录", &[]).unwrap();
+    let ms = settle(&k, base_count + 2).await;
+    let direct_announce = ms.last().unwrap();
+    let direct_item = direct_announce.item_id.clone().unwrap();
+    assert!(direct_announce.meta.get("reply_to").is_none());
+
+    add_gap(&k, "direct-gap");
+    let moved_direct_id = flow(
+        k.db(),
+        &direct_item,
+        Update {
+            kind: "ask",
+            text: "确认直接重命名？".into(),
+            decision: Some("dec_direct".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("direct item relocation");
+    let moved_direct = k.db().message(&moved_direct_id).unwrap().unwrap();
+    assert_eq!(moved_direct.meta["card_only"], true);
+    assert_eq!(moved_direct.meta["reply_to"], json!(direct_origin));
+}

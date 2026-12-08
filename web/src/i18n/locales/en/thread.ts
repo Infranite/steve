@@ -189,6 +189,7 @@ export default {
   quote: {
     me: "You, {{time}}: “{{text}}”",
     steve: "Steve, {{time}}: “{{text}}”",
+    offer: "Steve recommended “{{text}}” at {{time}}",
   },
   update: {
     done: "Done: {{title}}",

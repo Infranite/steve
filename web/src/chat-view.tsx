@@ -940,7 +940,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
       aria-label={t("pages:chat.msgBy", { author: steveName })}
       className={cn("group/sm relative flex min-w-0 flex-col gap-2.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
       data-msg={id} data-attention-reply={m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
-      <QuoteHead id={replyTo} />
+      <QuoteHead id={replyTo} itemId={m.card?.item ?? m.item} />
       <TurnInterruption m={m} />
       <SteveSays still={drafted}>
         {!m.update && !m.cardOnly && !delivered && <A2uiHost msg={id} records={m.a2ui}>
