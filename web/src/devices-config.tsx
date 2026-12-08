@@ -7,7 +7,7 @@ import { useEffect, useState } from "react"
 import { ActivityIcon, InfoIcon } from "lucide-react"
 import { api, SESSIONS_MAX, type RDevice } from "@/api"
 import { Button } from "@/components/ui/button"
-import { Switch } from "@/components/ui/switch"
+import { Switch } from "@/components/affect/switch-clean"
 import { Spinner } from "@/components/ui/spinner"
 import { NumberField } from "@/components/ui/pickers"
 import { TagInput } from "@/components/affect/tag-input-clean"
@@ -57,7 +57,7 @@ export function TakeWork({ v, w }: { v: NodeView; w: ReturnType<typeof useWorkSe
           <span className="min-w-0 flex-1">{t("devices:work.conflict")}</span><Button size="xs" variant="outline" onClick={w.useLatest} data-config-latest>{t("devices:work.useLatest")}</Button></div>}
         <DRow title={t("devices:node.receive")} sub={t("devices:node.receiveSub")}>
           {w.busy && <Spinner className="size-3.5 text-muted-foreground" />}
-          <Switch checked={!v.paused} disabled={!w.editable || w.busy} onCheckedChange={(on) => void w.setReceive(on)} aria-label={t("devices:node.receive")} data-node-receive={v.paused ? "off" : "on"} />
+          <Switch size="sm" checked={!v.paused} disabled={!w.editable || w.busy} onChange={(e) => void w.setReceive(e.currentTarget.checked)} aria-label={t("devices:node.receive")} data-node-receive={v.paused ? "off" : "on"} />
         </DRow>
         {/* what a change does exactly (saved at once, a lower limit never cuts a running turn, what does not count) is in
           * the tip beside the limit: a toggletip that opens on a click or a tap, since a hover tooltip never opens on touch */}

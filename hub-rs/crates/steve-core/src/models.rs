@@ -975,6 +975,28 @@ impl Models {
         set.or_else(|| self.defaults.agent.get(harness).cloned())
     }
 
+    /// Harnesses referenced by workspace model roles (including Steve's primary/lightweight roles).
+    pub fn referenced_harnesses(&self, ws: &str) -> std::collections::BTreeSet<String> {
+        let mut set = std::collections::BTreeSet::new();
+        let st = self.steve();
+        if !st.runs_on.is_empty() {
+            set.insert(st.runs_on);
+        }
+        for p in &PURPOSES {
+            if let Some(c) = self.custom(ws, p.key)
+                && !c.harness.is_empty()
+            {
+                set.insert(c.harness);
+            }
+        }
+        if let Some(c) = self.lightweight(ws)
+            && !c.harness.is_empty()
+        {
+            set.insert(c.harness);
+        }
+        set
+    }
+
     /// What each purpose ran on recently (gateway and research calls since `since`): per purpose the
     /// last call and the calls per harness and model, busiest first. `intent` counts as `route`.
     pub fn recent(&self, ws: &str, since: i64) -> BTreeMap<String, Value> {

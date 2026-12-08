@@ -1018,6 +1018,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Owner-initiated harness adapter installations routed to Nodes. Label: outcome (accepted, rejected).",
     ),
     MetricSpec::counter(
+        "steve_hub_harness_state_changes_total",
+        Count,
+        "Owner updates to per-Node harness takeover overrides. Label: state (enabled, disabled, auto).",
+    ),
+    MetricSpec::counter(
         "steve_hub_harness_upgrades_total",
         Count,
         "Harness upgrades finished on Nodes. Labels: trigger (manual, auto), outcome (succeeded, failed).",
@@ -1031,6 +1036,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_cancel_upgrade_dispatched_total",
         Count,
         "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_dispatch_bindings_total",
+        Count,
+        "Per-Node Bot dispatch binding toggles. Label: outcome (bound, unbound).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_maintenance_log_reads_total",
+        Count,
+        "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",

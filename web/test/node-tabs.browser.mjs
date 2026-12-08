@@ -142,8 +142,8 @@ const harnesses = {
     refreshing: false,
     error: null,
     harnesses: [
-      { id: "auth-adapter", name: "Auth Adapter", available: false, version: "1.2.0", adapter_version: "0.4.0", degraded_reason: "authentication_required", models: [], error: null, setup: null },
-      { id: "ready-adapter", name: "Ready Adapter", available: true, version: "2.0.0", adapter_version: "0.9.0", degraded_reason: null, models: ["fixture/model"], error: null, setup: null },
+      { id: "auth-adapter", name: "Auth Adapter", available: false, version: "1.2.0", adapter_version: "0.4.0", degraded_reason: "authentication_required", models: [], error: null, setup: null, takeover: "managed", sessions_30d: 2 },
+      { id: "ready-adapter", name: "Ready Adapter", available: true, version: "2.0.0", adapter_version: "0.9.0", degraded_reason: null, default_model: "fixture/model", models: ["fixture/model"], error: null, setup: null },
     ],
   },
   "n-stale": {
@@ -166,15 +166,17 @@ await page.route("**/*", async (route) => {
   if (!p.startsWith("/api/")) return route.continue()
   if (req.method() !== "GET") writes.push(`${req.method()} ${p}`)
   if (p === "/api/nodes") return json(route, { nodes })
+  if (p === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return json(route, { node_id: p.split("/")[3], bots: [] })
   if (p === "/api/devices") return json(route, { devices: [], runtimes: [] })
   if (p === "/api/vitals") return json(route, vitals)
   if (p === "/api/node-harnesses") return json(route, { nodes: harnesses })
   if (p === "/api/node-harnesses/n-auth") return json(route, { node_id: "n-auth", report: harnesses["n-auth"] })
   if (p === "/api/node-harness-updates/n-stale") {
     staleUpdateReads += 1
-    return json(route, { report: null, runs: {}, retryable_unknown: [], auto_upgrade: { enabled: false, harnesses: {} }, at: 0, error: "upgrade required", code: "upgrade_required" })
+    return json(route, { report: null, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: 0, error: "upgrade required", code: "upgrade_required" })
   }
-  if (p.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: "n-auth", checking: false, harnesses: [] }, runs: {}, retryable_unknown: [], auto_upgrade: { enabled: false, harnesses: {} }, at: NOW, error: null, code: null })
+  if (p.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: "n-auth", checking: false, harnesses: [] }, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: NOW, error: null, code: null })
   if (p === "/api/nodes/n-stale/upgrade" && req.method() === "POST") {
     const latest = { operation_id: "nup_stale", version: HUB, from_version: "0.9.0", phase: "staging", error: null, requested_by: "owner", force: false, created: NOW, updated: NOW }
     nodes = nodes.map((n) => n.node_id === "n-stale" ? { ...n, upgrade: { ...n.upgrade, can: false, reason: "busy", latest } } : n)
@@ -206,26 +208,23 @@ try {
   await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-auth")
   await page.locator('[data-node-panel="overview"]').waitFor()
 
-  // 2. Needs-attention actions pinned at top of Overview; internal fingerprint/raw state NOT exposed here
-  await page.locator('[data-node-actions]').waitFor()
+  // 2. Urgent attention actions pinned at top of Overview; internal fingerprint/raw state & minor upgrades NOT in Overview L0
+  await page.locator('[data-node-attention]').waitFor()
   await page.locator('[data-node-action="fileAccess"]').waitFor()
   await page.locator('[data-node-action="harnessAuth"]').waitFor()
-  await page.locator('[data-node-action="upgradeOutdated"]').waitFor()
-  assert.equal(await page.locator("[data-node-fingerprint]").count(), 0, "fingerprint is tucked in Diagnostics")
-  assert.equal(await page.locator("[data-node-raw-state]").count(), 0, "raw state is tucked in Diagnostics")
+  assert.equal(await page.locator('[data-node-action="upgradeOutdated"]').count(), 0, "minor version lag stays off Overview urgent attention")
+  assert.equal(await page.locator("[data-node-fingerprint]").count(), 0, "fingerprint is tucked in Settings")
+  assert.equal(await page.locator("[data-node-raw-state]").count(), 0, "raw state is tucked in Settings")
 
-  // 3. Shared action from Overview updates both Overview and the Access tab via the single action handler
+  // 3. Shared action from Overview updates both Overview and the Settings tab via the single action handler
   await page.locator('[data-node-action="fileAccess"] [data-node-action-run="recheckFileAccess"]').click()
   await page.locator('[data-node-action="fileAccess"]').waitFor({ state: "detached" })
   assert.deepEqual(writes, ["POST /api/nodes/n-auth/file-access"])
 
-  // 4. Tab switching updates URL hash cleanly and renders the expected panel
+  // 4. 3-tab switching updates URL hash cleanly and renders the expected panel
   const expectedPanels = [
     ["harness", "[data-node-harnesses='n-auth']"],
-    ["work", "[data-node-resources]"],
-    ["access", "[data-node-file-access='granted']"],
-    ["version", "[data-node-upgrade='outdated']"],
-    ["diagnostics", "[data-node-diagnostics]"],
+    ["settings", "[data-node-file-access='granted']"],
     ["overview", "[data-node-figures]"],
   ]
   for (const [tab, marker] of expectedPanels) {
@@ -236,30 +235,36 @@ try {
     await page.locator(marker).waitFor()
   }
 
-  // 5. URL tab state survives a full reload and direct deep link
-  await page.locator('[data-node-tab="diagnostics"]').click()
-  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-auth/diagnostics")
+  // 5. URL tab state survives a full reload; unknown/removed segments fall back cleanly to overview
+  await page.locator('[data-node-tab="settings"]').click()
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-auth/settings")
+  await page.locator('[data-tab-action="upgradeOutdated"]').waitFor()
+  await page.locator('[data-node-upgrade="outdated"]').waitFor()
+  await page.locator("[data-node-diagnostics]").waitFor()
   await page.reload()
-  await page.locator('[data-node-panel="diagnostics"]').waitFor()
-  assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices/nodes/n-auth/diagnostics")
+  await page.locator('[data-node-panel="settings"]').waitFor()
+  assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices/nodes/n-auth/settings")
   // Raw JSON stays collapsed until explicitly opened
   assert.equal(await page.locator('[data-node-raw-state] details').evaluate((el) => el.open), false)
   await page.locator("[data-node-raw-toggle]").click()
   await page.locator("[data-node-raw-state] [data-slot=code-block]").waitFor()
   await page.locator(`[data-node-fingerprint="${FP}"]`).waitFor()
 
-  // Direct link to Version tab + unknown tab fallback to overview
+  // Direct link to Settings tab + old/unknown tab fallback to overview
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-auth/settings")
+  await page.locator('[data-node-panel="settings"]').waitFor()
+  await page.locator('[data-node-upgrade="outdated"]').waitFor()
   await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-auth/version")
-  await page.locator('[data-node-panel="version"]').waitFor()
+  await page.locator('[data-node-panel="overview"]').waitFor()
   await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-auth/not-a-tab")
   await page.locator('[data-node-panel="overview"]').waitFor()
 
-  // 6. Offline Node puts human reason on Overview and raw link error in Diagnostics
+  // 6. Offline Node puts human reason on Overview and raw link error in Settings
   await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-offline")
   await page.locator('[data-node-offline-reason="unreachable"]').waitFor()
   assert.equal(await page.locator("[data-node-link-error]").count(), 0, "raw link error stays off Overview")
-  await page.locator('[data-node-action="offline"] [data-node-action-goto="diagnostics"]').click()
-  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-offline/diagnostics")
+  await page.locator('[data-node-action="offline"] [data-node-action-goto="settings"]').click()
+  await page.waitForFunction(() => location.hash === "#/settings/mydevices/nodes/n-offline/settings")
   await page.locator("[data-node-link-error]").getByText("connection refused: tcp connect").waitFor()
 
   // 6b. Upgrade-only Node shows single upgradeRequired prompt on Overview and Harness tab without probe failure
@@ -267,17 +272,17 @@ try {
   await page.locator('[data-node-action="upgradeRequired"]').waitFor()
   assert.equal(await page.locator('[data-node-action="harnessProbeFailed"]').count(), 0)
   await page.locator('[data-node-tab="harness"]').click()
-  await page.locator('[data-node-harness-upgrade-required="n-stale"]').waitFor()
-  assert.match(await page.locator('[data-node-harness-upgrade-required="n-stale"]').innerText(), /0\.9\.0.*0\.2\.112/)
+  await page.locator('[data-node-harness-upgrade-required]').waitFor()
+  assert.match(await page.locator('[data-node-harness-upgrade-required]').innerText(), /0\.9\.0.*0\.2\.112/)
   assert.equal(await page.locator("[data-node-harness-error]").count(), 0)
   assert.equal(staleUpdateReads, 0, "upgrade_only Node does not poll harness updates")
-  await page.locator('[data-harness-upgrade-node="n-stale"]').click()
-  await page.waitForFunction(() => document.querySelector('[data-harness-upgrade-node="n-stale"]') === null)
+  await page.locator('[data-node-harness-upgrade-btn]').click()
+  await page.waitForFunction(() => document.querySelector('[data-node-harness-upgrade-btn]') === null)
   assert.ok(writes.includes("POST /api/nodes/n-stale/upgrade"))
 
-  // 7. Mobile viewport fits without horizontal page overflow
+  // 7. Mobile viewport fits without horizontal page overflow across all 3 tabs
   await page.setViewportSize({ width: 390, height: 844 })
-  for (const tab of ["overview", "harness", "work", "access", "version", "diagnostics"]) {
+  for (const tab of ["overview", "harness", "settings"]) {
     await page.locator(`[data-node-tab="${tab}"]`).click()
     await page.locator(`[data-node-panel="${tab}"]`).waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `tab ${tab} fits 390px`)

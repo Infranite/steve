@@ -39,7 +39,7 @@ function Command({ command }: { command: string }) {
   const t = useT()
   return <div className="flex min-w-0 flex-col gap-1.5" data-node-remove-command>
     <span className="type-callout text-muted-foreground">{t("devices:remove.runThere")}</span>
-    <CodeBlock code={command} language="bash" />
+    <CodeBlock wrap code={command} language="bash" />
     <span className="type-footnote text-muted-foreground">{t("devices:remove.commandNote")}</span>
   </div>
 }
