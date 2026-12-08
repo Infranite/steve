@@ -724,7 +724,7 @@ impl Core {
                     task,
                     lease,
                     stop,
-                    &conv,
+                    conv,
                     text,
                     &cleaned,
                     &files,

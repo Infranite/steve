@@ -6989,3 +6989,180 @@ async fn deliver_item_refs_closing_fail_missing_atomic_and_extra_relations() {
         assert!(k.db().timeline(&valid_id).unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn guest_route_ctx_isolates_items_and_rejects_private_relations() {
+    let k = Kit::new();
+    let private_id = k.item("run", "私有事项禁止群聊关联", None);
+
+    let owner_ctx = k.core.route_ctx_in(WS, false).unwrap();
+    assert!(owner_ctx.items.contains(&private_id));
+
+    let guest_ctx = k.core.route_ctx_in(WS, true).unwrap();
+    assert!(
+        guest_ctx.items.is_empty(),
+        "guest route context must expose no workspace item IDs"
+    );
+    assert!(guest_ctx.recent_items.is_empty());
+
+    let router_json = json!({
+        "kind": "item",
+        "confidence": 0.95,
+        "signals": ["explicit"],
+        "title": "群聊合法新事项",
+        "goal": "只建群聊新事项",
+        "bot": "dev",
+        "project": null,
+        "relations": [
+            {"item": private_id, "kind": "blocks", "why": "越权依赖"}
+        ]
+    })
+    .to_string();
+
+    let parsed = crate::gateway::parse_route(&guest_ctx, "帮群里建一个任务", &router_json, false)
+        .expect("guest route result");
+    assert!(parsed.relations.is_empty());
+    assert_eq!(parsed.relations_rejected, 1);
+
+    let reply_json = router_json.clone();
+    k.gw.set(move |prompt, _| {
+        if prompt.starts_with("You are the router") {
+            Ok(reply_json.clone())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+
+    const GUEST_SPACE: &str = "chan:guest-group";
+    k.core
+        .say_in(
+            WS,
+            crate::thread::Conv {
+                owner_only: false,
+                space: GUEST_SPACE.into(),
+                research: false,
+                items: true,
+                start: true,
+                hands_on: false,
+            },
+            "帮群里建一个任务",
+            &json!({"chan": {"message": "cm_guest_1", "space_name": "测试群", "sender": "访客", "provider": "feishu"}}),
+        )
+        .unwrap();
+
+    let mut ms = Vec::new();
+    eventually_sync(
+        steve_runtime::testkit::on_timeout(|| async {
+            format!(
+                "waited for guest announce: {:#?}",
+                k.db().messages_in(WS, GUEST_SPACE, 200).unwrap()
+            )
+        }),
+        || {
+            ms = k.db().messages_in(WS, GUEST_SPACE, 200).unwrap();
+            ms.len() >= 2
+        },
+    )
+    .await;
+
+    let announce = ms
+        .iter()
+        .find(|m| m.author == "steve" && m.item_id.is_some())
+        .expect("guest-created item announcement");
+    let new_item_id = announce.item_id.clone().unwrap();
+    assert_ne!(new_item_id, private_id);
+
+    assert_eq!(announce.meta["steps"]["route"]["relations"], json!([]));
+    assert!(k.db().deps_of(&new_item_id).unwrap().is_empty());
+    let links = k.db().store().links();
+    assert!(links.from(WS, "item", &new_item_id).unwrap().is_empty());
+    assert!(links.from(WS, "item", &private_id).unwrap().is_empty());
+}
+
+#[test]
+fn apply_item_relations_relaxes_only_dep_cycle_not_other_errors() {
+    use steve_types::ItemRelationKind;
+
+    let k = Kit::new();
+    let item_a = k.item("run", "任务 A", None);
+    let item_b = k.item("run", "任务 B", None);
+    steve_store::core_fixture::workspace(k.db().store(), "ws_other", "工作区二", "OT", 1, 0);
+    k.db()
+        .store()
+        .bots()
+        .set_workspaces("steve", &[WS.into(), "ws_other".into()])
+        .unwrap();
+    let foreign_item = k
+        .core
+        .create_item(crate::CreateItem {
+            ws: "ws_other".into(),
+            goal: "g".into(),
+            title: "外工作区任务".into(),
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap();
+
+    // Establish A blocks B (`item_deps`: item_a -> item_b).
+    k.db()
+        .dep_add_checked_with_meta(&item_a, &item_b, "前置", "structured")
+        .unwrap();
+
+    // Applying B blocks A causes `CoreError::DepCycle`, which relaxes to `Relates`.
+    k.core.apply_item_relations(
+        WS,
+        &item_b,
+        &[(
+            item_a.clone(),
+            ItemRelationKind::Blocks,
+            "回边防环".into(),
+            "structured".into(),
+        )],
+        "me",
+    );
+    let links = k.db().store().links();
+    assert!(
+        links
+            .from(WS, "item", &item_b)
+            .unwrap()
+            .into_iter()
+            .chain(links.from(WS, "item", &item_a).unwrap())
+            .any(|l| {
+                l.predicate == "related"
+                    && ((l.subject_id == item_b && l.object_id == item_a)
+                        || (l.subject_id == item_a && l.object_id == item_b))
+            }),
+        "DepCycle on Blocks must relax to Relates"
+    );
+
+    // Non-cycle errors (missing ID or foreign workspace item -> 404) must NOT relax to Relates.
+    k.core.apply_item_relations(
+        WS,
+        &item_a,
+        &[
+            (
+                "ST-99999".into(),
+                ItemRelationKind::Blocks,
+                "不存在的目标".into(),
+                "structured".into(),
+            ),
+            (
+                foreign_item.id.clone(),
+                ItemRelationKind::Blocks,
+                "跨工作区目标".into(),
+                "structured".into(),
+            ),
+        ],
+        "me",
+    );
+    assert!(
+        !links
+            .from(WS, "item", &item_a)
+            .unwrap()
+            .into_iter()
+            .any(|l| l.subject_id == "ST-99999"
+                || l.object_id == "ST-99999"
+                || l.subject_id == foreign_item.id
+                || l.object_id == foreign_item.id),
+        "non-cycle errors must never downgrade to Relates links"
+    );
+}

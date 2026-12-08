@@ -28,6 +28,14 @@ import { ActorAvatar } from "@/components/actor-avatar"
 
 /** Maximum structured item references per conversation message (`steve_types::MAX_THREAD_REFS`). */
 const MAX_THREAD_REFS = 10
+/** Maximum character length for structured reference `title` / `why` (`steve-hub` `MAX_THREAD_REF_TEXT_LEN`). */
+const MAX_THREAD_REF_TEXT_LEN = 200
+const clipRefText = (s?: string) => {
+  const trimmed = s?.trim()
+  return trimmed ? Array.from(trimmed).slice(0, MAX_THREAD_REF_TEXT_LEN).join("") : undefined
+}
+const sanitizeItemRefs = (refs: ThreadRef[]): ThreadRef[] =>
+  refs.map((r) => ({ ...r, title: clipRefText(r.title), why: clipRefText(r.why) }))
 /** the composer's slash commands: [the token the Hub reads after "/", the command id]; label and description by id */
 export const COMMANDS: [string, "newItem" | "newProject" | "digest" | "newBot"][] = [["新事项", "newItem"], ["新项目", "newProject"], ["汇报", "digest"], ["新 Bot", "newBot"]]
 const CMD_ICON = { newItem: FileTextIcon, newProject: FolderPlusIcon, digest: ClipboardListIcon, newBot: BotIcon }
@@ -127,10 +135,11 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   const send = async (how?: SendHow) => {
     const t = v.trim()
     if (disabled || (busy && !onStop) || inFlight.current || up.uploading || (!t && !up.ready.length)) return
-    const sentDraft = draftToSend(draftKey, { text: v, files: up.ready, mentions: men.snapshot(), ...(itemRefs.length ? { itemRefs } : {}) })
+    const cleanedRefs = itemRefs.length ? sanitizeItemRefs(itemRefs) : undefined
+    const sentDraft = draftToSend(draftKey, { text: v, files: up.ready, mentions: men.snapshot(), ...(cleanedRefs ? { itemRefs: cleanedRefs } : {}) })
     inFlight.current = true; setSending(true)
     try {
-      const sent = await onSend(t || "（附件）", up.ready.map((f) => f.id), up.ready, men.take(t), sentDraft.clientId, queues ? how ?? (steers ? "steer" : "queue") : undefined, itemRefs.length ? itemRefs : undefined)
+      const sent = await onSend(t || "（附件）", up.ready.map((f) => f.id), up.ready, men.take(t), sentDraft.clientId, queues ? how ?? (steers ? "steer" : "queue") : undefined, cleanedRefs)
       if (sent === false) return
       if (clearSentDraft(draftKey, sentDraft)) { setV(""); up.clear(); men.clear(); setItemRefs([]); setMenu(null) }
     } catch { /* the action reports its error; keep the draft for retry */ }
@@ -191,6 +200,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
     : menu.kind === "@"
     ? atGroups.flatMap((g) => g.xs)
     : COMMANDS.filter(([n, c]) => !menu.q || n.includes(menu.q) || tr(`core:cmd.${c}`).toLowerCase().includes(menu.q.toLowerCase())).map(([, c]) => ({ id: c, ins: "", cmd: c, label: <><SlashIcon className="size-3.5 text-muted-foreground" /><span className="type-callout">{tr(`core:cmd.${c}`)}</span><span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{tr(`core:cmd.${c}Desc`)}</span></> }))
+  const activeSel = opts.length ? Math.min(sel, opts.length - 1) : 0
   const track = (val: string, caret: number) => {
     const before = val.slice(0, caret)
     const m = before.match(/#([^\s#@]{0,24})$/) || (chat ? before.match(/(?:^|\s)@([^\s#@]{0,32})$/) : null) || (chat ? before.match(/^\/(\S{0,12})$/) : null)
@@ -205,7 +215,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
       const rawBefore = v.slice(0, menu.start), rawAfter = v.slice(menu.end)
       const trimmedAfter = (!rawBefore || /\s$/.test(rawBefore)) ? rawAfter.replace(/^\s+/, "") : rawAfter
       const nv = rawBefore + trimmedAfter, pos = rawBefore.length
-      setItemRefs((prev) => (prev.some((r) => r.id === pickedItem.id) || prev.length >= MAX_THREAD_REFS ? prev : [...prev, { kind: "item", id: pickedItem.id, title: pickedItem.title }]))
+      setItemRefs((prev) => (prev.some((r) => r.id === pickedItem.id) || prev.length >= MAX_THREAD_REFS ? prev : [...prev, { kind: "item", id: pickedItem.id, title: clipRefText(pickedItem.title) }]))
       setV(nv); setMenu(null); requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(pos, pos) })
       return
     }
@@ -313,7 +323,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
               showFooter={false}
               shouldFilter={false}
               preventFocus
-              activeId={floating.opts[sel]?.id}
+              activeId={floating.opts[Math.min(sel, Math.max(0, floating.opts.length - 1))]?.id}
               onActiveIdChange={(id) => { const idx = floating.opts.findIndex((o) => o.id === id); if (idx >= 0) setSel(idx) }}
               groups={floating.groups.filter((g) => g.xs.length).map((g, k) => ({
                 id: `g${k}`,
@@ -354,9 +364,9 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
           onScroll={(e) => { if (mirror.current) mirror.current.scrollTop = e.currentTarget.scrollTop }}
           onKeyDown={(e) => {
             if (menu && opts.length) {
-              if (e.key === "ArrowDown") { e.preventDefault(); setSel((x) => (x + 1) % opts.length); return }
-              if (e.key === "ArrowUp") { e.preventDefault(); setSel((x) => (x - 1 + opts.length) % opts.length); return }
-              if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); insert(opts[sel]); return }
+              if (e.key === "ArrowDown") { e.preventDefault(); setSel((x) => (Math.min(x, opts.length - 1) + 1) % opts.length); return }
+              if (e.key === "ArrowUp") { e.preventDefault(); setSel((x) => (Math.min(x, opts.length - 1) - 1 + opts.length) % opts.length); return }
+              if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); const picked = opts[activeSel] ?? opts[0]; if (picked) insert(picked); return }
               if (e.key === "Escape") { e.preventDefault(); setMenu(null); return }
             }
             const k = runKey(e)

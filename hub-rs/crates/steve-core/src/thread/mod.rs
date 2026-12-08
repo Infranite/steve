@@ -1450,7 +1450,11 @@ impl Core {
             },
             recent_items,
             refs: vec![],
-            items: items.into_iter().map(|i| i.id).collect(),
+            items: if guest {
+                vec![]
+            } else {
+                items.into_iter().map(|i| i.id).collect()
+            },
             researching: self.researching(ws),
             pending: vec![],
             debug: self.config().debug_route,

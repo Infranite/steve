@@ -181,6 +181,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 400,
             message: error.to_string(),
         },
+        CoreError::DepCycle | CoreError::Store(steve_store::StoreError::DepCycle) => BackendError {
+            status: 400,
+            message: steve_i18n::t!("core.item.dep_cycle"),
+        },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
             message,

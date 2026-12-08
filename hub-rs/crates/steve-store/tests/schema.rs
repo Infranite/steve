@@ -862,51 +862,56 @@ fn migration_157_enforces_project_node_binding_mode_path_check() {
     .unwrap();
 }
 
+fn open_pre_186(path: &std::path::Path) -> Connection {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE schema_version (v INTEGER NOT NULL);
+         CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
+         INSERT INTO schema_version VALUES (185);
+         INSERT INTO schema_compat VALUES (185);",
+    )
+    .unwrap();
+    for (i, m) in db::MIGRATIONS[..185].iter().enumerate() {
+        if i == 119 || i == 135 || i == 137 {
+            for table in ["bots", "sessions"] {
+                let present: bool = c
+                    .query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !present {
+                    c.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+        if i == 121 {
+            let phase: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if !phase {
+                c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
+            }
+        }
+        c.execute_batch(m).unwrap();
+    }
+    c
+}
+
 #[test]
 fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve.sqlite3");
     {
-        let c = Connection::open(&path).unwrap();
-        c.execute_batch(
-            "CREATE TABLE schema_version (v INTEGER NOT NULL);
-             CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
-             INSERT INTO schema_version VALUES (185);
-             INSERT INTO schema_compat VALUES (185);",
-        )
-        .unwrap();
-        for (i, m) in db::MIGRATIONS[..185].iter().enumerate() {
-            if i == 119 || i == 135 || i == 137 {
-                for table in ["bots", "sessions"] {
-                    let present: bool = c
-                        .query_row(
-                            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
-                    if !present {
-                        c.execute_batch(&format!(
-                            "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
-                        ))
-                        .unwrap();
-                    }
-                }
-            }
-            if i == 121 {
-                let phase: bool = c
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                if !phase {
-                    c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
-                }
-            }
-            c.execute_batch(m).unwrap();
-        }
+        let c = open_pre_186(&path);
         c.execute_batch(
             "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
              -- Case 1: normal diff-ms close & reopen
@@ -963,15 +968,7 @@ fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relatio
                VALUES('ST-6',1,1,'completed','owner','accepted',100,'steve');
              INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
                VALUES('ses_6_c1a','default','ST-6',1,'claude-code','.','ended','h10',50,60),
-                     ('ses_6_c1b','default','ST-6',2,'claude-code','.','ended','h11',100,100);
-
-             -- Case 8: orphan item_cycles/session without matching items row must not produce NULL cycle.
-             PRAGMA foreign_keys = OFF;
-             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
-               VALUES('ST-ORPHAN',1,1,'completed','owner','accepted',100,'steve');
-             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
-               VALUES('ses_orphan','default','ST-ORPHAN',1,'claude-code','.','ended','h12',200,250);
-             PRAGMA foreign_keys = ON;",
+                     ('ses_6_c1b','default','ST-6',2,'claude-code','.','ended','h11',100,100);",
         )
         .unwrap();
     }
@@ -995,7 +992,6 @@ fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relatio
         assert_eq!(cycle_of("ses_adhoc"), 1);
         assert_eq!(cycle_of("ses_6_c1a"), 1);
         assert_eq!(cycle_of("ses_6_c1b"), 1);
-        assert_eq!(cycle_of("ses_orphan"), 1);
         let has_refs: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_reply_tasks') WHERE name = 'refs_json')",
             [],
@@ -1015,4 +1011,29 @@ fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relatio
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn migration_186_skips_orphan_session_without_null_constraint_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orphan.sqlite3");
+    let c = open_pre_186(&path);
+    c.execute_batch(
+        "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
+         PRAGMA foreign_keys = OFF;
+         INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+           VALUES('ST-ORPHAN',1,1,'completed','owner','accepted',100,'steve');
+         INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+           VALUES('ses_orphan','default','ST-ORPHAN',1,'claude-code','.','ended','h12',200,250);",
+    )
+    .unwrap();
+    c.execute_batch(db::MIGRATIONS[185]).unwrap();
+    let cycle: i64 = c
+        .query_row(
+            "SELECT cycle FROM sessions WHERE id = 'ses_orphan'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cycle, 1);
 }

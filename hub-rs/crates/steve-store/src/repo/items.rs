@@ -678,9 +678,13 @@ impl Deps<'_> {
             )?;
             if added > 0 {
                 super::dependency_waits::rearm_in(tx, item)?;
-            } else if !reason.is_empty() {
+            } else if !reason.is_empty() || source != "manual" {
                 tx.conn.execute(
-                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    "UPDATE item_deps \
+                     SET reason = CASE WHEN ?3 <> '' THEN ?3 ELSE reason END, \
+                         source = ?4 \
+                     WHERE item_id = ?1 AND dep_id = ?2 \
+                       AND ((?3 <> '' AND reason <> ?3) OR source <> ?4)",
                     params![item, dep, reason, source],
                 )?;
             }
@@ -712,7 +716,7 @@ impl Deps<'_> {
         source: &str,
     ) -> Result<bool> {
         if item == dep {
-            return Err(crate::StoreError::Rejected("dep_cycle".into()));
+            return Err(crate::StoreError::DepCycle);
         }
         let reason = reason.trim();
         let source = if source.trim().is_empty() {
@@ -738,7 +742,7 @@ impl Deps<'_> {
                     |r| r.get(0),
                 )?;
                 if cycles {
-                    return Err(crate::StoreError::Rejected("dep_cycle".into()));
+                    return Err(crate::StoreError::DepCycle);
                 }
             }
             let added = tx.conn.execute(
@@ -747,9 +751,13 @@ impl Deps<'_> {
             )?;
             if added > 0 {
                 super::dependency_waits::rearm_in(tx, item)?;
-            } else if !reason.is_empty() {
+            } else if !reason.is_empty() || source != "manual" {
                 tx.conn.execute(
-                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    "UPDATE item_deps \
+                     SET reason = CASE WHEN ?3 <> '' THEN ?3 ELSE reason END, \
+                         source = ?4 \
+                     WHERE item_id = ?1 AND dep_id = ?2 \
+                       AND ((?3 <> '' AND reason <> ?3) OR source <> ?4)",
                     params![item, dep, reason, source],
                 )?;
             }

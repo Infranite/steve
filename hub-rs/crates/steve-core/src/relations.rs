@@ -22,19 +22,20 @@ impl Core {
             if target == item_id {
                 continue;
             }
-            if let Err(err) = self
+            // Evaluate in a binding first so the temporary `Tx` lock drops before retrying on `DepCycle`.
+            let res = self
                 .tx()
-                .attach_routing_relation(ws, item_id, target, *kind, reason, source, None)
-            {
-                if *kind == ItemRelationKind::Blocks {
+                .attach_routing_relation(ws, item_id, target, *kind, reason, source, None);
+            match res {
+                Ok(()) => {}
+                Err(CoreError::DepCycle) if *kind == ItemRelationKind::Blocks => {
                     tracing::warn!(
                         ws,
                         item = item_id,
                         target,
-                        error = %err,
                         "blocking relation would cycle; downgrading to relates" // bridge-guard-exception: graph edge relaxation
                     );
-                    if let Err(rel_err) = self.tx().attach_routing_relation(
+                    let rel_res = self.tx().attach_routing_relation(
                         ws,
                         item_id,
                         target,
@@ -42,7 +43,8 @@ impl Core {
                         reason,
                         source,
                         None,
-                    ) {
+                    );
+                    if let Err(rel_err) = rel_res {
                         tracing::warn!(
                             ws,
                             item = item_id,
@@ -51,7 +53,8 @@ impl Core {
                             "failed to attach downgraded relates link" // bridge-guard-exception: graph edge relaxation
                         );
                     }
-                } else {
+                }
+                Err(err) => {
                     tracing::warn!(
                         ws,
                         item = item_id,
@@ -135,13 +138,8 @@ impl Tx<'_> {
             ItemRelationKind::Blocks => {
                 match db.dep_add_checked_with_meta(item_id, target, reason.trim(), source_clean) {
                     Ok(_) => self.apply_block_side_effects(item_id)?,
-                    Err(crate::error::CoreError::Store(steve_store::StoreError::Rejected(
-                        ref msg_str,
-                    ))) if msg_str == "dep_cycle" => {
-                        return Err(CoreError::Status(
-                            400,
-                            steve_i18n::t!("core.item.dep_cycle"),
-                        ));
+                    Err(CoreError::Store(steve_store::StoreError::DepCycle)) => {
+                        return Err(CoreError::DepCycle);
                     }
                     Err(e) => return Err(e),
                 }

@@ -2003,8 +2003,9 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         .filter(|id| c.items.contains(id))
         .cloned()
         .collect();
-    let item_ref_rejected = !raw_candidates.is_empty() && items.is_empty();
-    let items = if item_ref_rejected && matches!(kind, "supplement" | "status") {
+    let all_item_refs_rejected = !raw_candidates.is_empty() && items.is_empty();
+    let item_ref_rejected = items.len() < raw_candidates.len();
+    let items = if all_item_refs_rejected && matches!(kind, "supplement" | "status") {
         kind = "research";
         Vec::new()
     } else if raw_candidates.is_empty() && matches!(kind, "supplement" | "status") {
@@ -3661,6 +3662,19 @@ mod tests {
         assert_eq!(rejected.item, None);
         assert!(rejected.items.is_empty());
         assert!(rejected.item_ref_rejected);
+
+        // Partial rejection keeps valid IDs while still flagging `item_ref_rejected` for telemetry.
+        let partial_rejected = parse_route(
+            &c,
+            "x",
+            r#"{"kind":"supplement","items":["ST-3","ST-9"],"itemWhy":"含越权目标"}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(partial_rejected.kind, "supplement");
+        assert_eq!(partial_rejected.items, vec!["ST-3"]);
+        assert_eq!(partial_rejected.item.as_deref(), Some("ST-3"));
+        assert!(partial_rejected.item_ref_rejected);
         assert!(parse_route(&c, "x", r#"{"kind":"supplement"}"#, false).is_none());
         assert!(parse_route(&c, "x", r#"{"kind":"status"}"#, false).is_none());
         let r = parse_route(&c, "x", r#"{"kind":"reroute","item":"ST-9"}"#, false).unwrap();
