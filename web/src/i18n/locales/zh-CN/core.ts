@@ -532,10 +532,12 @@ export default {
     inTokens: "输入 {{n}}",
     outTokens: "输出 {{n}}",
     cacheTokens: "缓存 {{n}}",
-    contextPct: "上下文 {{pct}}%",
+    reasoningTokens: "推理 {{n}}",
     contextUsed: "上下文 {{used}} / {{size}}",
     cancel: "取消",
     cancelling: "取消中…",
+    moreCompleted_other: "展开其余 {{count}} 项已完成",
+    collapseCompleted: "收起已完成",
   },
   trail: {
     thinking: "正在思考",

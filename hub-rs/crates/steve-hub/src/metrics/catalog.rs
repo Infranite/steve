@@ -1239,6 +1239,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Currently open item_proposal decisions in the workspace.",
     ),
     MetricSpec::counter(
+        "steve_item_session_subtasks_queries_total",
+        Count,
+        "Item-page session-layer subtask batch lookups by outcome (ok, empty).",
+    ),
+    MetricSpec::histogram(
+        "steve_item_session_subtasks_read_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of batch reading persisted session-layer subtasks for an item view. Labels: outcome (ok, empty).",
+    ),
+    MetricSpec::counter(
         "steve_item_stale_delivery_total",
         Count,
         "Delivery verification rejected because its item cycle or scope changed.",

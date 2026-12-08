@@ -17,12 +17,14 @@ use steve_store::workflow_runs::{
     NewWfAttempt, NewWfCall, WfAttemptStatus, WfCallStatus, WfChildOutcome, WorkflowRuns,
 };
 use steve_store::{
-    ItemPatch, LifecycleWrite, NewItem, NewWorkspace, PlanStep, Store, WS, lifecycle_write_in,
+    ItemPatch, LifecycleWrite, NewItem, NewSession, NewWorkspace, PlanStep, Store, WS,
+    lifecycle_write_in,
 };
 use steve_types::{
     ItemGitFileDiffResponse, ItemGitFileDiffStatus, ItemGitResponse, ItemGitStatus, ItemPhase,
     ItemWorkflowAttemptStatus, ItemWorkflowCallStatus, ItemWorkflowResponse,
     ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRunStatus,
+    SessionSubtaskOrigin, SessionSubtaskStatus, SessionSubtaskSummary,
 };
 use tower::ServiceExt as _;
 
@@ -1321,4 +1323,260 @@ async fn item_workflow_batched_summaries_and_typed_result_envelope_handle_fallba
     assert_eq!(att_missing.child_progress, None);
     assert_eq!(att_missing.child_plan_done, None);
     assert_eq!(att_missing.child_plan_total, None);
+    assert!(att_missing.child_sessions.is_empty());
+}
+
+#[tokio::test]
+async fn item_and_workflow_subtasks_preserve_usage_and_child_session_nesting() {
+    let e = start_hub().await;
+    let parent_id = seed_task_item(
+        &e.store,
+        WS,
+        "Parent two-layer item",
+        "coordinate child work",
+    );
+    let child_id = seed_task_item(&e.store, WS, "Child item", "run child subagents");
+
+    let parent_sess = e
+        .store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: Some(parent_id.clone()),
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "test-harness".into(),
+            model: Some("test-model".into()),
+            reasoning_effort: Default::default(),
+            cwd: "/tmp/parent".into(),
+            title: "Parent session".into(),
+            token: "tok-parent".into(),
+        })
+        .expect("parent session");
+    let child_sess = e
+        .store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: Some(child_id.clone()),
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "test-harness".into(),
+            model: Some("test-model".into()),
+            reasoning_effort: Default::default(),
+            cwd: "/tmp/child".into(),
+            title: "Child session".into(),
+            token: "tok-child".into(),
+        })
+        .expect("child session");
+
+    // Parent session: one subtask reports UsageScope::Subtask early then settles later; another omits usage.
+    e.store
+        .events()
+        .add(
+            &parent_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_parent_usage",
+                    "origin": "subagent",
+                    "status": "running",
+                    "title": "Audit security",
+                    "actor": "reviewer",
+                    "usage": {
+                        "input": 1200,
+                        "output": 350,
+                        "cache_read": 400,
+                        "cost": { "decimal": "0.0125", "currency": "USD" }
+                    }
+                }
+            }),
+        )
+        .expect("sub_parent_usage running");
+    e.store
+        .events()
+        .add(
+            &parent_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_parent_usage",
+                    "origin": "subagent",
+                    "status": "done",
+                    "title": "Audit security",
+                    "actor": "reviewer",
+                    "summary": "No issues found",
+                    "duration_ms": 1400
+                }
+            }),
+        )
+        .expect("sub_parent_usage done");
+    // A trailing sparse Turn-2 settlement snapshot must NOT clobber rich title/actor/duration.
+    e.store
+        .events()
+        .add(
+            &parent_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_parent_usage",
+                    "origin": "subagent",
+                    "status": "done",
+                    "title": "Subagent",
+                    "duration_ms": 0,
+                    "usage": { "reasoning": 75 }
+                }
+            }),
+        )
+        .expect("sub_parent_usage sparse repeat");
+    e.store
+        .events()
+        .add(
+            &parent_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_parent_no_usage",
+                    "origin": "background_task",
+                    "status": "done",
+                    "title": "Run lint",
+                    "summary": "ok"
+                }
+            }),
+        )
+        .expect("sub_parent_no_usage");
+
+    // Child item session: nested subtasks + workflow linking parent attempt -> child item.
+    e.store
+        .events()
+        .add(
+            &child_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_child_1",
+                    "origin": "subagent",
+                    "status": "running",
+                    "title": "Inspect migrations",
+                    "actor": "explorer",
+                    "can_cancel": false
+                }
+            }),
+        )
+        .expect("child subtask");
+
+    e.store
+        .write(|w| {
+            let mut repo = WorkflowRuns(w);
+            let run = repo.create_run(WS, &parent_id, 1, 1, "script-1", "src-1", None)?;
+            let (call, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "c-nested",
+                phase: Some("work"),
+                title: Some("Child work unit"),
+                prompt: "Inspect migrations",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&call.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &call.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&child_id),
+                bot_id: Some("steve"),
+                placement_id: None,
+                harness: Some("test-harness"),
+                model: Some("test-model"),
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed workflow");
+
+    let (status, _, item_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{parent_id}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{item_body}");
+    let item_json: Value = serde_json::from_str(&item_body).expect("item json");
+    let session_subtasks: HashMap<String, Vec<SessionSubtaskSummary>> = serde_json::from_value(
+        item_json
+            .get("sessionSubtasks")
+            .cloned()
+            .expect("sessionSubtasks field on item response"),
+    )
+    .expect("typed sessionSubtasks map");
+    let parent_subs = session_subtasks
+        .get(&parent_sess.id)
+        .expect("parent session subtasks");
+    assert_eq!(parent_subs.len(), 2);
+    assert_eq!(parent_subs[0].id, "sub_parent_usage");
+    assert_eq!(parent_subs[0].title, "Audit security");
+    assert_eq!(parent_subs[0].actor.as_deref(), Some("reviewer"));
+    assert_eq!(parent_subs[0].duration_ms, Some(1400));
+    assert_eq!(parent_subs[0].status, SessionSubtaskStatus::Done);
+    let usage = parent_subs[0]
+        .usage
+        .as_ref()
+        .expect("explicitly reported subtask usage preserved across settled update");
+    assert_eq!(usage.input, Some(1200));
+    assert_eq!(usage.output, Some(350));
+    assert_eq!(usage.cache_read, Some(400));
+    assert_eq!(usage.reasoning, Some(75));
+    assert_eq!(
+        usage.cost.as_ref().map(|c| c.decimal.as_str()),
+        Some("0.0125")
+    );
+    assert_eq!(parent_subs[1].id, "sub_parent_no_usage");
+    assert!(
+        parent_subs[1].usage.is_none(),
+        "unreported subtask usage must stay None"
+    );
+
+    let (wf_status, _, wf_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{parent_id}/workflow"),
+    )
+    .await;
+    assert_eq!(wf_status, 200, "{wf_body}");
+    let wf_resp: ItemWorkflowResponse = serde_json::from_str(&wf_body).expect("wf json");
+    let run = wf_resp.run.expect("wf run");
+    assert_eq!(run.attempts.len(), 1);
+    assert_eq!(run.attempts[0].child_sessions.len(), 1);
+    assert_eq!(run.attempts[0].child_sessions[0].session_id, child_sess.id);
+    assert_eq!(run.attempts[0].child_sessions[0].subtasks.len(), 1);
+    assert_eq!(
+        run.attempts[0].child_sessions[0].subtasks[0].origin,
+        SessionSubtaskOrigin::Subagent
+    );
+    assert_eq!(
+        run.attempts[0].child_sessions[0].subtasks[0].title,
+        "Inspect migrations"
+    );
+    assert!(
+        run.attempts[0].child_sessions[0].subtasks[0]
+            .usage
+            .is_none()
+    );
+
+    let metrics_text = metrics_handle().render();
+    assert!(
+        metrics_text.contains("steve_item_session_subtasks_queries_total"),
+        "expected item session subtasks metric in prometheus output"
+    );
 }

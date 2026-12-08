@@ -1,7 +1,9 @@
 /* A page starts at a user prompt. Each turn keeps its mapped rows and incremental build state,
  * so earlier pages, completed turns, and earlier segments inside the live turn keep their
  * identities as live events arrive without O(N^2) turn rebuilds. */
-import type { REvent, RSubtaskStatus, RSubtaskView } from "../api"
+import type { REvent, RSubtaskStatus, RSubtaskUsage, RSubtaskView } from "../api"
+import type { SessionSubtaskSummary } from "../gen/SessionSubtaskSummary"
+import type { SessionSubtaskUsage } from "../gen/SessionSubtaskUsage"
 import i18n, { t } from "../i18n"
 import { describeSteveTool, resolveSteveToolLabel, unwrapSteveTool } from "./steve-tool-display"
 
@@ -14,6 +16,54 @@ export const subtaskOf = (e: Ev): RSubtaskView | undefined => (e[0] === "sub" ? 
 export const subtaskTimes = (e: Ev): { started?: number; ended?: number } => (e[0] === "sub"
   ? { started: typeof e[2] === "number" ? e[2] : undefined, ended: typeof e[3] === "number" ? e[3] : undefined }
   : {})
+
+type UsageInput = RSubtaskUsage | SessionSubtaskUsage | null | undefined
+
+function pickUsageFields(u: UsageInput): SessionSubtaskUsage | undefined {
+  if (!u) return undefined
+  const out: SessionSubtaskUsage = {
+    ...(u.input != null ? { input: u.input } : {}),
+    ...(u.output != null ? { output: u.output } : {}),
+    ...(u.cache_read != null ? { cache_read: u.cache_read } : {}),
+    ...(u.cache_write != null ? { cache_write: u.cache_write } : {}),
+    ...(u.reasoning != null ? { reasoning: u.reasoning } : {}),
+    ...(u.total_tokens != null ? { total_tokens: u.total_tokens } : {}),
+    ...(u.context_used != null ? { context_used: u.context_used } : {}),
+    ...(u.context_limit != null ? { context_limit: u.context_limit } : {}),
+    ...(u.cost != null ? { cost: u.cost } : {}),
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function mergeSubtaskUsage(prev: UsageInput, next: UsageInput): SessionSubtaskUsage | undefined {
+  const a = pickUsageFields(prev)
+  const b = pickUsageFields(next)
+  if (!a) return b
+  if (!b) return a
+  return { ...a, ...b }
+}
+
+const GENERIC_SUBTASK_TITLES = new Set(["", "Subagent"])
+
+function mergeSubtaskView(prev: RSubtaskView, next: RSubtaskView): RSubtaskView {
+  const keepPrevTitle = GENERIC_SUBTASK_TITLES.has(next.title) && !GENERIC_SUBTASK_TITLES.has(prev.title)
+  const duration_ms =
+    next.duration_ms != null && (next.duration_ms > 0 || prev.duration_ms == null || prev.duration_ms === 0)
+      ? next.duration_ms
+      : prev.duration_ms
+  return {
+    ...prev,
+    ...next,
+    title: keepPrevTitle ? prev.title : next.title,
+    actor: next.actor ?? prev.actor,
+    model: next.model ?? prev.model,
+    progress: next.progress ?? prev.progress,
+    summary: next.summary ?? prev.summary,
+    error: next.error ?? prev.error,
+    duration_ms,
+    usage: mergeSubtaskUsage(prev.usage, next.usage),
+  }
+}
 export const isActiveSubtaskStatus = (s: RSubtaskStatus | string | undefined): boolean => s === "running" || s === "queued" || s === "needs_you"
 /** one line for a prompt Steve hands an agent (the task brief runs to pages: role, rules, retrieved knowledge) */
 export function briefHead(text: string): string {
@@ -421,7 +471,9 @@ export function appendToTurn(prev: TranscriptTurn, fresh: readonly REvent[]): Tr
       const had = state.subtasks.get(id)
       if (had) {
         const started = had.ev[2], ended = had.ev[3]
-        const nextEv: Ev = ["sub", v, started ?? e.ts, ended != null || over ? (ended ?? e.ts) : undefined]
+        const prev = subtaskOf(had.ev)
+        const merged = prev ? mergeSubtaskView(prev, v) : v
+        const nextEv: Ev = ["sub", merged, started ?? e.ts, ended != null || over ? (ended ?? e.ts) : undefined]
         ev[had.idx] = nextEv
         had.ev = nextEv
         if (state.buf.length > 0 && had.idx >= state.buf[0]) state.workRev++
@@ -502,21 +554,70 @@ export function autoModeWarningOf(transcript: Transcript | undefined): AutoModeC
 }
 
 export type ActiveSubtask = { subtask: RSubtaskView; started?: number; childSteps: number }
-/** Active (running/queued/needs_you) subtasks in the latest turn, for the header's RunningNow capsule. */
+/** Active (running/queued/needs_you) subtasks in the latest turn after any turn-end boundary, for the header's RunningNow capsule. */
 export function activeSubtasksOf(transcript: Transcript | undefined): ActiveSubtask[] {
   if (!transcript?.turns.length) return []
   const latest = transcript.turns.at(-1)!
+  let startAfter = 0
+  for (let i = latest.ev.length - 1; i >= 0; i--) {
+    if (latest.ev[i]?.[0] === "end") {
+      startAfter = i + 1
+      break
+    }
+  }
+  if (startAfter >= latest.ev.length) return []
   const childCounts = new Map<string, number>()
   for (const e of latest.ev) {
     const p = toolParent(e)
     if (p) childCounts.set(p, (childCounts.get(p) ?? 0) + 1)
   }
   const out: ActiveSubtask[] = []
-  for (const e of latest.ev) {
+  for (let i = startAfter; i < latest.ev.length; i++) {
+    const e = latest.ev[i]
     const s = subtaskOf(e)
     if (s && isActiveSubtaskStatus(s.status)) {
       const { started } = subtaskTimes(e)
       out.push({ subtask: s, started, childSteps: childCounts.get(s.id) ?? 0 })
+    }
+  }
+  return out
+}
+
+/** Deduplicated session-layer subtasks across all loaded turns in chronological order. */
+export function sessionSubtasksOf(transcript: Transcript | undefined): SessionSubtaskSummary[] {
+  if (!transcript?.turns.length) return []
+  const out: SessionSubtaskSummary[] = []
+  const indexById = new Map<string, number>()
+  for (const turn of transcript.turns) {
+    for (const e of turn.ev) {
+      const s = subtaskOf(e)
+      if (!s?.id) continue
+      const { started, ended } = subtaskTimes(e)
+      const prevIdx = indexById.get(s.id)
+      const prev = prevIdx != null ? out[prevIdx] : undefined
+      const base = prev ? mergeSubtaskView(prev as unknown as RSubtaskView, s) : s
+      const mergedUsage = mergeSubtaskUsage(prev?.usage, s.usage)
+      const merged: SessionSubtaskSummary = {
+        id: base.id,
+        origin: base.origin,
+        status: base.status,
+        title: base.title,
+        ...(base.actor != null ? { actor: base.actor } : {}),
+        ...(base.model != null ? { model: base.model } : {}),
+        ...(base.progress != null ? { progress: base.progress } : {}),
+        ...(base.summary != null ? { summary: base.summary } : {}),
+        ...(base.error != null ? { error: base.error } : {}),
+        can_cancel: !!base.can_cancel,
+        ...(base.duration_ms != null ? { duration_ms: base.duration_ms } : {}),
+        ...(prev?.started_at != null || started != null ? { started_at: prev?.started_at ?? started } : {}),
+        ...(ended != null || started != null ? { updated_at: ended ?? started } : {}),
+        ...(mergedUsage ? { usage: mergedUsage } : {}),
+      }
+      if (prevIdx != null) out[prevIdx] = merged
+      else {
+        indexById.set(s.id, out.length)
+        out.push(merged)
+      }
     }
   }
   return out
