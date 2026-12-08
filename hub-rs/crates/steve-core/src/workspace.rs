@@ -268,6 +268,7 @@ impl Drop for ReclaimGuard {
 /// inspection and re-validated backend dispatch.
 struct ReclaimBackendCandidate {
     identity: crate::worktrees::WorktreeIdentity,
+    local_reclaimable: bool,
 }
 
 /// Snapshot collected under `Core::lock` for a closed worktree queued for `disk_reclaim`,
@@ -694,12 +695,15 @@ impl Core {
                 .map_err(|e| CoreError::Msg(format!("reclaim prepare task: {e}")))??;
         let backend_candidates = std::mem::take(&mut plan.backend_candidates);
         for cand in backend_candidates {
-            let keep_branch = match cand.identity.branch.as_deref() {
-                Some(b) => !self
+            let keep_branch = match (
+                cand.identity.repo.is_empty(),
+                cand.identity.branch.as_deref(),
+            ) {
+                (false, Some(b)) => !self
                     .inspect_branch_async(&cand.identity.repo, b)
                     .await
                     .is_some_and(|(merged, _)| merged),
-                None => true,
+                _ => true,
             };
             let this = self.clone();
             let dispatch = tokio::task::spawn_blocking(steve_i18n::carry(move || {
@@ -710,7 +714,7 @@ impl Core {
             }))
             .await
             .map_err(|e| CoreError::Msg(format!("reclaim backend dispatch task: {e}")))??;
-            if dispatch.1 == BackendDispatch::Fallback {
+            if dispatch.1 == BackendDispatch::Fallback && dispatch.0.local_reclaimable {
                 let id = dispatch.0.identity;
                 plan.closed_worktrees.push(ReclaimClosedCandidate {
                     target: ReclaimClosedTarget {
@@ -778,15 +782,20 @@ impl Core {
         // while keeping branch inspection off the Core lock; anything the backend does not own falls
         // through to `disk_reclaim` after re-validating full identity under the lock.
         for cand in backend_candidates {
-            let keep_branch = cand.identity.branch.as_deref().is_none_or(|b| {
-                !self
+            let keep_branch = match (
+                cand.identity.repo.is_empty(),
+                cand.identity.branch.as_deref(),
+            ) {
+                (false, Some(b)) => !self
                     .inspect_branch(&cand.identity.repo, b)
-                    .is_some_and(|(merged, _)| merged)
-            });
+                    .is_some_and(|(merged, _)| merged),
+                _ => true,
+            };
             if self
                 .tx()
                 .dispatch_reclaim_backend_candidate(&cand, keep_branch)?
                 == BackendDispatch::Fallback
+                && cand.local_reclaimable
             {
                 let id = cand.identity;
                 plan.closed_worktrees.push(ReclaimClosedCandidate {
@@ -950,8 +959,16 @@ impl Tx<'_> {
                         let Some(identity) = self.recorded_worktree_identity(&i)? else {
                             continue;
                         };
-                        if !identity.repo.is_empty() && self.has_backend_workspace(&i.id)? {
-                            backend_candidates.push(ReclaimBackendCandidate { identity });
+                        let local_reclaimable = i.project_id.is_none() || !identity.repo.is_empty();
+                        if let Some(backend_id) = self.backend_tidy_identity(&i)? {
+                            let same_local = backend_id == identity;
+                            backend_candidates.push(ReclaimBackendCandidate {
+                                identity: backend_id,
+                                local_reclaimable: local_reclaimable && same_local,
+                            });
+                            continue;
+                        }
+                        if !local_reclaimable {
                             continue;
                         }
                         closed_worktrees.push(ReclaimClosedCandidate {
@@ -994,6 +1011,26 @@ impl Tx<'_> {
                             },
                         },
                     ));
+                } else if i.is_closed() && self.has_backend_workspace(&i.id)? {
+                    let mut releasing = false;
+                    for s in &sessions {
+                        if self.rt().release(&s.id)? != crate::Released::Gone {
+                            releasing = true;
+                        }
+                    }
+                    if releasing {
+                        extra_kept.push(Kept {
+                            item: i.id.clone(),
+                            reason: "会话正在释放，稍后清理工作区".into(),
+                        });
+                        continue;
+                    }
+                    if let Some(backend_id) = self.backend_tidy_identity(&i)? {
+                        backend_candidates.push(ReclaimBackendCandidate {
+                            identity: backend_id,
+                            local_reclaimable: false,
+                        });
+                    }
                 }
             }
         }
@@ -1023,7 +1060,10 @@ impl Tx<'_> {
         for ws in self.db().workspace_ids()? {
             for p in self.db().projects(&ws)? {
                 if p.kind == "git" && p.worktree {
-                    git_projects.push(p.path);
+                    let local_path = self.local_project_repo(Some(&p.id))?;
+                    if !local_path.is_empty() {
+                        git_projects.push(local_path);
+                    }
                 }
             }
         }
@@ -1160,7 +1200,12 @@ impl Tx<'_> {
         let Some(item) = self.db().item(&cand.identity.item_id)? else {
             return Ok(BackendDispatch::Skip);
         };
-        let current = self.recorded_worktree_identity(&item)?;
+        let current = if cand.local_reclaimable {
+            self.backend_tidy_identity(&item)?
+                .or(self.recorded_worktree_identity(&item)?)
+        } else {
+            self.backend_tidy_identity(&item)?
+        };
         if !item.is_closed() || current.as_ref() != Some(&cand.identity) {
             tracing::info!(
                 item = %cand.identity.item_id,

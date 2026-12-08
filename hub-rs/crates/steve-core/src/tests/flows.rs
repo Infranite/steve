@@ -4399,3 +4399,287 @@ fn item_proposal_rate_limit_counts_by_scope_key_across_distinct_fold_keys() {
         IntakeOutcome::Proposed { .. }
     ));
 }
+
+#[test]
+fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
+    use std::sync::Arc;
+    use steve_store::node_write::{bind_session_in, runtime::SessionBinding};
+    use steve_store::projects::{UpsertProjectNodeBinding, upsert_binding};
+    use steve_types::{ProjectNodeAccessStatus, ProjectNodeBindingMode, ProjectNodeBindingStatus};
+
+    let k = Kit::new();
+    let local_repo = repo(k.home());
+    let local_repo_str = local_repo.to_string_lossy().to_string();
+
+    // 1. Dual-bound project (bound to BOTH "local" and remote "nod_mbp"):
+    let dual_proj = k
+        .db()
+        .project_create(
+            WS,
+            "Dual",
+            "",
+            &local_repo_str,
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            upsert_binding(
+                w,
+                &UpsertProjectNodeBinding {
+                    project_id: &dual_proj.id,
+                    workspace_id: WS,
+                    node_id: "nod_mbp",
+                    status: ProjectNodeBindingStatus::Active,
+                    mode: ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/mbp/dual"),
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(now()),
+                    next_check_at: Some(now() + 60_000),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )
+            .map_err(crate::CoreError::from)
+        })
+        .unwrap();
+
+    // Simulate runtime placement binding the created session onto remote "nod_mbp".
+    let store_hook = k.db().store().clone();
+    k.rt.st().on_created = Some(Arc::new(move |sid| {
+        let ws_val = json!({"root": "root_mbp", "rel": ""});
+        store_hook
+            .write(|w| {
+                bind_session_in(
+                    w,
+                    &SessionBinding {
+                        session: sid,
+                        node: "nod_mbp",
+                        workspace: &ws_val,
+                        node_session: "ns_remote_1",
+                        config_revision: "1",
+                    },
+                    now(),
+                )
+                .map_err(crate::CoreError::from)
+            })
+            .unwrap();
+    }));
+
+    let dual_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "run on remote".into(),
+            title: "Dual remote".into(),
+            bot: Some("dev".into()),
+            project: Some(Some(dual_proj.id.clone())),
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap();
+    let s_dual = only_session(&k, &dual_item.id);
+    assert_eq!(
+        s_dual.device_id, "hub",
+        "MCP session auth requires device_id=hub"
+    );
+    assert!(
+        s_dual.cwd.is_empty(),
+        "remote session must clear Hub-local cwd, got {:?}",
+        s_dual.cwd
+    );
+    let dual_item_reloaded = k.db().item(&dual_item.id).unwrap().unwrap();
+    assert!(
+        dual_item_reloaded.cwd.as_deref().is_none_or(str::is_empty),
+        "freshly created remote dual-bound item must not retain Hub-local cwd: {:?}",
+        dual_item_reloaded.cwd
+    );
+    let prompt = &k.rt.prompts_of(&s_dual.id)[0];
+    assert!(
+        prompt.contains(
+            "Working directory: managed by your execution Node (current working directory)"
+        ),
+        "remote prompt must hide Hub-local path: {prompt}"
+    );
+    assert!(
+        !prompt.contains(&local_repo_str),
+        "must not leak /hub/repo: {prompt}"
+    );
+    let hub_outputs = k
+        .core
+        .config()
+        .home
+        .join("workspaces")
+        .join(&dual_item.id)
+        .join("outputs");
+    assert!(
+        !prompt.contains(&hub_outputs.to_string_lossy().to_string()),
+        "remote prompt must not instruct Hub-local outputs dir: {prompt}"
+    );
+    assert!(
+        prompt.contains("go in outputs."),
+        "remote prompt should use Node-relative outputs: {prompt}"
+    );
+    assert!(
+        k.core.tx().protocol_refresh(&s_dual.id).unwrap().is_none(),
+        "protocol_refresh must compute identical remote-safe hash"
+    );
+
+    // 2. Project-less scratch item routed to remote Node must also emit Node-relative prompt/outputs.
+    let scratch_item = new_item(&k, "scratch on remote");
+    let s_scratch = only_session(&k, &scratch_item.id);
+    assert_eq!(s_scratch.device_id, "hub");
+    assert!(s_scratch.cwd.is_empty());
+    let scratch_prompt = &k.rt.prompts_of(&s_scratch.id)[0];
+    assert!(
+        scratch_prompt.contains(
+            "Working directory: managed by your execution Node (current working directory)"
+        )
+    );
+    assert!(scratch_prompt.contains("go in outputs."));
+    assert!(
+        !scratch_prompt.contains(&k.core.config().scratch.to_string_lossy().to_string()),
+        "remote scratch prompt must not leak Hub scratch path: {scratch_prompt}"
+    );
+
+    // 3. Local -> remote handoff preserves earlier local item.cwd while giving remote session Node-relative prompt.
+    k.rt.st().on_created = None;
+    let handoff_item = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            goal: "local then remote".into(),
+            title: "Handoff".into(),
+            bot: Some("dev".into()),
+            project: Some(Some(dual_proj.id.clone())),
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap();
+    let s_local = only_session(&k, &handoff_item.id);
+    let expected_local_wt = k
+        .core
+        .config()
+        .worktrees
+        .join(&handoff_item.id)
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(s_local.cwd, expected_local_wt);
+    k.rt.end_turn(&k.core, &s_local.id, "cancelled", None);
+
+    let store_hook = k.db().store().clone();
+    k.rt.st().on_created = Some(Arc::new(move |sid| {
+        let ws_val = json!({"root": "root_mbp", "rel": ""});
+        store_hook
+            .write(|w| {
+                bind_session_in(
+                    w,
+                    &SessionBinding {
+                        session: sid,
+                        node: "nod_mbp",
+                        workspace: &ws_val,
+                        node_session: "ns_remote_2",
+                        config_revision: "1",
+                    },
+                    now(),
+                )
+                .map_err(crate::CoreError::from)
+            })
+            .unwrap();
+    }));
+    k.core
+        .handoff_item(
+            &handoff_item.id,
+            crate::context_handoff::HandoffTarget::default(),
+            "me",
+        )
+        .unwrap();
+    let s_handed_remote = last_session(&k, &handoff_item.id);
+    assert!(s_handed_remote.cwd.is_empty());
+    assert_eq!(
+        k.db()
+            .item(&handoff_item.id)
+            .unwrap()
+            .unwrap()
+            .cwd
+            .as_deref(),
+        Some(expected_local_wt.as_str()),
+        "earlier local session worktree cwd on item must be preserved across remote handoff"
+    );
+    let remote_handoff_prompt = &k.rt.prompts_of(&s_handed_remote.id)[0];
+    assert!(
+        remote_handoff_prompt.contains(
+            "Working directory: managed by your execution Node (current working directory)"
+        )
+    );
+    assert!(remote_handoff_prompt.contains("go in outputs."));
+
+    // 4. Remote-only directory & portable RemoteGit projects return empty cwd + worktree branch from planned_worktree/prepare_cwd.
+    k.rt.st().on_created = None;
+    let remote_only_proj = k
+        .db()
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "RemoteOnly".into(),
+                description: "".into(),
+                device_id: "nod_mbp".into(),
+                path: "/srv/mbp/only".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: Some("dev".into()),
+                release: None,
+                remote_url: None,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+    let remote_git_proj = k
+        .db()
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "PortableGit".into(),
+                description: "".into(),
+                device_id: "".into(),
+                path: "".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: Some("dev".into()),
+                release: None,
+                remote_url: Some("https://github.com/org/repo.git".into()),
+                default_branch: Some("main".into()),
+            },
+        )
+        .unwrap();
+    for pid in [remote_only_proj.id, remote_git_proj.id] {
+        let it = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                goal: "portable".into(),
+                title: "Portable".into(),
+                bot: Some("dev".into()),
+                project: Some(Some(pid)),
+                ..crate::CreateItem::test_me("", "", "")
+            })
+            .unwrap();
+        let reloaded = k.db().item(&it.id).unwrap().unwrap();
+        assert!(reloaded.cwd.as_deref().is_none_or(str::is_empty));
+        assert!(reloaded.branch.is_some());
+        let sess = only_session(&k, &it.id);
+        assert!(sess.cwd.is_empty());
+        assert!(k.rt.prompts_of(&sess.id)[0].contains(
+            "Working directory: managed by your execution Node (current working directory)"
+        ));
+    }
+}

@@ -246,6 +246,17 @@ impl Projects<'_> {
                     Some(author),
                 )?;
             }
+            if updated.remote_url != cur.remote_url || updated.default_branch != cur.default_branch
+            {
+                crate::contract::projects::invalidate_remote_git_bindings_on_target_change(
+                    w,
+                    &cur.workspace_id,
+                    id,
+                    updated.remote_url.as_deref(),
+                    Some(author),
+                    now(),
+                )?;
+            }
             w.emit(steve_types::ConfigEvent::Project {
                 ws: cur.workspace_id.into(),
                 id: id.into(),

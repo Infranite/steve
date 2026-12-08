@@ -103,6 +103,8 @@ pub struct SessionPatch {
     pub item_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// A local Claude Code / Codex session copied in read-only (system.ts `importLocal`).
@@ -245,7 +247,8 @@ impl Sessions<'_> {
                     )
                     .val("title", p.title.clone())
                     .null("item_id", p.item_id.clone())
-                    .val("no", p.no);
+                    .val("no", p.no)
+                    .val("cwd", p.cwd.clone());
                 if s.is_empty() {
                     return Ok(());
                 }

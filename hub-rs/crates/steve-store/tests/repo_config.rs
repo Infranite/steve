@@ -1782,3 +1782,324 @@ fn project_node_binding_due_checks_and_decision_tiers() {
         "mismatched workspace_id binding must not join project metadata"
     );
 }
+
+#[test]
+fn remote_project_paths_never_leak_into_hub_local_roots() {
+    let t = fresh();
+    let s = &t.store;
+
+    let local_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "LocalApp".into(),
+                path: "/srv/local/app".into(),
+                kind: "git".into(),
+                device_id: "hub".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let remote_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "RemoteApp".into(),
+                path: "/srv/remote/app".into(),
+                kind: "git".into(),
+                device_id: "nod_mbp".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let remote_shared = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "RemoteShared".into(),
+                path: "/srv/remote/other".into(),
+                kind: "git".into(),
+                device_id: "nod_mbp".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let portable_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "PortableApp".into(),
+                path: String::new(),
+                kind: "git".into(),
+                device_id: String::new(),
+                worktree: true,
+                remote_url: Some("https://github.com/org/portable.git".into()),
+                default_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Seed bindings, dual-bound local+remote on `local_proj`, a remote-project item with a
+    // stale cwd, and a remote runtime_session.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &local_proj.id,
+                workspace_id: WS,
+                node_id: "nod_mbp",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/dual/remote-copy"),
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(100),
+                next_check_at: Some(10_000),
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &remote_shared.id,
+                workspace_id: WS,
+                node_id: "nod_mbp",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/remote/app"),
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(100),
+                next_check_at: Some(10_000),
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    s.fixture_write(|c| {
+        c.execute(
+            "INSERT INTO items (id, workspace_id, no, title, phase, project_id, cwd, created, updated)
+             VALUES ('itm_rem', ?1, 90, 'Remote item', 'active', ?2, '/srv/remote/stale', 1, 1)",
+            rusqlite::params![WS, remote_proj.id],
+        )?;
+        c.execute(
+            "INSERT INTO sessions (id, workspace_id, item_id, harness, status, readonly, source, device_id, cwd, created, updated)
+             VALUES ('ses_rem', ?1, 'itm_rem', 'claude-code', 'active', 0, 'Steve', 'hub', '/srv/remote/sess', 1, 1)",
+            rusqlite::params![WS],
+        )?;
+        c.execute(
+            "INSERT INTO runtime_sessions (session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated)
+             VALUES ('ses_rem', 'nod_mbp', '{\"node\":\"nod_mbp\",\"id\":\"w_1\"}', 'ns_1', 'r1', 'ready', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1) Hub local roots MUST contain only `/srv/local/app` and NONE of the remote paths.
+    let (rw, _ro) = s
+        .read(|r| steve_store::node_sessions::placements::roots(r))
+        .unwrap();
+    assert!(rw.contains(&"/srv/local/app".to_string()), "rw={rw:?}");
+    for leaked in [
+        "/srv/remote/app",
+        "/srv/remote/other",
+        "/srv/remote/stale",
+        "/srv/remote/sess",
+        "/srv/dual/remote-copy",
+    ] {
+        assert!(
+            !rw.contains(&leaked.to_string()),
+            "remote path {leaked} leaked into Hub local roots: {rw:?}"
+        );
+    }
+
+    // 2) active_local_directory_path returns Some ONLY for active local directory projects.
+    let (lp, rp, pp) = s
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                steve_store::projects::active_local_directory_path(r, &local_proj.id)?,
+                steve_store::projects::active_local_directory_path(r, &remote_proj.id)?,
+                steve_store::projects::active_local_directory_path(r, &portable_proj.id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(lp.as_deref(), Some("/srv/local/app"));
+    assert_eq!(rp, None);
+    assert_eq!(pp, None);
+
+    // 3) node_path_owner detects dual-bound remote directory path and ignores trailing slashes.
+    let dual_owner = s
+        .read(|r| {
+            steve_store::projects::node_path_owner(r, WS, "nod_mbp", "/srv/dual/remote-copy/", None)
+        })
+        .unwrap();
+    assert_eq!(dual_owner.as_deref(), Some(local_proj.id.as_str()));
+
+    // 4) has_active_project_using_dir sees ALL surviving active/invalid bindings across projects and
+    //    only returns false once none remain (and ignores mismatched workspace_id).
+    assert!(
+        s.read(|r| steve_store::projects::has_active_project_using_dir(
+            r,
+            "nod_mbp",
+            "/srv/remote/app/"
+        ))
+        .unwrap()
+    );
+    s.projects()
+        .patch(
+            &remote_shared.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    // `remote_proj` still has an active binding on `/srv/remote/app` -> still true (Copilot #3)!
+    assert!(
+        s.read(|r| steve_store::projects::has_active_project_using_dir(
+            r,
+            "nod_mbp",
+            "/srv/remote/app"
+        ))
+        .unwrap()
+    );
+    // Archived project `remote_shared` short-circuits in `placements::project` without overriding.
+    let archived_dir = s
+        .read(|r| steve_store::node_sessions::placements::project(r, &remote_shared.id))
+        .unwrap()
+        .unwrap();
+    assert!(archived_dir.archived);
+
+    s.projects()
+        .patch(
+            &remote_proj.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    assert!(
+        !s.read(|r| steve_store::projects::has_active_project_using_dir(
+            r,
+            "nod_mbp",
+            "/srv/remote/app"
+        ))
+        .unwrap()
+    );
+
+    // 5) active_remote_owner & RemoteGit binding invalidation when remote_url/default_branch changes.
+    let found = s
+        .read(|r| {
+            steve_store::projects::active_remote_owner(
+                r,
+                WS,
+                "https://github.com/org/portable.git",
+                None,
+            )
+        })
+        .unwrap();
+    assert_eq!(found.as_deref(), Some(portable_proj.id.as_str()));
+
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &portable_proj.id,
+                workspace_id: WS,
+                node_id: "nod_mbp",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(100),
+                next_check_at: Some(10_000),
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    s.projects()
+        .patch(
+            &portable_proj.id,
+            &ProjectPatch {
+                remote_url: Some(Some("https://github.com/org/portable-v2.git".into())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    let invalidated = s
+        .read(|r| steve_store::projects::binding(r, WS, &portable_proj.id, "nod_mbp"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        invalidated.status,
+        steve_types::ProjectNodeBindingStatus::Invalid
+    );
+    assert_eq!(
+        invalidated.access_reason,
+        Some(steve_types::ProjectNodeAccessReason::InvalidTarget)
+    );
+
+    s.projects()
+        .patch(
+            &portable_proj.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    assert!(
+        s.read(|r| steve_store::projects::active_remote_owner(
+            r,
+            WS,
+            "https://github.com/org/portable-v2.git",
+            None
+        ))
+        .unwrap()
+        .is_none()
+    );
+
+    // 6) Sessions::patch persists `cwd`.
+    s.sessions()
+        .patch(
+            "ses_rem",
+            &steve_store::SessionPatch {
+                cwd: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sess_dir = s
+        .read(|r| steve_store::node_sessions::placements::session(r, "ses_rem"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(sess_dir.path, "");
+}

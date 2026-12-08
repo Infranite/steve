@@ -1740,3 +1740,282 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_without_local_paths() {
+    use std::sync::{Arc, Mutex};
+    use steve_store::node_write::{bind_session_in, runtime::SessionBinding};
+    use steve_store::projects::{UpsertProjectNodeBinding, upsert_binding};
+    use steve_types::{ProjectNodeAccessStatus, ProjectNodeBindingMode, ProjectNodeBindingStatus};
+
+    #[derive(Default)]
+    struct SpyHousekeeping {
+        inspect_reqs: Mutex<Vec<steve_node_api::DiskInspectRequest>>,
+        reclaim_reqs: Mutex<Vec<steve_node_api::DiskReclaimRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::workspace::NodeHousekeeping for SpyHousekeeping {
+        async fn disk_inspect(
+            &self,
+            req: steve_node_api::DiskInspectRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+            self.inspect_reqs.lock().unwrap().push(req);
+            Ok(steve_node_api::DiskInspectResponse {
+                free: None,
+                total: None,
+                git: None,
+                trash: 0,
+                entries: vec![],
+                scratch: vec![],
+                orphans: vec![],
+            })
+        }
+
+        async fn disk_reclaim(
+            &self,
+            req: steve_node_api::DiskReclaimRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+            self.reclaim_reqs.lock().unwrap().push(req);
+            Ok(steve_node_api::DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            })
+        }
+    }
+
+    let hk = Arc::new(SpyHousekeeping::default());
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    {
+        let mut st = k.rt.st();
+        st.makes_worktrees = true;
+        st.binds_worktrees = false;
+    }
+
+    // 1. Remote-only directory project + empty-cwd closed item with backend workspace.
+    let remote_proj = k
+        .db()
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "RemoteProj".into(),
+                description: "".into(),
+                device_id: "nod_mbp".into(),
+                path: "/srv/mbp/remote-repo".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: Some("dev".into()),
+                release: None,
+                remote_url: None,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+    // 2. Portable RemoteGit project (empty device_id & path).
+    let remote_git_proj = k
+        .db()
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "PortableGit".into(),
+                description: "".into(),
+                device_id: "".into(),
+                path: "".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: Some("dev".into()),
+                release: None,
+                remote_url: Some("https://github.com/org/repo.git".into()),
+                default_branch: Some("main".into()),
+            },
+        )
+        .unwrap();
+    // 3. Dual-bound project executed on remote Node.
+    let (_, dual_proj_id) = project(&k);
+    k.db()
+        .store()
+        .write(|w| {
+            upsert_binding(
+                w,
+                &UpsertProjectNodeBinding {
+                    project_id: &dual_proj_id,
+                    workspace_id: WS,
+                    node_id: "nod_mbp",
+                    status: ProjectNodeBindingStatus::Active,
+                    mode: ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/mbp/dual-repo"),
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(crate::util::now()),
+                    next_check_at: Some(crate::util::now() + 60_000),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )
+            .map_err(crate::CoreError::from)
+        })
+        .unwrap();
+
+    let it_remote = k.item("done", "收尾", Some(&remote_proj.id));
+    k.db()
+        .item_patch(&it_remote, patch![branch: "steve/remote-1"])
+        .unwrap();
+    let s_remote = k.session(&it_remote, "ended");
+
+    let it_rgit = k.item("done", "收尾", Some(&remote_git_proj.id));
+    k.db()
+        .item_patch(&it_rgit, patch![branch: "steve/rgit-1"])
+        .unwrap();
+    let s_rgit = k.session(&it_rgit, "ended");
+
+    let it_dual_remote = k.item("done", "收尾", Some(&dual_proj_id));
+    k.db()
+        .item_patch(&it_dual_remote, patch![branch: "steve/dual-remote"])
+        .unwrap();
+    let s_dual_remote = k.session(&it_dual_remote, "ended");
+
+    k.db()
+        .store()
+        .write(|w| {
+            for (sid, ns) in [
+                (&s_remote, "ns_1"),
+                (&s_rgit, "ns_2"),
+                (&s_dual_remote, "ns_3"),
+            ] {
+                bind_session_in(
+                    w,
+                    &SessionBinding {
+                        session: sid,
+                        node: "nod_mbp",
+                        workspace: &serde_json::json!({"root": "r", "rel": ""}),
+                        node_session: ns,
+                        config_revision: "1",
+                    },
+                    crate::util::now(),
+                )
+                .map_err(crate::CoreError::from)?;
+            }
+            Ok::<(), crate::CoreError>(())
+        })
+        .unwrap();
+    {
+        let mut st = k.rt.st();
+        st.node_made.insert(s_remote.clone());
+        st.node_made.insert(s_rgit.clone());
+        st.node_made.insert(s_dual_remote.clone());
+    }
+
+    // Close-time tidy_branch_outcome_async dispatches backend tidy with keep_branch=true without calling inspect_branch on Hub.
+    assert_eq!(
+        k.core.tidy_branch_outcome_async(&it_remote).await.unwrap(),
+        crate::worktrees::TidyOutcome::Dispatched
+    );
+    assert_eq!(
+        k.core.tidy_branch_outcome_async(&it_rgit).await.unwrap(),
+        crate::worktrees::TidyOutcome::Dispatched
+    );
+    assert_eq!(
+        k.core
+            .tidy_branch_outcome_async(&it_dual_remote)
+            .await
+            .unwrap(),
+        crate::worktrees::TidyOutcome::Dispatched
+    );
+    assert_eq!(
+        k.rt.st().tidies,
+        vec![
+            (s_remote.clone(), true),
+            (s_rgit.clone(), true),
+            (s_dual_remote.clone(), true),
+        ]
+    );
+    assert!(
+        hk.inspect_reqs.lock().unwrap().is_empty(),
+        "remote / RemoteGit / dual-bound remote tidy must NOT invoke Hub-local inspect_branch"
+    );
+    assert!(
+        hk.reclaim_reqs.lock().unwrap().is_empty(),
+        "must NOT invoke Hub-local reclaim_single_closed"
+    );
+
+    // Periodic reclaim_workspaces_async dispatches backend tidy again for still-owned remote/RemoteGit items,
+    // never queues them into local closed_worktrees, and excludes remote-only/RemoteGit projects from git_projects.
+    k.rt.st().tidies.clear();
+    k.core.reclaim_workspaces_async().await.unwrap();
+    let reclaim_tidies = k.rt.st().tidies.clone();
+    assert_eq!(reclaim_tidies.len(), 3);
+    assert!(reclaim_tidies.iter().all(|(_, keep)| *keep));
+    let reqs = hk.reclaim_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].closed_worktrees.is_empty());
+    assert!(
+        !reqs[0]
+            .git_projects
+            .iter()
+            .any(|p| p == "/srv/mbp/remote-repo" || p.is_empty()),
+        "remote/RemoteGit projects must never leak into local disk_reclaim.git_projects: {:?}",
+        reqs[0].git_projects
+    );
+    drop(reqs);
+    assert!(
+        hk.inspect_reqs.lock().unwrap().is_empty(),
+        "periodic reclaim must NOT call local inspect_branch for remote/RemoteGit sessions"
+    );
+
+    // When backend returns false (already tidied), tidy_branch_outcome_async returns Noop without hitting local disk_reclaim.
+    hk.reclaim_reqs.lock().unwrap().clear();
+    k.rt.st().node_made.remove(&s_rgit);
+    // Keep node_made empty -> has_backend_workspace is false -> immediate Noop without local reclaim_single_closed.
+    assert_eq!(
+        k.core.tidy_branch_outcome_async(&it_rgit).await.unwrap(),
+        crate::worktrees::TidyOutcome::Noop
+    );
+    assert!(hk.reclaim_reqs.lock().unwrap().is_empty());
+
+    // workspace_tidied_async on remote-only item records RemovedOnly without local inspect_branch or fabricated <worktrees>/<item_id>.
+    k.core
+        .workspace_tidied_async(&it_remote, true, None)
+        .await
+        .unwrap();
+    assert!(hk.inspect_reqs.lock().unwrap().is_empty());
+    let tl = k.db().timeline(&it_remote).unwrap();
+    assert!(
+        tl.iter()
+            .any(|e| e.code.as_deref() == Some("core.worktree.removed_only")),
+        "expected RemovedOnly timeline entry: {tl:?}"
+    );
+    let hub_fake_wt = k.core.config().worktrees.join(&it_remote);
+    assert!(
+        !tl.iter()
+            .any(|e| e.text.contains(&hub_fake_wt.to_string_lossy().to_string())),
+        "must not fabricate Hub worktree path in timeline note: {tl:?}"
+    );
+
+    // backfill_closed_worktrees skips remote-only and RemoteGit closed items without sending them to disk_inspect.
+    let _report = k.core.backfill_closed_worktrees().unwrap();
+    let inspected_entries: Vec<String> = hk
+        .inspect_reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r.entries.iter().map(|e| e.item.clone()))
+        .collect();
+    assert!(
+        !inspected_entries.contains(&it_remote) && !inspected_entries.contains(&it_rgit),
+        "backfill must skip remote-only and RemoteGit closed items: {inspected_entries:?}"
+    );
+}
