@@ -1,52 +1,47 @@
--- 188: Change-request review/merge pipeline state & timeline, project review settings, and item delivery payloads (#728).
+-- 185: private owner profile derived cache (`profile_facts`) and per-source exclusion switches (`profile_source_exclusions`) (#1208).
 
-CREATE TABLE change_request_states (
-    cr_id TEXT NOT NULL,
+CREATE TABLE profile_facts (
     workspace_id TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    repo_id TEXT NOT NULL,
-    number INTEGER NOT NULL,
-    stage TEXT NOT NULL,
-    head_sha TEXT NOT NULL,
-    reviewed_head_sha TEXT,
-    in_flight_head_sha TEXT,
-    review_item_id TEXT,
-    reviewer_bot_id TEXT,
-    origin_item_id TEXT,
-    active_rework_item_id TEXT,
-    rework_rounds INTEGER NOT NULL DEFAULT 0,
-    last_verdict TEXT,
-    last_error TEXT,
-    updated INTEGER NOT NULL,
-    PRIMARY KEY (workspace_id, cr_id)
+    user_id      TEXT NOT NULL,
+    field        TEXT NOT NULL CHECK (field IN (
+        'online_hours',
+        'languages',
+        'recent_results',
+        'directory_work_location',
+        'directory_manager',
+        'directory_department_chain',
+        'override_name',
+        'override_title',
+        'override_department_chain',
+        'override_manager',
+        'override_work_location',
+        'owner_help_with',
+        'owner_interests'
+    )),
+    origin_class TEXT NOT NULL CHECK (origin_class IN (
+        'computed',
+        'directory_sync',
+        'owner_explicit'
+    )),
+    value_json   TEXT NOT NULL,
+    computed_at  INTEGER NOT NULL,
+    sample_days  INTEGER NOT NULL DEFAULT 0 CHECK (sample_days >= 0),
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, field)
 );
 
-CREATE INDEX idx_cr_states_ws_repo
-    ON change_request_states(workspace_id, repo_id, updated DESC);
+CREATE INDEX profile_facts_ws_computed
+    ON profile_facts (workspace_id, field, computed_at);
 
-CREATE TABLE change_request_timeline (
-    id TEXT PRIMARY KEY,
-    cr_id TEXT NOT NULL,
+CREATE TABLE profile_source_exclusions (
     workspace_id TEXT NOT NULL,
-    stage TEXT NOT NULL,
-    event_code TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '{}',
-    head_sha TEXT,
-    actor TEXT NOT NULL,
-    created INTEGER NOT NULL
-);
-
-CREATE INDEX idx_cr_timeline_cr
-    ON change_request_timeline(cr_id, created ASC);
-
-ALTER TABLE projects ADD COLUMN review_skill_id TEXT;
-ALTER TABLE projects ADD COLUMN pre_merge_checks TEXT NOT NULL DEFAULT '[]';
-
-CREATE TABLE item_delivery_payloads (
-    item_id TEXT PRIMARY KEY,
-    cycle INTEGER NOT NULL,
-    summary TEXT NOT NULL,
-    result TEXT,
-    updated INTEGER NOT NULL
+    user_id      TEXT NOT NULL,
+    source_kind  TEXT NOT NULL CHECK (source_kind IN (
+        'channel_space',
+        'mail_connection',
+        'steve_chat'
+    )),
+    source_id    TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, source_kind, source_id)
 );

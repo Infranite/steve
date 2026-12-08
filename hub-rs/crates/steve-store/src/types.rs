@@ -197,6 +197,7 @@ pub struct Project {
     pub created: i64,
     pub updated: i64,
     pub remote_url: Option<String>,
+    /// Project-level integration branch (`None` falls back to the linked GitHub repo's `default_branch`).
     pub default_branch: Option<String>,
     pub review_skill_id: Option<String>,
     pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
@@ -543,6 +544,7 @@ pub struct Session {
     pub import_key: Option<String>,
     pub reasoning_effort: steve_types::ReasoningEffort,
     pub effort_mapping: Option<steve_types::EffortMapping>,
+    pub cycle: i64,
 }
 
 impl Session {
@@ -551,6 +553,7 @@ impl Session {
             id: r.get("id")?,
             workspace_id: r.get("workspace_id")?,
             item_id: r.get("item_id")?,
+            cycle: r.get("cycle")?,
             no: r.get("no")?,
             bot_id: r.get("bot_id")?,
             harness: r.get("harness")?,

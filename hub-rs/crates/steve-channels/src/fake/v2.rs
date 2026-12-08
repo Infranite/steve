@@ -43,7 +43,7 @@ use steve_channel_api::{
     StreamGapReason, SubscribeFrom, SubscribeReq, SubscribeRes, SubscriptionId, SyncCursor,
     SystemNoticeEvent, TenantInfo, TextStyleFlags, ThreadHistoryReq, ThreadId, ThreadModel,
     ThreadSpec, ThreadTarget, TimestampMs, TurnEvent, TurnEventReq, TurnHandle, TurnId,
-    TurnReceipt, TurnTerminalStatus, TypingReq, UpstreamState, WritePolicy,
+    TurnReceipt, TurnTerminalStatus, TypingReq, UpstreamState, WorkLocation, WritePolicy,
     is_valid_idempotency_key, is_valid_opaque_id,
 };
 use tokio::sync::mpsc;
@@ -268,6 +268,7 @@ pub fn full_bot_capabilities() -> ChannelCapabilities {
             supports_department_members: true,
             supports_search: true,
             provides_reporting_line: true,
+            provides_work_location: true,
             max_page_limit: DEFAULT_DIRECTORY_PAGE_LIMIT,
         }),
         live_turn: CapabilityState::available(LiveTurnSpec {
@@ -597,12 +598,19 @@ impl FakeState {
 
         let owner_org = OrgMemberProfile {
             title: Some("Staff Engineer".to_owned()),
+            work_location: Some(WorkLocation {
+                city: Some("Zurich".to_owned()),
+                region: None,
+                country_code: Some("CH".to_owned()),
+                site: None,
+            }),
             department_chain: vec![dept_eng.clone(), dept_platform.clone()],
             manager_id: Some(manager.id.clone()),
             active: true,
         };
         let bot_org = OrgMemberProfile {
             title: Some("Workspace Assistant".to_owned()),
+            work_location: None,
             department_chain: vec![dept_eng.clone(), dept_platform.clone()],
             manager_id: Some(owner.id.clone()),
             active: true,
@@ -2409,6 +2417,7 @@ impl ChannelDriver for FakeChannelDriver {
             .unwrap_or_else(|| OrgMemberProfile {
                 department_chain: Vec::new(),
                 title: None,
+                work_location: None,
                 manager_id: None,
                 active: true,
             });

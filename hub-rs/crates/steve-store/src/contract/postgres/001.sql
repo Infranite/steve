@@ -14,6 +14,7 @@ CREATE TABLE settings (
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    cycle BIGINT NOT NULL DEFAULT 1,
     first_tool_at BIGINT
 );
 CREATE TABLE items (
@@ -457,6 +458,52 @@ CREATE TABLE node_maintenance_log (
 
 CREATE INDEX idx_node_maintenance_log_node_at ON node_maintenance_log(node_id, at DESC);
 CREATE INDEX idx_node_maintenance_log_at ON node_maintenance_log(at DESC);
+
+CREATE TABLE profile_facts (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    user_id TEXT NOT NULL,
+    field TEXT NOT NULL CHECK (field IN (
+        'online_hours',
+        'languages',
+        'recent_results',
+        'directory_work_location',
+        'directory_manager',
+        'directory_department_chain',
+        'override_name',
+        'override_title',
+        'override_department_chain',
+        'override_manager',
+        'override_work_location',
+        'owner_help_with',
+        'owner_interests'
+    )),
+    origin_class TEXT NOT NULL CHECK (origin_class IN (
+        'computed',
+        'directory_sync',
+        'owner_explicit'
+    )),
+    value_json TEXT NOT NULL,
+    computed_at BIGINT NOT NULL,
+    sample_days BIGINT NOT NULL DEFAULT 0 CHECK (sample_days >= 0),
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, field)
+);
+
+CREATE INDEX profile_facts_ws_computed
+    ON profile_facts (workspace_id, field, computed_at);
+
+CREATE TABLE profile_source_exclusions (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    user_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN (
+        'channel_space',
+        'mail_connection',
+        'steve_chat'
+    )),
+    source_id TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, source_kind, source_id)
+);
 
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,

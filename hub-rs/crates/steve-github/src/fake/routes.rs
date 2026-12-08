@@ -335,6 +335,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/repos/{o}/{r}/git/refs/heads/{*b}", delete(delete_ref))
         .route("/repos/{o}/{r}/git/ref/heads/{*b}", get(get_ref))
+        .route("/repos/{o}/{r}/git/commits/{sha}", get(get_git_commit))
+        .route("/repos/{o}/{r}/git/trees/{sha}", get(get_git_tree))
         .route("/repos/{o}/{r}/issues", get(list_issues).post(create_issue))
         .route("/repos/{o}/{r}/issues/{n}", get(get_issue))
         .route("/repos/{o}/{r}/issues/{n}/timeline", get(issue_timeline))
@@ -533,11 +535,21 @@ async fn list_branches(
 async fn get_branch(
     State(s): State<AppState>,
     h: HeaderMap,
+    uri: axum::http::Uri,
     Path((o, r, b)): Path<(String, String, String)>,
 ) -> R {
     let w = s.lock();
     let p = principal(&s, &w, &h)?;
     let full = repo(&w, &p, &o, &r)?.full_name();
+    let raw_tail = uri
+        .path()
+        .strip_prefix(&format!("/repos/{o}/{r}/branches/"))
+        .unwrap_or(&b);
+    if let Some(prefix_branch) = raw_tail.strip_suffix("/protection")
+        && w.branches(&full).contains_key(prefix_branch)
+    {
+        return ok(200, json!({}));
+    }
     let sha = w
         .branches(&full)
         .get(&b)
@@ -635,6 +647,44 @@ async fn delete_ref(
         repo.branches.remove(&b);
     }
     no_content()
+}
+
+async fn get_git_commit(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, sha)): Path<(String, String, String)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    if !w.bare.contains(&full) {
+        return Err(ApiError::not_found());
+    }
+    let path = super::git::bare_path(&w.git_root, &full);
+    let tree_sha = super::git::commit_tree(&path, &sha).map_err(|_| ApiError::not_found())?;
+    ok(200, json!({"sha": sha, "tree": {"sha": tree_sha}}))
+}
+
+async fn get_git_tree(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, sha)): Path<(String, String, String)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    if !w.bare.contains(&full) {
+        return Err(ApiError::not_found());
+    }
+    let path = super::git::bare_path(&w.git_root, &full);
+    let entries = super::git::tree_entries(&path, &sha).map_err(|_| ApiError::not_found())?;
+    let tree: Vec<Value> = entries
+        .into_iter()
+        .map(
+            |(mode, kind, sha, path)| json!({"mode": mode, "type": kind, "sha": sha, "path": path}),
+        )
+        .collect();
+    ok(200, json!({"sha": sha, "truncated": false, "tree": tree}))
 }
 
 // ---- Pull requests --------------------------------------------------------

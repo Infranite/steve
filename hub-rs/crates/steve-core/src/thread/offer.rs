@@ -734,6 +734,66 @@ impl Core {
                     Err(e) => return Err(e),
                 }
             };
+            let mut relations: Vec<steve_types::OfferRelation> = Vec::new();
+            for rel in &o.relations {
+                let trimmed = rel.item.trim();
+                let sibling = key_to_id.get(trimmed).or_else(|| {
+                    key_to_id
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+                        .map(|(_, v)| v)
+                });
+                let (resolved_target, is_sibling, is_valid) = if let Some(sib) = sibling {
+                    if sib == &own_id {
+                        (String::new(), true, false)
+                    } else {
+                        (sib.clone(), true, true)
+                    }
+                } else {
+                    let norm = trimmed.trim_start_matches('#').to_uppercase();
+                    let ok = !norm.is_empty()
+                        && self
+                            .store()
+                            .item(&norm)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|i| i.workspace_id == ws && i.kind == "task");
+                    (norm, false, ok)
+                };
+                if is_valid
+                    && !relations
+                        .iter()
+                        .any(|existing| existing.item_id.as_str() == resolved_target)
+                {
+                    let mut eff_kind = rel.kind;
+                    if eff_kind == steve_types::ItemRelationKind::Blocks {
+                        if is_sibling {
+                            let same_group = own_group.as_ref().is_some_and(|grp| {
+                                id_to_group.get(resolved_target.as_str()).copied()
+                                    == Some(grp.as_str())
+                            });
+                            if same_group || is_dep_reachable(&resolved_target, &own_id, &dag_edges)
+                            {
+                                eff_kind = steve_types::ItemRelationKind::Relates;
+                            } else if !deps.contains(&resolved_target) {
+                                deps.push(resolved_target.clone());
+                                dag_edges
+                                    .entry(own_id.clone())
+                                    .or_default()
+                                    .push(resolved_target.clone());
+                            }
+                        } else if !deps.contains(&resolved_target) {
+                            deps.push(resolved_target.clone());
+                        }
+                    }
+                    relations.push(steve_types::OfferRelation {
+                        item_id: resolved_target.into(),
+                        kind: eff_kind,
+                        reason: (!rel.why.trim().is_empty()).then(|| rel.why.trim().to_string()),
+                        source: rel.source.clone(),
+                    });
+                }
+            }
             out.push(ThreadOffer {
                 id: own_id,
                 title: o.title.clone(),
@@ -744,6 +804,7 @@ impl Core {
                 node,
                 node_tags,
                 deps,
+                relations,
                 group: own_group,
                 recommended: own_recommended,
                 rationale: own_rationale,
@@ -1929,7 +1990,7 @@ impl Core {
         let mut created_disp_ids: Vec<String> = Vec::with_capacity(plans.len());
         let mut first_new_disp: Option<(String, String)> = None;
 
-        for plan in plans {
+        for plan in &plans {
             let mut deps = Vec::new();
             for dep in &offers[plan.offer_idx].deps {
                 if let Some(created_sib) = created_id_by_offer.get(dep) {
@@ -1941,6 +2002,18 @@ impl Core {
                 }
                 // Intentional: if a sibling prerequisite was dismissed by the user, waive that
                 // sibling edge so the remaining dependent card can still be dispatched alone.
+            }
+            for rel in &offers[plan.offer_idx].relations {
+                if rel.kind == steve_types::ItemRelationKind::Blocks {
+                    let raw = rel.item_id.as_str();
+                    if let Some(created_sib) = created_id_by_offer.get(raw) {
+                        if !deps.contains(created_sib) {
+                            deps.push(created_sib.clone());
+                        }
+                    } else if !sibling_ids.contains(raw) && !deps.iter().any(|d| d == raw) {
+                        deps.push(raw.to_owned());
+                    }
+                }
             }
             // Single offers use the default origin slot (`""`) so stale duplicate offer
             // messages for the same origin cannot create a second item; multi-offer batches and
@@ -1962,11 +2035,11 @@ impl Core {
                 title,
                 title_fallback,
                 goal,
-                bot: plan.chosen_bot,
+                bot: plan.chosen_bot.clone(),
                 node: plan.chosen_node.clone(),
                 node_tags: plan.chosen_node_tags.clone(),
                 placement_reason: plan.chosen_reason,
-                placement_why: plan.chosen_why,
+                placement_why: plan.chosen_why.clone(),
                 project: plan.chosen_project_req.clone(),
                 tags: plan.tags.clone(),
                 deps,
@@ -2034,13 +2107,13 @@ impl Core {
             target.item = Some(item.id.clone());
             target.project = item.project_id.clone();
             target.project_needed = false;
-            target.tags = plan.tags;
+            target.tags = plan.tags.clone();
             target.bot = item.bot_id.clone();
             target.node = initial
                 .as_ref()
                 .map(|p| p.node.to_string())
-                .or(plan.chosen_node);
-            target.node_tags = plan.chosen_node_tags;
+                .or_else(|| plan.chosen_node.clone());
+            target.node_tags = plan.chosen_node_tags.clone();
             target.reason = initial.as_ref().map(|p| p.explanation.reason);
             target.why = initial.as_ref().and_then(|p| p.explanation.why.clone());
             target.rejected = None;
@@ -2075,6 +2148,35 @@ impl Core {
 
             created_items.push(item);
             created_disp_ids.push(disp_id);
+        }
+
+        // Apply typed relations (including sibling-key targets across the batch) now that every
+        // newly taken offer in `plans` has a concrete item ID in `created_id_by_offer`.
+        for (plan, item) in plans.iter().zip(created_items.iter()) {
+            let rels: Vec<(String, steve_types::ItemRelationKind, String, String)> = offers
+                [plan.offer_idx]
+                .relations
+                .iter()
+                .filter_map(|rel| {
+                    let raw = rel.item_id.as_str();
+                    let resolved = if let Some(sib_item) = created_id_by_offer.get(raw) {
+                        sib_item.clone()
+                    } else if sibling_ids.contains(raw) {
+                        return None;
+                    } else {
+                        raw.to_owned()
+                    };
+                    Some((
+                        resolved,
+                        rel.kind,
+                        rel.reason.clone().unwrap_or_default(),
+                        rel.source.clone().unwrap_or_else(|| "model".to_string()),
+                    ))
+                })
+                .collect();
+            if !rels.is_empty() {
+                self.apply_item_relations(ws, &item.id, &rels, by.unwrap_or("me"));
+            }
         }
 
         let first_item = created_items.first().cloned();

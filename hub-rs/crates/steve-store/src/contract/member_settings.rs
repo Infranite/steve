@@ -49,6 +49,22 @@ impl<C: Read> MemberSettings<'_, C> {
             )?
             .unwrap_or(0))
     }
+
+    /// Last time `(ws, user)` dismissed or left the first-screen attention view (`None` on first visit).
+    pub fn attention_seen_at(&mut self, ws: &str, user: &str) -> Result<Option<i64>> {
+        let seen = self
+            .0
+            .one(
+                Query::select()
+                    .column("attention_seen_at")
+                    .from("member_settings")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("user_id").eq(user)),
+                |row| row.get::<i64>(0),
+            )?
+            .unwrap_or(0);
+        Ok((seen > 0).then_some(seen))
+    }
 }
 
 impl MemberSettings<'_, W<'_>> {
@@ -139,5 +155,89 @@ impl MemberSettings<'_, W<'_>> {
                 ),
         )?;
         Ok(())
+    }
+
+    /// Advance `(ws, user)`'s attention seen timestamp monotonically (`max(existing, at)`),
+    /// preserving `away_hours` and `notify_seen_at`.
+    pub fn mark_attention_seen(&mut self, ws: &str, user: &str, at: i64, now: i64) -> Result<i64> {
+        if at < 0 {
+            return Err(StoreError::Rejected(format!(
+                "negative attention_seen_at: {at}"
+            )));
+        }
+        let existing = Expr::col(("member_settings", "attention_seen_at"));
+        self.0.exec(
+            Query::insert()
+                .into_table("member_settings")
+                .columns(["workspace_id", "user_id", "attention_seen_at", "updated"])
+                .values_panic([ws.into(), user.into(), at.into(), now.into()])
+                .on_conflict(
+                    OnConflict::columns(["workspace_id", "user_id"])
+                        .value(
+                            "attention_seen_at",
+                            Expr::case(existing.clone().gte(at), existing.clone()).finally(at),
+                        )
+                        .value(
+                            "updated",
+                            Expr::case(existing.gte(at), Expr::col(("member_settings", "updated")))
+                                .finally(now),
+                        )
+                        .to_owned(),
+                ),
+        )?;
+        Ok(self.attention_seen_at(ws, user)?.unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{NoPublisher, Store};
+
+    #[test]
+    fn attention_seen_at_is_monotonic_per_member_and_preserves_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                crate::UserRows(w).insert("u1", "default", "sub1", "Alice", "owner", 1)?;
+                crate::UserRows(w).insert("u2", "default", "sub2", "Bob", "member", 1)?;
+                w.members().add("default", "u1", "owner", 1)?;
+                w.members().add("default", "u2", "member", 1)?;
+                w.member_settings()
+                    .set_away_hours("default", "u1", "4", 10)?;
+                w.member_settings()
+                    .mark_notify_seen("default", "u1", 500, 10)?;
+                assert_eq!(
+                    w.member_settings().attention_seen_at("default", "u1")?,
+                    None
+                );
+                assert_eq!(
+                    w.member_settings().attention_seen_at("default", "u2")?,
+                    None
+                );
+
+                let first = w
+                    .member_settings()
+                    .mark_attention_seen("default", "u1", 1_000, 1_000)?;
+                assert_eq!(first, 1_000);
+                // Older timestamp never regresses attention_seen_at.
+                let older = w
+                    .member_settings()
+                    .mark_attention_seen("default", "u1", 700, 1_100)?;
+                assert_eq!(older, 1_000);
+                assert_eq!(
+                    w.member_settings().attention_seen_at("default", "u2")?,
+                    None
+                );
+                assert_eq!(
+                    w.member_settings().away_hours("default", "u1")?,
+                    Some("4".into())
+                );
+                assert_eq!(w.member_settings().notify_seen_at("default", "u1")?, 500);
+                Ok::<(), crate::StoreError>(())
+            })
+            .unwrap();
     }
 }

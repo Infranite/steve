@@ -978,7 +978,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
 
     // Even when `owner_only == false` (e.g. unverified v2 DM or shared internal chat), an owner
     // `/a` lookup/calendar query with `research: true, hands_on: true` must invoke the router
-    // (never short-circuiting to tool-less `without_router`) and run research.
+    // and run research.
     let conv = Conv {
         space: SPACE.into(),
         research: true,
@@ -1004,7 +1004,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(
         routed.lock().unwrap().len(),
         1,
-        "short owner `/a` lookup must consult router rather than without_router"
+        "short owner `/a` lookup must consult the router"
     );
 
     // Non-pure-question phrasing routed as `"answer"` with `"lookup"` signal (and no work
@@ -1015,13 +1015,15 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(ms[3].meta["origin"], json!(m2));
     assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
 
-    // Machine-tool requests still preflight deterministically to `needs_tools` (0 router calls).
+    // Machine-tool requests consult the router (no regex bypass), do not upgrade to research,
+    // and preflight in `answer()` deterministically to `NEEDS_TOOLS_HERE` (0 tool-less probes).
     let before_machine = routed.lock().unwrap().len();
     turn(&k, "看下我现在磁盘情况", conv.clone());
     let ms = settle(&k, SPACE, 6).await;
     assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
     assert_eq!(ms[5].meta["error"], json!(true));
-    assert_eq!(routed.lock().unwrap().len(), before_machine);
+    assert!(host.answered.lock().unwrap().is_empty());
+    assert_eq!(routed.lock().unwrap().len(), before_machine + 1);
 
     // Plain short question (`signals: ["question"]`, no `"lookup"`) in a non-owner-only
     // space must stay on the lightweight `answer` path rather than escalating to `research`.
@@ -1097,38 +1099,39 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(ms[19].meta["origin"], json!(m_item));
     assert_eq!(k.db().items(WS).unwrap().len(), items_before + 1);
 
-    // Reverse assertion (`owner_only: true`): short question still skips the router (`routed.len()`
-    // unchanged) while `for_owner` upgrades the deterministic answer to research.
+    // Reverse assertion (`owner_only: true`): even when the router returns `"answer"` without
+    // `"lookup"`, `for_owner` upgrades it to research instead of using tool-less `host.answer`.
     let before_owner_only = routed.lock().unwrap().len();
     *res.script.lock().unwrap() = vec![Step::Text("私聊日程")];
     let m_owner_only = turn(
         &k,
-        "看下我今天的日程",
+        "今天天气怎么样？",
         Conv {
             owner_only: true,
             ..conv.clone()
         },
     );
     let ms = settle(&k, SPACE, 22).await;
-    assert_eq!(routed.lock().unwrap().len(), before_owner_only);
+    assert_eq!(routed.lock().unwrap().len(), before_owner_only + 1);
     assert_eq!(ms[21].meta["origin"], json!(m_owner_only));
     assert_eq!(ms[21].meta["research_result"], json!("私聊日程"));
+    assert_eq!(host.answered.lock().unwrap().len(), 3);
 
-    // Reverse assertion (`hands_on: false`): short question skips the router (`routed.len()`
-    // unchanged) and stays on lightweight tool-less `answer`.
+    // Reverse assertion (`hands_on: false`): `"answer"` with `"lookup"` signal stays on
+    // lightweight tool-less `answer` rather than upgrading to research.
     let before_non_hands_on = routed.lock().unwrap().len();
     let answered_before_hands_off = host.answered.lock().unwrap().len();
     *res.script.lock().unwrap() = vec![Step::Text("should not run research when hands_on=false")];
     let m_non_hands_on = turn(
         &k,
-        "看下我今天的日程",
+        "帮我看下今天的日程",
         Conv {
             hands_on: false,
             ..conv.clone()
         },
     );
     let ms = settle(&k, SPACE, 24).await;
-    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on);
+    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on + 1);
     assert_eq!(ms[23].meta["origin"], json!(m_non_hands_on));
     assert!(ms[23].meta.get("research_result").is_none());
     assert_eq!(
@@ -1137,8 +1140,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     );
     assert_eq!(host.answered.lock().unwrap().last(), Some(&m_non_hands_on));
 
-    // English `lookup` query: short pure English question (`<= GUEST_SHORT`) in `owner_only: false,
-    // hands_on: true` skips `without_router`, calls the router (`routed.len() + 1`), and upgrades
+    // English `lookup` query: calls the router (`routed.len() + 1`), and upgrades
     // `kind: "answer"` + `signals: ["lookup", "question"]` to research.
     let before_en = routed.lock().unwrap().len();
     let answered_before_en = host.answered.lock().unwrap().len();

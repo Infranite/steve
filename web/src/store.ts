@@ -24,7 +24,7 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -90,6 +90,7 @@ export type Msg = { id?: string; clientId?: string; k: "me" | "steve" | "thinkin
   /* thread routing (§3.4, §5.2): the offer under an answer, ask options, a user message waiting in the
    * queue, the message this one answers or quotes, flow-back from an item, a research cut off by a restart */
   offers?: Offer[]; batchItems?: string[]; ask?: { options: string[] }; queued?: { run?: string | null }; replyTo?: string; origin?: string; answer?: string
+  refs?: ThreadRef[]; cycleReopens?: ThreadCycleReopen[]; cancelledRoutes?: ThreadCancelledRoute[]; supplementSummaries?: ThreadSupplementSummary[]
   /* said while Steve was on a turn: waits in the queue above the composer (editable, withdrawable) until the turn ends;
    * `stopped`: a reply the user stopped */
   held?: boolean; stopped?: boolean
@@ -661,7 +662,11 @@ export function msgOf(m: ConversationMessage): Msg {
     offers: Array.isArray(x.offers) && x.offers.length ? x.offers : undefined, batchItems: Array.isArray(x.batch_items) ? x.batch_items : undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
     update: x.update ?? undefined, updates: Array.isArray(x.updates) ? x.updates : undefined, rerun: x.rerun ?? undefined,
     card: x.card?.item ? x.card : undefined, cardOnly: !!x.card_only, wasCard: !!x.was_card,
-    a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined }
+    a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined,
+    refs: Array.isArray(x.refs) && x.refs.length ? x.refs : undefined,
+    cycleReopens: Array.isArray(x.cycle_reopens) && x.cycle_reopens.length ? x.cycle_reopens : undefined,
+    cancelledRoutes: Array.isArray(x.cancelled_routes) && x.cancelled_routes.length ? x.cancelled_routes : undefined,
+    supplementSummaries: Array.isArray(x.supplement_summaries) && x.supplement_summaries.length ? x.supplement_summaries : undefined }
 }
 const messages = new WeakMap<MessageView, Msg>()
 export function msgOfView(view: MessageView): Msg {
@@ -1373,15 +1378,15 @@ export const depsOpen = (i: Item) => (i.deps || []).filter((d) => getItem(d)?.st
 /** how long the conversation keeps talking to an item after the last message sent to it (§5.3) */
 const FOCUS_MS = 10 * 60_000
 /** `clientId`: the send idempotency key (the composer's draft keeps one across retries; a button sends a new one) */
-export async function chatSend(v: string, files: string[] = [], refs: RFile[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], clientId = newClientId()) {
+export async function chatSend(v: string, files: string[] = [], refs: RFile[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], clientId = newClientId(), itemRefs: ThreadRef[] = []) {
   /* Only an explicit quote or focus selects an item. A textual reference never starts a focus. */
   const quoted = st.quote ? chatMessage(st.quote) : undefined
   const focus = focusItem() ?? undefined
   const item = quoted?.item ?? (quoted ? undefined : focus)
-  const to = { item, reply_to: quoted?.id, client_id: clientId }
+  const to = { item, reply_to: quoted?.id, client_id: clientId, refs: itemRefs.length ? itemRefs : undefined }
   st.quote = null
   st.focus = item && !closedSt(it(item)?.st) ? { item, until: Date.now() + FOCUS_MS } : null
-  const sending: Msg = { clientId, k: "me", t: v, files: refs, replyTo: to.reply_to, held: chatBusy() }
+  const sending: Msg = { clientId, k: "me", t: v, files: refs, refs: itemRefs.length ? itemRefs : undefined, replyTo: to.reply_to, held: chatBusy() }
   const scope = scopeKey()
   updateChat({ sending: [...chatLive().sending, sending] })
   emit()

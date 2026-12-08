@@ -81,6 +81,7 @@ mod party_rows;
 mod passkey_rows;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
 pub(crate) mod read_models;
