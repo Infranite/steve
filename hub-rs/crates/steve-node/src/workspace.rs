@@ -4264,6 +4264,8 @@ fn ensure_remote_mirror(
         &staging_root,
         None,
         &[
+            "-c",
+            "init.defaultRefFormat=files",
             "clone",
             "--bare",
             "--no-tags",
@@ -4285,7 +4287,9 @@ fn ensure_remote_mirror(
     }
     if let Err(e) = std::fs::rename(&stage, &mirror) {
         let _ = std::fs::remove_dir_all(&stage);
-        if mirror.is_dir() {
+        if std::fs::symlink_metadata(&mirror)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        {
             sanitize_mirror_config(&mirror)?;
             return Ok(mirror);
         }
@@ -4346,7 +4350,7 @@ pub fn checkout_standalone_from_mirror(
         // Never leave the protected mirror filesystem path inside the Agent-visible checkout's origin.
         run_isolated_local_git(
             &stage,
-            &["remote", "set-url", "origin", remote_url],
+            &["remote", "set-url", "--", "origin", remote_url],
             false,
             "remote_checkout_set_url",
         )?;
@@ -4355,7 +4359,7 @@ pub fn checkout_standalone_from_mirror(
             Some(ref r) => {
                 run_isolated_local_git(
                     &stage,
-                    &["checkout", "-B", branch, r],
+                    &["checkout", "-B", branch, r, "--"],
                     false,
                     "remote_checkout_branch",
                 )?;

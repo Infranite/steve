@@ -16,6 +16,23 @@ use crate::outbox_work::BACKFILL_REASON;
 use crate::repo::Item;
 use crate::{Core, Released, Tx, patch};
 
+/// True when `item_id`'s initial placement pins or plans execution on a remote Node (`!= "local"`).
+/// Shared by `planned_worktree` and `prepare_cwd` so dual-bound projects never synthesize or
+/// persist a Hub-local path for a remote-bound item.
+pub(crate) fn item_pinned_or_planned_remote(
+    r: &mut impl steve_store::Read,
+    item_id: &str,
+) -> steve_store::Result<bool> {
+    Ok(
+        steve_store::bot_dispatch::initial(r, item_id)?.is_some_and(|pl| {
+            pl.required_node
+                .as_ref()
+                .is_some_and(|n| n.as_str() != "local")
+                || (!pl.node.as_str().is_empty() && pl.node.as_str() != "local")
+        }),
+    )
+}
+
 /// Durable idempotent marker key in `settings` (`workspace_id = '*'`) for the one-time backfill
 /// that cleans worktrees left behind by items closed before deterministic post-close cleanup.
 pub const CLOSED_WORKTREE_BACKFILL_KEY: &str = "maintenance.closed_worktree_backfill.v1";
@@ -878,12 +895,7 @@ impl Tx<'_> {
         }
         let (has_local_dir, pinned_or_planned_remote) = self.db().store().read(|r| {
             let local_dir = steve_store::projects::active_local_directory_path(r, &p.id)?;
-            let remote = steve_store::bot_dispatch::initial(r, &item.id)?.is_some_and(|pl| {
-                pl.required_node
-                    .as_ref()
-                    .is_some_and(|n| n.as_str() != "local")
-                    || (!pl.node.as_str().is_empty() && pl.node.as_str() != "local")
-            });
+            let remote = item_pinned_or_planned_remote(r, &item.id)?;
             Ok::<_, steve_store::StoreError>((local_dir.is_some(), remote))
         })?;
         if !has_local_dir || pinned_or_planned_remote {

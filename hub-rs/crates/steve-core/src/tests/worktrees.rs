@@ -1810,8 +1810,8 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
             &steve_store::NewProject {
                 name: "RemoteProj".into(),
                 description: "".into(),
-                device_id: "nod_mbp".into(),
-                path: "/srv/mbp/remote-repo".into(),
+                device_id: "nod_remote".into(),
+                path: "/srv/remote/remote-repo".into(),
                 kind: "git".into(),
                 worktree: true,
                 default_bot: Some("dev".into()),
@@ -1852,10 +1852,10 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
                 &UpsertProjectNodeBinding {
                     project_id: &dual_proj_id,
                     workspace_id: WS,
-                    node_id: "nod_mbp",
+                    node_id: "nod_remote",
                     status: ProjectNodeBindingStatus::Active,
                     mode: ProjectNodeBindingMode::Directory,
-                    path: Some("/srv/mbp/dual-repo"),
+                    path: Some("/srv/remote/dual-repo"),
                     access_status: ProjectNodeAccessStatus::Verified,
                     access_reason: None,
                     access_detail: None,
@@ -1900,7 +1900,7 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
                     w,
                     &SessionBinding {
                         session: sid,
-                        node: "nod_mbp",
+                        node: "nod_remote",
                         workspace: &serde_json::json!({"root": "r", "rel": ""}),
                         node_session: ns,
                         config_revision: "1",
@@ -1966,7 +1966,7 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
         !reqs[0]
             .git_projects
             .iter()
-            .any(|p| p == "/srv/mbp/remote-repo" || p.is_empty()),
+            .any(|p| p == "/srv/remote/remote-repo" || p.is_empty()),
         "remote/RemoteGit projects must never leak into local disk_reclaim.git_projects: {:?}",
         reqs[0].git_projects
     );

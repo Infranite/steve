@@ -141,22 +141,51 @@ impl ResearchAdapter {
         self
     }
 
-    /// Active `local` `directory` binding path for a project, when readable on the Hub's local Node.
-    fn local_project_path(&self, project_id: &str) -> Option<String> {
-        self.db
-            .store()
-            .read(|r| steve_store::projects::active_local_directory_path(r, project_id))
-            .ok()
-            .flatten()
+    /// Batch-fetch active `"local"` `directory` binding paths for unarchived projects in `q.ws`
+    /// off the async runtime.
+    async fn load_local_project_paths(&self, q: &ResearchRequest) -> HashMap<String, String> {
+        let mut ids: Vec<String> = q
+            .project
+            .iter()
+            .chain(q.readable.iter())
+            .map(|p| p.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let store = self.db.store().clone();
+        let ws = q.ws.clone();
+        let run = q.run.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.read(|r| steve_store::projects::active_local_directory_paths(r, &ws, &ids))
+        })
+        .await
+        {
+            Ok(Ok(paths)) => paths,
+            Ok(Err(e)) => {
+                tracing::warn!(run = %run, error = %e, "research: failed loading local project binding paths");
+                HashMap::new()
+            }
+            Err(e) => {
+                tracing::warn!(run = %run, error = %e, "research: local project binding path lookup task failed");
+                HashMap::new()
+            }
+        }
     }
 
-    fn request(&self, q: &ResearchRequest) -> r::ResearchRequest {
+    fn request(
+        &self,
+        q: &ResearchRequest,
+        local_paths: &HashMap<String, String>,
+    ) -> r::ResearchRequest {
         let skip = q.history.len().saturating_sub(10);
         let local_readable: Vec<(String, String, String)> = q
             .readable
             .iter()
             .filter_map(|p| {
-                let path = self.local_project_path(&p.id)?;
+                let path = local_paths.get(&p.id)?.clone();
                 Some((p.name.clone(), path, p.description.clone()))
             })
             .collect();
@@ -193,7 +222,7 @@ impl ResearchAdapter {
         let cwd = q
             .project
             .as_ref()
-            .and_then(|p| self.local_project_path(&p.id))
+            .and_then(|p| local_paths.get(&p.id))
             .map(PathBuf::from);
         /* a follow-up continues the earlier session: the question alone is the prompt. One that has
         to start over asks the whole prompt, so it keeps the rules, the access and the brief */
@@ -309,8 +338,9 @@ impl ResearchAdapter {
         q: &ResearchRequest,
         sink: &dyn ResearchSink,
     ) -> ResearchOutcome {
+        let local_paths = self.load_local_project_paths(q).await;
         if let Some(p) = q.project.as_ref()
-            && self.local_project_path(&p.id).is_none()
+            && !local_paths.contains_key(&p.id)
         {
             return ResearchOutcome {
                 end: RunEnd::Failed,
@@ -370,7 +400,7 @@ impl ResearchAdapter {
                 };
             }
         };
-        let req = self.request(q);
+        let req = self.request(q, &local_paths);
         let needs_roots = req.cwd.is_some() || !req.add_dirs.is_empty();
         let roots = if needs_roots {
             match (node.roots)() {

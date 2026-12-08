@@ -1230,16 +1230,16 @@ mod tests {
         .unwrap();
         store
             .write::<_, StoreError>(|tx| {
-                let code = "pair-nod_mbp";
+                let code = "pair-nod_remote";
                 steve_store::nodes::create_pairing_as(tx, code, "me", 1, 9999, true)?;
                 steve_store::nodes::claim_pairing(
                     tx,
                     code,
                     &steve_store::nodes::NewNode {
-                        node_id: "nod_mbp",
-                        name: "MBP",
+                        node_id: "nod_remote",
+                        name: "RemoteBox",
                         pubkey: &[3u8; 32],
-                        fingerprint: "nod_mbp",
+                        fingerprint: "nod_remote",
                     },
                     2,
                 )?;
@@ -1269,7 +1269,7 @@ mod tests {
                     &steve_store::projects::UpsertProjectNodeBinding {
                         project_id: &proj.id,
                         workspace_id: steve_store::WS,
-                        node_id: "nod_mbp",
+                        node_id: "nod_remote",
                         status: steve_types::ProjectNodeBindingStatus::Active,
                         mode: steve_types::ProjectNodeBindingMode::RemoteGit,
                         path: None,
@@ -1324,12 +1324,12 @@ mod tests {
         };
         assert_eq!(
             routed
-                .assess_node(steve_store::WS, Some(&proj), "nod_mbp", &choice, "ask")
+                .assess_node(steve_store::WS, Some(&proj), "nod_remote", &choice, "ask")
                 .unwrap(),
             Some(Reason::Offline)
         );
         let view = routed
-            .node_dispatch(steve_store::WS, "me", "nod_mbp")
+            .node_dispatch(steve_store::WS, "me", "nod_remote")
             .unwrap();
         let row = view.bots.iter().find(|b| b.bot_id == bot.id).unwrap();
         assert_eq!(row.reason_code, NodeBotEligibilityReason::NodeOffline);

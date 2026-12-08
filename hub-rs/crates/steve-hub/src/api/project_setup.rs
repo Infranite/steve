@@ -15,8 +15,9 @@ use steve_node_api as na;
 use tokio::sync::mpsc;
 
 use super::projects::{
-    Registration, SaveProjectTarget, TargetNode, already_project, compensate_unregister_root,
-    offline, record_project_register_metric, resolve_project_node,
+    Registration, SaveProjectTarget, TargetNode, already_project, already_remote,
+    compensate_unregister_root, offline, recheck_project_node_auth, record_project_register_metric,
+    resolve_project_node, validate_project_remote_url,
 };
 use super::{ApiResult, AppState, Ctx, check_len, json_body, ok};
 use crate::error::ApiError;
@@ -199,7 +200,15 @@ pub async fn setup(
     let target_node = resolve_project_node(&st, &c, node_arg.as_deref(), true).await?;
     let setup_mode = match (mode.as_str(), remote.clone(), branch.clone()) {
         ("empty", None, None) => na::ProjectSetupMode::Empty,
-        ("clone", Some(remote), branch) => na::ProjectSetupMode::Clone { remote, branch },
+        ("clone", Some(remote), branch) => {
+            let remote = validate_project_remote_url(&remote)?;
+            if let Some(br) = branch.as_deref()
+                && na::validate_git_branch(br).is_err()
+            {
+                return Err(setup_error(na::ProjectSetupError::Branch));
+            }
+            na::ProjectSetupMode::Clone { remote, branch }
+        }
         _ => {
             return Err(ApiError::Invalid(vec![
                 "mode".into(),
@@ -210,6 +219,15 @@ pub async fn setup(
     };
     let git = matches!(setup_mode, na::ProjectSetupMode::Clone { .. });
     registration.validate(&st, &c).await?;
+    if let Some(url) = remote.clone() {
+        let ws = c.ws.clone();
+        if st
+            .read(move |r| Ok(r.project_active_remote_owner(&ws, &url, None)?.is_some()))
+            .await?
+        {
+            return Err(already_remote());
+        }
+    }
     let target = setup_target(&st, &c, &target_node, parent.clone(), directory.clone()).await?;
     if target != preview {
         return Err(ApiError::Json(
@@ -287,8 +305,9 @@ pub async fn setup(
                 if git {
                     let _ = tx.try_send(json!({ "phase": "registering" }));
                 }
-                let registered = if target_node.is_remote {
-                    match target_node
+                let registered = match recheck_project_node_auth(&st, &c, &target_node).await {
+                    Err(e) => Err(e),
+                    Ok(()) if target_node.is_remote => match target_node
                         .node
                         .register_root(na::RegisterRootRequest {
                             path: resolved.clone(),
@@ -297,11 +316,28 @@ pub async fn setup(
                         .await
                         .map_err(node_rpc_error)
                     {
-                        Ok(reg) => Ok((reg.canonical_path.trim_end_matches('/').to_owned(), true)),
+                        Ok(reg) => {
+                            let canonical = reg.canonical_path.trim_end_matches('/').to_owned();
+                            if na::host_root_id(&canonical).is_none() {
+                                if !canonical.is_empty() {
+                                    compensate_unregister_root(
+                                        &st,
+                                        &target_node.node,
+                                        &target_node.node_id,
+                                        &canonical,
+                                    )
+                                    .await;
+                                }
+                                Err(ApiError::bad_request(steve_i18n::t!(
+                                    "hub.project.binding_invalid_path"
+                                )))
+                            } else {
+                                Ok((canonical, true))
+                            }
+                        }
                         Err(e) => Err(e),
-                    }
-                } else {
-                    Ok((resolved.trim_end_matches('/').to_owned(), false))
+                    },
+                    Ok(()) => Ok((resolved.trim_end_matches('/').to_owned(), false)),
                 };
                 match registered {
                     Err(e) => {
@@ -326,14 +362,14 @@ pub async fn setup(
                         match save_res {
                             Ok(project) => {
                                 if !target_node.is_remote
-                                    && let Some(ws) = st.workspaces.as_ref()
+                                    && let Some(ws) = st.workspaces.clone()
                                 {
-                                    let _ = ws.refresh_roots();
+                                    let _ = super::blocking(move || Ok(ws.refresh_roots())).await;
                                 }
                                 record_project_register_metric(scope, true);
                                 json!({ "project": project })
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 if target_node.is_remote && registered_remote {
                                     compensate_unregister_root(
                                         &st,
@@ -344,7 +380,18 @@ pub async fn setup(
                                     .await;
                                 }
                                 record_project_register_metric(scope, false);
-                                json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
+                                let error_msg = match err {
+                                    ApiError::Json(code, msg) if (400..500).contains(&code) => msg,
+                                    other => {
+                                        tracing::warn!(
+                                            node = %target_node.node_id,
+                                            error = %other,
+                                            "project setup DB registration failed"
+                                        );
+                                        steve_i18n::t!("hub.project.setup_registration")
+                                    }
+                                };
+                                json!({ "error": error_msg })
                             }
                         }
                     }

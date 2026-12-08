@@ -246,7 +246,10 @@ impl ProjectAccessService {
             .await
             .map_err(map_remote_node_err)?;
         let canon = reg.canonical_path.trim_end_matches('/').to_owned();
-        if canon.is_empty() {
+        if na::host_root_id(&canon).is_none() {
+            if !canon.is_empty() {
+                self.unregister_remote_root_if_unused(node_id, &canon).await;
+            }
             return Err(ApiError::bad_request(steve_i18n::t!(
                 "hub.project.binding_invalid_path"
             )));
@@ -254,9 +257,39 @@ impl ProjectAccessService {
         Ok(Some(canon))
     }
 
-    /// Best-effort remote `host.unregister_root` when a directory binding is removed or archived,
-    /// skipped if ANY unarchived project still references `(node_id, path)`.
-    pub async fn best_effort_remote_unregister_root(&self, node_id: &str, path: &str) {
+    /// Best-effort remote `host.unregister_root` triggered by `actor` when a directory binding is
+    /// removed, pruned, or archived. Skipped when `actor` does not own `node_id` or when ANY
+    /// unarchived project still references `(node_id, path)`.
+    pub async fn best_effort_remote_unregister_root(&self, actor: &str, node_id: &str, path: &str) {
+        if node_id == "local" || !path.starts_with('/') {
+            return;
+        }
+        let store = self.store.clone();
+        let (actor_q, nid_q) = (actor.to_owned(), node_id.to_owned());
+        let owns_node = crate::api::blocking(move || {
+            store
+                .read(|r| {
+                    Ok(steve_store::node_directory::owner(r, &nid_q)?.as_deref()
+                        == Some(actor_q.as_str()))
+                })
+                .map_err(|e| ApiError::from(BindingWriteError::Store(e)))
+        })
+        .await;
+        if !matches!(owns_node, Ok(true)) {
+            tracing::debug!(
+                actor = %actor,
+                node = %node_id,
+                path = %path,
+                "skipping remote unregister_root because caller does not own node"
+            );
+            return;
+        }
+        self.unregister_remote_root_if_unused(node_id, path).await;
+    }
+
+    /// Internal remote `host.unregister_root` used both after actor-ownership verification and for
+    /// compensating a `register_root` just issued by the Hub in the same operation.
+    async fn unregister_remote_root_if_unused(&self, node_id: &str, path: &str) {
         if node_id == "local" || !path.starts_with('/') {
             return;
         }
@@ -606,9 +639,10 @@ impl ProjectAccessService {
                     )
                     .into());
                 }
-                if nid == "local"
-                    && let Some(local_path) = final_path_write.as_deref()
-                    && store_projects::local_path_owner(tx, &ws, local_path, Some(&pid))?.is_some()
+                if mode == ProjectNodeBindingMode::Directory
+                    && let Some(dir_path) = final_path_write.as_deref()
+                    && store_projects::node_path_owner(tx, &ws, &nid, dir_path, Some(&pid))?
+                        .is_some()
                 {
                     return Err(ApiError::bad_request(steve_i18n::t!(
                         "hub.project.already_project"
@@ -617,7 +651,8 @@ impl ProjectAccessService {
                 }
                 let existing = store_projects::binding(tx, &ws, &pid, &nid)?;
                 let old_dir_path = existing.as_ref().and_then(|b| {
-                    (b.mode == ProjectNodeBindingMode::Directory)
+                    (b.mode == ProjectNodeBindingMode::Directory
+                        && b.status != ProjectNodeBindingStatus::Proposed)
                         .then(|| b.path.clone())
                         .flatten()
                 });
@@ -672,8 +707,7 @@ impl ProjectAccessService {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(canon) = registered_canon {
-                    self.best_effort_remote_unregister_root(node_id, &canon)
-                        .await;
+                    self.unregister_remote_root_if_unused(node_id, &canon).await;
                 }
                 return Err(err);
             }
@@ -682,7 +716,7 @@ impl ProjectAccessService {
         if let Some(old_path) = old_dir_path
             && final_path.as_deref() != Some(old_path.as_str())
         {
-            self.best_effort_remote_unregister_root(node_id, &old_path)
+            self.best_effort_remote_unregister_root(&c.me, node_id, &old_path)
                 .await;
         }
         self.refresh_local_roots_if_needed(node_id).await;
@@ -710,6 +744,13 @@ impl ProjectAccessService {
         let (proj, binding) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let out: Result<_, BindingWriteError> = store.read(|r| {
                 require_owner_tx(r, &ws, &me)?;
+                if nid == "local" && !crate::api::is_hub_admin_in_db(r, &me)? {
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.browse_owner_only"),
+                    )
+                    .into());
+                }
                 let proj = require_unarchived_project_tx(r, &ws, &pid)?;
                 let Some(binding) = store_projects::binding(r, &ws, &pid, &nid)? else {
                     return Err(ApiError::not_found(steve_i18n::t!(
@@ -939,10 +980,18 @@ impl ProjectAccessService {
         let removed_dir_path = crate::api::blocking(move || -> Result<_, ApiError> {
             let out: Result<Option<String>, BindingWriteError> = store.write(|tx| {
                 require_owner_tx(tx, &ws, &me)?;
+                if nid == "local" && !crate::api::is_hub_admin_in_db(tx, &me)? {
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.browse_owner_only"),
+                    )
+                    .into());
+                }
                 let _proj = require_unarchived_project_tx(tx, &ws, &pid)?;
                 let existing = store_projects::binding(tx, &ws, &pid, &nid)?;
                 let old_dir_path = existing.as_ref().and_then(|b| {
-                    (b.mode == ProjectNodeBindingMode::Directory)
+                    (b.mode == ProjectNodeBindingMode::Directory
+                        && b.status != ProjectNodeBindingStatus::Proposed)
                         .then(|| b.path.clone())
                         .flatten()
                 });
@@ -977,7 +1026,7 @@ impl ProjectAccessService {
         .await?;
 
         if let Some(old_path) = removed_dir_path {
-            self.best_effort_remote_unregister_root(node_id, &old_path)
+            self.best_effort_remote_unregister_root(&c.me, node_id, &old_path)
                 .await;
         }
         self.refresh_local_roots_if_needed(node_id).await;
@@ -1161,12 +1210,13 @@ impl ProjectAccessService {
                                 .into());
                             };
                             let _ = cur;
-                            if nid == "local"
-                                && let Some(local_path) = final_path_write.as_deref()
-                                && store_projects::local_path_owner(
+                            if expected_mode == ProjectNodeBindingMode::Directory
+                                && let Some(dir_path) = final_path_write.as_deref()
+                                && store_projects::node_path_owner(
                                     tx,
                                     &ws,
-                                    local_path,
+                                    &nid,
+                                    dir_path,
                                     Some(&pid),
                                 )?
                                 .is_some()
@@ -1236,7 +1286,7 @@ impl ProjectAccessService {
                         Ok(d) => d,
                         Err(err) => {
                             if let Some(canon) = registered_canon {
-                                self.best_effort_remote_unregister_root(&node_id, &canon)
+                                self.unregister_remote_root_if_unused(&node_id, &canon)
                                     .await;
                             }
                             return Err(err);
@@ -1493,6 +1543,41 @@ impl ProjectAccessService {
                         return Err(probe.into_api_error());
                     }
 
+                    let registered_canon = if node_id != "local"
+                        && binding.status == ProjectNodeBindingStatus::Invalid
+                        && binding.mode == ProjectNodeBindingMode::Directory
+                        && let Some(expected_path) =
+                            binding.path.as_deref().filter(|p| p.starts_with('/'))
+                    {
+                        self.authorize_owner_bind_target(
+                            &c.ws,
+                            &c.me,
+                            &project_id,
+                            &node_id,
+                            binding.mode,
+                        )
+                        .await?;
+                        match self
+                            .sync_remote_register_root(&node_id, expected_path)
+                            .await?
+                        {
+                            Some(canon) => {
+                                if canon != expected_path.trim_end_matches('/') {
+                                    self.unregister_remote_root_if_unused(&node_id, &canon)
+                                        .await;
+                                    return Err(ApiError::Json(
+                                        409,
+                                        steve_i18n::t!("hub.project.access.invalid_target"),
+                                    ));
+                                }
+                                Some(canon)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     let verified_at = probe.checked_at;
                     let next_check_at = verified_at.saturating_add(VERIFIED_RECHECK_INTERVAL_MS);
                     let store = self.store.clone();
@@ -1503,9 +1588,24 @@ impl ProjectAccessService {
                     let expected_binding = binding.clone();
                     let expected_remote_url = proj.remote_url.clone();
                     let expected_default_branch = proj.default_branch.clone();
-                    let settled = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+                    let write_res = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                         let out: Result<_, BindingWriteError> = store.write(|tx| {
                             require_owner_tx(tx, &ws, &me)?;
+                            if nid == "local" && !crate::api::is_hub_admin_in_db(tx, &me)? {
+                                return Err(ApiError::Json(
+                                    403,
+                                    steve_i18n::t!("hub.project.browse_owner_only"),
+                                )
+                                .into());
+                            }
+                            if nid != "local"
+                                && (steve_store::node_directory::owner(tx, &nid)?.as_deref()
+                                    != Some(me.as_str())
+                                    || crate::wire::node_binding::remote_refusal(tx, &nid, &ws)?
+                                        .is_some())
+                            {
+                                return Err(decision_handled().into());
+                            }
                             let Some(proj_now) = store_projects::project(tx, &ws, &pid)? else {
                                 return Err(decision_handled().into());
                             };
@@ -1526,12 +1626,13 @@ impl ProjectAccessService {
                             {
                                 return Err(decision_handled().into());
                             }
-                            if nid == "local"
-                                && let Some(local_path) = cur.path.as_deref()
-                                && store_projects::local_path_owner(
+                            if cur.mode == ProjectNodeBindingMode::Directory
+                                && let Some(dir_path) = cur.path.as_deref()
+                                && store_projects::node_path_owner(
                                     tx,
                                     &ws,
-                                    local_path,
+                                    &nid,
+                                    dir_path,
                                     Some(&pid),
                                 )?
                                 .is_some()
@@ -1583,7 +1684,17 @@ impl ProjectAccessService {
                         out.map_err(Into::into)
                     })
                     .await
-                    .map_err(|e| ApiError::internal(e.to_string()))??;
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let settled = match write_res {
+                        Ok(d) => d,
+                        Err(err) => {
+                            if let Some(canon) = registered_canon {
+                                self.unregister_remote_root_if_unused(&node_id, &canon)
+                                    .await;
+                            }
+                            return Err(err);
+                        }
+                    };
 
                     self.refresh_local_roots_if_needed(&node_id).await;
                     Ok(settled)
@@ -1601,6 +1712,13 @@ impl ProjectAccessService {
                         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                             let out: Result<_, BindingWriteError> = store.write(|tx| {
                                 require_owner_tx(tx, &ws, &me)?;
+                                if nid == "local" && !crate::api::is_hub_admin_in_db(tx, &me)? {
+                                    return Err(ApiError::Json(
+                                        403,
+                                        steve_i18n::t!("hub.project.browse_owner_only"),
+                                    )
+                                    .into());
+                                }
                                 let Some(proj_now) = store_projects::project(tx, &ws, &pid)? else {
                                     return Err(decision_handled().into());
                                 };
@@ -1658,7 +1776,7 @@ impl ProjectAccessService {
                         .map_err(|e| ApiError::internal(e.to_string()))??;
 
                     if let Some(old_path) = removed_dir_path {
-                        self.best_effort_remote_unregister_root(&node_id, &old_path)
+                        self.best_effort_remote_unregister_root(&c.me, &node_id, &old_path)
                             .await;
                     }
                     self.refresh_local_roots_if_needed(&node_id).await;
@@ -1762,197 +1880,301 @@ impl ProjectAccessService {
         let expected_remote_url = due.remote_url.clone();
         let expected_default_branch = due.default_branch.clone();
 
-        let (updated, local_status_changed) =
-            tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-                store
-                    .write::<_, StoreError>(|tx| {
-                        let Some(proj) = store_projects::project(tx, &ws, &pid)? else {
-                            return Ok((None, false));
-                        };
-                        if proj.archived {
-                            tracing::debug!(
-                                project = %pid,
-                                node = %nid,
-                                "discarding repo access check outcome for archived project"
-                            );
-                            return Ok((None, false));
+        let mut probe =
+            enforce_unchanged_directory_path(due.binding.mode, due.binding.path.as_deref(), probe);
+        // Before promoting a remote absolute-path `Directory` binding from `Invalid` back to
+        // `Active`, re-register its durable host root on the remote Node and verify canonical path
+        // identity. Drift or registration failure keeps the binding `Invalid` and compensates any
+        // newly registered drifted root.
+        let mut registered_canon: Option<String> = None;
+        if probe.is_verified()
+            && due.binding.status == ProjectNodeBindingStatus::Invalid
+            && nid != "local"
+            && due.binding.mode == ProjectNodeBindingMode::Directory
+            && let Some(expected_path) = due.binding.path.as_deref().filter(|p| p.starts_with('/'))
+        {
+            let pre_store = self.store.clone();
+            let (pre_ws, pre_pid, pre_nid, pre_expected) = (
+                ws.clone(),
+                pid.clone(),
+                nid.clone(),
+                expected_binding.clone(),
+            );
+            let still_eligible = tokio::task::spawn_blocking(move || {
+                pre_store.read::<_, StoreError>(|r| {
+                    let Some(proj) = store_projects::project(r, &pre_ws, &pre_pid)? else {
+                        return Ok(false);
+                    };
+                    if proj.archived {
+                        return Ok(false);
+                    }
+                    let Some(cur) = store_projects::binding(r, &pre_ws, &pre_pid, &pre_nid)? else {
+                        return Ok(false);
+                    };
+                    if cur != pre_expected || cur.status != ProjectNodeBindingStatus::Invalid {
+                        return Ok(false);
+                    }
+                    Ok(crate::wire::node_binding::remote_refusal(r, &pre_nid, &pre_ws)?.is_none())
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            if still_eligible {
+                match self.sync_remote_register_root(&nid, expected_path).await {
+                    Ok(Some(canon)) => {
+                        if canon != expected_path.trim_end_matches('/') {
+                            self.unregister_remote_root_if_unused(&nid, &canon).await;
+                            probe = AccessProbeResult {
+                                access_status: ProjectNodeAccessStatus::Denied,
+                                access_reason: Some(ProjectNodeAccessReason::InvalidTarget),
+                                access_detail: Some(
+                                    "project directory resolved to a different path during root registration; re-confirm the binding"
+                                        .into(),
+                                ),
+                                resolved_path: None,
+                                checked_at: probe.checked_at,
+                            };
+                        } else {
+                            registered_canon = Some(canon);
                         }
-                        let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)? else {
-                            return Ok((None, false));
-                        };
-                        if cur != expected_binding
-                            || (cur.mode == ProjectNodeBindingMode::RemoteGit
-                                && (proj.remote_url != expected_remote_url
-                                    || proj.default_branch != expected_default_branch))
-                        {
-                            tracing::debug!(
-                                project = %pid,
-                                node = %nid,
-                                "discarding stale repo access check outcome"
-                            );
-                            return Ok((Some(cur), false));
-                        }
-                        let probe =
-                            enforce_unchanged_directory_path(cur.mode, cur.path.as_deref(), probe);
-                        // Never promote a Proposed binding via periodic or manual verify.
-                        if cur.status == ProjectNodeBindingStatus::Proposed {
-                            let saved = store_projects::update_binding_access(
-                                tx,
-                                &store_projects::UpdateProjectNodeBindingAccess {
-                                    workspace_id: &ws,
-                                    project_id: &pid,
-                                    node_id: &nid,
-                                    status: ProjectNodeBindingStatus::Proposed,
-                                    path: None,
-                                    access_status: probe.access_status,
-                                    access_reason: probe.access_reason,
-                                    access_detail: probe.access_detail.as_deref(),
-                                    verified_at: probe.is_verified().then_some(probe.checked_at),
-                                    next_check_at: None,
-                                    decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
-                                },
-                            )?;
-                            return Ok((saved, false));
-                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        probe = register_root_error_to_probe(err, probe.checked_at);
+                    }
+                }
+            }
+        }
+        let had_registered_canon = registered_canon.is_some();
+        let nid_for_comp = nid.clone();
 
-                        if probe.is_verified() {
-                            close_alert_card_tx(
-                                tx,
-                                &ws,
-                                &pid,
-                                &nid,
-                                cur.decision_id.as_ref().map(|d| d.as_str()),
-                                "access_recovered",
-                            )?;
-                            let next_check_at = probe
-                                .checked_at
-                                .saturating_add(VERIFIED_RECHECK_INTERVAL_MS);
-                            let saved = store_projects::update_binding_access(
-                                tx,
-                                &store_projects::UpdateProjectNodeBindingAccess {
-                                    workspace_id: &ws,
-                                    project_id: &pid,
-                                    node_id: &nid,
-                                    status: ProjectNodeBindingStatus::Active,
-                                    path: None,
-                                    access_status: ProjectNodeAccessStatus::Verified,
-                                    access_reason: None,
-                                    access_detail: None,
-                                    verified_at: Some(probe.checked_at),
-                                    next_check_at: Some(next_check_at),
-                                    decision_id: None,
-                                },
-                            )?;
-                            let changed = cur.status != ProjectNodeBindingStatus::Active;
-                            return Ok((saved, changed));
-                        }
-
-                        // A sleeping/offline Node during periodic or manual re-check should not
-                        // flap a previously verified binding to `invalid` or spam alert cards;
-                        // dispatch already excludes offline Nodes and periodic re-check retries
-                        // on a short backoff once it returns online.
-                        if probe.is_offline()
-                            && matches!(trigger, CheckTrigger::Periodic | CheckTrigger::Manual)
-                        {
-                            let next_check_at =
-                                probe.checked_at.saturating_add(OFFLINE_RECHECK_INTERVAL_MS);
-                            let saved = store_projects::update_binding_access(
-                                tx,
-                                &store_projects::UpdateProjectNodeBindingAccess {
-                                    workspace_id: &ws,
-                                    project_id: &pid,
-                                    node_id: &nid,
-                                    status: cur.status,
-                                    path: None,
-                                    access_status: ProjectNodeAccessStatus::Error,
-                                    access_reason: Some(ProjectNodeAccessReason::NodeOffline),
-                                    access_detail: probe.access_detail.as_deref(),
-                                    verified_at: cur.verified_at.map(|m| m.0),
-                                    next_check_at: Some(next_check_at),
-                                    decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
-                                },
-                            )?;
-                            return Ok((saved, false));
-                        }
-
-                        // A single transient Error (timeout / network error / unsupported check)
-                        // during periodic re-check keeps the current binding status and retries on
-                        // the short offline cadence; two consecutive non-verified outcomes trigger
-                        // invalidation and alert opening.
-                        let first_transient_error = trigger == CheckTrigger::Periodic
-                            && probe.access_status == ProjectNodeAccessStatus::Error
-                            && !matches!(
-                                cur.access_status,
-                                ProjectNodeAccessStatus::Error | ProjectNodeAccessStatus::Denied
-                            );
-                        if first_transient_error {
-                            let next_check_at =
-                                probe.checked_at.saturating_add(OFFLINE_RECHECK_INTERVAL_MS);
-                            let saved = store_projects::update_binding_access(
-                                tx,
-                                &store_projects::UpdateProjectNodeBindingAccess {
-                                    workspace_id: &ws,
-                                    project_id: &pid,
-                                    node_id: &nid,
-                                    status: cur.status,
-                                    path: None,
-                                    access_status: ProjectNodeAccessStatus::Error,
-                                    access_reason: Some(probe.reason_or_unknown()),
-                                    access_detail: probe.access_detail.as_deref(),
-                                    verified_at: cur.verified_at.map(|m| m.0),
-                                    next_check_at: Some(next_check_at),
-                                    decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
-                                },
-                            )?;
-                            return Ok((saved, false));
-                        }
-
-                        let reason = probe.reason_or_unknown();
-                        let node_name = resolve_node_name_tx(tx, &nid)?;
-                        let prompt = DecisionPrompt::ProjectNodeAccessAlert {
-                            project_id: pid.clone().into(),
-                            project_name,
-                            node_id: nid.clone().into(),
-                            node_name,
-                            mode: cur.mode,
-                            path: cur.path.clone(),
-                            reason,
-                            detail: probe.access_detail.clone(),
-                        };
-                        let decision_id = upsert_alert_card_tx(
-                            tx,
-                            &ws,
-                            &pid,
-                            &nid,
-                            cur.decision_id.as_ref().map(|d| d.as_str()),
-                            reason,
-                            &prompt,
-                        )?;
-                        let next_check_at =
-                            probe.checked_at.saturating_add(INVALID_RECHECK_INTERVAL_MS);
+        let write_res = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            store
+                .write::<_, StoreError>(|tx| {
+                    let Some(proj) = store_projects::project(tx, &ws, &pid)? else {
+                        return Ok((None, false, had_registered_canon));
+                    };
+                    if proj.archived {
+                        tracing::debug!(
+                            project = %pid,
+                            node = %nid,
+                            "discarding repo access check outcome for archived project"
+                        );
+                        return Ok((None, false, had_registered_canon));
+                    }
+                    let Some(cur) = store_projects::binding(tx, &ws, &pid, &nid)? else {
+                        return Ok((None, false, had_registered_canon));
+                    };
+                    if cur != expected_binding
+                        || (cur.mode == ProjectNodeBindingMode::RemoteGit
+                            && (proj.remote_url != expected_remote_url
+                                || proj.default_branch != expected_default_branch))
+                    {
+                        tracing::debug!(
+                            project = %pid,
+                            node = %nid,
+                            "discarding stale repo access check outcome"
+                        );
+                        return Ok((Some(cur), false, had_registered_canon));
+                    }
+                    let probe =
+                        enforce_unchanged_directory_path(cur.mode, cur.path.as_deref(), probe);
+                    // Never promote a Proposed binding via periodic or manual verify.
+                    if cur.status == ProjectNodeBindingStatus::Proposed {
                         let saved = store_projects::update_binding_access(
                             tx,
                             &store_projects::UpdateProjectNodeBindingAccess {
                                 workspace_id: &ws,
                                 project_id: &pid,
                                 node_id: &nid,
-                                status: ProjectNodeBindingStatus::Invalid,
+                                status: ProjectNodeBindingStatus::Proposed,
                                 path: None,
                                 access_status: probe.access_status,
-                                access_reason: Some(reason),
+                                access_reason: probe.access_reason,
+                                access_detail: probe.access_detail.as_deref(),
+                                verified_at: probe.is_verified().then_some(probe.checked_at),
+                                next_check_at: None,
+                                decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
+                            },
+                        )?;
+                        return Ok((saved, false, had_registered_canon));
+                    }
+
+                    // Re-verify H1 / node active status and (for remote absolute directory
+                    // recovery) root registration inside the same write transaction before
+                    // promoting an Invalid remote binding back to Active.
+                    if probe.is_verified()
+                        && cur.status == ProjectNodeBindingStatus::Invalid
+                        && nid != "local"
+                    {
+                        let needs_remote_root_reg = cur.mode == ProjectNodeBindingMode::Directory
+                            && cur.path.as_deref().is_some_and(|p| p.starts_with('/'));
+                        if (needs_remote_root_reg && !had_registered_canon)
+                            || crate::wire::node_binding::remote_refusal(tx, &nid, &ws)?.is_some()
+                        {
+                            tracing::debug!(
+                                project = %pid,
+                                node = %nid,
+                                "discarding remote binding recovery without verified root registration or authorization"
+                            );
+                            return Ok((Some(cur), false, had_registered_canon));
+                        }
+                    }
+
+                    if probe.is_verified() {
+                        close_alert_card_tx(
+                            tx,
+                            &ws,
+                            &pid,
+                            &nid,
+                            cur.decision_id.as_ref().map(|d| d.as_str()),
+                            "access_recovered",
+                        )?;
+                        let next_check_at = probe
+                            .checked_at
+                            .saturating_add(VERIFIED_RECHECK_INTERVAL_MS);
+                        let saved = store_projects::update_binding_access(
+                            tx,
+                            &store_projects::UpdateProjectNodeBindingAccess {
+                                workspace_id: &ws,
+                                project_id: &pid,
+                                node_id: &nid,
+                                status: ProjectNodeBindingStatus::Active,
+                                path: None,
+                                access_status: ProjectNodeAccessStatus::Verified,
+                                access_reason: None,
+                                access_detail: None,
+                                verified_at: Some(probe.checked_at),
+                                next_check_at: Some(next_check_at),
+                                decision_id: None,
+                            },
+                        )?;
+                        let changed = cur.status != ProjectNodeBindingStatus::Active;
+                        return Ok((saved, changed, false));
+                    }
+
+                    // A sleeping/offline Node during periodic or manual re-check should not
+                    // flap a previously verified binding to `invalid` or spam alert cards;
+                    // dispatch already excludes offline Nodes and periodic re-check retries
+                    // on a short backoff once it returns online.
+                    if probe.is_offline()
+                        && matches!(trigger, CheckTrigger::Periodic | CheckTrigger::Manual)
+                    {
+                        let next_check_at =
+                            probe.checked_at.saturating_add(OFFLINE_RECHECK_INTERVAL_MS);
+                        let saved = store_projects::update_binding_access(
+                            tx,
+                            &store_projects::UpdateProjectNodeBindingAccess {
+                                workspace_id: &ws,
+                                project_id: &pid,
+                                node_id: &nid,
+                                status: cur.status,
+                                path: None,
+                                access_status: ProjectNodeAccessStatus::Error,
+                                access_reason: Some(ProjectNodeAccessReason::NodeOffline),
                                 access_detail: probe.access_detail.as_deref(),
                                 verified_at: cur.verified_at.map(|m| m.0),
                                 next_check_at: Some(next_check_at),
-                                decision_id: Some(&decision_id),
+                                decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
                             },
                         )?;
-                        let changed = cur.status != ProjectNodeBindingStatus::Invalid;
-                        Ok((saved, changed))
-                    })
-                    .map_err(|e| ApiError::internal(e.to_string()))
-            })
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))??;
+                        return Ok((saved, false, had_registered_canon));
+                    }
+
+                    // A single transient Error (timeout / network error / unsupported check)
+                    // during periodic re-check keeps the current binding status and retries on
+                    // the short offline cadence; two consecutive non-verified outcomes trigger
+                    // invalidation and alert opening.
+                    let first_transient_error = trigger == CheckTrigger::Periodic
+                        && probe.access_status == ProjectNodeAccessStatus::Error
+                        && !matches!(
+                            cur.access_status,
+                            ProjectNodeAccessStatus::Error | ProjectNodeAccessStatus::Denied
+                        );
+                    if first_transient_error {
+                        let next_check_at =
+                            probe.checked_at.saturating_add(OFFLINE_RECHECK_INTERVAL_MS);
+                        let saved = store_projects::update_binding_access(
+                            tx,
+                            &store_projects::UpdateProjectNodeBindingAccess {
+                                workspace_id: &ws,
+                                project_id: &pid,
+                                node_id: &nid,
+                                status: cur.status,
+                                path: None,
+                                access_status: ProjectNodeAccessStatus::Error,
+                                access_reason: Some(probe.reason_or_unknown()),
+                                access_detail: probe.access_detail.as_deref(),
+                                verified_at: cur.verified_at.map(|m| m.0),
+                                next_check_at: Some(next_check_at),
+                                decision_id: cur.decision_id.as_ref().map(|d| d.as_str()),
+                            },
+                        )?;
+                        return Ok((saved, false, had_registered_canon));
+                    }
+
+                    let reason = probe.reason_or_unknown();
+                    let node_name = resolve_node_name_tx(tx, &nid)?;
+                    let prompt = DecisionPrompt::ProjectNodeAccessAlert {
+                        project_id: pid.clone().into(),
+                        project_name,
+                        node_id: nid.clone().into(),
+                        node_name,
+                        mode: cur.mode,
+                        path: cur.path.clone(),
+                        reason,
+                        detail: probe.access_detail.clone(),
+                    };
+                    let decision_id = upsert_alert_card_tx(
+                        tx,
+                        &ws,
+                        &pid,
+                        &nid,
+                        cur.decision_id.as_ref().map(|d| d.as_str()),
+                        reason,
+                        &prompt,
+                    )?;
+                    let next_check_at =
+                        probe.checked_at.saturating_add(INVALID_RECHECK_INTERVAL_MS);
+                    let saved = store_projects::update_binding_access(
+                        tx,
+                        &store_projects::UpdateProjectNodeBindingAccess {
+                            workspace_id: &ws,
+                            project_id: &pid,
+                            node_id: &nid,
+                            status: ProjectNodeBindingStatus::Invalid,
+                            path: None,
+                            access_status: probe.access_status,
+                            access_reason: Some(reason),
+                            access_detail: probe.access_detail.as_deref(),
+                            verified_at: cur.verified_at.map(|m| m.0),
+                            next_check_at: Some(next_check_at),
+                            decision_id: Some(&decision_id),
+                        },
+                    )?;
+                    let changed = cur.status != ProjectNodeBindingStatus::Invalid;
+                    Ok((saved, changed, had_registered_canon))
+                })
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let (updated, local_status_changed, should_compensate) = match write_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(canon) = registered_canon {
+                    self.unregister_remote_root_if_unused(&nid_for_comp, &canon)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        if should_compensate && let Some(canon) = registered_canon {
+            self.unregister_remote_root_if_unused(&nid_for_comp, &canon)
+                .await;
+        }
 
         if local_status_changed {
             self.refresh_local_roots_if_needed(due.binding.node_id.as_str())
@@ -2232,6 +2454,47 @@ fn remote_project_ops_gate_error(caps: &na::Capabilities) -> ApiError {
     }
 }
 
+fn register_root_error_to_probe(err: ApiError, checked_at: i64) -> AccessProbeResult {
+    match err {
+        ApiError::Json(503, detail) => offline_probe(checked_at, &detail),
+        ApiError::Json(409, detail) => AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Error,
+            access_reason: Some(ProjectNodeAccessReason::UnsupportedNode),
+            access_detail: Some(detail),
+            resolved_path: None,
+            checked_at,
+        },
+        ApiError::Json(403, detail) => {
+            let reason = if detail == steve_i18n::t!("hub.project.node_exec_disabled") {
+                ProjectNodeAccessReason::NodeExecDisabled
+            } else {
+                ProjectNodeAccessReason::OutsideRoots
+            };
+            AccessProbeResult {
+                access_status: ProjectNodeAccessStatus::Denied,
+                access_reason: Some(reason),
+                access_detail: Some(detail),
+                resolved_path: None,
+                checked_at,
+            }
+        }
+        ApiError::Json(400, detail) => AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Denied,
+            access_reason: Some(ProjectNodeAccessReason::InvalidTarget),
+            access_detail: Some(detail),
+            resolved_path: None,
+            checked_at,
+        },
+        other => AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Error,
+            access_reason: Some(ProjectNodeAccessReason::Unknown),
+            access_detail: Some(other.to_string()),
+            resolved_path: None,
+            checked_at,
+        },
+    }
+}
+
 fn enforce_unchanged_directory_path(
     mode: ProjectNodeBindingMode,
     bound_path: Option<&str>,
@@ -2474,7 +2737,13 @@ fn check_owner_bind_preconditions(
             ApiError::Json(409, steve_i18n::t!("hub.project.binding_remote_required")).into(),
         );
     }
-    if node_id != "local" {
+    if node_id == "local" {
+        if !crate::api::is_hub_admin_in_db(r, me)? {
+            return Err(
+                ApiError::Json(403, steve_i18n::t!("hub.project.browse_owner_only")).into(),
+            );
+        }
+    } else {
         // Check ownership first so non-owners never observe whether another user's Node
         // exists or is paused/revoked.
         if steve_store::node_directory::owner(r, node_id)?.as_deref() != Some(me) {

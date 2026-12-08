@@ -849,9 +849,33 @@ fn is_ext_git_remote(trimmed: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext://"))
 }
 
+/// True when an `http://` or `https://` URL (case-insensitive) carries an RFC 3986 `userinfo@`
+/// segment inside its authority component (for example `https://user:pass@host/repo.git` or
+/// `https://token@host/repo.git`). SSH URLs (`ssh://git@...`, `git@host:...`) and `@` characters
+/// in the path/query/fragment are not matched.
+pub fn has_http_userinfo(trimmed: &str) -> bool {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
 /// Validate a Git remote URL or local filesystem path before invoking host-side Git.
-/// Rejects empty, oversized, option-like (`-...`), or control-character values and blocks
-/// Git's `ext::` external command transport helper (case-insensitive after trimming).
+/// Rejects empty, oversized, option-like (`-...`), or control-character values, blocks Git's
+/// `ext::` external command transport helper (case-insensitive after trimming), and refuses
+/// `http://` / `https://` URLs with embedded `userinfo@` segments so plaintext credentials are
+/// never persisted to the database or audit trail.
 /// Allows `https://`, `http://` (including non-loopback), `ssh://`, SCP `host:path`,
 /// `git://`, `file://`, and local paths.
 pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
@@ -861,6 +885,7 @@ pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
         || trimmed.starts_with('-')
         || trimmed.chars().any(char::is_control)
         || is_ext_git_remote(trimmed)
+        || has_http_userinfo(trimmed)
     {
         return Err(ProjectSetupError::Remote);
     }
@@ -1367,6 +1392,7 @@ mod tests {
         );
         for ok in [
             "HTTPS://github.com/org/repo.git",
+            "https://github.com/org/@scope/repo.git",
             "http://example.com/repo.git",
             "http://127.0.0.1:8080/repo.git",
             "http://[::1]:8080/repo.git",
@@ -1394,6 +1420,14 @@ mod tests {
             "ExT::cmd",
             "ext::",
             "ext://helper",
+            "https://user:pass@github.com/org/repo.git",
+            "HTTPS://user:pass@github.com/org/repo.git",
+            "http://user:pass@example.com/repo.git",
+            "https://inline-auth@github.com/org/repo.git",
+            "https://:pass@github.com/org/repo.git",
+            "https://@github.com/org/repo.git",
+            "http://user:pass@[::1]:8080/repo.git",
+            "https://user:pass\\@github.com/org/repo.git",
             "https://example.com/\nrepo",
             "a\0b",
             oversized.as_str(),

@@ -179,6 +179,7 @@ fn hanging(question: &str) -> String {
 /// One Hub (its own store) with research on its local Node, or with no Node at all.
 struct Hub {
     store: Store,
+    project: steve_store::Project,
     adapter: Arc<ResearchAdapter>,
     // the coordinator the Node's sink reaches (held weakly there)
     rt: Option<Arc<NodeRuntime>>,
@@ -252,6 +253,21 @@ impl Hub {
         std::fs::create_dir_all(&data).unwrap();
         let store = Store::open(base.join("steve.sqlite3"), FnPublisher(|_| {})).unwrap();
         store.ensure_workspace().unwrap();
+        let project = store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "add".into(),
+                    description: "加法".into(),
+                    device_id: "hub".into(),
+                    path: w.proj.display().to_string(),
+                    kind: "dir".into(),
+                    worktree: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let mut cfg = steve_research::ResearchConfig::new(base.join("scratch"));
         cfg.models = vec!["m1".into()];
         cfg.home = w.root.join("home");
@@ -270,6 +286,7 @@ impl Hub {
         if !on_node {
             return Hub {
                 store,
+                project,
                 adapter: Arc::new(adapter),
                 rt: None,
                 tools: None,
@@ -344,6 +361,7 @@ impl Hub {
         });
         Hub {
             store,
+            project,
             adapter: Arc::new(adapter),
             rt: Some(rt),
             tools: Some(tools),
@@ -384,6 +402,50 @@ impl Hub {
     fn thread_run(&self, run: &str, ws: &str) {
         steve_store::testkit::hub::node_fixtures::seed_thread_runs(&self.store, &run, &ws).unwrap();
     }
+
+    fn request(&self, run: &str, ws: &str, question: &str) -> ResearchRequest {
+        let project = if ws == "default" {
+            self.project.clone()
+        } else if let Some(existing) = self
+            .store
+            .projects()
+            .list(ws, false)
+            .unwrap()
+            .into_iter()
+            .next()
+        {
+            existing
+        } else {
+            match ws {
+                "other" => {
+                    steve_store::testkit::hub::node_fixtures::seed_bot_foreign_workspace(
+                        &self.store,
+                    )
+                    .unwrap();
+                }
+                "w2" => {
+                    steve_store::testkit::hub::node_fixtures::seed_workspaces(&self.store).unwrap();
+                }
+                _ => panic!("unsupported test workspace {ws}"),
+            }
+            self.store
+                .projects()
+                .create(
+                    ws,
+                    &steve_store::NewProject {
+                        name: "add".into(),
+                        description: "加法".into(),
+                        device_id: "hub".into(),
+                        path: self.project.path.clone(),
+                        kind: "dir".into(),
+                        worktree: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        request_for(project, run, ws, question)
+    }
 }
 
 fn bot() -> steve_core::repo::Bot {
@@ -412,24 +474,12 @@ fn bot() -> steve_core::repo::Bot {
     }
 }
 
-fn request(w: &World, run: &str, ws: &str, question: &str) -> ResearchRequest {
-    let project = steve_core::repo::Project {
-        id: "prj".into(),
-        workspace_id: "default".into(),
-        name: "add".into(),
-        description: "加法".into(),
-        device_id: "hub".into(),
-        path: w.proj.display().to_string(),
-        kind: "dir".into(),
-        worktree: false,
-        default_bot: None,
-        release: None,
-        archived: false,
-        created: 0,
-        updated: 0,
-        remote_url: None,
-        default_branch: None,
-    };
+fn request_for(
+    project: steve_core::repo::Project,
+    run: &str,
+    ws: &str,
+    question: &str,
+) -> ResearchRequest {
     ResearchRequest {
         run: run.into(),
         ws: ws.into(),
@@ -474,7 +524,7 @@ async fn a_run_on_the_node_answers_falls_back_and_continues() {
     let out = node
         .adapter
         .research(
-            request(&w, "tr_1", "default", &w.answering("add 怎么工作？")),
+            node.request("tr_1", "default", &w.answering("add 怎么工作？")),
             &seen,
         )
         .await;
@@ -511,8 +561,7 @@ async fn a_run_on_the_node_answers_falls_back_and_continues() {
 
     // a busy first model: the next one answers
     w.reset();
-    let mut r = request(
-        &w,
+    let mut r = node.request(
         "tr_2",
         "default",
         &w.answering("add 怎么工作？\n@failon m-busy API Error: 503 overloaded"),
@@ -534,7 +583,7 @@ async fn a_run_on_the_node_answers_falls_back_and_continues() {
 
     // a follow-up continues the session with the model that answered, which is still one to try
     w.reset();
-    let mut r = request(&w, "tr_3", "default", "然后呢？\n@msg m3\n@say 接着说。");
+    let mut r = node.request("tr_3", "default", "然后呢？\n@msg m3\n@say 接着说。");
     r.models = steve_core::models::Choice {
         harness: "claude-code".into(),
         models: vec!["m-busy".into(), "m2".into()],
@@ -562,8 +611,7 @@ async fn a_violation_ends_and_is_audited() {
     let out = node
         .adapter
         .research(
-            request(
-                &w,
+            node.request(
                 "tr_v",
                 "default",
                 "跑一下\n@perm execute touch x\n@sleep 5000",
@@ -589,7 +637,7 @@ async fn the_owners_own_run_acts_on_the_machine() {
         "整理一下\n@msg m1\n@asking execute touch not-started\n@running execute touch x\n@touch {}\n@msg m2\n@say 整理好了",
         made.display()
     );
-    let mut req = request(&w, "tr_f", "default", &question);
+    let mut req = node.request("tr_f", "default", &question);
     req.full = true;
     let seen = Seen::default();
     let out = node.adapter.research(req, &seen).await;
@@ -617,12 +665,7 @@ async fn the_owners_own_run_acts_on_the_machine() {
     );
 
     w.reset();
-    let mut req = request(
-        &w,
-        "tr_h",
-        "default",
-        "磁盘还剩多少\n@msg m1\n@say 还有一半",
-    );
+    let mut req = node.request("tr_h", "default", "磁盘还剩多少\n@msg m1\n@say 还有一半");
     req.full = true;
     req.project = None;
     req.readable = vec![];
@@ -648,7 +691,7 @@ async fn temporary_inline_images_survive_research_cleanup_and_stay_scoped() {
         "显示授权图片\n@msg image\n@image {}",
         base64::engine::general_purpose::STANDARD.encode(&bytes)
     );
-    let mut req = request(&w, "tr_inline_full", "default", &question);
+    let mut req = hub.request("tr_inline_full", "default", &question);
     req.full = true;
     let seen = Seen::default();
     let result = hub.adapter.research(req, &seen).await;
@@ -703,7 +746,7 @@ async fn temporary_inline_images_survive_research_cleanup_and_stay_scoped() {
     let result = hub
         .adapter
         .research(
-            request(&w, "tr_inline_denied", "default", &denied),
+            hub.request("tr_inline_denied", "default", &denied),
             &Seen::default(),
         )
         .await;
@@ -720,7 +763,7 @@ async fn temporary_inline_images_survive_research_cleanup_and_stay_scoped() {
     let result = hub
         .adapter
         .research(
-            request(&w, "tr_inline_invalid", "default", bad),
+            hub.request("tr_inline_invalid", "default", bad),
             &Seen::default(),
         )
         .await;
@@ -729,7 +772,7 @@ async fn temporary_inline_images_survive_research_cleanup_and_stay_scoped() {
     assert!(!result.text.contains("/api/files/"));
     assert_eq!(node_checks::files_count(&hub.store).unwrap(), 1);
 
-    let mut req = request(&w, "tr_inline_other", "other", &question);
+    let mut req = hub.request("tr_inline_other", "other", &question);
     req.full = true;
     let result = hub.adapter.research(req, &Seen::default()).await;
     assert_eq!(result.end, RunEnd::Done, "{result:?}");
@@ -764,7 +807,7 @@ async fn gfm_autolinks_never_capture_local_images_on_real_node() {
         "GFM 语义\n@msg url\n@urlimage {}",
         base64::engine::general_purpose::STANDARD.encode(png.into_inner())
     );
-    let mut req = request(&w, "tr_gfm_inline", "default", &question);
+    let mut req = hub.request("tr_gfm_inline", "default", &question);
     req.full = true;
     let result = hub.adapter.research(req, &Seen::default()).await;
     assert_eq!(result.end, RunEnd::Done, "{result:?}");
@@ -823,7 +866,7 @@ async fn four_bad_images_do_not_block_same_message_or_next_research_execution() 
             "NEXT_EXECUTION_DONE",
         ),
     ] {
-        let mut req = request(&w, run, "default", &prompt);
+        let mut req = hub.request(run, "default", &prompt);
         req.full = true;
         let result = hub.adapter.research(req, &Seen::default()).await;
         assert_eq!(result.end, RunEnd::Done, "{result:?}");
@@ -853,7 +896,7 @@ async fn four_bad_images_do_not_block_same_message_or_next_research_execution() 
 async fn stop_and_shutdown_end_the_harness() {
     let w = World::new();
     let node = Hub::new(&w, "node", true, 3).await;
-    let r = request(&w, "tr_s", "default", &hanging("慢慢读"));
+    let r = node.request("tr_s", "default", &hanging("慢慢读"));
     let stop = r.stop.clone();
     let a = node.adapter.clone();
     let seen = Arc::new(Seen::default());
@@ -880,7 +923,7 @@ async fn stop_and_shutdown_end_the_harness() {
     // shutdown: the running adapter is stopped and gone before it says true
     w.reset();
     let a = node.adapter.clone();
-    let r = request(&w, "tr_d", "default", &hanging("再读"));
+    let r = node.request("tr_d", "default", &hanging("再读"));
     let run = tokio::spawn(async move { a.research(r, &Seen::default()).await });
     let pid = w.pid().await;
     assert!(node.adapter.shutdown(Duration::from_secs(20)).await);
@@ -889,7 +932,10 @@ async fn stop_and_shutdown_end_the_harness() {
     assert_eq!(out.end, RunEnd::Stopped, "{out:?}");
     let out = node
         .adapter
-        .research(request(&w, "tr_e", "default", "还能问吗"), &Seen::default())
+        .research(
+            node.request("tr_e", "default", "还能问吗"),
+            &Seen::default(),
+        )
         .await;
     assert_eq!(out.end, RunEnd::Failed);
     assert_eq!(out.error.as_deref(), Some("服务正在关闭，研究已停止"));
@@ -904,14 +950,14 @@ async fn stop_and_shutdown_end_the_harness() {
 async fn busy_and_full_are_refused() {
     let w = World::new();
     let node = Hub::new(&w, "node", true, 1).await;
-    let r = request(&w, "tr_a", "default", &hanging("读"));
+    let r = node.request("tr_a", "default", &hanging("读"));
     let stop = r.stop.clone();
     let a = node.adapter.clone();
     let run = tokio::spawn(async move { a.research(r, &Seen::default()).await });
     w.pid().await;
     let busy = node
         .adapter
-        .research(request(&w, "tr_b", "default", "又问"), &Seen::default())
+        .research(node.request("tr_b", "default", "又问"), &Seen::default())
         .await;
     assert_eq!(
         busy.error.as_deref(),
@@ -919,7 +965,7 @@ async fn busy_and_full_are_refused() {
     );
     let full = node
         .adapter
-        .research(request(&w, "tr_c", "w2", "另一个空间"), &Seen::default())
+        .research(node.request("tr_c", "w2", "另一个空间"), &Seen::default())
         .await;
     assert_eq!(full.error.as_deref(), Some("同时在跑的研究太多，稍后再问"));
     stop.store(true, Ordering::SeqCst);
@@ -928,7 +974,7 @@ async fn busy_and_full_are_refused() {
     let out = node
         .adapter
         .research(
-            request(&w, "tr_f", "default", &w.answering("现在呢")),
+            node.request("tr_f", "default", &w.answering("现在呢")),
             &Seen::default(),
         )
         .await;
@@ -941,7 +987,7 @@ async fn busy_and_full_are_refused() {
 async fn attachments_reach_the_run_with_their_marks() {
     let w = World::new();
     let node = Hub::new(&w, "node", true, 3).await;
-    let mut r = request(&w, "tr_f", "default", &w.answering("看看附件"));
+    let mut r = node.request("tr_f", "default", &w.answering("看看附件"));
     r.files = vec![node.file("fil_a", "notes.md", "# 笔记")];
     r.earlier_files = vec![node.file("fil_b", "old.md", "# 旧的")];
     let out = node.adapter.research(r, &Seen::default()).await;
@@ -975,7 +1021,7 @@ async fn research_tools_answer_only_a_running_research_job() {
     let w = World::new();
     let node = Hub::new(&w, "node", true, 3).await;
     node.thread_run("tr_t", "default");
-    let mut r = request(&w, "tr_t", "default", &hanging("用工具"));
+    let mut r = node.request("tr_t", "default", &hanging("用工具"));
     r.mcp = Some(steve_core::McpEndpoint {
         url: "http://127.0.0.1:9/mcp".into(),
         token: "unused".into(),
@@ -1080,7 +1126,7 @@ async fn no_wall_time_is_no_deadline_on_the_node() {
     let out = node
         .adapter
         .research(
-            request(&w, "tr_w", "default", &w.answering("add 怎么工作？")),
+            node.request("tr_w", "default", &w.answering("add 怎么工作？")),
             &Seen::default(),
         )
         .await;
@@ -1110,7 +1156,7 @@ async fn what_the_node_cannot_read_fails_and_is_counted() {
     let out = node
         .adapter
         .research(
-            request(&w, "tr_1", "default", &w.answering("add 怎么工作？")),
+            node.request("tr_1", "default", &w.answering("add 怎么工作？")),
             &Seen::default(),
         )
         .await;
@@ -1120,10 +1166,23 @@ async fn what_the_node_cannot_read_fails_and_is_counted() {
     // a project outside every root: refused, counted, no job
     let outside = w.root.join("elsewhere");
     std::fs::create_dir_all(&outside).unwrap();
-    let mut r = request(&w, "tr_2", "default", "然后呢？");
-    for p in r.project.iter_mut().chain(r.readable.iter_mut()) {
-        p.path = outside.display().to_string();
-    }
+    let outside_project = node
+        .store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "elsewhere".into(),
+                description: "outside".into(),
+                device_id: "hub".into(),
+                path: outside.display().to_string(),
+                kind: "dir".into(),
+                worktree: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let r = request_for(outside_project, "tr_2", "default", "然后呢？");
     let out = node.adapter.research(r, &Seen::default()).await;
     assert_eq!(out.end, RunEnd::Failed, "{out:?}");
     assert!(out.error.is_some());
@@ -1138,7 +1197,7 @@ async fn what_the_node_cannot_read_fails_and_is_counted() {
     let out = node
         .adapter
         .research(
-            request(&w, "tr_3", "default", "add 怎么工作？"),
+            node.request("tr_3", "default", "add 怎么工作？"),
             &Seen::default(),
         )
         .await;
@@ -1157,7 +1216,7 @@ async fn what_the_node_cannot_read_fails_and_is_counted() {
     let off = Hub::new(&w, "off", false, 3).await;
     let out = off
         .adapter
-        .research(request(&w, "tr_4", "default", "问"), &Seen::default())
+        .research(off.request("tr_4", "default", "问"), &Seen::default())
         .await;
     assert_eq!(out.end, RunEnd::Failed);
     assert!(out.error.is_some());

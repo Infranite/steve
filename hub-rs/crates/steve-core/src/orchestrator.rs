@@ -2504,13 +2504,17 @@ impl Tx<'_> {
             std::fs::create_dir_all(&dir)?;
             return Ok((dir.to_string_lossy().into(), None));
         };
-        let local_dir = self
-            .db()
-            .store()
-            .read(|r| steve_store::projects::active_local_directory_path(r, &p.id))?;
+        let (local_dir, pinned_or_planned_remote) = self.db().store().read(|r| {
+            let local_dir = steve_store::projects::active_local_directory_path(r, &p.id)?;
+            let remote = crate::worktrees::item_pinned_or_planned_remote(r, &item.id)?;
+            Ok::<_, steve_store::StoreError>((local_dir, remote))
+        })?;
         let branch = item.branch.clone().or_else(|| {
             (p.kind == "git" && p.worktree).then(|| crate::worktrees::worktree_branch(item))
         });
+        if pinned_or_planned_remote {
+            return Ok((String::new(), branch));
+        }
         match local_dir {
             Some(path) => Ok((path, branch)),
             // Remote-only or RemoteGit projects prepare their working directory on the bound Node;
@@ -4060,10 +4064,13 @@ impl Tx<'_> {
                 None => self.prepare_cwd(&item)?,
             },
         };
-        self.db().item_patch(
-            item_id,
-            patch![cwd: cwd.as_str(), branch: branch.as_deref()],
-        )?;
+        let cwd_patch = if cwd.is_empty() {
+            Value::Null
+        } else {
+            Value::String(cwd.clone())
+        };
+        self.db()
+            .item_patch(item_id, patch![cwd: cwd_patch, branch: branch.as_deref()])?;
         let tok = token();
         let reasoning_effort = choice.effective_effort();
         let mut s = self.db().session_create(&NewSession {
@@ -4101,6 +4108,9 @@ impl Tx<'_> {
         );
         if let Some(why) = self.rt().refusal(&s.id) {
             /* nothing would ever run it: it ends now, said in it and on the item, rather than wait */
+            if !had_item_cwd {
+                self.db().item_patch(item_id, patch![cwd: Value::Null])?;
+            }
             self.db().session_patch(&s.id, patch![status: "ended"])?;
             self.db()
                 .event_add(&s.id, "system", json!({"text": why, "refused": true}))?;

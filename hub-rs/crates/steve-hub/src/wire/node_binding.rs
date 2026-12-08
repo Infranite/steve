@@ -1171,9 +1171,9 @@ mod host_tests {
                 steve_store::WS,
                 &steve_store::NewProject {
                     name: "RemoteDir".into(),
-                    path: "/srv/mbp/repo/".into(),
+                    path: "/srv/remote/repo/".into(),
                     kind: "git".into(),
-                    device_id: "nod_mbp".into(),
+                    device_id: "nod_remote".into(),
                     worktree: true,
                     default_branch: Some("main".into()),
                     ..Default::default()
@@ -1198,7 +1198,10 @@ mod host_tests {
         };
         let item_dir = store
             .items()
-            .create(steve_store::WS, &test_item("Run on MBP dir", &dir_proj.id))
+            .create(
+                steve_store::WS,
+                &test_item("Run on RemoteBox dir", &dir_proj.id),
+            )
             .unwrap()
             .unwrap();
         let ses_dir = store
@@ -1213,7 +1216,7 @@ mod host_tests {
             .unwrap();
 
         let dir_binding =
-            remote_plan(&store, "nod_mbp", &ses_dir.id, None, None).expect("remote dir plan");
+            remote_plan(&store, "nod_remote", &ses_dir.id, None, None).expect("remote dir plan");
         match dir_binding.prepare {
             PrepareKind::Worktree {
                 repository,
@@ -1221,7 +1224,7 @@ mod host_tests {
                 branch,
                 base,
             } => {
-                assert_eq!(repository.root, host_root_id("/srv/mbp/repo").unwrap());
+                assert_eq!(repository.root, host_root_id("/srv/remote/repo").unwrap());
                 assert_eq!(repository.rel.as_str(), "");
                 assert!(at.is_none());
                 assert!(branch.starts_with("steve/"));
@@ -1254,7 +1257,7 @@ mod host_tests {
                     &steve_store::projects::UpsertProjectNodeBinding {
                         project_id: &git_proj.id,
                         workspace_id: steve_store::WS,
-                        node_id: "nod_mbp",
+                        node_id: "nod_remote",
                         status: steve_types::ProjectNodeBindingStatus::Active,
                         mode: steve_types::ProjectNodeBindingMode::RemoteGit,
                         path: None,
@@ -1275,7 +1278,7 @@ mod host_tests {
             .items()
             .create(
                 steve_store::WS,
-                &test_item("Run on MBP remote git", &git_proj.id),
+                &test_item("Run on RemoteBox remote git", &git_proj.id),
             )
             .unwrap()
             .unwrap();
@@ -1292,11 +1295,11 @@ mod host_tests {
 
         // Unknown or unupgraded remote Node capabilities MUST fail closed.
         assert!(matches!(
-            remote_plan(&store, "nod_mbp", &ses_git.id, None, None),
+            remote_plan(&store, "nod_remote", &ses_git.id, None, None),
             Err(Unbound::NotHere)
         ));
         let old_caps = Capabilities {
-            node: NodeId::new("nod_mbp").unwrap(),
+            node: NodeId::new("nod_remote").unwrap(),
             os: "macos".into(),
             version: "0.0.0".into(),
             harnesses: vec![],
@@ -1309,7 +1312,7 @@ mod host_tests {
             features: vec![FEATURE_REPO_ACCESS_CHECK.into()],
         };
         assert!(matches!(
-            remote_plan(&store, "nod_mbp", &ses_git.id, None, Some(&old_caps)),
+            remote_plan(&store, "nod_remote", &ses_git.id, None, Some(&old_caps)),
             Err(Unbound::NotHere)
         ));
 
@@ -1318,7 +1321,7 @@ mod host_tests {
         ready_caps
             .features
             .push(FEATURE_REMOTE_GIT_WORKSPACE.into());
-        let git_binding = remote_plan(&store, "nod_mbp", &ses_git.id, None, Some(&ready_caps))
+        let git_binding = remote_plan(&store, "nod_remote", &ses_git.id, None, Some(&ready_caps))
             .expect("capable remote_git plan");
         match git_binding.prepare {
             PrepareKind::RemoteGit {
@@ -1343,7 +1346,7 @@ mod host_tests {
                     false,
                     steve_store::WS,
                     None,
-                    "nod_mbp",
+                    "nod_remote",
                     Some(&old_caps),
                     true,
                 )?;
@@ -1354,7 +1357,7 @@ mod host_tests {
                     false,
                     steve_store::WS,
                     Some("https://github.com/org/portable.git"),
-                    "nod_mbp",
+                    "nod_remote",
                     Some(&old_caps),
                     true,
                 )?;
@@ -1365,7 +1368,7 @@ mod host_tests {
                     false,
                     steve_store::WS,
                     Some("https://github.com/org/portable.git"),
-                    "nod_mbp",
+                    "nod_remote",
                     Some(&ready_caps),
                     true,
                 )?;

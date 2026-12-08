@@ -1810,7 +1810,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
                 name: "RemoteApp".into(),
                 path: "/srv/remote/app".into(),
                 kind: "git".into(),
-                device_id: "nod_mbp".into(),
+                device_id: "nod_remote".into(),
                 worktree: true,
                 ..Default::default()
             },
@@ -1824,7 +1824,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
                 name: "RemoteShared".into(),
                 path: "/srv/remote/other".into(),
                 kind: "git".into(),
-                device_id: "nod_mbp".into(),
+                device_id: "nod_remote".into(),
                 worktree: true,
                 ..Default::default()
             },
@@ -1855,7 +1855,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
             &steve_store::projects::UpsertProjectNodeBinding {
                 project_id: &local_proj.id,
                 workspace_id: WS,
-                node_id: "nod_mbp",
+                node_id: "nod_remote",
                 status: steve_types::ProjectNodeBindingStatus::Active,
                 mode: steve_types::ProjectNodeBindingMode::Directory,
                 path: Some("/srv/dual/remote-copy"),
@@ -1874,7 +1874,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
             &steve_store::projects::UpsertProjectNodeBinding {
                 project_id: &remote_shared.id,
                 workspace_id: WS,
-                node_id: "nod_mbp",
+                node_id: "nod_remote",
                 status: steve_types::ProjectNodeBindingStatus::Active,
                 mode: steve_types::ProjectNodeBindingMode::Directory,
                 path: Some("/srv/remote/app"),
@@ -1905,7 +1905,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
         )?;
         c.execute(
             "INSERT INTO runtime_sessions (session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated)
-             VALUES ('ses_rem', 'nod_mbp', '{\"node\":\"nod_mbp\",\"id\":\"w_1\"}', 'ns_1', 'r1', 'ready', 1)",
+             VALUES ('ses_rem', 'nod_remote', '{\"node\":\"nod_remote\",\"id\":\"w_1\"}', 'ns_1', 'r1', 'ready', 1)",
             [],
         )?;
         Ok(())
@@ -1947,7 +1947,13 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
     // 3) node_path_owner detects dual-bound remote directory path and ignores trailing slashes.
     let dual_owner = s
         .read(|r| {
-            steve_store::projects::node_path_owner(r, WS, "nod_mbp", "/srv/dual/remote-copy/", None)
+            steve_store::projects::node_path_owner(
+                r,
+                WS,
+                "nod_remote",
+                "/srv/dual/remote-copy/",
+                None,
+            )
         })
         .unwrap();
     assert_eq!(dual_owner.as_deref(), Some(local_proj.id.as_str()));
@@ -1957,7 +1963,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
     assert!(
         s.read(|r| steve_store::projects::has_active_project_using_dir(
             r,
-            "nod_mbp",
+            "nod_remote",
             "/srv/remote/app/"
         ))
         .unwrap()
@@ -1976,7 +1982,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
     assert!(
         s.read(|r| steve_store::projects::has_active_project_using_dir(
             r,
-            "nod_mbp",
+            "nod_remote",
             "/srv/remote/app"
         ))
         .unwrap()
@@ -2001,7 +2007,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
     assert!(
         !s.read(|r| steve_store::projects::has_active_project_using_dir(
             r,
-            "nod_mbp",
+            "nod_remote",
             "/srv/remote/app"
         ))
         .unwrap()
@@ -2026,7 +2032,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
             &steve_store::projects::UpsertProjectNodeBinding {
                 project_id: &portable_proj.id,
                 workspace_id: WS,
-                node_id: "nod_mbp",
+                node_id: "nod_remote",
                 status: steve_types::ProjectNodeBindingStatus::Active,
                 mode: steve_types::ProjectNodeBindingMode::RemoteGit,
                 path: None,
@@ -2054,7 +2060,7 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
         )
         .unwrap();
     let invalidated = s
-        .read(|r| steve_store::projects::binding(r, WS, &portable_proj.id, "nod_mbp"))
+        .read(|r| steve_store::projects::binding(r, WS, &portable_proj.id, "nod_remote"))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -2064,6 +2070,84 @@ fn remote_project_paths_never_leak_into_hub_local_roots() {
     assert_eq!(
         invalidated.access_reason,
         Some(steve_types::ProjectNodeAccessReason::InvalidTarget)
+    );
+    assert_eq!(
+        invalidated.next_check_at, None,
+        "target change must clear next_check_at so background due loop never auto-reactivates"
+    );
+    let due_after_target_change = s
+        .read(|r| steve_store::projects::due_bindings_for_check(r, i64::MAX, 50))
+        .unwrap();
+    assert!(
+        due_after_target_change.iter().all(|d| {
+            !(d.binding.project_id.as_str() == portable_proj.id
+                && d.binding.node_id.as_str() == "nod_remote")
+        }),
+        "unscheduled Invalid RemoteGit binding must not be picked up by due_bindings_for_check"
+    );
+
+    // Proposed directory binding must NOT block node_path_owner, while Active/Invalid do.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &portable_proj.id,
+                workspace_id: WS,
+                node_id: "nod_prop_only",
+                status: steve_types::ProjectNodeBindingStatus::Proposed,
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/remote/proposed-dir"),
+                access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                access_reason: None,
+                access_detail: None,
+                verified_at: None,
+                next_check_at: None,
+                proposed_by: Some("bot:steve"),
+                proposed_reason: Some("suggest"),
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.read(|r| steve_store::projects::node_path_owner(
+            r,
+            WS,
+            "nod_prop_only",
+            "/srv/remote/proposed-dir",
+            None
+        ))
+        .unwrap(),
+        None,
+        "Proposed binding must not claim directory ownership in node_path_owner"
+    );
+
+    // active_local_directory_paths enforces workspace scope and !archived.
+    let batch = s
+        .read(|r| {
+            steve_store::projects::active_local_directory_paths(
+                r,
+                WS,
+                &[local_proj.id.clone(), remote_proj.id.clone()],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        batch.get(&local_proj.id).map(String::as_str),
+        Some("/srv/local/app")
+    );
+    assert!(!batch.contains_key(&remote_proj.id));
+    assert!(
+        s.read(|r| {
+            steve_store::projects::active_local_directory_paths(
+                r,
+                "other-ws",
+                &[local_proj.id.clone()],
+            )
+        })
+        .unwrap()
+        .is_empty()
     );
 
     s.projects()

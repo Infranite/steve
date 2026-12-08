@@ -4412,7 +4412,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
     let local_repo = repo(k.home());
     let local_repo_str = local_repo.to_string_lossy().to_string();
 
-    // 1. Dual-bound project (bound to BOTH "local" and remote "nod_mbp"):
+    // 1. Dual-bound project (bound to BOTH "local" and remote "nod_remote"):
     let dual_proj = k
         .db()
         .project_create(
@@ -4434,10 +4434,10 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 &UpsertProjectNodeBinding {
                     project_id: &dual_proj.id,
                     workspace_id: WS,
-                    node_id: "nod_mbp",
+                    node_id: "nod_remote",
                     status: ProjectNodeBindingStatus::Active,
                     mode: ProjectNodeBindingMode::Directory,
-                    path: Some("/srv/mbp/dual"),
+                    path: Some("/srv/remote/dual"),
                     access_status: ProjectNodeAccessStatus::Verified,
                     access_reason: None,
                     access_detail: None,
@@ -4452,11 +4452,11 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
         })
         .unwrap();
 
-    // Simulate runtime placement binding the created session onto remote "nod_mbp".
+    // Simulate runtime placement binding the created session onto remote "nod_remote".
     let install_remote_bind = |node_session_prefix: &'static str| {
         let store_hook = k.db().store().clone();
         k.rt.st().on_created = Some(Arc::new(move |sid| {
-            let ws_val = json!({"root": "root_mbp", "rel": ""});
+            let ws_val = json!({"root": "root_remote", "rel": ""});
             let node_session = format!("{node_session_prefix}_{sid}");
             store_hook
                 .write(|w| {
@@ -4464,7 +4464,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                         w,
                         &SessionBinding {
                             session: sid,
-                            node: "nod_mbp",
+                            node: "nod_remote",
                             workspace: &ws_val,
                             node_session: &node_session,
                             config_revision: "1",
@@ -4617,8 +4617,8 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
             &steve_store::NewProject {
                 name: "RemoteOnly".into(),
                 description: "".into(),
-                device_id: "nod_mbp".into(),
-                path: "/srv/mbp/only".into(),
+                device_id: "nod_remote".into(),
+                path: "/srv/remote/only".into(),
                 kind: "git".into(),
                 worktree: true,
                 default_bot: Some("dev".into()),
@@ -4651,15 +4651,15 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
     k.db()
         .store()
         .write::<_, steve_store::StoreError>(|tx| {
-            steve_store::nodes::create_pairing_as(tx, "code-mbp", "u", 1, 9999, true)?;
+            steve_store::nodes::create_pairing_as(tx, "code-remote", "u", 1, 9999, true)?;
             steve_store::nodes::claim_pairing(
                 tx,
-                "code-mbp",
+                "code-remote",
                 &steve_store::nodes::NewNode {
-                    node_id: "nod_mbp",
-                    name: "mbp",
+                    node_id: "nod_remote",
+                    name: "RemoteBox",
                     pubkey: &[0u8; 32],
-                    fingerprint: "nod_mbp",
+                    fingerprint: "nod_remote",
                 },
                 2,
             )?;
@@ -4667,14 +4667,14 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 tx,
                 WS,
                 "dev",
-                &["local".into(), "nod_mbp".into()],
+                &["local".into(), "nod_remote".into()],
             )?;
             upsert_binding(
                 tx,
                 &UpsertProjectNodeBinding {
                     project_id: &remote_git_proj.id,
                     workspace_id: WS,
-                    node_id: "nod_mbp",
+                    node_id: "nod_remote",
                     status: ProjectNodeBindingStatus::Active,
                     mode: ProjectNodeBindingMode::RemoteGit,
                     path: None,
@@ -4712,4 +4712,64 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
             "Working directory: managed by your execution Node (current working directory)"
         ));
     }
+
+    // 5. P1-3: Dual-bound git worktree item pinned/planned to a remote Node whose first start is
+    //    refused must leave `item.cwd == None` (never persist Hub's local repo path), and an
+    //    unpinned item whose first start is refused must also roll back `item.cwd` to `None`.
+    let pinned_id = k.item("open", "执行", Some(&dual_proj.id));
+    k.db()
+        .item_patch(&pinned_id, patch![cwd: serde_json::Value::Null])
+        .unwrap();
+    let remote_placement = steve_types::BotPlacement {
+        rule_version: 1,
+        bot_revision: 1,
+        at: steve_types::Millis(now()),
+        node: "nod_remote".into(),
+        required_node: Some("nod_remote".into()),
+        node_priority: 0,
+        harness: "claude-code".into(),
+        model: None,
+        reasoning_effort: Default::default(),
+        explanation: steve_types::PlacementExplanation {
+            bot: "dev".into(),
+            reason: steve_types::PlacementReason::SteveSelected,
+            why: Some("pinned remote regression".into()),
+            rejected: vec![],
+            fallback: None,
+            deferred_by: None,
+        },
+    };
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::bot_dispatch::record(tx, WS, &pinned_id, None, Ok(&remote_placement))
+        })
+        .unwrap();
+    k.rt.st().refuse = Some("remote node offline".into());
+    let pinned_err = k.core.start_session(&pinned_id, None, Some("dev"), &[]);
+    assert!(pinned_err.is_err(), "refused start must return Err");
+    let pinned_after = k.db().item(&pinned_id).unwrap().unwrap();
+    assert_eq!(
+        pinned_after.cwd, None,
+        "pinned remote dual-bound item must never persist Hub main repo path on refusal"
+    );
+    let pinned_sess = only_session(&k, &pinned_id);
+    assert!(
+        pinned_sess.cwd.is_empty(),
+        "prepare_cwd for remote-pinned item must produce empty session cwd, got {:?}",
+        pinned_sess.cwd
+    );
+
+    let unpinned_id = k.item("open", "执行", Some(&dual_proj.id));
+    k.db()
+        .item_patch(&unpinned_id, patch![cwd: serde_json::Value::Null])
+        .unwrap();
+    let unpinned_err = k.core.start_session(&unpinned_id, None, Some("dev"), &[]);
+    assert!(unpinned_err.is_err(), "refused start must return Err");
+    let unpinned_after = k.db().item(&unpinned_id).unwrap().unwrap();
+    assert_eq!(
+        unpinned_after.cwd, None,
+        "first-start refusal when !had_item_cwd must roll back item.cwd to None"
+    );
+    k.rt.st().refuse = None;
 }
