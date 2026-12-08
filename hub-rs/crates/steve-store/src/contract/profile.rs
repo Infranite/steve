@@ -1225,6 +1225,47 @@ pub fn mail_thread_connection_id(
     )
 }
 
+pub fn chan_message_space_id(
+    r: &mut impl Read,
+    ws: &str,
+    message_id: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("space_id")
+            .from("chan_messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(message_id)),
+        |row| row.get(0),
+    )
+}
+
+pub fn mail_draft_connection_id(
+    r: &mut impl Read,
+    ws: &str,
+    draft_id: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("connection_id")
+            .from("mail_drafts")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(draft_id)),
+        |row| row.get(0),
+    )
+}
+
+pub fn digest_packet_conv(r: &mut impl Read, ws: &str, packet_id: &str) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("conv")
+            .from("digest_packets")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(packet_id)),
+        |row| row.get(0),
+    )
+}
+
 pub fn query_current_focus(
     r: &mut impl Read,
     ws: &str,

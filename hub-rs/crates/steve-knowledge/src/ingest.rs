@@ -215,6 +215,7 @@ pub fn ingest_in(
                 uid,
                 &item.origin_kind,
                 &item.origin_id,
+                Some(&item.origin_label),
             )?
         {
             metrics::counter!(

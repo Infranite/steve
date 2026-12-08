@@ -23,8 +23,9 @@ use steve_store::knowledge::{
 };
 use steve_store::profile::{
     DirectoryIdentityRow, ProfileActivityEvent, ProfileFactKey, ProfileFactRow, ProfileFacts,
-    ProfileSourceExclusions, activity_events_since, list_profile_data_sources,
-    mail_thread_connection_id, query_current_focus, query_directory_identity, query_recent_results,
+    ProfileSourceExclusions, activity_events_since, chan_message_space_id, digest_packet_conv,
+    list_profile_data_sources, mail_draft_connection_id, mail_thread_connection_id,
+    query_current_focus, query_directory_identity, query_recent_results,
 };
 use steve_store::{R, Read, Store};
 use steve_types::{
@@ -591,12 +592,47 @@ struct ResolvedFields {
     interests: Vec<String>,
 }
 
+fn is_digest_conv_excluded(
+    r: &mut impl Read,
+    ws: &str,
+    exclusions: &HashSet<(ProfileSourceKind, String)>,
+    conv: &str,
+) -> ApiResult<bool> {
+    let conv = conv.trim();
+    if let Some(space_id) = conv.strip_prefix("space:") {
+        let space_id = space_id.trim();
+        return Ok(!space_id.is_empty()
+            && exclusions.contains(&(ProfileSourceKind::ChannelSpace, space_id.to_owned())));
+    }
+    if let Some(thread_id) = conv.strip_prefix("mail_thread:") {
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Ok(false);
+        }
+        if exclusions.contains(&(ProfileSourceKind::MailConnection, thread_id.to_owned())) {
+            return Ok(true);
+        }
+        if let Some(conn_id) = mail_thread_connection_id(r, ws, thread_id)? {
+            return Ok(exclusions.contains(&(ProfileSourceKind::MailConnection, conn_id)));
+        }
+        return Ok(false);
+    }
+    if conv == "steve" || conv.starts_with("steve:") {
+        return Ok(exclusions.contains(&(
+            ProfileSourceKind::SteveChat,
+            steve_store::profile::STEVE_CHAT_SOURCE_ID.to_owned(),
+        )));
+    }
+    Ok(false)
+}
+
 pub(crate) fn is_origin_excluded(
     r: &mut impl Read,
     ws: &str,
     exclusions: &HashSet<(ProfileSourceKind, String)>,
     origin_kind: &str,
     origin_id: &str,
+    origin_label: Option<&str>,
 ) -> ApiResult<bool> {
     if exclusions.is_empty() {
         return Ok(false);
@@ -609,12 +645,38 @@ pub(crate) fn is_origin_excluded(
             ProfileSourceKind::SteveChat,
             steve_store::profile::STEVE_CHAT_SOURCE_ID.to_owned(),
         ))),
-        "mail" | "mail_connection" => {
+        "mail" | "mail_connection" | "mail_thread" => {
             if exclusions.contains(&(ProfileSourceKind::MailConnection, origin_id.to_owned())) {
                 return Ok(true);
             }
             if let Some(conn_id) = mail_thread_connection_id(r, ws, origin_id)? {
                 return Ok(exclusions.contains(&(ProfileSourceKind::MailConnection, conn_id)));
+            }
+            Ok(false)
+        }
+        "channel_draft" => {
+            if let Some(space_id) = chan_message_space_id(r, ws, origin_id)? {
+                return Ok(exclusions.contains(&(ProfileSourceKind::ChannelSpace, space_id)));
+            }
+            Ok(false)
+        }
+        "mail_draft" => {
+            if let Some(conn_id) = mail_draft_connection_id(r, ws, origin_id)? {
+                return Ok(exclusions.contains(&(ProfileSourceKind::MailConnection, conn_id)));
+            }
+            Ok(false)
+        }
+        "digest" => {
+            if let Some(label) = origin_label.map(str::trim).filter(|l| !l.is_empty())
+                && (label.starts_with("space:")
+                    || label.starts_with("mail_thread:")
+                    || label == "steve"
+                    || label.starts_with("steve:"))
+            {
+                return is_digest_conv_excluded(r, ws, exclusions, label);
+            }
+            if let Some(conv) = digest_packet_conv(r, ws, origin_id)? {
+                return is_digest_conv_excluded(r, ws, exclusions, &conv);
             }
             Ok(false)
         }
@@ -628,13 +690,14 @@ pub(crate) fn is_origin_excluded_for_user(
     user_id: &str,
     origin_kind: &str,
     origin_id: &str,
+    origin_label: Option<&str>,
 ) -> ApiResult<bool> {
     let rows = ProfileSourceExclusions(r).list_for_user(ws, user_id)?;
     if rows.is_empty() {
         return Ok(false);
     }
     let exclusions: HashSet<(ProfileSourceKind, String)> = rows.into_iter().collect();
-    is_origin_excluded(r, ws, &exclusions, origin_kind, origin_id)
+    is_origin_excluded(r, ws, &exclusions, origin_kind, origin_id, origin_label)
 }
 
 fn parse_fact_json<T: serde::de::DeserializeOwned>(row: &ProfileFactRow) -> Option<T> {

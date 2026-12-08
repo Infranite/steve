@@ -240,11 +240,12 @@ async fn run_overview_synthesis(
                 }
                 let mut out = ExcludedBlocks::default();
                 for entry in &entries {
+                    // Only human edits/file-owned entries bypass source exclusion; extracted `OwnerExplicit`
+                    // signals (from digest, drafts, or chat) stay governed by their evidence origins, while
+                    // UI-created `profile_ui` lines are spared in `is_origin_excluded`.
                     if matches!(
                         entry.origin_class,
-                        OriginClass::OwnerExplicit
-                            | OriginClass::OwnerEdited
-                            | OriginClass::OwnerFile
+                        OriginClass::OwnerEdited | OriginClass::OwnerFile
                     ) {
                         continue;
                     }
@@ -262,6 +263,7 @@ async fn run_overview_synthesis(
                             &exclusions,
                             &ev.origin_kind,
                             &ev.origin_id,
+                            Some(&ev.origin_label),
                         )? {
                             all_excluded = false;
                             break;
@@ -580,6 +582,8 @@ mod tests {
             .expect("seed mail threads 1");
         steve_store::testkit::knowledge::seed_scoped_mail_threads(env.store())
             .expect("seed mail threads 2");
+        steve_store::testkit::knowledge::seed_profile_exclusion_origins(env.store())
+            .expect("seed profile exclusion origins");
 
         env.store()
             .write(|tx| {
@@ -611,12 +615,22 @@ mod tests {
             })
             .expect("seed exclusions");
 
-        // 1. `ingest_in` drops personal (`me`) items from excluded space, mail thread, and chat.
-        for (origin_kind, origin_id) in [
-            ("space", "sp_excl"),
-            ("mail", "private_mail"),
-            ("chat", "chat_conv_1"),
-        ] {
+        // 1. `ingest_in` drops personal (`me`) items across direct, digest, mail_thread, and draft
+        //    origins from excluded sources, while allowing explicit `profile_ui` writes.
+        for (idx, (origin_kind, origin_id, origin_label)) in [
+            ("space", "sp_excl", "Test"),
+            ("mail", "private_mail", "Test"),
+            ("mail_thread", "private_mail", "Test"),
+            ("chat", "chat_conv_1", "Test"),
+            ("digest", "dp_space_excl", "space:sp_excl"),
+            ("digest", "dp_space_excl", ""),
+            ("digest", "dp_mail_excl", "mail_thread:private_mail"),
+            ("channel_draft", "cm_excl", "Channel draft sp_excl"),
+            ("mail_draft", "md_excl", "Mail draft: Draft 1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let outcome = env
                 .store()
                 .write(|tx| {
@@ -630,15 +644,17 @@ mod tests {
                             subject_id: "me".into(),
                             subject_name: String::new(),
                             scope_hint: String::new(),
-                            text: format!("Excluded preference from {origin_kind}:{origin_id}"),
+                            text: format!(
+                                "Excluded preference #{idx} from {origin_kind}:{origin_id}"
+                            ),
                             why: "test exclusion".into(),
                             changes_future_behavior: true,
                             origin_class: OriginClass::OwnerExplicit,
                             source_tier: SourceTrustTier::Tier1Owner,
                             origin_kind: origin_kind.into(),
                             origin_id: origin_id.into(),
-                            origin_label: "Test".into(),
-                            episode_key: format!("ep_{origin_kind}"),
+                            origin_label: origin_label.into(),
+                            episode_key: format!("ep_{origin_kind}_{idx}"),
                             evidence_quote: String::new(),
                             requested_level: Level::Reasoning,
                             visibility: Visibility::Private,
@@ -658,13 +674,56 @@ mod tests {
                     outcome,
                     IngestOutcome::Dropped(IngestDropReason::ExcludedSource)
                 ),
-                "expected ExcludedSource for {origin_kind}:{origin_id}, got {outcome:?}"
+                "expected ExcludedSource for {origin_kind}:{origin_id} ({origin_label}), got {outcome:?}"
             );
         }
 
+        let ui_outcome = env
+            .store()
+            .write(|tx| {
+                ingest_in(
+                    tx,
+                    &policy,
+                    WS,
+                    &IngestItem {
+                        kind: MemoryKind::Rule,
+                        subject_type: "me".into(),
+                        subject_id: "me".into(),
+                        subject_name: String::new(),
+                        scope_hint: "profile".into(),
+                        text: "Manual UI rule bypasses channel exclusion.".into(),
+                        why: "owner_profile_write".into(),
+                        changes_future_behavior: true,
+                        origin_class: OriginClass::OwnerExplicit,
+                        source_tier: SourceTrustTier::Tier1Owner,
+                        origin_kind: "profile_ui".into(),
+                        origin_id: ME.into(),
+                        origin_label: "Profile".into(),
+                        episode_key: "ep_profile_ui_allowed".into(),
+                        evidence_quote: String::new(),
+                        requested_level: Level::Reasoning,
+                        visibility: Visibility::Private,
+                        actor: ME.into(),
+                        created_by: ME.into(),
+                        is_explicit_rule: true,
+                        enforce_auto_ceiling: false,
+                    },
+                    now,
+                )
+                .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))
+            })
+            .expect("ingest profile_ui check");
+        assert!(
+            !matches!(
+                ui_outcome,
+                IngestOutcome::Dropped(IngestDropReason::ExcludedSource)
+            ),
+            "profile_ui write must not be dropped as excluded source: {ui_outcome:?}"
+        );
+
         // 2. Seed existing entries before excluding `sp_excl2` and `scoped_mail_conn`, then
-        // verify `refresh_overview_now` omits non-owner-controlled blocks whose evidences are all
-        // excluded while keeping active blocks and owner_explicit blocks.
+        // verify `refresh_overview_now` omits blocks whose evidences are all excluded (including
+        // `OwnerExplicit` digest/draft entries) while keeping `profile_ui` and `OwnerEdited` blocks.
         let source = env
             .store()
             .write(|tx| {
@@ -677,6 +736,7 @@ mod tests {
                         SourceTrustTier::Tier2Indirect,
                         "space",
                         "sp_excl2",
+                        "Seed",
                     ),
                     (
                         "Extracted fact from excluded mail thread secret",
@@ -684,6 +744,7 @@ mod tests {
                         SourceTrustTier::Tier2Indirect,
                         "mail",
                         "team_mail",
+                        "Seed",
                     ),
                     (
                         "Extracted fact from kept active space",
@@ -691,17 +752,61 @@ mod tests {
                         SourceTrustTier::Tier2Indirect,
                         "space",
                         "sp_kept",
+                        "Seed",
                     ),
                     (
-                        "Owner explicit rule survives source exclusion",
+                        "Owner explicit digest space secret",
                         OriginClass::OwnerExplicit,
                         SourceTrustTier::Tier1Owner,
-                        "space",
-                        "sp_excl2",
+                        "digest",
+                        "dp_space_excl2",
+                        "space:sp_excl2",
+                    ),
+                    (
+                        "Owner explicit digest mail secret",
+                        OriginClass::OwnerExplicit,
+                        SourceTrustTier::Tier1Owner,
+                        "digest",
+                        "dp_mail_excl2",
+                        "mail_thread:team_mail",
+                    ),
+                    (
+                        "Owner explicit channel draft secret",
+                        OriginClass::OwnerExplicit,
+                        SourceTrustTier::Tier1Owner,
+                        "channel_draft",
+                        "cm_excl2",
+                        "Channel draft sp_excl2",
+                    ),
+                    (
+                        "Owner explicit mail draft secret",
+                        OriginClass::OwnerExplicit,
+                        SourceTrustTier::Tier1Owner,
+                        "mail_draft",
+                        "md_excl2",
+                        "Mail draft: Draft 2",
+                    ),
+                    (
+                        "Manual profile UI rule survives source exclusion",
+                        OriginClass::OwnerExplicit,
+                        SourceTrustTier::Tier1Owner,
+                        "profile_ui",
+                        ME,
+                        "Profile",
+                    ),
+                    (
+                        "Owner edited block survives source exclusion",
+                        OriginClass::OwnerEdited,
+                        SourceTrustTier::Tier1Owner,
+                        "digest",
+                        "dp_space_excl2",
+                        "space:sp_excl2",
                     ),
                 ];
-                for (idx, (text, origin_class, source_tier, origin_kind, origin_id)) in
-                    seeds.into_iter().enumerate()
+                for (
+                    idx,
+                    (text, origin_class, source_tier, origin_kind, origin_id, origin_label),
+                ) in seeds.into_iter().enumerate()
                 {
                     apply_memory_add(
                         tx,
@@ -731,7 +836,7 @@ mod tests {
                             evidence: vec![MemoryWriteEvidence {
                                 origin_kind: origin_kind.into(),
                                 origin_id: origin_id.into(),
-                                origin_label: "Seed".into(),
+                                origin_label: origin_label.into(),
                                 episode_key: format!("ep_seed_{idx}"),
                                 quote_hash: String::new(),
                                 rationale: "seed".into(),
@@ -775,16 +880,25 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Owner explicit rule survives source exclusion"),
+            prompt.contains("Manual profile UI rule survives source exclusion"),
             "{prompt}"
         );
         assert!(
-            !prompt.contains("Extracted fact from excluded space secret"),
+            prompt.contains("Owner edited block survives source exclusion"),
             "{prompt}"
         );
-        assert!(
-            !prompt.contains("Extracted fact from excluded mail thread secret"),
-            "{prompt}"
-        );
+        for omitted in [
+            "Extracted fact from excluded space secret",
+            "Extracted fact from excluded mail thread secret",
+            "Owner explicit digest space secret",
+            "Owner explicit digest mail secret",
+            "Owner explicit channel draft secret",
+            "Owner explicit mail draft secret",
+        ] {
+            assert!(
+                !prompt.contains(omitted),
+                "excluded entry leaked into synthesis prompt ({omitted}): {prompt}"
+            );
+        }
     }
 }
