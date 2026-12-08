@@ -22,6 +22,7 @@ import { lazyView } from "@/lazy"
 import { Robot } from "@/robot"
 import { botName, getSession, hm, type Item, type Out } from "@/store"
 import { Status } from "@/ui"
+import { totalItemRelations } from "./relations-count"
 import { aggregateSessionFiles } from "./session-files"
 import type { ComposerRefAttachment, OpenWorkbenchTab, WorkbenchPinnedTab } from "./state"
 
@@ -168,9 +169,9 @@ export function RightWorkbench({
             icon: <NetworkIcon className="size-3.5" />,
             badge: isBlocked ? (
               <span className="rounded bg-attention/15 px-1 text-[10px] text-attention">!</span>
-            ) : (item?.deps?.length ?? 0) + dependents.length > 0 ? (
+            ) : totalItemRelations(item, dependents) > 0 ? (
               <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">
-                {(item?.deps?.length ?? 0) + dependents.length}
+                {totalItemRelations(item, dependents)}
               </span>
             ) : undefined,
           },

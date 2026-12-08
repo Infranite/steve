@@ -1973,6 +1973,7 @@ mod tests {
             bot_id: "steve".into(),
             item_id: Some(proposal_id.clone()),
             session_id: None,
+            ..Default::default()
         };
         let status_out = crate::mcp::call(&gh, &cx, crate::mcp::STATUS, &json!({}))
             .await

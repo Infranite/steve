@@ -1,10 +1,13 @@
 //! Shared contracts for reliable conversation item routing, cycle reopens, and routing observability.
 
-use crate::ItemId;
+use crate::{ItemId, Millis};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of structured references accepted on a single conversation message.
 pub const MAX_THREAD_REFS: usize = 10;
+
+/// Maximum number of typed relations accepted on item creation (matches the `deps` request limit).
+pub const MAX_ITEM_RELATIONS: usize = 200;
 
 /// Typed relationship between two items (or a self-cycle reopen origin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -33,6 +36,54 @@ impl ItemRelationKind {
             _ => None,
         }
     }
+}
+
+/// Direction of an item relation relative to the inspected item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ItemRelationDirection {
+    Outgoing,
+    Incoming,
+}
+
+impl ItemRelationDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Outgoing => "outgoing",
+            Self::Incoming => "incoming",
+        }
+    }
+}
+
+/// One stored relationship attached to an item, returned in item detail responses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ItemRelation {
+    pub item_id: ItemId,
+    pub kind: ItemRelationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    pub source: String,
+    pub created: Millis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub prev_cycle: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub new_cycle: Option<i64>,
+}
+
+/// Request element for attaching typed relations when creating or mutating an item via API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ItemRelationInput {
+    pub target: ItemId,
+    pub kind: ItemRelationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
 }
 
 /// Typed relation carried inside an offer card or route card before the item is created or acted on.
@@ -205,4 +256,26 @@ pub struct ThreadSupplementSummary {
     pub item_title: String,
     pub summary: String,
     pub truncated: bool,
+}
+
+/// Action sent to `POST /api/thread/:id/route-action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ThreadRouteAction {
+    UndoReopen,
+    Reopen,
+    CreateNew,
+}
+
+/// Typed response returned by `POST /api/thread/:id/route-action`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ThreadRouteActionResponse {
+    pub ok: bool,
+    pub item_id: ItemId,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub result_item_id: Option<ItemId>,
 }

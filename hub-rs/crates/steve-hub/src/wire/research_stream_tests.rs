@@ -480,6 +480,7 @@ fn sample_request(
             effort: None,
         },
         ui: false,
+        turn_cause: Default::default(),
     }
 }
 

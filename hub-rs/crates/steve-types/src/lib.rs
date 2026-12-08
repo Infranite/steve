@@ -42,6 +42,7 @@ pub mod error;
 pub mod event;
 pub mod fact;
 pub mod gateway;
+pub mod goals;
 pub mod health_watch;
 pub mod id;
 pub mod integrations;
@@ -155,6 +156,12 @@ pub use devices::{
     VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
+pub use goals::{
+    GOAL_LOG_LIMIT, GOAL_PROPOSAL_SUBJECT_TYPE, GOAL_STEPS_MAX, GOAL_TICK_COALESCE_MS,
+    GoalLogEntry, GoalStepPreview, GoalSummary, STEP_PREVIEW_PER_GOAL, STEP_STALE_DEFAULT_MS,
+    STEP_STALE_MIN_SAMPLES, STEVE_ACTIVE_GOALS_MAX, STEVE_GOALS_VISIBLE_MAX, StepState, StepWait,
+    StepWaitRow, TodoAssignee, TurnCause, UnixMs,
+};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
     ItemGitCommit, ItemGitDiffFile, ItemGitFileDiffResponse, ItemGitFileDiffStatus,
@@ -171,9 +178,10 @@ pub use people::{
 pub use profile::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
-    ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
-    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
-    ThreadRouteRefSource, ThreadSupplementSummary,
+    ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, MAX_ITEM_RELATIONS,
+    MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute, ThreadCycleReopen,
+    ThreadCycleReopenState, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse,
+    ThreadRouteDelivery, ThreadRouteRefSource, ThreadSupplementSummary,
 };
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{

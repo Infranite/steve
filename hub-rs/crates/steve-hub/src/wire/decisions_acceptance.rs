@@ -1816,6 +1816,162 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
     }
 
+    // 19. goal_proposal (module)
+    {
+        use steve_store::digest::Todos;
+        use steve_store::goals::{GoalProposals, NewGoalProposal};
+
+        covered_modules.insert(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into());
+        let gp_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Automate release verification",
+                    target_date: Some("2026-12-20"),
+                    matter_id: None,
+                    reason: Some("Repeated manual check"),
+                    now: 1000,
+                })
+            })
+            .unwrap();
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "propose".into(),
+                subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                subject_id: gp_id.clone(),
+                question: "Create Steve goal?".into(),
+                options: Some(vec!["accept".into(), "dismiss".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Record),
+                ..Default::default()
+            },
+        );
+        store
+            .write(|tx| GoalProposals(tx).set_decision(&gp_id, &d.id, 1001))
+            .unwrap();
+
+        // Non-owner member cannot resolve or dismiss another member's goal proposal.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller(ws, "member"),
+            &d.id,
+            d.revision,
+            "accept",
+            "",
+            "goal_proposal non-owner resolve",
+        );
+        let non_owner_dismiss = h.w.core.decision_command(
+            &caller(ws, "member"),
+            &d.id,
+            Some(d.revision),
+            DecisionCommand::Dismiss,
+        );
+        assert!(
+            non_owner_dismiss.is_err(),
+            "non-owner dismiss must be refused"
+        );
+
+        // Invalid choice is rejected explicitly rather than treated as silent rejection.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            d.revision,
+            "bogus",
+            "",
+            "goal_proposal invalid choice",
+        );
+
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "accept",
+            "dismiss",
+            "goal_proposal",
+        );
+        let accepted = store
+            .read(|r| GoalProposals(r).get(&gp_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.state, "accepted");
+        let created_goal_id = accepted.goal_id.as_deref().expect("goal_id persisted");
+        let created_goal = store
+            .read(|r| Todos(r).get(ws, created_goal_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created_goal.fields.kind, "goal");
+        assert_eq!(created_goal.fields.assignee, "steve");
+
+        // Non-owner cannot undo another member's settled goal proposal.
+        let settled_rev = store.decisions().get(&d.id).unwrap().unwrap().revision;
+        assert!(
+            h.w.core
+                .decision_command(
+                    &caller(ws, "member"),
+                    &d.id,
+                    Some(settled_rev),
+                    DecisionCommand::Undo,
+                )
+                .is_err(),
+            "non-owner undo must be refused"
+        );
+
+        // Owner Dismiss routes through GoalProposalDecisions and rejects proposal atomically.
+        let gp_dismiss_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Dismissed goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: 2000,
+                })
+            })
+            .unwrap();
+        let d_dismiss = store
+            .write(|tx| {
+                let (d, _) = DecisionRows(tx).open_in(&NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "propose".into(),
+                    subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                    subject_id: gp_dismiss_id.clone(),
+                    question: "Create dismissed goal?".into(),
+                    options: Some(vec!["accept".into(), "dismiss".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                })?;
+                GoalProposals(tx).set_decision(&gp_dismiss_id, &d.id, 2001)?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss");
+        assert_eq!(dismissed.status, DecisionStatus::Resolved);
+        let rejected = store
+            .read(|r| GoalProposals(r).get(&gp_dismiss_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.state, "rejected");
+        assert!(rejected.goal_id.is_none());
+    }
+
     assert_eq!(
         covered_modules, registered,
         "every registered module decision subject must have a contract test"
