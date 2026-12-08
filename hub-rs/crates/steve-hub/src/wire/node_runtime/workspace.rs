@@ -66,9 +66,16 @@ fn workspace_id(resource: &str) -> String {
     derived_id("w", resource)
 }
 
+fn is_managed_checkout(kind: &PrepareKind) -> bool {
+    matches!(
+        kind,
+        PrepareKind::Worktree { .. } | PrepareKind::RemoteGit { .. }
+    )
+}
+
 impl NodeRuntime {
-    /// `session` is bound to this Node and works in a worktree the Node makes (and makes again
-    /// after a tidy).
+    /// `session` is bound to this Node and works in a worktree or standalone RemoteGit checkout the
+    /// Node makes (and makes again after a tidy).
     pub fn makes_workspace(&self, session: &str) -> Result<bool, StoreError> {
         let node = self.node_id.as_str();
         self.store.read(|r| {
@@ -76,7 +83,7 @@ impl NodeRuntime {
                 return Ok(false);
             };
             Ok(worktree::last_prepare(r, node, &resource)?
-                .is_some_and(|p| matches!(p.body.kind, PrepareKind::Worktree { .. })))
+                .is_some_and(|p| is_managed_checkout(&p.body.kind)))
         })
     }
 
@@ -92,7 +99,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(false);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_managed_checkout(&last.body.kind) {
                 return Ok(false);
             }
             if last.state != "finished" || !last.success {
@@ -122,7 +129,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(None);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_managed_checkout(&last.body.kind) {
                 return Ok(None);
             }
             let again = match last.state.as_str() {
@@ -189,11 +196,12 @@ impl NodeRuntime {
                 let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                     return Ok(None);
                 };
-                let (true, Some(view), PrepareKind::Worktree { .. }) =
-                    (last.success, last.view, &last.body.kind)
-                else {
+                let (true, Some(view)) = (last.success, last.view) else {
                     return Ok(None);
                 };
+                if !is_managed_checkout(&last.body.kind) {
+                    return Ok(None);
+                }
                 let prior = worktree::tidy_since(r, node, &workspace_id(&resource), last.rowid)?;
                 Ok(Some((item, view, prior)))
             })?;
