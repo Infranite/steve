@@ -4832,6 +4832,7 @@ async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
             required_specialties: vec![],
             excluded_bots: vec![],
             project: Some(None),
+            branch: None,
             source: None,
             parent: None,
             tag_ids: vec![tag],

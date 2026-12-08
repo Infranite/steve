@@ -1416,10 +1416,13 @@ async fn new_prs_and_issues_sync_without_creating_items_or_calling_models() {
     assert_eq!(
         keys,
         [
+            "allow_external_pr_review",
+            "auto_review_merge",
             "ci_fail",
             "delete_branch",
             "merge_method",
-            "required_checks"
+            "required_checks",
+            "reviewer_bot_id"
         ],
         "unexpected repo settings keys: {repo}"
     );

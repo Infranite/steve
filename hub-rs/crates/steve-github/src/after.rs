@@ -676,6 +676,7 @@ impl GitHub {
                 "budget_limit": r.budget_limit,
                 "error": error,
             }),
+            also: Vec::new(),
             record_only: true,
         };
         self.sink().ingest(ws, connection, ev).await?;
