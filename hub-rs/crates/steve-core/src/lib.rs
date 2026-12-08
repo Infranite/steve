@@ -41,6 +41,7 @@ pub mod outbox_work;
 pub mod placement;
 pub mod proof;
 mod quota;
+mod relations;
 pub mod release;
 pub mod repo;
 pub mod runtime;

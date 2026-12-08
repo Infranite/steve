@@ -800,3 +800,178 @@ async fn a_members_todo_links_to_nothing_of_the_owners_digest() {
     .await;
     assert_eq!(s, 200, "{b}");
 }
+
+#[tokio::test]
+async fn not_mine_drop_records_reason_supports_undo_and_rejects_non_dropped_reason() {
+    let e = env();
+    fixture::conversations(e.store()).unwrap();
+    e.store()
+        .write(|w| {
+            fixture::seed_message(
+                w,
+                fixture::ChannelInput {
+                    id: "m_inf",
+                    space: "s1",
+                    at: NOW,
+                    reply: None,
+                    thread: None,
+                    text: "please check the cluster",
+                    mentions: &json!([]),
+                },
+            )
+        })
+        .unwrap();
+    let app = steve_digest::routes().with_state(e.modules.clone());
+    let me = caller(WS, ME);
+
+    let inferred_id = e
+        .store()
+        .write(|tx| {
+            todo::create(
+                tx,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Check the cluster",
+                    source: "steve",
+                    writer: "bot_digest",
+                    refs: vec![(
+                        steve_digest::ConvRef::parse("space:s1").unwrap(),
+                        "m_inf".into(),
+                    )],
+                    ..Default::default()
+                },
+                NOW,
+            )
+        })
+        .unwrap();
+
+    // Attaching `reason` to a non-dropped state is rejected.
+    let (bad_s, _) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/todos/{inferred_id}"),
+        Some(&json!({"state": "done", "reason": "not_mine"})),
+    )
+    .await;
+    assert_eq!(bad_s, 400);
+
+    // Rejects `reason = "not_mine"` on a non-Steve user todo.
+    let mine_id = add(&e, ME, "User own todo", |_| {});
+    let (own_bad_s, _) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/todos/{mine_id}"),
+        Some(&json!({"state": "dropped", "reason": "not_mine"})),
+    )
+    .await;
+    assert_eq!(own_bad_s, 400);
+    let (_, mine_after) = call(
+        &app,
+        Some(&me),
+        "GET",
+        &format!("/digest/todos/{mine_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(mine_after["state"], "open");
+
+    // Dropping with `reason = "not_mine"` records `not_mine` on the undoable change.
+    let (s, drop_res) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/todos/{inferred_id}"),
+        Some(&json!({"state": "dropped", "reason": "not_mine"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{drop_res}");
+    let change_id = drop_res["change"].as_str().unwrap().to_string();
+    let ch = e
+        .store()
+        .read(|r| r.digest_changes().get(WS, &change_id))
+        .unwrap()
+        .expect("recorded change");
+    assert_eq!(ch.op, "todo_state");
+    assert_eq!(ch.after["reason"], "not_mine");
+    assert_eq!(ch.after["state"], "dropped");
+
+    let (_, dropped) = call(
+        &app,
+        Some(&me),
+        "GET",
+        &format!("/digest/todos/{inferred_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(dropped["state"], "dropped");
+
+    // Undoing restores `open`.
+    let (us, _) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/changes/{change_id}/undo"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(us, 200);
+    let (_, reopened) = call(
+        &app,
+        Some(&me),
+        "GET",
+        &format!("/digest/todos/{inferred_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(reopened["state"], "open");
+}
+
+#[tokio::test]
+async fn todo_source_exposes_account_indicator_only_for_multi_account_adapters() {
+    let e = env();
+    fixture::conversations(e.store()).unwrap();
+    fixture::other_account(e.store()).unwrap();
+    e.store()
+        .write(|w| {
+            fixture::seed_message(
+                w,
+                fixture::ChannelInput {
+                    id: "m_acc",
+                    space: "s1",
+                    at: NOW,
+                    reply: None,
+                    thread: None,
+                    text: "ping",
+                    mentions: &json!([]),
+                },
+            )
+        })
+        .unwrap();
+    fixture::bind_space_connection(e.store(), Some("s1"), "conn_1", "owner_acc", "chat_multi")
+        .unwrap();
+    let app = steve_digest::routes().with_state(e.modules.clone());
+    let me = caller(WS, ME);
+    let (_, created) = call(
+        &app,
+        Some(&me),
+        "POST",
+        "/digest/todos",
+        Some(&json!({"text": "Reply in project", "refs": [[{"type": "space", "id": "s1"}, "m_acc"]]})),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+
+    // Only 1 active connection for `chat_multi`: omit account badge metadata.
+    let (_, single) = call(&app, Some(&me), "GET", &format!("/digest/todos/{id}"), None).await;
+    assert!(single["sources"][0].get("account").is_none(), "{single}");
+
+    // Second active connection with same adapter -> attach account badge metadata.
+    fixture::bind_space_connection(e.store(), None, "conn_2", "other_acc", "chat_multi").unwrap();
+    let (_, multi) = call(&app, Some(&me), "GET", &format!("/digest/todos/{id}"), None).await;
+    assert_eq!(multi["sources"][0]["account"]["id"], "conn_1");
+    assert_eq!(multi["sources"][0]["account"]["label"], "Owner");
+    assert_eq!(multi["sources"][0]["account"]["adapter"], "chat_multi");
+}

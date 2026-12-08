@@ -879,8 +879,19 @@ mod tests {
         // Dropping t3 via set_todo_state sets acted_at on auto_outputs and removes it from active needs.
         env.store()
             .write(|w| {
-                crate::api::set_todo_state(w, WS, ME, ME, &t3, "dropped", None, NOW + 50)
-                    .map_err(|e| StoreError::Hook(e.to_string()))
+                crate::api::set_todo_state(
+                    w,
+                    WS,
+                    ME,
+                    ME,
+                    &t3,
+                    "dropped",
+                    None,
+                    None,
+                    "you",
+                    NOW + 50,
+                )
+                .map_err(|e| StoreError::Hook(e.to_string()))
             })
             .unwrap();
 

@@ -116,6 +116,7 @@ async fn live_accounting_is_the_same_on_session_item_and_summary_http_apis() {
             cwd: ".".into(),
             title: "stats".into(),
             token: "test".into(),
+            ..Default::default()
         })
         .unwrap()
         .id;

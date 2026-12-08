@@ -226,7 +226,7 @@ pub fn plan(
             PrepareKind::Worktree {
                 repository: at(local_path).ok_or(OutsideRoots)?,
                 branch: format!("steve/{}", item.id.to_lowercase()),
-                base: None,
+                base: p.default_branch.clone(),
                 at: match worktrees {
                     Some(w) => Some(RootPath {
                         root: root_id(w).ok_or(OutsideRoots)?,
@@ -321,7 +321,7 @@ fn item_worktree(
     Some(PrepareKind::Worktree {
         repository: at(local_path)?,
         branch: branch.to_string(),
-        base: None,
+        base: p.default_branch.clone(),
         at: Some(RootPath {
             root: root_id(worktrees)?,
             rel: RelPath::new(rel_str).ok()?,

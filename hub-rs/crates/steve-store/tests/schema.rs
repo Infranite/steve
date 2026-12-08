@@ -861,3 +861,183 @@ fn migration_157_enforces_project_node_binding_mode_path_check() {
     })
     .unwrap();
 }
+
+fn open_pre_thread_routing(path: &std::path::Path) -> (Connection, usize) {
+    let before = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("ALTER TABLE thread_reply_tasks ADD COLUMN refs_json"))
+        .expect("thread-routing migration registered in db::MIGRATIONS");
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(&format!(
+        "CREATE TABLE schema_version (v INTEGER NOT NULL);
+         CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
+         INSERT INTO schema_version VALUES ({before});
+         INSERT INTO schema_compat VALUES ({before});",
+    ))
+    .unwrap();
+    for (i, m) in db::MIGRATIONS[..before].iter().enumerate() {
+        if i == 119 || i == 135 || i == 137 {
+            for table in ["bots", "sessions"] {
+                let present: bool = c
+                    .query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !present {
+                    c.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+        if i == 121 {
+            let phase: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if !phase {
+                c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
+            }
+        }
+        c.execute_batch(m).unwrap();
+    }
+    (c, before)
+}
+
+#[test]
+fn migration_189_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve.sqlite3");
+    {
+        let (c, _) = open_pre_thread_routing(&path);
+        c.execute_batch(
+            "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
+             -- Case 1: normal diff-ms close & reopen
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-1','default',1,'task','DiffMs','active',2,1,NULL,10,500);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-1',1,1,'completed','owner','accepted',100,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_1_c1','default','ST-1',1,'claude-code','.','ended','h1',20,90),
+                     ('ses_1_c2','default','ST-1',2,'claude-code','.','idle','h2',200,250);
+
+             -- Case 2: same-ms close+reopen with earlier cycle 1 session at earlier ts
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-2','default',2,'task','SameMsReopen','active',2,1,NULL,10,500);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-2',1,1,'completed','owner','accepted',100,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_2_c1','default','ST-2',1,'claude-code','.','ended','h3',50,100),
+                     ('ses_2_c2','default','ST-2',2,'claude-code','.','idle','h4',100,100);
+
+             -- Case 3: same-ms create+close+reopen (both c1 and c2 created at ts=300, closed at 300)
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-3','default',3,'task','SameMsBoth','active',2,1,NULL,300,300);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-3',1,1,'completed','owner','accepted',300,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_3_c1','default','ST-3',1,'claude-code','.','ended','h5',300,300),
+                     ('ses_3_c2','default','ST-3',2,'claude-code','.','idle','h6',300,300);
+
+             -- Case 4: same-ms close WITHOUT reopen (items.cycle stays 1; session must clamp to 1)
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-4','default',4,'task','SameMsClosedNoReopen','closed',1,1,'completed',400,400);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-4',1,1,'completed','owner','accepted',400,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_4_c1','default','ST-4',1,'claude-code','.','ended','h7',400,400);
+
+             -- Case 5: cycle 1 had 0 sessions; cycle 2 opened & started session in same ms as cycle 1 close
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-5','default',5,'task','ZeroSessC1','active',2,1,NULL,500,500);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-5',1,1,'completed','owner','accepted',500,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_5_c2','default','ST-5',1,'claude-code','.','idle','h8',500,500);
+
+             -- Case 6: adhoc session without item
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_adhoc','default',NULL,1,'claude-code','.','idle','h9',30,40);
+
+             -- Case 7: cycle 1 had earlier session, second cycle-1 session created at ic1.closed (no cycle-2 session yet)
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-6','default',6,'task','SecondC1AtClose','active',2,1,NULL,10,500);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-6',1,1,'completed','owner','accepted',100,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_6_c1a','default','ST-6',1,'claude-code','.','ended','h10',50,60),
+                     ('ses_6_c1b','default','ST-6',2,'claude-code','.','ended','h11',100,100);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(schema_of(&path), schema_of(fresh().store.path()));
+    s.fixture_write(|c| {
+        let cycle_of = |sid: &str| -> i64 {
+            c.query_row("SELECT cycle FROM sessions WHERE id = ?", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(cycle_of("ses_1_c1"), 1);
+        assert_eq!(cycle_of("ses_1_c2"), 2);
+        assert_eq!(cycle_of("ses_2_c1"), 1);
+        assert_eq!(cycle_of("ses_2_c2"), 2);
+        assert_eq!(cycle_of("ses_3_c1"), 1);
+        assert_eq!(cycle_of("ses_3_c2"), 2);
+        assert_eq!(cycle_of("ses_4_c1"), 1);
+        assert_eq!(cycle_of("ses_5_c2"), 2);
+        assert_eq!(cycle_of("ses_adhoc"), 1);
+        assert_eq!(cycle_of("ses_6_c1a"), 1);
+        assert_eq!(cycle_of("ses_6_c1b"), 1);
+        let has_refs: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_reply_tasks') WHERE name = 'refs_json')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_dep_reason: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_deps') WHERE name = 'reason')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_dep_source: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_deps') WHERE name = 'source')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(has_refs && has_dep_reason && has_dep_source);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn migration_189_skips_orphan_session_without_null_constraint_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orphan.sqlite3");
+    let (c, before) = open_pre_thread_routing(&path);
+    c.execute_batch(
+        "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
+         PRAGMA foreign_keys = OFF;
+         INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+           VALUES('ST-ORPHAN',1,1,'completed','owner','accepted',100,'steve');
+         INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+           VALUES('ses_orphan','default','ST-ORPHAN',1,'claude-code','.','ended','h12',200,250);",
+    )
+    .unwrap();
+    c.execute_batch(db::MIGRATIONS[before]).unwrap();
+    let cycle: i64 = c
+        .query_row(
+            "SELECT cycle FROM sessions WHERE id = 'ses_orphan'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cycle, 1);
+}

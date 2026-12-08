@@ -58,6 +58,7 @@ fn new_session(s: &Store, item: Option<&str>, token: &str) -> Session {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: item.map(Into::into),
+            cycle: 1,
             bot_id: Some("steve".into()),
             harness: "claude-code".into(),
             model: None,
@@ -1752,4 +1753,59 @@ fn item_source_typing_strict_row_and_isolated_view_reads() {
         of_batch.skipped[0].error.reason_code(),
         "unknown_source_kind"
     );
+}
+
+#[test]
+fn deps_preserve_non_manual_source_when_reason_is_empty() {
+    let t = with_steve();
+    let s = &t.store;
+    let a = new_item(s, WS, "任务 A");
+    let b = new_item(s, WS, "任务 B");
+    let c = new_item(s, WS, "任务 C");
+    let d = new_item(s, WS, "任务 D");
+
+    // 1. `add_with_meta`: manual + empty reason -> re-adding with empty reason and `structured` updates source.
+    assert!(s.deps().add_with_meta(&a.id, &b.id, "", "manual").unwrap());
+    assert!(
+        !s.deps()
+            .add_with_meta(&a.id, &b.id, "", "structured")
+            .unwrap()
+    );
+    let links_a = s.deps().of(&a.id).unwrap();
+    assert_eq!(links_a, vec![b.id.clone()]);
+    let (reason, source): (String, String) = s
+        .fixture_read(|conn| {
+            Ok::<_, StoreError>(conn.query_row(
+                "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                [&a.id, &b.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "");
+    assert_eq!(source, "structured");
+
+    // 2. `add_checked_with_meta`: manual + non-empty reason -> re-adding with `("", "structured")`
+    //    upgrades `source` to `"structured"` while keeping existing non-empty `reason`.
+    assert!(
+        s.deps()
+            .add_checked_with_meta(&c.id, &d.id, "manual why", "manual")
+            .unwrap()
+    );
+    assert!(
+        !s.deps()
+            .add_checked_with_meta(&c.id, &d.id, "", "structured")
+            .unwrap()
+    );
+    let (reason, source): (String, String) = s
+        .fixture_read(|conn| {
+            Ok::<_, StoreError>(conn.query_row(
+                "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                [&c.id, &d.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "manual why");
+    assert_eq!(source, "structured");
 }

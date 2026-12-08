@@ -493,12 +493,21 @@ try {
     assert.equal(await page.locator('[data-msg="m_offer_batch"] [data-card-link]').count(), 0, "batch offer message must not repeat card links after batch summary/card messages exist")
     const scroller = page.locator('[data-chat-scroll]')
     const savedScrollTop = await scroller.evaluate((el) => el.scrollTop)
-    await scroller.evaluate((el) => {
-      el.scrollTop = el.scrollHeight
-      el.dispatchEvent(new Event("scroll"))
+    const batchCardQuotesHandle = await page.waitForFunction(() => {
+      const el = document.querySelector("[data-chat-scroll]")
+      if (el) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (Math.abs(el.scrollTop - maxTop) > 1) {
+          el.scrollTop = el.scrollHeight
+          el.dispatchEvent(new Event("scroll"))
+        }
+      }
+      const quotes = Array.from(
+        document.querySelectorAll('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]'),
+      ).map((node) => (node instanceof HTMLElement ? node.innerText.trim() : ""))
+      return quotes.length === 2 && quotes.every(Boolean) ? quotes : null
     })
-    await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]').nth(1).waitFor()
-    const batchCardQuotes = await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]').allInnerTexts()
+    const batchCardQuotes = await batchCardQuotesHandle.jsonValue()
     assert.equal(batchCardQuotes.length, 2, `each batch card_only message must quote m_offer_batch: ${JSON.stringify(batchCardQuotes)}`)
     assert.match(batchCardQuotes[0], /Steve .* 推荐的「后端接口」/)
     assert.match(batchCardQuotes[1], /Steve .* 推荐的「前端页面」/)
@@ -631,7 +640,43 @@ try {
     assert.deepEqual(offerCalls[5], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
     assert.deepEqual(offerCalls[6], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
 
+    const scrollVirtualizedTo = async (selector) => {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        const status = await page.evaluate((sel) => {
+          const scrollerEl = document.querySelector("[data-chat-scroll]")
+          if (!scrollerEl) return "missing"
+          const target = document.querySelector(sel)
+          if (target) {
+            const sr = scrollerEl.getBoundingClientRect()
+            const tr = target.getBoundingClientRect()
+            const visible = tr.height > 0 && tr.bottom > sr.top + 8 && tr.top < sr.bottom - 8
+            if (visible) return "ready"
+            scrollerEl.scrollTop = Math.max(0, scrollerEl.scrollTop + (tr.top - sr.top) - Math.floor(sr.height / 3))
+            scrollerEl.dispatchEvent(new Event("scroll"))
+            return "centering"
+          }
+          const maxTop = Math.max(0, scrollerEl.scrollHeight - scrollerEl.clientHeight)
+          if (scrollerEl.scrollTop >= maxTop - 1) {
+            scrollerEl.scrollTop = 0
+          } else {
+            const step = Math.max(120, Math.floor(scrollerEl.clientHeight * 0.35))
+            scrollerEl.scrollTop = Math.min(maxTop, scrollerEl.scrollTop + step)
+          }
+          scrollerEl.dispatchEvent(new Event("scroll"))
+          return "scanning"
+        }, selector)
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        if (status === "ready") {
+          const stillMounted = await page.evaluate((sel) => Boolean(document.querySelector(sel)), selector)
+          if (stillMounted) return
+        }
+      }
+      throw new Error(`Timed out scrolling virtualized chat to ${selector}`)
+    }
+
     // 4. Rejected Steve choice surfaces the real rejection reason, blocks take until owner switches Bot.
+    await scrollVirtualizedTo('[data-offer-bot="m_offer_3"]')
     const bot3 = page.locator('[data-offer-bot="m_offer_3"]')
     await bot3.waitFor()
     assert.match(await bot3.innerText(), /停用测试 Bot（不可用）/)
@@ -651,8 +696,8 @@ try {
     assert.deepEqual(offerCalls[7], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
 
     // 5. Pre-creation project_needed OFFER card surfaces fallback title badge and blocks take until project selected.
+    await scrollVirtualizedTo('[data-offer="m_offer_4"]')
     const offer4 = page.locator('[data-offer="m_offer_4"]')
-    await offer4.scrollIntoViewIfNeeded()
     await offer4.waitFor()
     await offer4.locator('[data-title-fallback]').waitFor()
     assert.equal(await offer4.locator('[data-offer-take]').isDisabled(), true)

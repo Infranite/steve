@@ -51,6 +51,8 @@ export default {
       showingLatest: "Showing latest {{shown}} of {{total}}",
       silentExpiry24h: "Expires automatically after 24 hours if left unhandled",
     },
+    openGitHubPullRequestDraft: "Open a draft PR ({{repo}} → {{base}}) before acceptance: {{title}}",
+    openGitHubPullRequest: "Open a PR ({{repo}} → {{base}}) before acceptance: {{title}}",
     openGitHubIssuePrivate: "Open an issue in {{repo}}: {{title}}",
     openGitHubIssuePublic: "Open an issue in public repository {{repo}}: {{title}} (publicly visible — confirm no internal info)",
     openGitHubIssueLabels: " (labels: {{labels}})",
