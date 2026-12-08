@@ -110,6 +110,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::counter(
+        "steve_auto_output_total",
+        Count,
+        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
+    ),
     MetricSpec::gauge(
         "steve_backup_destination_available_bytes",
         Bytes,
@@ -710,6 +715,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_delivery_offer_total",
         Count,
         "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, duplicate, stale, already, failed).",
+    ),
+    MetricSpec::histogram(
+        "steve_digest_batch_packets_per_run",
+        Count,
+        Buckets::Count,
+        "Packets claimed per scheduled digest batch run.",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batch_packets_total",
+        Count,
+        "Packets claimed or finalized inside digest batch runs. Label: kind (leased, done, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batches_total",
+        Count,
+        "Digest batch lifecycle transitions. Label: outcome (started, completed, failed, cancelled, other).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_bind_rejected_total",
+        Count,
+        "Digest Bot binding rejections. Label: reason (outside_team).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_parent_summary_updates_total",
+        Count,
+        "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
     ),
     MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
@@ -2282,6 +2313,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_title_generations_total",
         Count,
         "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_created_total",
+        Count,
+        "Todos created via Steve digest/owner paths. Labels: origin, source_kind.",
+    ),
+    MetricSpec::counter(
+        "steve_todo_inferred_removed_total",
+        Count,
+        "Inferred todos dismissed/undone by the owner. Label: source_kind.",
     ),
     MetricSpec::counter(
         "steve_tool_journal_resets_total",

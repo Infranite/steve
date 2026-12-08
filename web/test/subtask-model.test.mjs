@@ -6,6 +6,12 @@ import { runInNewContext } from "node:vm"
 import ts from "typescript"
 
 const root = new URL("..", import.meta.url).pathname
+const steveToolDisplayCode = ts.transpileModule(
+  readFileSync(join(root, "src/data/steve-tool-display.ts"), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText
+const steveToolDisplayExports = {}
+runInNewContext(steveToolDisplayCode, { exports: steveToolDisplayExports })
 const srcPath = join(root, "src/data/transcript-model.ts")
 const code = ts.transpileModule(readFileSync(srcPath, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -14,6 +20,7 @@ const exportsObj = {}
 runInNewContext(code, {
   exports: exportsObj,
   require: (id) => {
+    if (id === "./steve-tool-display") return steveToolDisplayExports
     if (id === "../i18n") {
       const t = (k) => k
       return { __esModule: true, default: { language: "en", getResource: () => undefined, t }, t }

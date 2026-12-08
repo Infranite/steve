@@ -2,6 +2,7 @@ import { itemViews, onViewKinds, openDecisions, sessionViews, table } from "@/da
 import { deepEqual } from "@/data/table"
 import type { DecisionView, ItemView, SessionView } from "@/gen"
 import { actOnItem, getItems, itemDisplayState, itemRunning, st, useShellSelector, type Item } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { countActiveItemWork } from "@/thread/chat-todos-model"
 /* The running-status pill, on affectUI's Running Now, with Steve's own data: every open item's one state (item-state.ts
  * via itemDisplayState) sorted as the items page sorts it (item-lanes.ts). The trigger shows only running / paused /
@@ -22,7 +23,7 @@ export function stepOf(i: Item, said: string): string {
 /** the open items whose move is someone's: what needs you, what runs, what is paused */
 export function runningTasks(t: ReturnType<typeof useT>): RunningTask[] {
   const rows: (RunningTask & { order: number })[] = []
-  for (const i of getItems()) {
+  for (const i of excludeFoldedDigestChildren(getItems())) {
     if (i.arch) continue
     const s = itemDisplayState(i), state: RunState | null = runStateOf(s)
     if (!state) continue
