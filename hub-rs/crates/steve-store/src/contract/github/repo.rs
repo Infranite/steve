@@ -964,14 +964,20 @@ pub fn deliveries(
     )
 }
 
-/// An open PR from `head_ref` in the repo?
-pub fn has_open_pr_from(c: &mut impl Read, repo: &str, head_ref: &str) -> Result<bool> {
+/// An open PR from `head_ref` targeting `base_ref` in the repo?
+pub fn has_open_pr_from(
+    c: &mut impl Read,
+    repo: &str,
+    head_ref: &str,
+    base_ref: &str,
+) -> Result<bool> {
     c.one(
         Query::select()
             .expr(Expr::cust("1"))
             .from("gh_prs")
             .and_where(Expr::col("repo_id").eq(repo))
             .and_where(Expr::col("head_ref").eq(head_ref))
+            .and_where(Expr::col("base_ref").eq(base_ref))
             .and_where(Expr::col("state").eq("open"))
             .limit(1),
         |_| Ok(()),

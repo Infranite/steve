@@ -102,6 +102,15 @@ export function decisionText(said: Said): string {
     }
     case "merge_pull_request": return t("views:decision.mergePullRequest", { number: prompt.number, repo: prompt.repo })
     case "ci_failure_proposal": return formatCiFailureHeadline(prompt)
+    case "open_github_pull_request": {
+      const key = prompt.draft
+        ? "views:decision.openGitHubPullRequestDraft"
+        : "views:decision.openGitHubPullRequest"
+      const head = t(key, { repo: prompt.repo, base: prompt.base, title: prompt.title })
+      return prompt.pat_login
+        ? head + t("views:decision.openGitHubIssuePat", { login: prompt.pat_login })
+        : head
+    }
     case "open_github_issue": {
       const base = t(
         prompt.public_repo ? "views:decision.openGitHubIssuePublic" : "views:decision.openGitHubIssuePrivate",

@@ -17,6 +17,7 @@ mod local_node;
 struct Env {
     _home: tempfile::TempDir,
     _local_node: Option<local_node::AttachedLocalNode>,
+    store: steve_store::Store,
     base: String,
     http: reqwest::Client,
     cookie: String,
@@ -90,6 +91,7 @@ async fn start(local: bool) -> Env {
         Default::default(),
     )));
     let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
+    let store = w.backend.0.clone();
     let local_node = local_node::attach(&w, &cfg, &vars).await;
     let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
         .with_nodes(w.nodes.clone())
@@ -126,6 +128,7 @@ async fn start(local: bool) -> Env {
     Env {
         _home: home,
         _local_node: local_node,
+        store,
         base,
         http,
         cookie,
@@ -222,4 +225,21 @@ async fn unsubmitted_inventory_endpoint_requires_auth_and_returns_report_for_own
     assert_eq!(v["excluded_waived"], 0, "{v}");
     assert_eq!(v["entries"], Value::Array(vec![]), "{v}");
     assert!(v["measured_at"].as_i64().is_some(), "{v}");
+
+    steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_bob",
+        "Bob",
+        &["default"],
+        "tok_bob_unsub",
+    )
+    .expect("seed non-admin member");
+    let member_resp = e
+        .http
+        .get(format!("{}/api/system/workspaces/unsubmitted", e.base))
+        .header("cookie", "steve_session=tok_bob_unsub")
+        .send()
+        .await
+        .expect("non-admin request");
+    assert_eq!(member_resp.status().as_u16(), 403);
 }

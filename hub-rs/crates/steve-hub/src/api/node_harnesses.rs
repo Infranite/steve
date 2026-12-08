@@ -2,7 +2,7 @@
 //! particular machine. Calls use the target Node's existing probe/cache, without changing its
 //! provider or login. Cached failures retain the last success for display, never for admission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,12 +15,14 @@ use steve_node_api::{
     AdapterStatus, Code, Command, ComponentStatus, GrantId, HarnessCapability, HarnessSetup,
     InstallHarness, MissingCommandKind, Node, NodeId, OperationId, SetupState, Timestamp,
 };
-use steve_store::{Read, node_directory};
+use steve_store::{Read, bot_dispatch, node_directory};
 use steve_types::devices::{
-    HarnessDegradedReason, InstallNodeHarnessResponse, NodeHarnessComponentStatus,
-    NodeHarnessComponentView, NodeHarnessDetectedView, NodeHarnessRefreshResponse,
-    NodeHarnessReportState, NodeHarnessReportView, NodeHarnessSetupState, NodeHarnessSetupView,
-    NodeHarnessView, NodeHarnessesResponse, NodeReason,
+    DevicesEvent, HarnessDegradedReason, HarnessOverrideAction, HarnessOverrideState,
+    HarnessServingBot, HarnessTakeoverState, InstallNodeHarnessResponse, MaintenanceLogCategory,
+    MaintenanceLogOutcome, NodeHarnessComponentStatus, NodeHarnessComponentView,
+    NodeHarnessDetectedView, NodeHarnessRefreshResponse, NodeHarnessReportState,
+    NodeHarnessReportView, NodeHarnessSetupState, NodeHarnessSetupView, NodeHarnessView,
+    NodeHarnessesResponse, NodeReason, SetNodeHarnessState,
 };
 
 use super::AppState;
@@ -36,6 +38,10 @@ pub(crate) const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_ACCEPT_WINDOW_MS: i64 = 30_000;
 /// Timeout for submitting `harness.install` to a Node and receiving its initial receipt.
 const INSTALL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Soft duration during which an owner's explicit "Disable tool" toggle shows an inline undo pill.
+const DISABLE_UNDO_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// Lookback window (30 days in milliseconds) for classifying recently active harnesses as Managed.
+const THIRTY_DAYS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub type Report = NodeHarnessReportView;
 
@@ -281,6 +287,10 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
                 .map(|b| b.install_hint.to_owned())
                 .filter(|hint| !hint.trim().is_empty())
         });
+    let manual_login_command = steve_harness_spec::builtin(&c.name)
+        .and_then(|b| b.properties.login_cli.as_ref())
+        .map(|l| l.manual_command.clone())
+        .filter(|s| !s.is_empty());
     NodeHarnessView {
         name: a
             .map(|a| a.title.as_str())
@@ -305,6 +315,12 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
         missing_command: a.and_then(|a| a.missing_command.clone()),
         setup: c.setup.map(setup_view),
         capabilities: a.and_then(|a| a.capabilities.clone()),
+        takeover: HarnessTakeoverState::default(),
+        serving_bots: Vec::new(),
+        sessions_30d: 0,
+        manual_login_command,
+        disabled_undo_until: None,
+        override_state: None,
     }
 }
 
@@ -453,6 +469,199 @@ impl Inventory {
     }
 }
 
+pub(crate) fn derive_takeover_state(
+    override_row: Option<&steve_store::nodes::HarnessOverrideRow>,
+    serving_bots: &[HarnessServingBot],
+    model_role_selected: bool,
+    sessions_30d: u32,
+    available: Option<bool>,
+) -> HarnessTakeoverState {
+    if let Some(row) = override_row {
+        return match row.state {
+            HarnessOverrideState::Disabled => HarnessTakeoverState::Disabled,
+            HarnessOverrideState::Enabled => HarnessTakeoverState::Managed,
+        };
+    }
+    if !serving_bots.is_empty() || model_role_selected || sessions_30d > 0 {
+        HarnessTakeoverState::Managed
+    } else if available == Some(true) {
+        HarnessTakeoverState::Standby
+    } else {
+        HarnessTakeoverState::Unmanaged
+    }
+}
+
+/// Loads override state, enabled serving Bots (`Some(ws)` for HTTP calls; `None` across all
+/// workspaces for Hub-wide auto-upgrade admission), and 30d session counts for `node_id`.
+pub(crate) fn compute_node_context(
+    store: &steve_store::Store,
+    ws: Option<&str>,
+    node_id: &str,
+    model_role_harnesses: &BTreeSet<String>,
+) -> Result<
+    (
+        BTreeMap<String, steve_store::nodes::HarnessOverrideRow>,
+        BTreeMap<String, Vec<HarnessServingBot>>,
+        BTreeMap<String, u32>,
+    ),
+    steve_store::StoreError,
+> {
+    let ws_ids = match ws {
+        Some(w) => vec![w.to_owned()],
+        None => store.read(|db| steve_store::Workspaces(db).ids())?,
+    };
+    let mut bots_by_ws = Vec::with_capacity(ws_ids.len());
+    for ws_id in &ws_ids {
+        let bots = store.bots().list(Some(ws_id))?;
+        bots_by_ws.push((ws_id.clone(), bots));
+    }
+    let since_ms = steve_store::now().saturating_sub(THIRTY_DAYS_MS);
+    store.read(|db| {
+        let overrides = steve_store::nodes::list_harness_overrides(db, node_id)?;
+        let (_, counts_30d) = steve_store::nodes::session_counts_30d(db, since_ms)?;
+        let mut sessions_by_harness = BTreeMap::new();
+        for ((nid, hid), count) in counts_30d {
+            if nid == node_id {
+                sessions_by_harness.insert(hid, count);
+            }
+        }
+        let mut serving: BTreeMap<String, Vec<HarnessServingBot>> = BTreeMap::new();
+        let mut seen_bot_ids = BTreeSet::new();
+        for (ws_id, bots) in bots_by_ws {
+            for bot in bots.into_iter().filter(|b| b.enabled) {
+                let bindings = bot_dispatch::bindings(db, &ws_id, &bot.id)?;
+                let runs_here = if bot.main {
+                    node_id == "local" || bindings.iter().any(|n| n == node_id)
+                } else {
+                    bindings.iter().any(|n| n == node_id)
+                };
+                if !runs_here || !seen_bot_ids.insert(bot.id.clone()) {
+                    continue;
+                }
+                let follows_default = bot.model.as_deref().is_none_or(|m| m.trim().is_empty());
+                serving
+                    .entry(bot.harness.clone())
+                    .or_default()
+                    .push(HarnessServingBot {
+                        bot_id: bot.id,
+                        name: bot.name,
+                        model: bot.model.filter(|m| !m.trim().is_empty()),
+                        follows_default,
+                    });
+            }
+        }
+        let _ = model_role_harnesses;
+        Ok((overrides, serving, sessions_by_harness))
+    })
+}
+
+fn store_of(st: &AppState) -> Option<steve_store::Store> {
+    st.modules
+        .as_ref()
+        .map(|m| m.store.clone())
+        .or_else(|| st.nodes.as_ref().map(|n| n.store.clone()))
+}
+
+async fn enrich_report(st: &AppState, ws: &str, node_id: &str, mut report: Report) -> Report {
+    let model_roles = if node_id == "local" {
+        st.domain.referenced_harnesses(ws)
+    } else {
+        BTreeSet::new()
+    };
+    let Some(store) = store_of(st) else {
+        return report;
+    };
+    let nid = node_id.to_owned();
+    let ws_owned = ws.to_owned();
+    let roles = model_roles.clone();
+    let ctx = match tokio::task::spawn_blocking(move || {
+        compute_node_context(&store, Some(&ws_owned), &nid, &roles)
+    })
+    .await
+    {
+        Ok(Ok(ctx)) => ctx,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                node_id,
+                "compute_node_context failed while enriching report: {e}"
+            );
+            return report;
+        }
+        Err(e) => {
+            tracing::warn!(node_id, "compute_node_context task panicked: {e}");
+            return report;
+        }
+    };
+    let (overrides, mut serving_map, sessions_map) = ctx;
+    for h in &mut report.harnesses {
+        let ov = overrides.get(&h.id);
+        let bots = serving_map.remove(&h.id).unwrap_or_default();
+        let sess_count = sessions_map.get(&h.id).copied().unwrap_or(0);
+        let role_selected = model_roles.contains(&h.id);
+        h.takeover = derive_takeover_state(ov, &bots, role_selected, sess_count, h.available);
+        h.serving_bots = bots;
+        h.sessions_30d = sess_count;
+        h.override_state = ov.map(|row| row.state);
+        h.disabled_undo_until = ov
+            .filter(|row| row.state == HarnessOverrideState::Disabled)
+            .and_then(|row| row.undo_until);
+    }
+    report
+}
+
+/// Computes which harnesses on `node_id` are BOTH `Managed` and `available == Some(true)` for
+/// background auto-upgrade filtering (only active/managed healthy harnesses are auto-upgraded).
+pub(crate) fn managed_available_harnesses(
+    store: &steve_store::Store,
+    node_id: &str,
+    model_role_harnesses: &BTreeSet<String>,
+    capabilities: Option<&[HarnessCapability]>,
+) -> BTreeSet<String> {
+    let (overrides, serving, sessions) =
+        match compute_node_context(store, None, node_id, model_role_harnesses) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                tracing::warn!(
+                    node_id,
+                    "compute_node_context failed for auto-upgrade filter: {e}"
+                );
+                return BTreeSet::new();
+            }
+        };
+    let mut avail_map: BTreeMap<String, Option<bool>> = BTreeMap::new();
+    if let Some(caps) = capabilities {
+        for c in caps.iter().cloned() {
+            let view = harness(c);
+            avail_map.insert(view.id, view.available);
+        }
+    }
+    let mut keys: BTreeSet<String> = avail_map.keys().cloned().collect();
+    keys.extend(overrides.keys().cloned());
+    keys.extend(serving.keys().cloned());
+    keys.extend(sessions.keys().cloned());
+    if node_id == "local" {
+        keys.extend(model_role_harnesses.iter().cloned());
+    }
+    let mut managed = BTreeSet::new();
+    for hid in keys {
+        let ov = overrides.get(&hid);
+        let bots = serving.get(&hid).map(Vec::as_slice).unwrap_or(&[]);
+        let sess_count = sessions.get(&hid).copied().unwrap_or(0);
+        let avail = avail_map.get(&hid).copied().flatten();
+        let takeover = derive_takeover_state(
+            ov,
+            bots,
+            node_id == "local" && model_role_harnesses.contains(&hid),
+            sess_count,
+            avail,
+        );
+        if takeover == HarnessTakeoverState::Managed && avail == Some(true) {
+            managed.insert(hid);
+        }
+    }
+    managed
+}
+
 async fn targets(st: &AppState, caller: Caller) -> Result<Vec<Target>, ApiError> {
     // A colocated service Node is adopted by the fleet too; the in-process Node is not.
     // Fence its reports by connection generation just as for other machines.
@@ -511,14 +720,17 @@ pub async fn list(
     State(st): State<AppState>,
     caller: Caller,
 ) -> Result<Json<NodeHarnessesResponse>, ApiError> {
+    let ws = caller.ws.clone();
     let targets = targets(&st, caller).await?;
     // Without retained entries the list must return direct observations; fan out concurrently so
     // one hanging remote Node never multiplies across the fleet.
     if st.cfg.cache.mode == steve_runtime::cache::CacheMode::Off {
         let reports = futures::future::join_all(targets.into_iter().map(|t| {
             let st = st.clone();
+            let ws = ws.clone();
             async move {
-                let report = st.node_harnesses.refresh(&t, false).await;
+                let raw = st.node_harnesses.refresh(&t, false).await;
+                let report = enrich_report(&st, &ws, &t.id, raw).await;
                 (t.id, report)
             }
         }))
@@ -539,6 +751,7 @@ pub async fn list(
                 .is_none_or(|(value, current)| !current || value.connection != t.generation);
         let mut report = st.node_harnesses.view(&t).await;
         report.refreshing = due;
+        let report = enrich_report(&st, &ws, &t.id, report).await;
         nodes.insert(t.id.clone(), report);
         if due {
             let st = st.clone();
@@ -562,15 +775,17 @@ pub async fn get(
     Path(id): Path<String>,
     Query(q): Query<Refresh>,
 ) -> Result<Json<NodeHarnessRefreshResponse>, ApiError> {
+    let ws = caller.ws.clone();
     let t = targets(&st, caller)
         .await?
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
-    let report = st
+    let raw = st
         .node_harnesses
         .refresh(&t, q.fresh.as_deref() == Some("1"))
         .await;
+    let report = enrich_report(&st, &ws, &id, raw).await;
     Ok(Json(NodeHarnessRefreshResponse {
         node_id: id,
         report,
@@ -719,6 +934,131 @@ pub async fn install(
     }))
 }
 
+async fn authorize_owner_node(
+    st: &AppState,
+    caller: &Caller,
+    node_id: &str,
+) -> Result<steve_store::Store, ApiError> {
+    let store = store_of(st).ok_or_else(|| {
+        ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Unavailable,
+            "no store",
+        ))
+    })?;
+    let (me, nid) = (caller.me.clone(), node_id.to_owned());
+    let store_c = store.clone();
+    let allowed =
+        tokio::task::spawn_blocking(move || store_c.read(|db| install_authorized(db, &me, &nid)))
+            .await
+            .map_err(|_| ApiError::Json(500, "internal".into()))?
+            .map_err(|_| ApiError::Json(500, "internal".into()))?;
+    if !allowed {
+        return Err(ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Forbidden,
+            "Only the instance owner may manage tools on active Nodes",
+        )));
+    }
+    Ok(store)
+}
+
+/// Owner-only takeover override toggle (`"enabled" | "disabled" | "auto"`) for one `(node, harness)`.
+pub async fn set_state(
+    State(st): State<AppState>,
+    caller: Caller,
+    Path((id, tool_id)): Path<(String, String)>,
+    Json(body): Json<SetNodeHarnessState>,
+) -> Result<Json<NodeHarnessRefreshResponse>, ApiError> {
+    const MAX_HARNESS_ID_LEN: usize = 80;
+    if tool_id.is_empty()
+        || tool_id.len() > MAX_HARNESS_ID_LEN
+        || tool_id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ApiError::bad_request("invalid harness id"));
+    }
+    let store = authorize_owner_node(&st, &caller, &id).await?;
+    let actor = caller.me.clone();
+    let ws = caller.ws.clone();
+    let t = targets(&st, caller)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
+    let nid = id.clone();
+    let target_tool = tool_id.clone();
+    let desired = body.state;
+    let store_w = store.clone();
+    let log_actor = actor.clone();
+    tokio::task::spawn_blocking(move || {
+        store_w.write(|tx| {
+            let now_ms = crate::nodes::now();
+            match desired {
+                HarnessOverrideAction::Enabled => {
+                    steve_store::nodes::set_harness_override(
+                        tx,
+                        &nid,
+                        &target_tool,
+                        HarnessOverrideState::Enabled,
+                        now_ms,
+                        None,
+                    )?;
+                }
+                HarnessOverrideAction::Disabled => {
+                    steve_store::nodes::set_harness_override(
+                        tx,
+                        &nid,
+                        &target_tool,
+                        HarnessOverrideState::Disabled,
+                        now_ms,
+                        Some(now_ms + DISABLE_UNDO_WINDOW_MS),
+                    )?;
+                }
+                HarnessOverrideAction::Auto => {
+                    steve_store::nodes::clear_harness_override(tx, &nid, &target_tool)?;
+                }
+            }
+            steve_store::nodes::append_maintenance_log(
+                tx,
+                steve_store::nodes::NewMaintenanceLog {
+                    at: now_ms,
+                    node_id: &nid,
+                    actor: &log_actor,
+                    category: MaintenanceLogCategory::Harness.as_str(),
+                    action: match desired {
+                        HarnessOverrideAction::Enabled => "enable",
+                        HarnessOverrideAction::Disabled => "disable",
+                        HarnessOverrideAction::Auto => "auto_state",
+                    },
+                    target: Some(&target_tool),
+                    outcome: MaintenanceLogOutcome::Succeeded.as_str(),
+                    summary: &format!("{target_tool} state set to {}", desired.as_str()),
+                    detail: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Json(500, "internal".into()))?
+    .map_err(|_| ApiError::Json(500, "internal".into()))?;
+
+    ::metrics::counter!(
+        "steve_hub_harness_state_changes_total",
+        "state" => desired.as_str()
+    )
+    .increment(1);
+    st.bus
+        .publish(steve_types::DomainEvent::from(DevicesEvent::Node {
+            id: steve_types::NodeId::from(id.clone()),
+            user: steve_types::UserId::from(actor),
+        }));
+    let raw = st.node_harnesses.view(&t).await;
+    let report = enrich_report(&st, &ws, &id, raw).await;
+    Ok(Json(NodeHarnessRefreshResponse {
+        node_id: id,
+        report,
+    }))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -731,6 +1071,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route(
             "/node-harnesses/{id}/{harness}/install",
             post(node_harnesses::install),
+        )
+        .route(
+            "/node-harnesses/{id}/{harness}/state",
+            put(node_harnesses::set_state),
         )
 }
 

@@ -123,21 +123,24 @@ fn setup_worktree_item(
     (id, sid, branch, wt)
 }
 
-fn seed_pr_for_project(
-    k: &Kit,
-    proj_id: &str,
-    repo_id: &str,
-    pr_id: &str,
+struct SeedPr<'a> {
+    proj_id: &'a str,
+    repo_id: &'a str,
+    pr_id: &'a str,
     number: i64,
-    branch: &str,
-    head_sha: &str,
-    state: &str,
-) {
-    let now = crate::util::now();
+    branch: &'a str,
+    head_sha: &'a str,
+    state: &'a str,
+    updated: i64,
+    item_id: Option<&'a str>,
+}
+
+fn seed_pr(k: &Kit, s: SeedPr<'_>) {
+    let now = s.updated;
     k.db()
         .store()
         .write(|tx| {
-            if repo_of_project(tx, WS, proj_id)?.is_none() {
+            if repo_of_project(tx, WS, s.proj_id)?.is_none() {
                 let party =
                     Contacts::new(tx).insert(WS, &NewParty::new("contact", "Bot", "owner"))?;
                 let acc = Accounts(tx).insert(
@@ -147,7 +150,7 @@ fn seed_pr_for_project(
                         family: "git".into(),
                         party_id: party.id,
                         kind: "app".into(),
-                        handle: format!("bot-{repo_id}"),
+                        handle: format!("bot-{}", s.repo_id),
                         handle_display: "bot".into(),
                         display_name: "Bot".into(),
                         verified: true,
@@ -156,7 +159,7 @@ fn seed_pr_for_project(
                         source_label: "test".into(),
                     },
                 )?;
-                let conn_id = format!("conn_{repo_id}");
+                let conn_id = format!("conn_{}", s.repo_id);
                 Connections(tx).insert(&ConnRow {
                     id: conn_id.clone(),
                     workspace_id: WS.into(),
@@ -179,16 +182,16 @@ fn seed_pr_for_project(
                 insert_repo(
                     tx,
                     &RepoRow {
-                        id: repo_id.into(),
+                        id: s.repo_id.into(),
                         workspace_id: WS.into(),
                         connection_id: conn_id,
-                        gh_id: 100 + number,
+                        gh_id: 100 + s.number,
                         owner: "acme".into(),
                         name: "steve".into(),
                         full_name: "acme/steve".into(),
                         default_branch: "main".into(),
                         private: false,
-                        project_id: Some(proj_id.into()),
+                        project_id: Some(s.proj_id.into()),
                         ingest: "poll".into(),
                         hook_id: None,
                         last_delivery: None,
@@ -204,17 +207,17 @@ fn seed_pr_for_project(
             upsert_pr(
                 tx,
                 &PrRow {
-                    id: pr_id.into(),
+                    id: s.pr_id.into(),
                     workspace_id: WS.into(),
-                    repo_id: repo_id.into(),
-                    number,
-                    gh_id: 500 + number,
-                    title: format!("PR #{number}"),
-                    url: format!("https://github.com/acme/steve/pull/{number}"),
-                    state: state.into(),
+                    repo_id: s.repo_id.into(),
+                    number: s.number,
+                    gh_id: 500 + s.number,
+                    title: format!("PR #{}", s.number),
+                    url: format!("https://github.com/acme/steve/pull/{}", s.number),
+                    state: s.state.into(),
                     draft: true,
-                    head_ref: branch.into(),
-                    head_sha: head_sha.into(),
+                    head_ref: s.branch.into(),
+                    head_sha: s.head_sha.into(),
                     base_ref: "main".into(),
                     author_login: "bot".into(),
                     author_account_id: None,
@@ -223,7 +226,7 @@ fn seed_pr_for_project(
                     checks_state: "success".into(),
                     review_state: "none".into(),
                     mergeable: Some("clean".into()),
-                    item_id: None,
+                    item_id: s.item_id.map(str::to_string),
                     link_source: Some("steve".into()),
                     created: now,
                     updated: now,
@@ -507,15 +510,19 @@ fn auto_accept_allows_pushed_landed_local_only_and_matching_pr_and_blocks_ahead_
     g(&wt4, &["add", "."]);
     g(&wt4, &["commit", "-q", "-m", "feat: pr head"]);
     let pr_sha = g(&wt4, &["rev-parse", "HEAD"]);
-    seed_pr_for_project(
+    seed_pr(
         &k,
-        &proj4.id,
-        "ghr_match",
-        "ghp_match",
-        11,
-        &br4,
-        &pr_sha,
-        "open",
+        SeedPr {
+            proj_id: &proj4.id,
+            repo_id: "ghr_match",
+            pr_id: "ghp_match",
+            number: 11,
+            branch: &br4,
+            head_sha: &pr_sha,
+            state: "open",
+            updated: crate::util::now(),
+            item_id: None,
+        },
     );
     let s4 = k.db().session(&sid4).unwrap().unwrap();
     k.core
@@ -531,15 +538,19 @@ fn auto_accept_allows_pushed_landed_local_only_and_matching_pr_and_blocks_ahead_
     g(&wt5, &["commit", "-q", "-m", "feat: initial pr commit"]);
     let old_sha = g(&wt5, &["rev-parse", "HEAD"]);
     g(&wt5, &["push", "-q", "-u", "origin", &br5]);
-    seed_pr_for_project(
+    seed_pr(
         &k,
-        &proj4.id,
-        "ghr_match",
-        "ghp_ahead",
-        12,
-        &br5,
-        &old_sha,
-        "open",
+        SeedPr {
+            proj_id: &proj4.id,
+            repo_id: "ghr_match",
+            pr_id: "ghp_ahead",
+            number: 12,
+            branch: &br5,
+            head_sha: &old_sha,
+            state: "open",
+            updated: crate::util::now(),
+            item_id: None,
+        },
     );
     fs::write(wt5.join("c2.txt"), "c2\n").unwrap();
     g(&wt5, &["add", "."]);
@@ -700,5 +711,649 @@ fn auto_accept_falls_back_to_manual_accept_on_open_gh_pr_open_or_verification_fa
         accept_f.draft.contains("node offline"),
         "{}",
         accept_f.draft
+    );
+}
+
+#[test]
+fn old_node_without_unpushed_feature_blocks_auto_yet_allows_human_and_waived() {
+    struct OldNodeGit(Arc<crate::testkit::TestNodeGit>);
+
+    #[async_trait]
+    impl NodeGit for OldNodeGit {
+        fn on_node(&self, item: &str) -> bool {
+            <crate::testkit::TestNodeGit as NodeGit>::on_node(&*self.0, item)
+        }
+        async fn facts(&self, item: &str, q: Ask) -> na::ApiResult<na::GitFacts> {
+            if q.reads
+                .iter()
+                .any(|r| matches!(r, na::GitRead::BranchUnpushed { .. }))
+            {
+                return Err(na::Error::new(
+                    na::Code::Unsupported,
+                    "Node does not advertise FEATURE_GIT_UNPUSHED",
+                ));
+            }
+            <crate::testkit::TestNodeGit as NodeGit>::facts(&*self.0, item, q).await
+        }
+        async fn project_facts(&self, _project_id: &str, _q: Ask) -> na::ApiResult<na::GitFacts> {
+            Err(na::Error::new(
+                na::Code::Unsupported,
+                "Node does not advertise FEATURE_GIT_UNPUSHED",
+            ))
+        }
+        async fn apply(
+            &self,
+            item: &str,
+            operation: &str,
+            subject: &str,
+            on: &na::GitFacts,
+            action: na::GitAction,
+        ) -> Applied {
+            <crate::testkit::TestNodeGit as NodeGit>::apply(
+                &*self.0, item, operation, subject, on, action,
+            )
+            .await
+        }
+    }
+
+    let k = Kit::new();
+    let real_ng = crate::testkit::TestNodeGit::new(k.home(), k.core.store().clone());
+    k.core.set_node_git(Arc::new(OldNodeGit(real_ng)));
+    enable_auto_accept(&k);
+    let owner = owner_caller(&k);
+
+    let (_bare, _seed, local) = init_repo_with_origin(k.home(), "origin-old-node");
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "OldNodeProj",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+
+    // 1. Auto-accept on old Node fails closed on BranchUnpushed -> opens manual accept card,
+    //    then answering `pass` still closes because `Fingerprint` succeeded independently.
+    let (id, sid, _br, wt) = setup_worktree_item(&k, &local, &proj.id, "old-auto");
+    fs::write(wt.join("f1.txt"), "one\n").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "feat: unpushed on old node"]);
+    let sess = k.db().session(&sid).unwrap().unwrap();
+    k.core
+        .tool_deliver(&sess, "old node deliver", &[], &[pass_check()], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &sid, "end_turn", None);
+    assert_ne!(k.phase(&id), "closed");
+    let accept_card = k
+        .db()
+        .decisions_of_item(&id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.status == DecisionStatus::Open && d.kind == "accept")
+        .expect("manual accept card opened when old Node lacks BranchUnpushed");
+    assert!(
+        accept_card.draft.contains("FEATURE_GIT_UNPUSHED"),
+        "{}",
+        accept_card.draft
+    );
+
+    k.core
+        .decision_command(
+            &owner,
+            &accept_card.id,
+            Some(accept_card.revision),
+            DecisionCommand::Resolve {
+                choice: "pass".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    steve_runtime::testkit::eventually_blocking("human accept closes on old Node", || {
+        k.phase(&id) == "closed"
+    });
+
+    // 2. Waived item closes cleanly without deadlocking on old Node.
+    let (id_w, sid_w, _br_w, wt_w) = setup_worktree_item(&k, &local, &proj.id, "old-waived");
+    k.db()
+        .item_patch(&id_w, patch![accept_mode: "waived"])
+        .unwrap();
+    fs::write(wt_w.join("w1.txt"), "waived\n").unwrap();
+    g(&wt_w, &["add", "."]);
+    g(&wt_w, &["commit", "-q", "-m", "feat: waived on old node"]);
+    let sess_w = k.db().session(&sid_w).unwrap().unwrap();
+    k.core
+        .tool_deliver(&sess_w, "waived old node", &[], &[pass_check()], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &sid_w, "end_turn", None);
+    steve_runtime::testkit::eventually_blocking("waived item closes on old Node", || {
+        k.phase(&id_w) == "closed"
+    });
+}
+
+#[test]
+fn delegated_settlement_and_delegated_close_enforce_unpushed_red_line() {
+    let k = Kit::new();
+    let _ng = k.wire_node_git();
+    let now = crate::util::now();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::UserRows(w).insert("owner", WS, "sub_o", "Owner", "owner", now)?;
+            w.members().add(WS, "owner", "owner", 1)?;
+            steve_store::delegated_approval::set_policy(
+                w,
+                WS,
+                "owner",
+                0,
+                true,
+                steve_types::DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT,
+                steve_types::DelegatedApprovalCategories::default(),
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    k.manual_acceptance();
+
+    let (_bare, _seed, local) = init_repo_with_origin(k.home(), "origin-delegated");
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "DelegatedProj",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+
+    // 1. Direct `settle_delegated_decision` must return `DelegatedRedLineBlocked` without resolving card or closing item.
+    let (id1, sid1, _br1, wt1) = setup_worktree_item(&k, &local, &proj.id, "delegated-settle");
+    fs::write(wt1.join("d1.txt"), "d1\n").unwrap();
+    g(&wt1, &["add", "."]);
+    g(
+        &wt1,
+        &["commit", "-q", "-m", "feat: unpushed for delegated settle"],
+    );
+    let sess1 = k.db().session(&sid1).unwrap().unwrap();
+    k.core
+        .tool_deliver(&sess1, "ready for review", &[], &[pass_check()], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &sid1, "end_turn", None);
+    let d_acc = k
+        .db()
+        .decisions_of_item(&id1)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.status == DecisionStatus::Open && d.kind == "accept")
+        .expect("manual accept decision");
+
+    let rec = steve_types::DelegatedApprovalRecord {
+        decision_id: d_acc.id.clone(),
+        item_id: Some(id1.clone()),
+        category: steve_types::DelegatedApprovalCategory::Acceptance,
+        outcome: steve_types::DelegatedApprovalOutcome::Approved,
+        choice: Some("pass".into()),
+        confidence_pct: Some(98),
+        reason: "ok".into(),
+        rule_code: None,
+        model: Some("mock-smart".into()),
+        created_at: now,
+    };
+    let err = k
+        .core
+        .settle_delegated_decision(
+            WS,
+            &d_acc.id,
+            d_acc.revision,
+            steve_types::DelegatedApprovalCategory::Acceptance,
+            "pass",
+            None,
+            &rec,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::CoreError::DelegatedRedLineBlocked {
+                rule_code: "unpushed_branch_without_pr",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        k.db().decision(&d_acc.id).unwrap().unwrap().status,
+        DecisionStatus::Open
+    );
+    assert_ne!(k.phase(&id1), "closed");
+
+    // 2. Direct `ClosePolicy::Delegated` close in `cycle::try_close` also blocks unpushed branch.
+    let (id2, sid2, _br2, wt2) = setup_worktree_item(&k, &local, &proj.id, "delegated-cycle");
+    fs::write(wt2.join("d2.txt"), "d2\n").unwrap();
+    g(&wt2, &["add", "."]);
+    g(
+        &wt2,
+        &["commit", "-q", "-m", "feat: unpushed for cycle delegated"],
+    );
+    let sess2 = k.db().session(&sid2).unwrap().unwrap();
+    k.core
+        .tool_deliver(&sess2, "ready", &[], &[pass_check()], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &sid2, "end_turn", None);
+    k.core.git_before(&id2);
+    k.core
+        .tx()
+        .accept_delivery_in(
+            &id2,
+            crate::cycle::ClosePolicy::Delegated,
+            Some("delegated direct"),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_ne!(k.phase(&id2), "closed");
+    assert!(
+        k.db()
+            .decisions_of_item(&id2)
+            .unwrap()
+            .iter()
+            .any(|d| d.status == DecisionStatus::Open && d.subject_type == UNPUSHED_COMMITS)
+    );
+}
+
+#[test]
+fn branch_unpushed_seen_rejects_invalidated_stale_or_mismatched_cache() {
+    use crate::unpushed_guard::BranchDeliveryGuard;
+
+    // Part A: Direct Node worktree item cache validation (`Slot`).
+    let k = Kit::new();
+    let _ng = k.wire_node_git();
+    let (_bare, _seed, local) = init_repo_with_origin(k.home(), "origin-freshness");
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "FreshProj",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    let (id, _sid, br, wt) = setup_worktree_item(&k, &local, &proj.id, "fresh");
+    fs::write(wt.join("f.txt"), "ok\n").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "feat: pushed"]);
+    g(&wt, &["push", "-q", "-u", "origin", &br]);
+
+    // 1. Fresh in Tx1 -> Clear; consumed in Tx2 without `git_before` -> VerificationUnavailable.
+    k.core.git_before(&id);
+    {
+        let mut t = k.core.tx();
+        let item = t.db().item(&id).unwrap().unwrap();
+        assert_eq!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::Clear
+        );
+    }
+    {
+        let mut t = k.core.tx();
+        let item = t.db().item(&id).unwrap().unwrap();
+        assert!(matches!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::VerificationUnavailable { .. }
+        ));
+    }
+
+    // 2. Explicit `git_invalidate` clears freshness even inside the same Tx.
+    k.core.git_before(&id);
+    {
+        let mut t = k.core.tx();
+        t.git_invalidate(&id);
+        let item = t.db().item(&id).unwrap().unwrap();
+        assert!(matches!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::VerificationUnavailable { .. }
+        ));
+    }
+
+    // 3. Changing `item.cwd` invalidates cached facts because `Want` no longer matches.
+    k.core.git_before(&id);
+    let other_dir = k.home().join("other-wt");
+    fs::create_dir_all(&other_dir).unwrap();
+    k.db()
+        .item_patch(&id, patch![cwd: other_dir.to_string_lossy().to_string()])
+        .unwrap();
+    {
+        let mut t = k.core.tx();
+        let item = t.db().item(&id).unwrap().unwrap();
+        assert!(matches!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::VerificationUnavailable { .. }
+        ));
+    }
+
+    // Part B: Project fallback (`BranchUnpushedSlot` when `on_node == false`).
+    struct ProjectFallbackGit;
+
+    #[async_trait]
+    impl NodeGit for ProjectFallbackGit {
+        fn on_node(&self, _item: &str) -> bool {
+            false
+        }
+        async fn facts(&self, _item: &str, _q: Ask) -> na::ApiResult<na::GitFacts> {
+            Err(na::Error::new(na::Code::Invalid, "not on item"))
+        }
+        async fn project_facts(&self, _project_id: &str, q: Ask) -> na::ApiResult<na::GitFacts> {
+            let reads = q
+                .reads
+                .into_iter()
+                .map(|r| na::GitReadFact {
+                    read: r,
+                    observed: "sha_clean".into(),
+                    answer: na::GitAnswer::BranchUnpushed {
+                        branch_exists: true,
+                        head_sha: Some("sha_clean".into()),
+                        has_remotes: true,
+                        unpushed_commits: 0,
+                        landed_on_default: false,
+                        default_branch: Some("origin/main".into()),
+                        commits: vec![],
+                        files_changed: 0,
+                        insertions: 0,
+                        deletions: 0,
+                        changed_files: vec![],
+                    },
+                })
+                .collect();
+            Ok(na::GitFacts {
+                revision: na::Revision::new("rev_fallback").unwrap(),
+                head: "sha_clean".into(),
+                branch: Some("steve/fallback".into()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads,
+            })
+        }
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &na::GitFacts,
+            _action: na::GitAction,
+        ) -> Applied {
+            Applied::Unknown("unused".into())
+        }
+    }
+
+    let k_fb = Kit::new();
+    k_fb.core.set_node_git(Arc::new(ProjectFallbackGit));
+    let proj_fb = k_fb
+        .db()
+        .project_create(
+            WS,
+            "FallbackProj",
+            "",
+            &k_fb.home().join("repo").to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    let id_fb = k_fb.item("run", "fallback-freshness", Some(&proj_fb.id));
+    k_fb.db()
+        .item_patch(&id_fb, patch![branch: "steve/fallback"])
+        .unwrap();
+
+    k_fb.core.git_before(&id_fb);
+    {
+        let mut t = k_fb.core.tx();
+        let item = t.db().item(&id_fb).unwrap().unwrap();
+        assert_eq!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::Clear
+        );
+    }
+    {
+        let mut t = k_fb.core.tx();
+        let item = t.db().item(&id_fb).unwrap().unwrap();
+        assert!(matches!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::VerificationUnavailable { .. }
+        ));
+    }
+    k_fb.core.git_before(&id_fb);
+    k_fb.db()
+        .item_patch(&id_fb, patch![branch: "steve/fallback-renamed"])
+        .unwrap();
+    {
+        let mut t = k_fb.core.tx();
+        let item = t.db().item(&id_fb).unwrap().unwrap();
+        assert!(matches!(
+            t.branch_delivery_guard(&item).unwrap(),
+            BranchDeliveryGuard::VerificationUnavailable { .. }
+        ));
+    }
+}
+
+#[test]
+fn discard_unpushed_commits_refreshes_git_and_rejects_stale_head_sha() {
+    assert!(crate::orchestrator::decides_on_result(
+        "ask",
+        UNPUSHED_COMMITS,
+        "discard"
+    ));
+    assert!(!crate::orchestrator::decides_on_result(
+        "ask",
+        UNPUSHED_COMMITS,
+        "open_pr"
+    ));
+
+    let k = Kit::new();
+    let _ng = k.wire_node_git();
+    enable_auto_accept(&k);
+    let owner = owner_caller(&k);
+
+    let (_bare, _seed, local) = init_repo_with_origin(k.home(), "origin-discard-stale");
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "DiscardProj",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    let (id, sid, _br, wt) = setup_worktree_item(&k, &local, &proj.id, "discard-stale");
+    fs::write(wt.join("c1.txt"), "c1\n").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "feat: commit 1"]);
+    let sha1 = g(&wt, &["rev-parse", "HEAD"]);
+
+    let sess = k.db().session(&sid).unwrap().unwrap();
+    k.core
+        .tool_deliver(&sess, "commit 1 delivered", &[], &[pass_check()], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &sid, "end_turn", None);
+    let card = k
+        .db()
+        .decisions_of_item(&id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.status == DecisionStatus::Open && d.subject_type == UNPUSHED_COMMITS)
+        .expect("unpushed_commits card");
+    match &card.question_template {
+        Some(DecisionPrompt::UnpushedCommits { head_sha, .. }) => assert_eq!(head_sha, &sha1),
+        other => panic!("unexpected template: {other:?}"),
+    }
+
+    // Add a new local commit after the card was opened without pushing.
+    fs::write(wt.join("c2.txt"), "c2\n").unwrap();
+    g(&wt, &["add", "."]);
+    g(&wt, &["commit", "-q", "-m", "feat: commit 2 after card"]);
+
+    let err = k
+        .core
+        .decision_command(
+            &owner,
+            &card.id,
+            Some(card.revision),
+            DecisionCommand::Resolve {
+                choice: "discard".into(),
+                text: "放弃旧快照".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::CoreError::Status(409, _)),
+        "expected 409 Conflict on stale discard, got {err:?}"
+    );
+    assert_eq!(
+        k.db().decision(&card.id).unwrap().unwrap().status,
+        DecisionStatus::Open
+    );
+    assert_ne!(k.phase(&id), "closed");
+}
+
+#[test]
+fn pr_matching_prefers_exact_head_sha_and_isolates_unbound_projects() {
+    use crate::unpushed_guard::BranchDeliveryGuard;
+
+    let k = Kit::new();
+    let _ng = k.wire_node_git();
+    let (_bare, _seed, local) = init_repo_with_origin(k.home(), "origin-pr-prio");
+    let proj_bound = k
+        .db()
+        .project_create(
+            WS,
+            "BoundProj",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    let (id1, _sid1, br1, wt1) = setup_worktree_item(&k, &local, &proj_bound.id, "multi-pr");
+    fs::write(wt1.join("c1.txt"), "c1\n").unwrap();
+    g(&wt1, &["add", "."]);
+    g(&wt1, &["commit", "-q", "-m", "feat: old"]);
+    let stale_sha = g(&wt1, &["rev-parse", "HEAD"]);
+    fs::write(wt1.join("c2.txt"), "c2\n").unwrap();
+    g(&wt1, &["add", "."]);
+    g(&wt1, &["commit", "-q", "-m", "feat: live"]);
+    let live_sha = g(&wt1, &["rev-parse", "HEAD"]);
+
+    // Older updated PR #201 matches `live_sha`, newer updated PR #202 is at `stale_sha`.
+    seed_pr(
+        &k,
+        SeedPr {
+            proj_id: &proj_bound.id,
+            repo_id: "ghr_prio",
+            pr_id: "ghp_201",
+            number: 201,
+            branch: &br1,
+            head_sha: &live_sha,
+            state: "open",
+            updated: 100,
+            item_id: None,
+        },
+    );
+    seed_pr(
+        &k,
+        SeedPr {
+            proj_id: &proj_bound.id,
+            repo_id: "ghr_prio",
+            pr_id: "ghp_202",
+            number: 202,
+            branch: &br1,
+            head_sha: &stale_sha,
+            state: "open",
+            updated: 200,
+            item_id: None,
+        },
+    );
+    assert_eq!(
+        k.core.branch_delivery_guard(&id1).unwrap(),
+        BranchDeliveryGuard::Clear
+    );
+
+    // Unbound project must NOT match an unlinked PR from another repo by branch+SHA alone;
+    // only after explicitly linking `item_id` does it clear.
+    let (_bare_u, _seed_u, local_u) = init_repo_with_origin(k.home(), "origin-pr-unbound");
+    let proj_unbound = k
+        .db()
+        .project_create(
+            WS,
+            "UnboundProj",
+            "",
+            &local_u.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+    let (id_u, _sid_u, br_u, wt_u) = setup_worktree_item(&k, &local_u, &proj_unbound.id, "unbound");
+    fs::write(wt_u.join("u1.txt"), "u1\n").unwrap();
+    g(&wt_u, &["add", "."]);
+    g(&wt_u, &["commit", "-q", "-m", "feat: unbound"]);
+    let sha_u = g(&wt_u, &["rev-parse", "HEAD"]);
+
+    // Seed PR in `ghr_prio` (bound to `proj_bound`, NOT `proj_unbound`) with same branch & SHA and `item_id: None`.
+    seed_pr(
+        &k,
+        SeedPr {
+            proj_id: &proj_bound.id,
+            repo_id: "ghr_prio",
+            pr_id: "ghp_other_repo",
+            number: 203,
+            branch: &br_u,
+            head_sha: &sha_u,
+            state: "open",
+            updated: 300,
+            item_id: None,
+        },
+    );
+    assert!(matches!(
+        k.core.branch_delivery_guard(&id_u).unwrap(),
+        BranchDeliveryGuard::UnpushedWithoutPr(_)
+    ));
+
+    seed_pr(
+        &k,
+        SeedPr {
+            proj_id: &proj_bound.id,
+            repo_id: "ghr_prio",
+            pr_id: "ghp_other_repo",
+            number: 203,
+            branch: &br_u,
+            head_sha: &sha_u,
+            state: "open",
+            updated: 301,
+            item_id: Some(&id_u),
+        },
+    );
+    assert_eq!(
+        k.core.branch_delivery_guard(&id_u).unwrap(),
+        BranchDeliveryGuard::Clear
     );
 }

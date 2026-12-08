@@ -156,7 +156,12 @@ pub enum GitRead {
     DefaultBranch,
     /// Deterministic unpushed-commit and landed status for a local branch (`refs/heads/<branch>`).
     /// Capability-gated behind [`crate::FEATURE_GIT_UNPUSHED`].
-    BranchUnpushed { branch: String, max_commits: u32 },
+    BranchUnpushed {
+        branch: String,
+        max_commits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_branch: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1002,6 +1007,8 @@ pub struct DiskInspectTarget {
     pub repo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -486,6 +486,7 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
         GitRead::BranchUnpushed {
             branch: "steve/st-1".into(),
             max_commits: 5,
+            default_branch: Some("pre-online".into()),
         },
     ] {
         crosses(&c, r).await;
@@ -821,6 +822,7 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
             read: GitRead::BranchUnpushed {
                 branch: "steve/st-1".into(),
                 max_commits: 5,
+                default_branch: Some("pre-online".into()),
             },
             observed: "abc".into(),
             answer: GitAnswer::BranchUnpushed {
@@ -911,6 +913,7 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         GitRead::BranchUnpushed {
             branch: "steve/st-1".into(),
             max_commits: 5,
+            default_branch: Some("pre-online".into()),
         },
     ] {
         let err = remote
@@ -971,6 +974,7 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
                 GitRead::BranchUnpushed {
                     branch: "steve/st-1".into(),
                     max_commits: 5,
+                    default_branch: Some("pre-online".into()),
                 },
             ],
             heads_only: true,

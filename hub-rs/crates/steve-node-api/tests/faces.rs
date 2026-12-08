@@ -192,6 +192,7 @@ fn the_new_types_survive_the_wire() {
         GitRead::BranchUnpushed {
             branch: "steve/st-1".into(),
             max_commits: 5,
+            default_branch: Some("pre-online".into()),
         },
     ];
     roundtrip(&GitQuery {

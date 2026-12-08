@@ -1058,7 +1058,10 @@ impl Tx<'_> {
         }
         if !verified_manifest
             && c.kind == CloseKind::Complete
-            && c.policy == Some(ClosePolicy::Automatic)
+            && matches!(
+                c.policy,
+                Some(ClosePolicy::Automatic | ClosePolicy::Delegated)
+            )
         {
             let guard =
                 self.branch_delivery_guard_with_seen(&i, seen.as_ref().and_then(|s| s.as_ref()))?;

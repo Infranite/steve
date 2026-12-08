@@ -814,6 +814,7 @@ async fn scoped_inspect_requests_skip_sizes_and_reclaim_invalidates_disk_report_
             path: "/tmp/wt_1".into(),
             repo: String::new(),
             branch: String::new(),
+            default_branch: None,
         }])
         .await
         .unwrap();

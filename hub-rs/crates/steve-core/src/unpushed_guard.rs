@@ -101,6 +101,27 @@ impl BranchDeliveryGuard {
             _ => None,
         }
     }
+
+    pub fn blocked_reason(&self) -> Option<String> {
+        match self {
+            Self::NotApplicable | Self::Clear => None,
+            Self::UnpushedWithoutPr(s) => Some(format!(
+                "branch `{}` has {} unpushed commit(s) and no corresponding PR",
+                s.branch, s.unpushed_commits
+            )),
+            Self::UnpushedAheadOfPr {
+                summary: s,
+                pr_number,
+                ..
+            } => Some(format!(
+                "branch `{}` has {} unpushed commit(s) ahead of PR #{pr_number}",
+                s.branch, s.unpushed_commits
+            )),
+            Self::VerificationUnavailable { branch, reason } => Some(format!(
+                "branch `{branch}` push/PR verification failed ({reason})"
+            )),
+        }
+    }
 }
 
 impl Core {
@@ -108,7 +129,7 @@ impl Core {
     /// evaluates whether `item_id` has unpushed commits without a covering PR.
     pub fn branch_delivery_guard(&self, item_id: &str) -> Result<BranchDeliveryGuard> {
         self.git_before(item_id);
-        let t = self.tx();
+        let mut t = self.tx();
         let Some(item) = t.db().item(item_id)? else {
             return Ok(BranchDeliveryGuard::NotApplicable);
         };
@@ -121,7 +142,7 @@ impl Core {
         let core = self.clone();
         let item_id = item_id.to_string();
         tokio::task::spawn_blocking(steve_i18n::carry(move || {
-            let t = core.tx();
+            let mut t = core.tx();
             let Some(item) = t.db().item(&item_id)? else {
                 return Ok(BranchDeliveryGuard::NotApplicable);
             };
@@ -133,12 +154,12 @@ impl Core {
 }
 
 impl Tx<'_> {
-    pub(crate) fn branch_delivery_guard(&self, item: &Item) -> Result<BranchDeliveryGuard> {
+    pub(crate) fn branch_delivery_guard(&mut self, item: &Item) -> Result<BranchDeliveryGuard> {
         self.branch_delivery_guard_with_seen(item, None)
     }
 
     pub(crate) fn branch_delivery_guard_with_seen(
-        &self,
+        &mut self,
         item: &Item,
         seen: Option<&Seen>,
     ) -> Result<BranchDeliveryGuard> {
@@ -175,7 +196,7 @@ impl Tx<'_> {
             Some(Err(err)) => {
                 return Ok(BranchDeliveryGuard::VerificationUnavailable {
                     branch: branch.to_string(),
-                    reason: err.to_string(),
+                    reason: err,
                 });
             }
             Some(Ok(facts)) => facts,
@@ -189,20 +210,19 @@ impl Tx<'_> {
             return Ok(BranchDeliveryGuard::Clear);
         }
 
-        let summary = UnpushedBranchSummary::from_facts(branch, facts);
-        let head_sha = summary.head_sha.as_str();
+        let summary = UnpushedBranchSummary::from_facts(branch, &facts);
+        let head_sha = summary.head_sha.clone();
         let prs = self.prs_for_item_branch(item, &proj.id, branch)?;
 
-        if prs
-            .iter()
-            .any(|pr| pr.state == "merged" && !head_sha.is_empty() && pr.head_sha == head_sha)
+        if !head_sha.is_empty()
+            && prs.iter().any(|pr| {
+                matches!(pr.state.as_str(), "open" | "merged")
+                    && sha_matches(&pr.head_sha, &head_sha)
+            })
         {
             return Ok(BranchDeliveryGuard::Clear);
         }
         if let Some(open_pr) = prs.iter().find(|pr| pr.state == "open") {
-            if !head_sha.is_empty() && open_pr.head_sha == head_sha {
-                return Ok(BranchDeliveryGuard::Clear);
-            }
             return Ok(BranchDeliveryGuard::UnpushedAheadOfPr {
                 summary,
                 pr_number: open_pr.number,
@@ -214,16 +234,50 @@ impl Tx<'_> {
         Ok(BranchDeliveryGuard::UnpushedWithoutPr(summary))
     }
 
+    pub(crate) fn project_target_branch(&self, ws: &str, project_id: &str) -> Option<String> {
+        if let Ok(Some(proj)) = self.db().project(Some(project_id))
+            && proj.workspace_id == ws
+            && let Some(raw) = proj.default_branch.as_deref()
+        {
+            let trimmed = raw.trim();
+            if steve_types::validate_git_branch_name(trimmed).is_ok() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.db()
+            .store()
+            .read::<_, steve_store::StoreError>(|r| {
+                Ok(steve_store::github::repo_of_project(r, ws, project_id)?
+                    .map(|repo| repo.default_branch.trim().to_string())
+                    .filter(|b| steve_types::validate_git_branch_name(b).is_ok()))
+            })
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn prs_for_item_branch(
         &self,
         item: &Item,
         project_id: &str,
         branch: &str,
     ) -> Result<Vec<PrRow>> {
-        Ok(self.db().store().read(|r| {
+        Ok(self.db().store().read::<_, steve_store::StoreError>(|r| {
             let repo_id = steve_store::github::repo_of_project(r, &item.workspace_id, project_id)?
                 .map(|repo| repo.id);
-            steve_store::github::prs_for_branch(r, &item.workspace_id, repo_id.as_deref(), branch)
+            let prs = steve_store::github::prs_for_branch(
+                r,
+                &item.workspace_id,
+                repo_id.as_deref(),
+                branch,
+            )?;
+            if repo_id.is_some() {
+                Ok(prs)
+            } else {
+                Ok(prs
+                    .into_iter()
+                    .filter(|pr| pr.item_id.as_deref() == Some(item.id.as_str()))
+                    .collect())
+            }
         })?)
     }
 
@@ -302,35 +356,33 @@ impl Tx<'_> {
             ));
         };
         let draft = format_unpushed_card_draft(summary, summary_text, guard.pr_info());
-        self.db()
-            .decision_create(NewDecision {
-                workspace_id: item.workspace_id.clone(),
-                kind: "ask".into(),
-                subject_type: UNPUSHED_COMMITS.into(),
-                subject_id: item.id.clone(),
-                item_id: Some(item.id.clone()),
-                session_id: session_id.map(str::to_string),
-                question: String::new(),
-                question_template: Some(DecisionPrompt::UnpushedCommits {
-                    branch: summary.branch.clone(),
-                    head_sha: summary.head_sha.clone(),
-                    unpushed_commits: summary.unpushed_commits,
-                    files_changed: summary.files_changed,
-                    insertions: summary.insertions,
-                    deletions: summary.deletions,
-                }),
-                draft: Some(draft),
-                options: Some(
-                    UnpushedCommitsChoice::OPTIONS
-                        .iter()
-                        .map(|o| (*o).to_string())
-                        .collect(),
-                ),
-                requested_by: requested_by.to_string(),
-                source: None,
-                wait: None,
-            })
-            .map_err(Into::into)
+        self.db().decision_create(NewDecision {
+            workspace_id: item.workspace_id.clone(),
+            kind: "ask".into(),
+            subject_type: UNPUSHED_COMMITS.into(),
+            subject_id: item.id.clone(),
+            item_id: Some(item.id.clone()),
+            session_id: session_id.map(str::to_string),
+            question: String::new(),
+            question_template: Some(DecisionPrompt::UnpushedCommits {
+                branch: summary.branch.clone(),
+                head_sha: summary.head_sha.clone(),
+                unpushed_commits: summary.unpushed_commits,
+                files_changed: summary.files_changed,
+                insertions: summary.insertions,
+                deletions: summary.deletions,
+            }),
+            draft: Some(draft),
+            options: Some(
+                UnpushedCommitsChoice::OPTIONS
+                    .iter()
+                    .map(|o| (*o).to_string())
+                    .collect(),
+            ),
+            requested_by: requested_by.to_string(),
+            source: None,
+            wait: None,
+        })
     }
 }
 

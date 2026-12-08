@@ -20,11 +20,13 @@ import type {
   ItemWorkflowResponse,
   LocalNodeUpdating,
   MissingCommandDiagnostic,
+  NodeDispatchEligibilityView,
   NodeHarnessRefreshResponse,
   NodeHarnessReportView,
   NodeHarnessesResponse,
   NodeHarnessView,
   NodeLinkMode,
+  NodeMaintenanceLogResponse,
   NodeOffline,
   NodePolicyChange,
   NodePolicyKey,
@@ -43,7 +45,10 @@ import type {
   Reason,
   ReasoningEffort,
   ResumeCapability,
+  SetNodeBotBinding,
+  SetNodeHarnessState,
   SubagentCapability,
+  ThreadRef,
   UpgradeCapability,
   UsageAttribution,
   UserTimezone,
@@ -117,7 +122,7 @@ export type RExecutionSurface = { harness: string; model?: string | null; reason
 export type RBot = { selection_validation?: "supported" | "unsupported" | "unknown" | "default"; id: string; owner?: string | null; name: string; role: string; specialties?: string[]; main: boolean; harness: string; model: string | null; reasoning_effort?: ReasoningEffort | null; fallback_surfaces?: RExecutionSurface[]; rules: string; persona: string; proactive: number; accept_mode: string; perm_mode: string; avatar: { color?: string; round?: number; accessory?: BotAccessory | null }; default_project: string | null; prompt: string | null; device: string | null; enabled: boolean; revision: number; updated: number; workspaces: string[] }
 /** GET /sessions/:id/resume: the harness's own session, how to resume it there, and whether its transcript is on the Hub's machine */
 export type RResume = { harness: string; id: string | null; cwd: string; cwd_exists: boolean; command: string | null; fork_command?: string | null; transcript_checked?: boolean; transcript: { path: string; updated: number | null; id: string | null; cwd: string | null; matches: boolean } | null }
-export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; release: { kind: string; cmd: string } | null; archived: boolean; created: number; updated: number }
+export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; archived: boolean; created: number; updated: number }
 export type NewProjectInput = { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }
 export type ProjectDestination = { parent: string; directory: string; node: "hub" }
 export type ProjectSetup = Omit<NewProjectInput, "path"> & ProjectDestination & { preview: string } & (
@@ -177,7 +182,8 @@ export type RNodeRemovalRun = { operation_id: string; phase: string; error?: str
 /** whether the Hub can ask a Node to remove itself from its machine (`reason`: ok | offline | manual | unknown | local |
  * unpaired), its latest removal, and the command to run on its machine instead */
 export type RNodeRemoval = { reason: string; latest?: RNodeRemovalRun | null; command: string; grace_secs?: number }
-export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
+export type RNodeBoundBot = { id: string; name: string; harness: string; model?: string | null }
+export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null; auto_archived?: boolean; sessions_30d?: number; queued_sessions?: number; exclusive_bot_count?: number; bound_bots?: RNodeBoundBot[] }
 /** A Node's latest sample and day of vitals. Network rates are bytes per second. */
 export type RVitals = import("./gen/NodeVitalsDay").NodeVitalsDay
 export type RPairing = { code: string; expires: number; pin: string | null; hub_id: string }
@@ -490,7 +496,7 @@ export const api = {
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
   me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string; refs?: ThreadRef[] } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}), ...(to.refs?.length ? { refs: to.refs } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),
@@ -592,7 +598,7 @@ export const api = {
   addHarness: (p: AddHarnessInput) => post<{ saved: boolean; restart: boolean }>("/system/harnesses", p),
   removeHarness: (id: string) => del<{ removed: boolean; restart: boolean }>("/system/harnesses/" + encodeURIComponent(id)), patchDevice: (id: string, p: { revision: number; name?: string; status?: string; max_sessions?: number }) => modReq<{ device: RDevice }>("PATCH", "/devices/" + encodeURIComponent(id), p, AbortSignal.timeout(30_000)),
   /** `off`: this Hub does not listen for remote Nodes (STEVE_NODE_LISTEN=0, or a read-only copy) */
-  nodes: () => get<{ nodes: RNode[]; off?: boolean; hub_version?: string }>("/nodes"),
+  nodes: (includeArchived = false) => get<{ nodes: RNode[]; off?: boolean; hub_version?: string; archived_count?: number }>("/nodes" + (includeArchived === true ? "?include_archived=1" : "")),
   adminNodes: () => get<AdminNodesResponse>("/admin/nodes"),
   adminNodeAction: (id: string, action: AdminNodeAction) =>
     post<{ ok: boolean }>(`/admin/nodes/${encodeURIComponent(id)}/${action}`, {}),
@@ -600,6 +606,19 @@ export const api = {
   refreshNodeHarnesses: (id: string) => get<NodeHarnessRefreshResponse>(`/node-harnesses/${encodeURIComponent(id)}?fresh=1`),
   installNodeHarness: (node: string, harness: string) =>
     post<InstallNodeHarnessResponse>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/install`, {}),
+  setNodeHarnessState: (node: string, harness: string, body: SetNodeHarnessState) =>
+    put<{ ok: boolean }>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/state`, body),
+  nodeDispatch: (id: string) =>
+    get<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/dispatch`),
+  setNodeBotBinding: (id: string, botId: string, body: SetNodeBotBinding) =>
+    put<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/bots/${encodeURIComponent(botId)}`, body),
+  nodeMaintenanceLog: (nodeId?: string, limit = 50) => {
+    const q = new URLSearchParams()
+    if (nodeId) q.set("node_id", nodeId)
+    if (limit > 0) q.set("limit", String(limit))
+    const qs = q.toString()
+    return get<NodeMaintenanceLogResponse>("/nodes/maintenance-log" + (qs ? `?${qs}` : ""))
+  },
   createPairing: () => post<RPairing>("/nodes/pairings"),
   vitals: () => get<import("./gen/VitalsResponse").VitalsResponse>("/vitals"),
   nodeTags: () => get<{ tags: Record<string, string[]> }>("/node-tags"),

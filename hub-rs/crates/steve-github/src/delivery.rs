@@ -62,7 +62,7 @@ pub(crate) async fn declare(
     let mut refs = Vec::with_capacity(sources.len());
     for (repo, pr) in &sources {
         let frozen = gh
-            .freeze(repo, pr)
+            .freeze(repo, pr, &item)
             .await
             .ok_or_else(|| ApiError::conflict("cannot verify the pull request range"))?;
         refs.push(frozen);
@@ -133,10 +133,16 @@ enum PullState {
 }
 
 impl Pull {
-    fn verifies_range(&self, repository: i64, target: &str, head: &str) -> bool {
+    fn verifies_range(
+        &self,
+        repository: i64,
+        expected_target: &str,
+        require_repo_default: bool,
+        head: &str,
+    ) -> bool {
         self.base.repo.id == repository
-            && self.base.repo.default_branch == target
-            && self.base.branch == target
+            && (!require_repo_default || self.base.repo.default_branch == expected_target)
+            && self.base.branch == expected_target
             && self.head.sha == head
             && (self.state == PullState::Open || self.merged)
     }
@@ -253,11 +259,50 @@ fn present(
 }
 
 impl GitHub {
-    async fn freeze(&self, repo: &RepoRow, pr: &PrRow) -> Option<DeliveryRef> {
+    fn expected_delivery_target(
+        &self,
+        repo: &RepoRow,
+        item_id: Option<&str>,
+    ) -> Option<(String, bool)> {
+        let project_integration_branch = self
+            .store()
+            .read(|c| {
+                let project_id = if let Some(pid) = repo.project_id.as_deref() {
+                    Some(pid.to_string())
+                } else if let Some(item_id) = item_id {
+                    steve_store::ItemReads(c)
+                        .project_id(&repo.workspace_id, item_id)?
+                        .flatten()
+                } else {
+                    None
+                };
+                match project_id.as_deref() {
+                    Some(pid) => Ok(steve_store::projects::project(c, &repo.workspace_id, pid)?
+                        .and_then(|p| p.default_branch)
+                        .map(|b| b.trim().to_string())
+                        .filter(|b| !b.is_empty())),
+                    None => Ok::<_, steve_store::StoreError>(None),
+                }
+            })
+            .ok()?;
+        Some(match project_integration_branch {
+            Some(branch) => (branch, false),
+            None => (repo.default_branch.clone(), true),
+        })
+    }
+
+    async fn freeze(&self, repo: &RepoRow, pr: &PrRow, item_id: &str) -> Option<DeliveryRef> {
+        let (expected_target, require_repo_default) =
+            self.expected_delivery_target(repo, pr.item_id.as_deref().or(Some(item_id)))?;
         let conn = self.conn(&repo.workspace_id, &repo.connection_id).ok()?;
         let path = format!("/repos/{}", repo.full_name);
         let live = pull(&conn, &path, pr.number).await?;
-        if !live.verifies_range(repo.gh_id, &live.base.branch, &pr.head_sha) {
+        if !live.verifies_range(
+            repo.gh_id,
+            &expected_target,
+            require_repo_default,
+            &pr.head_sha,
+        ) {
             return None;
         }
         let comparison = compare(&conn, &path, &live.base.sha, &live.head.sha).await?;
@@ -313,10 +358,19 @@ impl GitHub {
                 .store()
                 .read(|r| repository(r, workspace, &expected.repository))
                 .ok()??;
+            let (expected_target, require_repo_default) =
+                self.expected_delivery_target(&repo, Some(baseline.item.as_str()))?;
             let conn = self.conn(workspace, &repo.connection_id).ok()?;
             let path = format!("/repos/{}", repo.full_name);
             let live = pull(&conn, &path, expected.number).await?;
-            if !live.verifies_range(repo.gh_id, &expected.target, &expected.head) {
+            if expected.target != expected_target
+                || !live.verifies_range(
+                    repo.gh_id,
+                    &expected.target,
+                    require_repo_default,
+                    &expected.head,
+                )
+            {
                 return None;
             }
             let accepted_base = expected.base.as_deref()?;
@@ -357,7 +411,7 @@ impl GitHub {
         })
     }
 
-    pub(crate) async fn verify_deliveries(&self) {
+    pub async fn verify_deliveries(&self) {
         let pending = match self.store().read(|r| item_delivery::pending(r)) {
             Ok(pending) => pending,
             Err(error) => {
@@ -452,15 +506,22 @@ mod tests {
             merged: false,
             merge_commit_sha: None,
         };
-        assert!(pull.verifies_range(1, "main", "approved"));
-        assert!(!pull.verifies_range(2, "main", "approved"));
-        assert!(!pull.verifies_range(1, "main", "replacement"));
+        assert!(pull.verifies_range(1, "main", true, "approved"));
+        assert!(!pull.verifies_range(2, "main", true, "approved"));
+        assert!(!pull.verifies_range(1, "main", true, "replacement"));
         pull.state = PullState::Closed;
-        assert!(!pull.verifies_range(1, "main", "approved"));
+        assert!(!pull.verifies_range(1, "main", true, "approved"));
         pull.merged = true;
-        assert!(pull.verifies_range(1, "main", "approved"));
+        assert!(pull.verifies_range(1, "main", true, "approved"));
         pull.base.repo.default_branch = "next".into();
-        assert!(!pull.verifies_range(1, "main", "approved"));
+        assert!(!pull.verifies_range(1, "main", true, "approved"));
+
+        // When project integration branch overrides repo default (`require_repo_default == false`),
+        // a PR targeting the configured integration branch verifies cleanly even when repo default differs.
+        pull.base.repo.default_branch = "main".into();
+        pull.base.branch = "staging".into();
+        assert!(pull.verifies_range(1, "staging", false, "approved"));
+        assert!(!pull.verifies_range(1, "main", false, "approved"));
     }
 
     #[cfg(unix)]

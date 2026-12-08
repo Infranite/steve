@@ -386,6 +386,12 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/185.sql"),
     // 186: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
     include_str!("../migrations/186.sql"),
+    // 187: per-Node harness takeover overrides and Node/harness maintenance audit log (#733).
+    include_str!("../migrations/187.sql"),
+    // 188: private owner profile derived cache (`profile_facts`) and source exclusions (#1208).
+    include_str!("../migrations/188.sql"),
+    // 189: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
+    include_str!("../migrations/189.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

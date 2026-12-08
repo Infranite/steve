@@ -13,7 +13,7 @@ use std::time::Duration;
 use steve_runtime::policy::{Limiter as RateLimiter, RateLimit};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -24,7 +24,8 @@ use steve_node_wire::identity;
 use steve_store::StoreError;
 use steve_types::devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, NodeOffline, NodeOfflineReason, NodeProtocolOlder, NodeReason,
+    AdminNodesResponse, MaintenanceLogCategory, MaintenanceLogOutcome, NodeMaintenanceLogEntry,
+    NodeMaintenanceLogResponse, NodeOffline, NodeOfflineReason, NodeProtocolOlder, NodeReason,
 };
 
 use super::{NodeService, Peer, now};
@@ -393,10 +394,39 @@ fn offline(n: &steve_store::nodes::NodeRow, failure: Option<&str>, now: i64) -> 
     }
 }
 
-pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Response {
+#[derive(Default, Deserialize)]
+pub struct ListNodesQuery {
+    #[serde(default)]
+    pub include_archived: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct MaintenanceLogQuery {
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Lookback window (30 days in ms) for computing recent Node session usage and auto-archiving.
+const LIST_THIRTY_DAYS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn is_auto_archived(n: &steve_store::nodes::NodeRow, sessions_30d: u32) -> bool {
+    !n.local && n.state == "revoked" && n.last_seen.is_none() && sessions_30d == 0
+}
+
+pub async fn list(
+    State(svc): State<Arc<NodeService>>,
+    caller: Caller,
+    Query(q): Query<ListNodesQuery>,
+) -> Response {
     let store = svc.store.clone();
+    let include_archived = q.include_archived.as_deref() == Some("1");
+    let now_ms = now();
+    let since_ms = now_ms.saturating_sub(LIST_THIRTY_DAYS_MS);
     // each with how many of its turns run and wait, against its `max_sessions`
-    let rows = match blocking(move || {
+    let data = match blocking(move || {
+        let bots = store.bots().list(Some(&caller.ws))?;
         store.read(|c| {
             let default = steve_store::nodes::upgrade_default(c)?;
             let mut rows = steve_store::nodes::list_for_owner(c, &caller.me)?;
@@ -407,6 +437,26 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 && local.local
             {
                 rows.insert(0, local);
+            }
+            let (sessions_by_node, _) = steve_store::nodes::session_counts_30d(c, since_ms)?;
+            let queued_by_node = steve_store::nodes::queued_sessions_by_node(c)?;
+            let mut bots_by_node: std::collections::BTreeMap<String, Vec<Value>> =
+                std::collections::BTreeMap::new();
+            let mut exclusive_counts: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            for bot in bots.into_iter().filter(|b| b.enabled && !b.main) {
+                let bindings = steve_store::bot_dispatch::bindings(c, &caller.ws, &bot.id)?;
+                if bindings.len() == 1 {
+                    *exclusive_counts.entry(bindings[0].clone()).or_insert(0) += 1;
+                }
+                for nid in bindings {
+                    bots_by_node.entry(nid).or_default().push(json!({
+                        "id": bot.id,
+                        "name": bot.name,
+                        "harness": bot.harness,
+                        "model": bot.model,
+                    }));
+                }
             }
             let mut requester_names = std::collections::HashMap::<String, Option<String>>::new();
             let rows = rows
@@ -453,7 +503,14 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                     ))
                 })
                 .collect::<steve_store::Result<Vec<_>>>()?;
-            Ok((default, rows))
+            Ok((
+                default,
+                rows,
+                sessions_by_node,
+                queued_by_node,
+                bots_by_node,
+                exclusive_counts,
+            ))
         })
     })
     .await
@@ -461,102 +518,180 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let (default, rows) = rows;
+    let (default, rows, sessions_by_node, queued_by_node, mut bots_by_node, exclusive_counts) =
+        data;
     let up = svc.upgrades.get().cloned();
     let rm = svc.removals.get().cloned();
     let current_hub_version = hub_version(up.as_deref());
     let local_node_version =
         crate::wire::local_service::running_version(&svc.fleet.data_dir().join("node"));
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(room, n, latest, attempts, requester, removal)| {
-            let snap = svc.fleet.link_snapshot(&n.node_id);
-            let linked = snap.linked();
-            let mut v = serde_json::to_value(&n).unwrap_or(Value::Null);
-            v["linked"] = json!(linked);
-            v["running"] = json!(room.running);
-            v["waiting"] = json!(room.waiting);
-            // the limit in force: the Hub's own Node keeps it on the Hub's device row
-            v["max_sessions"] = json!(room.max);
-            // how its latest link reached the Hub (G1): kept while it is away (`linked` says
-            // whether it is up); its latency only while it is
-            v["link"] = link_view(&svc, &n, linked);
-            // what its machine is, as it last said (G2)
-            v["host"] = json!(n.host.as_deref().and_then(|h| {
-                let mut host = serde_json::from_str::<HostInfo>(h).ok()?;
-                if let Some(policy) = host.policy.as_mut() {
-                    let now_ms = now();
-                    policy.pending_requests.retain(|r| r.expires_at > now_ms);
-                }
-                Some(host)
-            }));
-            let failure = snap.link_failure.as_ref();
-            v["offline"] =
-                json!((!linked).then(|| offline(&n, failure.map(|f| f.reason.as_str()), now())));
-            if let Some(failure) = failure {
-                let error = super::NodeFleet::link_failure_diagnostic(&failure.reason);
-                v["link_error"] = json!({ "at": failure.at, "error": error });
+    let mut archived_count: u32 = 0;
+    let mut items: Vec<Value> = Vec::with_capacity(rows.len());
+    for (room, n, latest, attempts, requester, removal) in rows {
+        let sess_30d = sessions_by_node.get(&n.node_id).copied().unwrap_or(0);
+        let auto_archived = is_auto_archived(&n, sess_30d);
+        if auto_archived {
+            archived_count += 1;
+            if !include_archived {
+                continue;
             }
-            let upgrade_only = protocol_view(&snap, &mut v);
-            let node_version = if n.local {
-                local_node_version
-                    .clone()
-                    .or_else(|| Some(current_hub_version.clone()))
-            } else {
-                snap.generation
-                    .and_then(|g| up.as_ref()?.seen_for_generation(&n.node_id, g))
-                    .and_then(|s| s.build)
-                    .map(|b| b.version)
-            };
-            v["node_version"] = json!(node_version);
-            v["hub_version"] = json!(current_hub_version);
-            if n.local {
-                v["local_updating"] = json!(svc.local_status.get());
+        }
+        let snap = svc.fleet.link_snapshot(&n.node_id);
+        let linked = snap.linked();
+        let mut v = serde_json::to_value(&n).unwrap_or(Value::Null);
+        v["linked"] = json!(linked);
+        v["running"] = json!(room.running);
+        v["waiting"] = json!(room.waiting);
+        // the limit in force: the Hub's own Node keeps it on the Hub's device row
+        v["max_sessions"] = json!(room.max);
+        v["auto_archived"] = json!(auto_archived);
+        v["sessions_30d"] = json!(sess_30d);
+        v["queued_sessions"] = json!(queued_by_node.get(&n.node_id).copied().unwrap_or(0));
+        v["exclusive_bot_count"] = json!(exclusive_counts.get(&n.node_id).copied().unwrap_or(0));
+        v["bound_bots"] = json!(bots_by_node.remove(&n.node_id).unwrap_or_default());
+        // how its latest link reached the Hub (G1): kept while it is away (`linked` says
+        // whether it is up); its latency only while it is
+        v["link"] = link_view(&svc, &n, linked);
+        // what its machine is, as it last said (G2)
+        v["host"] = json!(n.host.as_deref().and_then(|h| {
+            let mut host = serde_json::from_str::<HostInfo>(h).ok()?;
+            if let Some(policy) = host.policy.as_mut() {
+                let now_ms = now();
+                policy.pending_requests.retain(|r| r.expires_at > now_ms);
             }
-            // from the key, at today's length: a Node paired before M4 stored 16 digits
-            if let Ok(k) = <[u8; 32]>::try_from(n.pubkey.as_slice()) {
-                v["fingerprint"] = json!(identity::fingerprint(&k));
+            Some(host)
+        }));
+        let failure = snap.link_failure.as_ref();
+        v["offline"] =
+            json!((!linked).then(|| offline(&n, failure.map(|f| f.reason.as_str()), now())));
+        if let Some(failure) = failure {
+            let error = super::NodeFleet::link_failure_diagnostic(&failure.reason);
+            v["link_error"] = json!({ "at": failure.at, "error": error });
+        }
+        let upgrade_only = protocol_view(&snap, &mut v);
+        let node_version = if n.local {
+            local_node_version
+                .clone()
+                .or_else(|| Some(current_hub_version.clone()))
+        } else {
+            snap.generation
+                .and_then(|g| up.as_ref()?.seen_for_generation(&n.node_id, g))
+                .and_then(|s| s.build)
+                .map(|b| b.version)
+        };
+        v["node_version"] = json!(node_version);
+        v["hub_version"] = json!(current_hub_version);
+        if n.local {
+            v["local_updating"] = json!(svc.local_status.get());
+        }
+        // from the key, at today's length: a Node paired before M4 stored 16 digits
+        if let Ok(k) = <[u8; 32]>::try_from(n.pubkey.as_slice()) {
+            v["fingerprint"] = json!(identity::fingerprint(&k));
+        }
+        if let Some(rm) = &rm {
+            v["removal"] = rm.view(&n, &snap, removal.as_ref());
+            // asked in the background (deduplicated per Node): the next list shows whether it can remove itself
+            if let Some(generation) = snap.generation
+                && !upgrade_only
+                && !n.local
+                && rm.seen_for_generation(&n.node_id, generation).is_none()
+            {
+                rm.spawn_look_if_idle(n.node_id.clone());
             }
-            if let Some(rm) = &rm {
-                v["removal"] = rm.view(&n, &snap, removal.as_ref());
-                // asked in the background (deduplicated per Node): the next list shows whether it can remove itself
-                if let Some(generation) = snap.generation
-                    && !upgrade_only
-                    && !n.local
-                    && rm.seen_for_generation(&n.node_id, generation).is_none()
-                {
-                    rm.spawn_look_if_idle(n.node_id.clone());
-                }
+        }
+        if let Some(up) = &up {
+            v["upgrade"] = up.view(
+                &n,
+                &default,
+                latest.as_ref(),
+                requester.as_ref(),
+                &snap,
+                attempts,
+            );
+            // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
+            if let Some(generation) = snap.generation
+                && !n.local
+                && up.seen_for_generation(&n.node_id, generation).is_none()
+            {
+                up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());
             }
-            if let Some(up) = &up {
-                v["upgrade"] = up.view(
-                    &n,
-                    &default,
-                    latest.as_ref(),
-                    requester.as_ref(),
-                    &snap,
-                    attempts,
-                );
-                // asked in the background (deduplicated per Node): push a refresh once the Node reports its build
-                if let Some(generation) = snap.generation
-                    && !n.local
-                    && up.seen_for_generation(&n.node_id, generation).is_none()
-                {
-                    up.spawn_look_if_idle(svc.store.clone(), n.node_id.clone());
-                }
-            }
-            v
-        })
-        .collect();
+        }
+        items.push(v);
+    }
     json_response(
         200,
         &json!({
             "nodes": items,
+            "archived_count": archived_count,
             "upgrade_default": default,
             "hub_build": up.as_ref().and_then(|u| u.hub().cloned()),
             "hub_version": current_hub_version,
         }),
     )
+}
+
+/// Owner-only merged maintenance & automation log (`node_maintenance_log` + `node_audit`).
+pub async fn maintenance_log(
+    State(svc): State<Arc<NodeService>>,
+    caller: Caller,
+    Query(q): Query<MaintenanceLogQuery>,
+) -> Response {
+    let store = svc.store.clone();
+    let me = caller.me;
+    let node_id = q.node_id.filter(|s| !s.trim().is_empty());
+    let limit = q
+        .limit
+        .unwrap_or(steve_store::nodes::DEFAULT_MAINTENANCE_LOG_LIMIT);
+    let result = blocking(move || {
+        store.read(|c| {
+            let is_owner = crate::api::is_hub_admin_in_db(c, &me)?;
+            if !is_owner {
+                return Ok(None);
+            }
+            let rows = steve_store::nodes::list_maintenance_log(c, node_id.as_deref(), limit)?;
+            let entries: Vec<NodeMaintenanceLogEntry> = rows
+                .into_iter()
+                .map(|r| NodeMaintenanceLogEntry {
+                    id: r.id,
+                    at: r.at,
+                    node_id: r.node_id,
+                    node_name: r.node_name,
+                    actor: r.actor,
+                    category: MaintenanceLogCategory::parse(&r.category),
+                    action: r.action,
+                    target: r.target,
+                    outcome: MaintenanceLogOutcome::parse(&r.outcome),
+                    summary: r.summary,
+                    detail: r.detail,
+                })
+                .collect();
+            Ok(Some(NodeMaintenanceLogResponse { entries }))
+        })
+    })
+    .await;
+    match result {
+        Ok(Some(resp)) => {
+            ::metrics::counter!("steve_hub_node_maintenance_log_reads_total", "outcome" => "ok")
+                .increment(1);
+            Json(resp).into_response()
+        }
+        Ok(None) => {
+            ::metrics::counter!(
+                "steve_hub_node_maintenance_log_reads_total",
+                "outcome" => "forbidden"
+            )
+            .increment(1);
+            err(403, &steve_i18n::t!("hub.nodes.maintenance_owner_only"))
+        }
+        Err(r) => {
+            ::metrics::counter!(
+                "steve_hub_node_maintenance_log_reads_total",
+                "outcome" => "error"
+            )
+            .increment(1);
+            *r
+        }
+    }
 }
 
 pub async fn recheck_file_access(

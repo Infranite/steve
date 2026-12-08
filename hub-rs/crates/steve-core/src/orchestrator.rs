@@ -348,6 +348,10 @@ pub(crate) fn decides_on_result(kind: &str, subject_type: &str, choice: &str) ->
     match kind {
         "accept" => true,
         "approve" => subject_type == "release",
+        "ask" => {
+            subject_type == steve_types::UNPUSHED_COMMITS
+                && choice == steve_types::UnpushedCommitsChoice::Discard.as_str()
+        }
         "fail" => !matches!(choice, "continue" | "look" | "tosteve"),
         _ => false,
     }
@@ -2345,15 +2349,33 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
+        let integration_base: Option<String> = p
+            .as_ref()
+            .and_then(|proj| proj.default_branch.as_deref())
+            .map(|raw| {
+                raw.chars()
+                    .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(steve_types::MAX_GIT_BRANCH_NAME_LEN)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         lines.push(format!(
             "Working directory: {}{}.",
             s.cwd,
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
-                .map(|b| format!(
-                    " (git worktree on branch {b}; commit your work there, do not touch main)"
-                ))
+                .map(|b| match integration_base.as_deref() {
+                    Some(base) => format!(
+                        " (git worktree on branch {b} branched from origin/{base}; commit your work there, do not touch {base})"
+                    ),
+                    None => format!(
+                        " (git worktree on branch {b}; commit your work there, do not touch main)"
+                    ),
+                })
                 .unwrap_or_default()
         ));
         let outputs = if s.device_id == "hub" || s.device_id == "local" {
@@ -4004,6 +4026,7 @@ impl Tx<'_> {
         let s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
+            cycle: item.cycle,
             bot_id: Some(bot.id.clone()),
             harness: choice.harness,
             model: choice.model,
@@ -6379,6 +6402,46 @@ impl Tx<'_> {
                             )
                             .into());
                         }
+                        if !branch.is_empty() {
+                            match self.branch_delivery_guard(&item_row)? {
+                                crate::unpushed_guard::BranchDeliveryGuard::UnpushedWithoutPr(s)
+                                | crate::unpushed_guard::BranchDeliveryGuard::UnpushedAheadOfPr {
+                                    summary: s,
+                                    ..
+                                } => {
+                                    if head_sha.is_empty()
+                                        || !crate::unpushed_guard::sha_matches(
+                                            &s.head_sha,
+                                            &head_sha,
+                                        )
+                                    {
+                                        let card_sha = if head_sha.is_empty() {
+                                            "未知"
+                                        } else {
+                                            crate::unpushed_guard::short_sha(&head_sha)
+                                        };
+                                        return Err(CoreError::Status(
+                                            409,
+                                            format!(
+                                                "分支 {branch} 已有新提交（当前 {}，决策卡记录为 {card_sha}），请重新确认后再放弃",
+                                                crate::unpushed_guard::short_sha(&s.head_sha),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                crate::unpushed_guard::BranchDeliveryGuard::VerificationUnavailable {
+                                    branch,
+                                    reason,
+                                } => {
+                                    return Err(CoreError::Status(
+                                        409,
+                                        format!("无法校验分支 {branch} 当前提交（{reason}），请重试"),
+                                    ));
+                                }
+                                crate::unpushed_guard::BranchDeliveryGuard::NotApplicable
+                                | crate::unpushed_guard::BranchDeliveryGuard::Clear => {}
+                            }
+                        }
                         let line = format!("决定：放弃未推送提交（分支 {branch}）：{reason}");
                         let close_reason = format!("放弃未推送提交：{reason}");
                         let evidence = format!("用户确认放弃未推送提交（分支 {branch}）：{reason}");
@@ -6410,6 +6473,14 @@ impl Tx<'_> {
                 let before = self.item(&i)?;
                 let db = self.db().clone();
                 let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
+                if is_delegated
+                    && let Some(reason) = self.branch_delivery_guard(&before)?.blocked_reason()
+                {
+                    return Err(CoreError::DelegatedRedLineBlocked {
+                        rule_code: "unpushed_branch_without_pr",
+                        reason,
+                    });
+                }
                 let (close_policy, evidence, tl_label) = if is_delegated {
                     (
                         crate::cycle::ClosePolicy::Delegated,

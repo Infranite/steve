@@ -485,6 +485,7 @@ fn build_disk_inspect_request(
                 path: e.path.clone(),
                 repo: String::new(),
                 branch: String::new(),
+                default_branch: None,
             })
             .collect(),
         scratch: scratch
@@ -494,6 +495,7 @@ fn build_disk_inspect_request(
                 path: e.path.clone(),
                 repo: String::new(),
                 branch: String::new(),
+                default_branch: None,
             })
             .collect(),
         skip_sizes: false,
@@ -659,6 +661,7 @@ impl Core {
                 path: String::new(),
                 repo: repo.to_string(),
                 branch: branch.to_string(),
+                default_branch: None,
             }])
             .await
             .ok()?;
@@ -683,6 +686,7 @@ impl Core {
                 path: String::new(),
                 repo: repo.to_string(),
                 branch: branch.to_string(),
+                default_branch: None,
             }])
             .ok()?;
         let m = resp.entries.into_iter().next()?;
@@ -974,6 +978,7 @@ impl Core {
                             path: inspect_path,
                             repo: proj.path.clone(),
                             branch: branch.clone().unwrap_or_default(),
+                            default_branch: t.project_target_branch(&i.workspace_id, &proj.id),
                         },
                         project_id: proj.id.clone(),
                         item: i,

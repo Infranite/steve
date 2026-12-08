@@ -465,6 +465,7 @@ async fn b1_directory_sync_never_merges_peer_into_owner_me_and_opens_proposal() 
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: Some("Owner".into()),
+            work_location: None,
             manager_id: None,
             active: true,
         },
@@ -652,6 +653,7 @@ async fn b9_directory_read_revocation_and_self_context_validation() {
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: None,
+            work_location: None,
             manager_id: None,
             active: true,
         },
@@ -677,6 +679,7 @@ async fn b9_directory_read_revocation_and_self_context_validation() {
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: Some("Lead".into()),
+            work_location: None,
             manager_id: None,
             active: true,
         },

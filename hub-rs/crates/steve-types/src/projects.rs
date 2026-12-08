@@ -272,3 +272,135 @@ pub struct ProposeProjectNodeBindingRequest {
     #[cfg_attr(test, ts(optional = nullable))]
     pub reason: Option<String>,
 }
+
+/// Upper bound on Git branch names accepted as a project integration branch or PR base (Git ref component bound).
+pub const MAX_GIT_BRANCH_NAME_LEN: usize = 255;
+
+/// Typed reason a Git branch name is invalid for project integration or PR targeting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitBranchNameError {
+    Empty,
+    TooLong,
+    InvalidChar,
+    DisallowedPrefix,
+    InvalidSyntax,
+}
+
+impl GitBranchNameError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "branch name must not be empty",
+            Self::TooLong => "branch name exceeds 255 bytes",
+            Self::InvalidChar => "branch name must not contain whitespace or control characters",
+            Self::DisallowedPrefix => "branch name must not start with refs/ or origin/",
+            Self::InvalidSyntax => "branch name is not a valid Git branch name",
+        }
+    }
+}
+
+impl std::fmt::Display for GitBranchNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for GitBranchNameError {}
+
+/// Validate a bare Git branch name (e.g. `"main"`, `"staging"`, `"release/v2"`), rejecting ref prefixes
+/// (`refs/`, `origin/`) and `git check-ref-format` hazards.
+pub fn validate_git_branch_name(name: &str) -> Result<(), GitBranchNameError> {
+    if name.is_empty() {
+        return Err(GitBranchNameError::Empty);
+    }
+    if name.len() > MAX_GIT_BRANCH_NAME_LEN {
+        return Err(GitBranchNameError::TooLong);
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GitBranchNameError::InvalidChar);
+    }
+    if name.starts_with("refs/") || name.starts_with("origin/") {
+        return Err(GitBranchNameError::DisallowedPrefix);
+    }
+    if matches!(name, "HEAD" | "@")
+        || name.starts_with(['-', '/', '.'])
+        || name.ends_with(['/', '.'])
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains('\\')
+        || name.contains("@{")
+        || name
+            .chars()
+            .any(|c| matches!(c, ':' | '?' | '*' | '[' | '~' | '^'))
+    {
+        return Err(GitBranchNameError::InvalidSyntax);
+    }
+    for segment in name.split('/') {
+        if segment.is_empty()
+            || matches!(segment, "." | "..")
+            || segment.starts_with('.')
+            || segment.ends_with(".lock")
+        {
+            return Err(GitBranchNameError::InvalidSyntax);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_git_branch_name_accepts_valid_and_rejects_invalid_names() {
+        for ok in ["main", "staging", "release/v2", "feat_foo-1.2", "v2/next"] {
+            assert_eq!(validate_git_branch_name(ok), Ok(()), "{ok} should pass");
+        }
+        assert_eq!(validate_git_branch_name(""), Err(GitBranchNameError::Empty));
+        assert_eq!(
+            validate_git_branch_name(&"a".repeat(MAX_GIT_BRANCH_NAME_LEN + 1)),
+            Err(GitBranchNameError::TooLong)
+        );
+        for bad_char in [" main", "main ", "a b", "a\tb", "a\nb"] {
+            assert_eq!(
+                validate_git_branch_name(bad_char),
+                Err(GitBranchNameError::InvalidChar),
+                "{bad_char:?}"
+            );
+        }
+        for bad_prefix in ["refs/heads/main", "origin/main", "origin/staging"] {
+            assert_eq!(
+                validate_git_branch_name(bad_prefix),
+                Err(GitBranchNameError::DisallowedPrefix),
+                "{bad_prefix}"
+            );
+        }
+        for bad_syntax in [
+            "-dash",
+            "HEAD",
+            "@",
+            "a..b",
+            "a//b",
+            "a\\b",
+            "a@{0}",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a~1",
+            "a^1",
+            "a/.hidden",
+            "a/b.lock/c",
+            "branch.lock",
+            "a/",
+            "/a",
+            "a.",
+        ] {
+            assert_eq!(
+                validate_git_branch_name(bad_syntax),
+                Err(GitBranchNameError::InvalidSyntax),
+                "{bad_syntax}"
+            );
+        }
+    }
+}

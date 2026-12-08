@@ -78,6 +78,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
             model: None,
             reasoning_effort: Default::default(),
             cwd: ".".into(),
+            cycle: 1,
             title: "accounting".into(),
             token: "test".into(),
         })

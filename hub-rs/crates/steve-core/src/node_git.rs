@@ -135,6 +135,8 @@ pub(crate) struct Want {
     pub frozen: Option<String>,
     /// The item's branch, for whether there is anything to release.
     pub branch: Option<String>,
+    /// Project's configured or GitHub-synced target integration branch, if known.
+    pub default_branch: Option<String>,
 }
 
 /// Maximum commits fetched inside [`na::GitRead::BranchUnpushed`] for decision card formatting.
@@ -158,7 +160,18 @@ pub(crate) struct BranchUnpushedFacts {
 }
 
 pub(crate) type BranchUnpushedResult = std::result::Result<BranchUnpushedFacts, String>;
-pub(crate) type BranchUnpushedSlots = HashMap<String, (String, BranchUnpushedResult)>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct BranchUnpushedSlot {
+    pub project_id: Option<String>,
+    pub branch: String,
+    pub default_branch: Option<String>,
+    pub result: BranchUnpushedResult,
+    pub fresh: bool,
+    pub taken_in: u64,
+}
+
+pub(crate) type BranchUnpushedSlots = HashMap<String, BranchUnpushedSlot>;
 
 /// What a gathering found in a git workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -271,6 +284,7 @@ async fn fetch_branch_unpushed_for_project(
     port: &dyn NodeGit,
     project_id: &str,
     branch: &str,
+    default_branch: Option<String>,
 ) -> BranchUnpushedResult {
     let ask = Ask {
         refs: vec![],
@@ -279,6 +293,7 @@ async fn fetch_branch_unpushed_for_project(
         reads: vec![na::GitRead::BranchUnpushed {
             branch: branch.to_string(),
             max_commits: UNPUSHED_CARD_MAX_COMMITS,
+            default_branch,
         }],
         heads_only: true,
     };
@@ -291,20 +306,15 @@ async fn fetch_branch_unpushed_for_project(
 /// Gathers `want` for `item` through `port`.
 pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gathered {
     let mut refs = vec!["main".to_string()];
-    let mut reads = vec![na::GitRead::Fingerprint];
     if let Some(b) = &want.branch {
         refs.push(format!("refs/heads/{b}"));
-        reads.push(na::GitRead::BranchUnpushed {
-            branch: b.clone(),
-            max_commits: UNPUSHED_CARD_MAX_COMMITS,
-        });
     }
     let f = match port
         .facts(
             item,
             Ask {
                 refs,
-                reads,
+                reads: vec![na::GitRead::Fingerprint],
                 ..Default::default()
             },
         )
@@ -315,10 +325,26 @@ pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gather
         Err(e) if e.code == na::Code::Invalid => return Ok(None),
         Err(e) => return Err(e.safe_detail),
     };
-    let branch_unpushed = want
-        .branch
-        .as_deref()
-        .map(|b| parse_branch_unpushed_answer(b, &f));
+    let branch_unpushed = match want.branch.as_deref() {
+        Some(b) => {
+            let ask = Ask {
+                refs: vec![],
+                ranges: vec![],
+                fetch: false,
+                reads: vec![na::GitRead::BranchUnpushed {
+                    branch: b.to_string(),
+                    max_commits: UNPUSHED_CARD_MAX_COMMITS,
+                    default_branch: want.default_branch.clone(),
+                }],
+                heads_only: true,
+            };
+            Some(match port.facts(item, ask).await {
+                Ok(buf) => parse_branch_unpushed_answer(b, &buf),
+                Err(e) => Err(e.safe_detail),
+            })
+        }
+        None => None,
+    };
     let Some((tree, own)) = f.reads.iter().find_map(|r| match &r.answer {
         na::GitAnswer::Fingerprint { tree, own } => Some((tree, own)),
         _ => None,
@@ -558,6 +584,14 @@ impl Drop for GitBeforeGuard {
     }
 }
 
+struct ProjectBranchFetch {
+    port: Arc<dyn NodeGit>,
+    project_id: String,
+    branch: String,
+    default_branch: Option<String>,
+    deadline: Duration,
+}
+
 impl Core {
     /// Wires the Hub's way to items' Nodes in (once).
     pub fn set_node_git(&self, g: Arc<dyn NodeGit>) {
@@ -606,24 +640,36 @@ impl Core {
             guard.disarm();
         }
         if need_project_fallback {
-            let Some((proj_port, project_id, branch, deadline)) =
-                self.prepare_branch_unpushed_for_project(item)
-            else {
+            let Some(fetch) = self.prepare_branch_unpushed_for_project(item) else {
                 return;
             };
-            let proj_for_rpc = project_id.clone();
-            let branch_for_rpc = branch.clone();
+            let port = fetch.port;
+            let proj_for_rpc = fetch.project_id.clone();
+            let branch_for_rpc = fetch.branch.clone();
+            let default_for_rpc = fetch.default_branch.clone();
+            let deadline = fetch.deadline;
             let Some(res) = block_on(async move {
                 tokio::time::timeout(
                     deadline,
-                    fetch_branch_unpushed_for_project(&*proj_port, &proj_for_rpc, &branch_for_rpc),
+                    fetch_branch_unpushed_for_project(
+                        &*port,
+                        &proj_for_rpc,
+                        &branch_for_rpc,
+                        default_for_rpc,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| Err("timed out".into()))
             }) else {
                 return;
             };
-            self.finish_branch_unpushed_for_project(item, branch, res);
+            self.finish_branch_unpushed_for_project(
+                item,
+                fetch.project_id,
+                fetch.branch,
+                fetch.default_branch,
+                res,
+            );
         }
     }
 
@@ -679,28 +725,37 @@ impl Core {
         if need_project_fallback {
             let core = self.clone();
             let item_owned = item.to_string();
-            let Some((port, project_id, branch, deadline)) =
-                tokio::task::spawn_blocking(move || {
-                    core.prepare_branch_unpushed_for_project(&item_owned)
-                })
-                .await
-                .ok()
-                .flatten()
-            else {
+            let Some(fetch) = tokio::task::spawn_blocking(move || {
+                core.prepare_branch_unpushed_for_project(&item_owned)
+            })
+            .await
+            .ok()
+            .flatten() else {
                 return;
             };
             need_project_fallback = false;
             let _ = need_project_fallback;
             let res = tokio::time::timeout(
-                deadline,
-                fetch_branch_unpushed_for_project(&*port, &project_id, &branch),
+                fetch.deadline,
+                fetch_branch_unpushed_for_project(
+                    &*fetch.port,
+                    &fetch.project_id,
+                    &fetch.branch,
+                    fetch.default_branch.clone(),
+                ),
             )
             .await
             .unwrap_or_else(|_| Err("timed out".into()));
             let core = self.clone();
             let item_owned = item.to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                core.finish_branch_unpushed_for_project(&item_owned, branch, res);
+                core.finish_branch_unpushed_for_project(
+                    &item_owned,
+                    fetch.project_id,
+                    fetch.branch,
+                    fetch.default_branch,
+                    res,
+                );
             })
             .await;
         }
@@ -844,10 +899,7 @@ impl Core {
         }
     }
 
-    fn prepare_branch_unpushed_for_project(
-        &self,
-        item: &str,
-    ) -> Option<(Arc<dyn NodeGit>, String, String, Duration)> {
+    fn prepare_branch_unpushed_for_project(&self, item: &str) -> Option<ProjectBranchFetch> {
         let port = self.node_git()?;
         let deadline = self.git_gather_timeout();
         let t = self.tx();
@@ -861,21 +913,43 @@ impl Core {
         if p.kind != "git" {
             return None;
         }
-        Some((port, p.id, branch.to_string(), deadline))
+        let default_branch = t.project_target_branch(&i.workspace_id, &p.id);
+        Some(ProjectBranchFetch {
+            port,
+            project_id: p.id,
+            branch: branch.to_string(),
+            default_branch,
+            deadline,
+        })
     }
 
     fn finish_branch_unpushed_for_project(
         &self,
         item: &str,
+        project_id: String,
         branch: String,
+        default_branch: Option<String>,
         res: BranchUnpushedResult,
     ) {
         let mut t = self.tx();
-        if let Some(slot) = t.st.git.get_mut(item) {
+        if let Some(slot) = t.st.git.get_mut(item)
+            && !matches!(slot.last, Some((_, Ok(None))))
+        {
             slot.last = None;
             slot.fresh = false;
+            slot.taken_in = 0;
         }
-        t.st.branch_unpushed.insert(item.into(), (branch, res));
+        t.st.branch_unpushed.insert(
+            item.into(),
+            BranchUnpushedSlot {
+                project_id: Some(project_id),
+                branch,
+                default_branch,
+                result: res,
+                fresh: true,
+                taken_in: 0,
+            },
+        );
     }
 
     fn finish_git_before(&self, item: &str, ask: u64, want: Want, got: Gathered) {
@@ -886,12 +960,10 @@ impl Core {
         }
         /* only the newest ask makes them fresh; a gathering of an older one still running stays */
         if s.asked == ask {
-            if matches!(got, Ok(Some(ref seen)) if seen.branch_unpushed.is_some()) {
-                t.st.branch_unpushed.remove(item);
-            }
-            let s = t.st.git.entry(item.into()).or_default();
             s.last = Some((want, got));
             s.fresh = true;
+            s.taken_in = 0;
+            t.st.branch_unpushed.remove(item);
         }
     }
 
@@ -917,6 +989,8 @@ impl Core {
         }
         s.last = Some((want, got));
         s.fresh = true;
+        s.taken_in = 0;
+        t.st.branch_unpushed.remove(item);
         match t.db().item(item) {
             Ok(Some(i)) if i.phase == CLOSING => {
                 if let Err(e) = t.evaluate_cycle_close(item) {
@@ -942,10 +1016,15 @@ impl Tx<'_> {
             .clone()
             .filter(|c| i.phase == CLOSING && c.kind == CloseKind::Complete)
             .and_then(|c| c.fingerprint);
+        let default_branch = i
+            .project_id
+            .as_deref()
+            .and_then(|pid| self.project_target_branch(&i.workspace_id, pid));
         Want {
             cwd: i.cwd.clone().filter(|c| !c.is_empty()),
             frozen,
             branch: i.branch.clone().filter(|b| !b.is_empty()),
+            default_branch,
         }
     }
 
@@ -954,6 +1033,7 @@ impl Tx<'_> {
     pub(crate) fn git_invalidate(&mut self, item: &str) {
         if let Some(s) = self.st.git.get_mut(item) {
             s.fresh = false;
+            s.taken_in = 0;
             if s.running.is_some() {
                 s.asked += 1;
             }
@@ -961,39 +1041,56 @@ impl Tx<'_> {
         self.st.branch_unpushed.remove(item);
     }
 
-    pub(crate) fn branch_unpushed_seen<'a>(
-        &'a self,
+    pub(crate) fn branch_unpushed_seen(
+        &mut self,
         item: &Item,
-        seen: Option<&'a Seen>,
-    ) -> Option<std::result::Result<&'a BranchUnpushedFacts, &'a str>> {
-        let want_branch = item
-            .branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty());
-        if let Some(res) = seen.and_then(|s| s.branch_unpushed.as_ref())
-            && seen.and_then(|s| s.want.branch.as_deref()) == want_branch
-        {
-            return Some(res.as_ref().map_err(String::as_str));
+        seen: Option<&Seen>,
+    ) -> Option<BranchUnpushedResult> {
+        let want = self.git_want(item);
+        let want_branch = want.branch.as_deref()?;
+        let seq = self.st.tx_seq;
+        if let Some(s) = seen {
+            if s.want.branch.as_deref() == Some(want_branch)
+                && s.want.cwd == want.cwd
+                && s.want.default_branch == want.default_branch
+                && let Some(res) = s.branch_unpushed.as_ref()
+            {
+                return Some(res.clone());
+            }
+            return None;
         }
-        if let Some(slot) = self.st.git.get(&item.id)
-            && let Some((want, got)) = &slot.last
-            && want.branch.as_deref() == want_branch
+        if let Some(slot) = self.st.git.get_mut(&item.id)
+            && let Some((last_want, got)) = &slot.last
+            && last_want.branch.as_deref() == Some(want_branch)
+            && last_want.cwd == want.cwd
+            && last_want.default_branch == want.default_branch
+            && (slot.fresh || slot.taken_in == seq)
         {
             match got {
                 Ok(Some(s)) => {
                     if let Some(res) = s.branch_unpushed.as_ref() {
-                        return Some(res.as_ref().map_err(String::as_str));
+                        slot.fresh = false;
+                        slot.taken_in = seq;
+                        return Some(res.clone());
                     }
                 }
-                Err(e) => return Some(Err(e.as_str())),
+                Err(e) => {
+                    slot.fresh = false;
+                    slot.taken_in = seq;
+                    return Some(Err(e.clone()));
+                }
                 Ok(None) => {}
             }
         }
-        if let Some((b, res)) = self.st.branch_unpushed.get(&item.id)
-            && Some(b.as_str()) == want_branch
+        if let Some(slot) = self.st.branch_unpushed.get_mut(&item.id)
+            && slot.project_id.as_deref() == item.project_id.as_deref()
+            && slot.branch == want_branch
+            && slot.default_branch == want.default_branch
+            && (slot.fresh || slot.taken_in == seq)
         {
-            return Some(res.as_ref().map_err(String::as_str));
+            slot.fresh = false;
+            slot.taken_in = seq;
+            return Some(slot.result.clone());
         }
         None
     }

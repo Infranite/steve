@@ -1572,6 +1572,7 @@ mod tests {
                     parent_id: None,
                 }],
                 title: Some("Engineer".to_owned()),
+                work_location: None,
                 manager_id: None,
                 active: true,
             },
