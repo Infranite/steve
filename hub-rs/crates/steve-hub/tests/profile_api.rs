@@ -258,7 +258,7 @@ fn ensure_owner_channel_and_space(
                     membership_verified_conn: Some(&conn_id),
                     has_external: false,
                     disclosure: "all",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -1334,9 +1334,10 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
     assert_eq!(st, 200, "refresh: {res}");
     let p = &res["profile"];
 
-    // Neither unattributed channel outbound nor Bob's explicit-from mail counts for owner.
+    // Neither unattributed channel outbound nor Bob's explicit-from mail counts for owner
+    // (the 20 seeded past weekdays must be excluded, leaving at most today's `user.create` audit day).
     assert_eq!(p["online_hours"]["status"], json!("not_enough_data"));
-    assert_eq!(p["online_hours"]["sample_days"], json!(0));
+    assert_eq!(p["online_hours"]["sample_days"], json!(1));
 
     let focus_titles: Vec<&str> = p["current_focus"]
         .as_array()
@@ -1361,7 +1362,7 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
         "{focus_titles:?}"
     );
 
-    let result_titles: Vec<&str> = p["recent_results"]["value"]["items"]
+    let result_titles: Vec<&str> = p["recent_results"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1507,17 +1508,20 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
         )
         .await;
     assert_eq!(st_ref, 200, "refresh: {res_ref}");
-    let utc_start = res_ref["profile"]["online_hours"]["value"]["weekdays"]["start_minute"]
+    let utc_start = res_ref["profile"]["online_hours"]["windows"]["weekdays"]["start_minute"]
         .as_u64()
         .expect("utc start_minute");
     assert!(
         utc_start <= 300,
         "expected UTC start <= 300, got {utc_start}"
     );
-    let initial_tz = res_ref["profile"]["time_zone"].as_str().unwrap().to_owned();
+    let initial_tz = res_ref["profile"]["timezone"]["iana"]
+        .as_str()
+        .expect("initial timezone")
+        .to_owned();
     assert_eq!(initial_tz, "UTC");
 
-    // Case-insensitive duplicate `languages.code` alongside valid `timezone` must fail atomically (400).
+    // Case-insensitive duplicate `languages.shares[].code` alongside valid `timezone` must fail atomically (400).
     let (st_bad, res_bad) = env
         .call(
             "PATCH",
@@ -1525,7 +1529,7 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
             Some(json!({
                 "timezone": "America/New_York",
                 "languages": {
-                    "value": [
+                    "shares": [
                         { "code": "en", "share_pct": 60, "message_count": 60 },
                         { "code": "EN", "share_pct": 40, "message_count": 40 }
                     ]
@@ -1541,7 +1545,7 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
     let (st_check, view_after_bad) = env.call("GET", "/api/me/profile", None).await;
     assert_eq!(st_check, 200);
     assert_eq!(
-        view_after_bad["time_zone"].as_str().unwrap(),
+        view_after_bad["timezone"]["iana"].as_str().unwrap(),
         initial_tz,
         "timezone must NOT persist when languages validation fails"
     );
@@ -1555,8 +1559,8 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
         )
         .await;
     assert_eq!(st_ok, 200, "timezone update: {view_ok}");
-    assert_eq!(view_ok["time_zone"], json!("Asia/Tokyo"));
-    let tokyo_start = view_ok["online_hours"]["value"]["weekdays"]["start_minute"]
+    assert_eq!(view_ok["timezone"]["iana"], json!("Asia/Tokyo"));
+    let tokyo_start = view_ok["online_hours"]["windows"]["weekdays"]["start_minute"]
         .as_u64()
         .expect("tokyo start_minute");
     assert!(
