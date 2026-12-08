@@ -345,6 +345,24 @@ let focusNoticeId: string | null = null, focusNoticeSeq = 0
 let consumedHighlightSeq = 0, consumedSectionScrollSeq = 0, consumedRowScrollSeq = 0
 const listeners = new Set<() => void>()
 const bump = () => listeners.forEach((f) => f())
+const isXlNow = () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1280px)").matches
+let railOpenedWide = isXlNow()
+if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+  const xlMq = window.matchMedia("(min-width: 1280px)")
+  xlMq.addEventListener("change", (e) => {
+    if (e.matches) {
+      railOpenedWide = true
+    } else {
+      if (railOpen && railOpenedWide) {
+        railOpen = false
+        noticesOpenRequested = false
+        focusNoticeId = null
+        bump()
+      }
+      railOpenedWide = false
+    }
+  })
+}
 export function useRail() {
   const [, f] = useState(0)
   useEffect(() => { const h = () => f((x) => x + 1); listeners.add(h); return () => { listeners.delete(h) } }, [])
@@ -358,7 +376,7 @@ export function useWide() {
 }
 /** desktop: show or hide the rail (remembered); narrow screens: open the sheet */
 export function toggleRail() {
-  if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; if (!railOpen) { noticesOpenRequested = false; focusNoticeId = null } localStorage.setItem(RAIL, railOpen ? "1" : "0") } else { sheetOpen = !sheetOpen; if (!sheetOpen) { noticesOpenRequested = false; focusNoticeId = null } }
+  if (wide()) { if (historyOpen) { historyOpen = false; railOpen = true } else railOpen = !railOpen; if (railOpen) railOpenedWide = isXlNow(); if (!railOpen) { noticesOpenRequested = false; focusNoticeId = null } localStorage.setItem(RAIL, railOpen ? "1" : "0") } else { sheetOpen = !sheetOpen; if (!sheetOpen) { noticesOpenRequested = false; focusNoticeId = null } }
   bump()
 }
 export function setRailSheetOpen(open: boolean) {
@@ -376,6 +394,7 @@ export function openRail() {
   if (wide()) {
     historyOpen = false
     railOpen = true
+    railOpenedWide = isXlNow()
     try {
       localStorage.setItem(RAIL, "1")
     } catch {

@@ -466,7 +466,9 @@ impl TodoCall<'_> {
         }
         let (change, next) = m.store.write(|tx| {
             self.mine(tx, &a.todo)?;
-            crate::api::set_todo_state(tx, ws, run, writer, &a.todo, &state, None, now)
+            crate::api::set_todo_state(
+                tx, ws, run, writer, &a.todo, &state, None, None, "agent", now,
+            )
         })?;
         let next = next.as_deref().map(|id| self.shown(id)).transpose()?;
         Ok(

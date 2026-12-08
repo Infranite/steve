@@ -18,7 +18,10 @@ export type Todo = {
   kind: "todo" | "goal"; parent: { id: string; text: string | null } | null; target_date: string | null
   remind_at: number | null; snooze_until: number | null; block_event: string | null
   pri: number; star: boolean; recur: string | null; progress: Progress | null
-  sources: { conv: string; message: string; name: string | null; href: string | null; excerpt: string | null }[]
+  sources: {
+    conv: string; message: string; name: string | null; href: string | null; excerpt: string | null
+    account?: { id: string; label: string; adapter: string } | null
+  }[]
   people: { id: string; name: string | null }[]
 }
 /** the send key (`client_id`) of the item a todo is handed to: the same while the todo is unchanged, so the Hub answers

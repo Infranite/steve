@@ -392,6 +392,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/188.sql"),
     // 189: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
     include_str!("../migrations/189.sql"),
+    // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    include_str!("../migrations/190.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
