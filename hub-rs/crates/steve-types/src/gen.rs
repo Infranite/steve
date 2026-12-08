@@ -432,6 +432,8 @@ fn bindings_match() {
         ThreadCancelledChoice,
         ThreadCancelledRoute,
         ThreadSupplementSummary,
+        ThreadRouteAction,
+        ThreadRouteActionResponse,
         ChangeRequestStage,
         ReviewSeverity,
         PriorItemStatus,

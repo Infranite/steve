@@ -2265,6 +2265,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Session diagnostics reporting that a harness auto-mode classifier returned no safety verdict. Labels: severity (warning, error).",
     ),
     MetricSpec::counter(
+        "steve_session_stale_cycle_total",
+        Count,
+        "Session message/wake attempts targeting an earlier cycle's ended session. Labels: path (session_message, queued_send_now, send_to_session), action (rerouted, refused).",
+    ),
+    MetricSpec::counter(
         "steve_session_steve_tools_missing_total",
         Count,
         "Attempts whose harness never listed Steve's tools (a Node diagnostic).",
@@ -2408,6 +2413,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_research_unavailable_total",
         Count,
         "Inline research routes that failed explicitly because no researcher runtime was mounted.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_route_override_total",
+        Count,
+        "Owner overrides/actions on routed replies and cards. Label: action (undo_reopen, cancelled_reopen, cancelled_create_new, reroute_inline, reroute_item, reroute_supplement, offer_dismiss).",
     ),
     MetricSpec::counter(
         "steve_thread_route_ref_rejected_total",

@@ -24,7 +24,7 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -109,7 +109,7 @@ export type Offer = ThreadOffer
 /** a key moment of an item made from the conversation, posted back to it (§5.2) */
 export type Update = { kind: "ask" | "reply" | "deliver" | "done" | "drop" | "fail"; item: string; text?: string; decision?: string; full?: boolean; ref?: string }
 /** what Steve did for one message (hub meta.steps): routing, the reasoning behind a direct answer, a research run, tools; times in ms */
-export type Steps = { route?: { kind: string; modelKind?: string; guard?: string | null; confidence?: number; title: string; bot: string; project: string | null; tags: string[]; newTags: string[]; why: string; model: string | null; fallback: boolean; ms: number; picked?: string }; answer?: { thought: string; model: string | null; ms: number; failed: boolean }
+export type Steps = { route?: { kind: string; modelKind?: string; guard?: string | null; confidence?: number; title?: string; bot?: string; project?: string | null; tags?: string[]; newTags?: string[]; why?: string; model?: string | null; fallback?: boolean; ms?: number; picked?: string }; answer?: { thought: string; model: string | null; ms: number; failed: boolean }
   research?: { run: string; model: string | null; ms: number; turns: number; tools: number; stopped?: "user" | "budget" | "violation" | "restart" | "failed" }
   plan?: ThreadPlanEntry[]
   thoughts?: ThreadLiveThought[]
@@ -1468,6 +1468,9 @@ export async function reroute(m: Msg, to: string) {
   if (!m.id) return
   const r = await call(api.reroute(m.id, to))
   if (r) toast(to === "inline" ? t("core:toast.answerHere") : r.item ? t(to.startsWith("item:") ? "core:toast.sentTo" : "core:toast.madeItem", { id: r.item.id }) : t("core:toast.changed"))
+}
+export async function runThreadRouteAction(msgId: string, itemId: string, action: ThreadRouteAction): Promise<ThreadRouteActionResponse | undefined> {
+  return call(api.threadRouteAction(msgId, itemId, action))
 }
 /** 做成事项 on an answer: the old promote when it is a chat answer, else a correction to an item */
 export function makeItem(m: Msg) { if (m.chat) void promote(m); else void reroute(m, "item") }
