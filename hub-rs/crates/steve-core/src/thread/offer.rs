@@ -1365,6 +1365,7 @@ impl Core {
                 Some(&item.id),
                 &json!({
                     "origin": origin,
+                    "reply_to": msg_id,
                     "card_only": true,
                 }),
             )?;
