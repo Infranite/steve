@@ -110,6 +110,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::counter(
+        "steve_attention_candidates_total",
+        Count,
+        "Attention candidates processed through the shared intake gate. Labels: connection, type, kind (owner_todo, item_candidate, fyi), outcome (created, deduped, capped, recorded).",
+    ),
     MetricSpec::gauge(
         "steve_attention_rows",
         Count,
@@ -122,9 +127,19 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Latency of GET /api/me/attention/since.",
     ),
     MetricSpec::counter(
+        "steve_attention_upstream_sync_total",
+        Count,
+        "Upstream completion/cancellation sync updates applied to inferred owner to-dos. Labels: state (done, cancelled, detached).",
+    ),
+    MetricSpec::counter(
         "steve_auto_accept_blocked_total",
         Count,
         "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
+    MetricSpec::counter(
+        "steve_auto_output_acted_total",
+        Count,
+        "Automated producer outputs acted on by the owner. Labels: producer (digest, schedule, flow, module).",
     ),
     MetricSpec::counter(
         "steve_auto_output_total",
@@ -2438,17 +2453,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_todo_closed_total",
         Count,
-        "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+        "Personal todos transitioned to done or dropped. Labels: by (you, agent, source), state (done, dropped).",
     ),
     MetricSpec::counter(
         "steve_todo_created_total",
         Count,
-        "Todos and goals created. Labels: assignee (owner, steve), origin (steve, you, agent, other), source_kind.",
+        "Todos and goals created. Labels: assignee (owner, steve), origin (requested, inferred, derived), source_kind (owner, agent, derived, chat, mail, github, flow).",
     ),
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",
         Count,
-        "Inferred todos dismissed with reason not_mine. Labels: source_kind (chat, mail, calendar, other).",
+        "Inferred todos dropped or removed before completion. Labels: source_kind (chat, mail, github, flow).",
     ),
     MetricSpec::counter(
         "steve_tool_journal_resets_total",

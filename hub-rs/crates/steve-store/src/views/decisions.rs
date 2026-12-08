@@ -1,5 +1,7 @@
 //! Decision views. Hot: `status = 'open'`.
-use sea_query::{Alias, Expr, ExprTrait, IntoColumnRef, JoinType, Order, Query, SelectStatement};
+use sea_query::{
+    Alias, Expr, ExprTrait, Func, IntoColumnRef, JoinType, Order, Query, SelectStatement,
+};
 use steve_types::{
     DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, FoldReason, Millis, RawJson, Said,
 };
@@ -97,7 +99,8 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | "agents_proposal"
         | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
         | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
-        steve_types::GOAL_PROPOSAL_SUBJECT_TYPE => d.kind == "propose",
+        steve_types::GOAL_PROPOSAL_SUBJECT_TYPE
+        | steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE => d.kind == "propose",
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
@@ -215,7 +218,10 @@ fn select() -> SelectStatement {
     .column((D::Table, D::WaitDeadline))
     .column((D::Table, D::WaitOnTimeout))
     .column((D::Table, D::ResolvedBy))
-    .column((Alias::new("gp"), Alias::new("owner")))
+    .expr(Func::coalesce([
+        Expr::col((Alias::new("gp"), Alias::new("owner"))),
+        Expr::col((Alias::new("atr"), Alias::new("owner"))),
+    ]))
     .from(D::Table)
     .join_as(
         JoinType::LeftJoin,
@@ -242,6 +248,13 @@ fn select() -> SelectStatement {
         Alias::new("gp"),
         Expr::cust("gp.id = decisions.subject_id AND gp.workspace_id = decisions.workspace_id")
             .and(d(D::SubjectType).eq(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE)),
+    )
+    .join_as(
+        JoinType::LeftJoin,
+        Alias::new("attention_type_reviews"),
+        Alias::new("atr"),
+        Expr::cust("atr.id = decisions.subject_id AND atr.workspace_id = decisions.workspace_id")
+            .and(d(D::SubjectType).eq(steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE)),
     );
     decision_chat::join_source(&mut q);
     q

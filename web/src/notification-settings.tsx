@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { useT } from "@/i18n"
+import { attentionSpecText } from "@/i18n/decision"
+import { attentionApi } from "@/api/attention"
 import { notificationsApi, minuteTime, timeMinute, validQuiet, type NotificationPolicy, type NotificationTarget, type NotificationsClient } from "@/api/notifications"
+import type { AttentionSourceSettingView } from "@/gen"
 import { errText } from "@/api/flow"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/affect/switch-clean"
@@ -50,6 +53,7 @@ export function NotificationSettingsPane({ workspace }: { workspace: string }) {
         {targets.loading ? <p role="status">{t("manage:notify.routesLoading")}</p> : targets.error ? failed(targets.error, () => void targets.reload(), t("manage:notify.routesFailed")) : null}
       </div>
     </Section>
+    <AttentionSourcesSection workspace={workspace} />
     <Panel data-notify-links>
       <Row
         icon={<Tile I={MessagesSquareIcon} />}
@@ -147,4 +151,109 @@ function PolicyForm({ client, initial, party, name, targets, targetsKnown }: { c
       <span role="status" className="text-sm text-muted-foreground" data-notify-save-status>{success ? t("common:state.saved") : t(saved.enabled ? "manage:notify.savedEnabled" : "manage:notify.savedDisabled")}</span>
     </div>
   </form>
+}
+
+function AttentionSourcesSection({ workspace }: { workspace: string }) {
+  const t = useT()
+  const [sources, setSources] = useState<AttentionSourceSettingView[] | null>(null)
+  const [busy, setBusy] = useState<Set<string>>(() => new Set())
+  const [error, setError] = useState<string | null>(null)
+  const [client] = useState(() => attentionApi.forWorkspace(workspace))
+
+  useEffect(() => {
+    let alive = true
+    client.sources().then(
+      (rows) => { if (alive) setSources(Array.isArray(rows) ? rows : []) },
+      () => { if (alive) setSources([]) },
+    )
+    return () => { alive = false }
+  }, [client])
+
+  if (!sources || sources.length === 0) return null
+
+  const update = async (
+    sourceId: string,
+    candidateType: string,
+    patch: { enabled?: boolean; complete_upstream?: boolean },
+  ) => {
+    const key = `${sourceId}:${candidateType}`
+    if (busy.has(key)) return
+    setBusy((prev) => new Set(prev).add(key))
+    setError(null)
+    try {
+      const updated = await client.updateSourceType(sourceId, candidateType, patch)
+      setSources((prev) => prev ? prev.map((s) => (s.source_id === sourceId ? updated : s)) : prev)
+    } catch (e) {
+      setError(errText(e))
+    } finally {
+      setBusy((prev) => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
+    }
+  }
+
+  return (
+    <Section label={t("manage:notify.attentionSourcesTitle")}>
+      <div className="flex min-w-0 flex-col gap-3" data-attention-sources>
+        <p className="type-footnote text-muted-foreground">{t("manage:notify.attentionSourcesSub")}</p>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {sources.map((src) => {
+          const sourceLabel = attentionSpecText("attentionSourceLabels", src.source_id, src.source_label)
+          return (
+          <div key={src.source_id} className="flex min-w-0 flex-col gap-1.5" data-attention-source={src.source_id}>
+            <div className="flex items-center justify-between px-1">
+              <span className="type-callout font-medium text-foreground">{sourceLabel}</span>
+              {src.supports_state_sync && (
+                <span className="type-footnote text-muted-foreground">{t("manage:notify.attentionStateSync")}</span>
+              )}
+            </div>
+            <Panel>
+              {src.candidate_types.map((ct) => {
+                const key = `${src.source_id}:${ct.id}`
+                const pending = busy.has(key)
+                const ctLabel = attentionSpecText("attentionTypeLabels", ct.id, ct.label)
+                const ctDesc = ct.description ? attentionSpecText("attentionTypeDescs", ct.id, ct.description) : ""
+                const rateText = ct.total_count > 0
+                  ? t("manage:notify.attentionActRate", {
+                      acted: Number(ct.acted_count),
+                      total: Number(ct.total_count),
+                      pct: Number(ct.act_rate_pct ?? 0),
+                    })
+                  : null
+                const sub = [ctDesc, rateText].filter(Boolean).join(" · ")
+                return (
+                  <div key={ct.id} className="flex flex-col" data-attention-type={key}>
+                    <Row title={ctLabel} sub={sub || undefined}>
+                      <Switch
+                        aria-label={`${sourceLabel} ${ctLabel}`}
+                        data-attention-type-enabled={key}
+                        disabled={pending}
+                        checked={ct.enabled}
+                        onChange={(e) => void update(src.source_id, ct.id, { enabled: e.currentTarget.checked })}
+                      />
+                    </Row>
+                    {src.supports_complete_upstream && ct.enabled && (
+                      <div className="border-t border-border/50 px-4 py-2 pl-8">
+                        <Switch
+                          label={t("manage:notify.attentionWriteBack")}
+                          description={t("manage:notify.attentionWriteBackSub", { source: sourceLabel })}
+                          data-attention-type-writeback={key}
+                          disabled={pending}
+                          checked={ct.complete_upstream}
+                          onChange={(e) => void update(src.source_id, ct.id, { complete_upstream: e.currentTarget.checked })}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </Panel>
+          </div>
+          )
+        })}
+      </div>
+    </Section>
+  )
 }

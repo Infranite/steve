@@ -34,9 +34,8 @@ fn add<'a>(
                 ws: WS,
                 owner,
                 text,
-                source: "you",
                 writer: owner,
-                ..Default::default()
+                ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
             };
             f(&mut t);
             todo::create(tx, &t, NOW)
@@ -52,9 +51,8 @@ fn refused<'a>(e: &TestEnv, owner: &'a str, f: impl FnOnce(&mut todo::NewTodo<'a
                 ws: WS,
                 owner,
                 text: "x",
-                source: "you",
                 writer: owner,
-                ..Default::default()
+                ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
             };
             f(&mut t);
             todo::create(tx, &t, NOW)
@@ -169,7 +167,11 @@ fn fields_are_checked_as_a_whole() {
     // a message's deadline still needs its words; a hand-set day does not
     assert!(
         refused(&e, ME, |t| {
-            t.source = "steve";
+            t.origin = steve_types::TodoOrigin::inferred(steve_types::SourceRef::FlowSource {
+                connection_id: None,
+                source: "digest".into(),
+                scope_ext_id: Some("space:s1".into()),
+            });
             t.due_date = Some("2027-02-01");
         })
         .contains("source words")
@@ -576,7 +578,14 @@ fn agent_tools_act_for_the_sessions_person_only_and_are_undoable() {
     )
     .unwrap();
     let id = added["todo"]["id"].as_str().unwrap().to_string();
-    assert_eq!(added["todo"]["source"], "agent");
+    assert_eq!(
+        added["todo"]["origin"],
+        json!({"kind": "requested", "by": "agent"})
+    );
+    assert!(
+        added["todo"].get("source").is_none(),
+        "old source field must be absent"
+    );
     let due = added["todo"]["due"].as_str().unwrap();
     assert_eq!(
         chrono::DateTime::parse_from_rfc3339(due)
@@ -834,13 +843,24 @@ async fn not_mine_drop_records_reason_supports_undo_and_rejects_non_dropped_reas
                     ws: WS,
                     owner: ME,
                     text: "Check the cluster",
-                    source: "steve",
                     writer: "bot_digest",
+                    sync: steve_store::digest::TodoSyncMeta {
+                        candidate_type: Some("asked_me"),
+                        ..Default::default()
+                    },
                     refs: vec![(
                         steve_digest::ConvRef::parse("space:s1").unwrap(),
                         "m_inf".into(),
                     )],
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                        steve_types::SourceRef::ChannelSpace {
+                            connection_id: "conn_s1".into(),
+                            adapter: "channel".into(),
+                            space_id: "s1".into(),
+                            thread_id: None,
+                            sender_id: None,
+                        },
+                    ))
                 },
                 NOW,
             )
@@ -975,4 +995,219 @@ async fn todo_source_exposes_account_indicator_only_for_multi_account_adapters()
     assert_eq!(multi["sources"][0]["account"]["id"], "conn_1");
     assert_eq!(multi["sources"][0]["account"]["label"], "Owner");
     assert_eq!(multi["sources"][0]["account"]["adapter"], "chat_multi");
+}
+
+#[tokio::test]
+async fn attention_p3_gate_rate_limit_tombstone_reply_close_and_origin_guard() {
+    use steve_modules::attention::submit_owner_todo_in_tx;
+    use steve_store::attention_intake;
+    use steve_store::digest::Todos;
+    use steve_types::{
+        AttentionCandidate, AttentionRecordReason, AttentionSubmitOutcome, CandidateKind,
+        INFERRED_TODO_PER_SOURCE_PER_HOUR, SourceRef, TodoDropReason, TodoOrigin, UpstreamState,
+    };
+
+    let e = env();
+    let app = steve_digest::routes().with_state(e.modules.clone());
+    let me = caller(WS, ME);
+
+    let gh_source = SourceRef::GithubRepo {
+        connection_id: "conn_gh_1".into(),
+        repo_id: "r_1".into(),
+        repo_full_name: "acme/widget".into(),
+        event_type: "review_requested".into(),
+    };
+
+    // Submit 7 distinct candidates within 1 hour: first 5 create, 6th and 7th fold into capped bucket.
+    let mut created_ids = Vec::new();
+    for i in 1..=7 {
+        let outcome = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &AttentionCandidate {
+                        source: gh_source.clone(),
+                        dedupe_key: format!("pr:{i}:review"),
+                        candidate_type: "review_requested".into(),
+                        kind: CandidateKind::OwnerTodo,
+                        title: format!("Review acme/widget#{i}"),
+                        owner_user_id: ME.into(),
+                        requester: Some("Alex Rivera".into()),
+                        due: None,
+                        upstream: UpstreamState::Open,
+                        link: Some(format!("https://github.com/acme/widget/pull/{i}")),
+                        link_label: Some(format!("acme/widget#{i}")),
+                        closed_label: Some("GitHub".into()),
+                        inferred_kind: None,
+                    },
+                    NOW + i * 1_000,
+                )
+            })
+            .unwrap();
+        if (i as usize) <= INFERRED_TODO_PER_SOURCE_PER_HOUR {
+            match outcome {
+                AttentionSubmitOutcome::Created { todo_id } => created_ids.push(todo_id),
+                other => panic!("expected Created for #{i}, got {other:?}"),
+            }
+        } else {
+            let expected_count = (i as u64) - (INFERRED_TODO_PER_SOURCE_PER_HOUR as u64);
+            assert_eq!(
+                outcome,
+                AttentionSubmitOutcome::Capped {
+                    source_key: "conn_gh_1".into(),
+                    count: expected_count,
+                },
+                "candidate #{i} must fold into noted bucket"
+            );
+        }
+    }
+    assert_eq!(created_ids.len(), INFERRED_TODO_PER_SOURCE_PER_HOUR);
+    let buckets = e
+        .store()
+        .read(|r| attention_intake::list_noted_buckets(r, WS, ME))
+        .unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].count, 2);
+
+    // Dismissing one as "Not mine" writes a tombstone; next candidate in that scope/type is recorded.
+    let (status, _) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/todos/{}", created_ids[0]),
+        Some(&json!({"state": "dropped", "reason": TodoDropReason::NotMine})),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let after_tomb = e
+        .store()
+        .write(|w| {
+            submit_owner_todo_in_tx(
+                w,
+                &e.modules.registry,
+                WS,
+                &AttentionCandidate {
+                    source: gh_source.clone(),
+                    dedupe_key: "pr:99:review".into(),
+                    candidate_type: "review_requested".into(),
+                    kind: CandidateKind::OwnerTodo,
+                    title: "Review acme/widget#99".into(),
+                    owner_user_id: ME.into(),
+                    requester: None,
+                    due: None,
+                    upstream: UpstreamState::Open,
+                    link: None,
+                    link_label: None,
+                    closed_label: Some("GitHub".into()),
+                    inferred_kind: None,
+                },
+                NOW + 2 * 3_600_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        after_tomb,
+        AttentionSubmitOutcome::Recorded {
+            reason: AttentionRecordReason::Tombstoned,
+        }
+    );
+
+    // Deterministic `asked_me` completion on owner reply in that conversation.
+    fixture::conversations(e.store()).unwrap();
+    e.store()
+        .write(|tx| {
+            fixture::seed_message(
+                tx,
+                fixture::ChannelInput {
+                    id: "m_ask_1",
+                    space: "s1",
+                    at: NOW,
+                    reply: None,
+                    thread: None,
+                    text: "Could you approve the rollout?",
+                    mentions: &json!([]),
+                },
+            )
+        })
+        .unwrap();
+    let asked_id = e
+        .store()
+        .write(|w| {
+            let outcome = submit_owner_todo_in_tx(
+                w,
+                &e.modules.registry,
+                WS,
+                &AttentionCandidate {
+                    source: SourceRef::ChannelSpace {
+                        connection_id: "conn_chat_1".into(),
+                        adapter: "channel".into(),
+                        space_id: "s1".into(),
+                        thread_id: None,
+                        sender_id: Some("alice_acc".into()),
+                    },
+                    dedupe_key: "conv:space:s1:msg:m_ask_1".into(),
+                    candidate_type: steve_digest::attention::DIGEST_ASKED_ME_TYPE.into(),
+                    kind: CandidateKind::OwnerTodo,
+                    title: "Approve rollout".into(),
+                    owner_user_id: ME.into(),
+                    requester: Some("Alice".into()),
+                    due: None,
+                    upstream: UpstreamState::Open,
+                    link: Some("#/channels/space/s1".into()),
+                    link_label: Some("Project".into()),
+                    closed_label: None,
+                    inferred_kind: Some(steve_types::InferredTodoKind::RequestToOwner),
+                },
+                NOW + 100,
+            )
+            .unwrap();
+            let AttentionSubmitOutcome::Created { todo_id } = outcome else {
+                panic!("expected Created, got {outcome:?}");
+            };
+            Todos(w).add_source(&todo_id, "space:s1", "m_ask_1")?;
+            Ok::<_, StoreError>(todo_id)
+        })
+        .unwrap();
+    let closed_ids = e
+        .store()
+        .write(|w| {
+            steve_digest::attention::complete_asked_me_on_owner_reply(
+                w,
+                WS,
+                ME,
+                &steve_digest::ConvRef::parse("space:s1").unwrap(),
+                NOW + 500,
+                NOW + 600,
+            )
+        })
+        .unwrap();
+    assert_eq!(closed_ids, vec![asked_id.clone()]);
+    let asked_row = e
+        .store()
+        .read(|r| Todos(r).get(WS, &asked_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(asked_row.state, "done");
+    assert_eq!(asked_row.writer, "source:conn_chat_1");
+    assert_eq!(asked_row.source_closed_label.as_deref(), Some("replied"));
+
+    // Guard invariant: every stored todo has a valid typed origin, and every Inferred todo has a SourceRef.
+    let all = e
+        .store()
+        .read(|r| Todos(r).list_all_in_workspace(WS, 200))
+        .unwrap();
+    assert!(!all.is_empty());
+    for row in &all {
+        row.origin.validate().expect("valid TodoOrigin");
+        if matches!(row.origin, TodoOrigin::Inferred { .. }) {
+            assert!(
+                row.origin.source_ref().is_some(),
+                "Inferred todo {} missing SourceRef",
+                row.id
+            );
+        }
+    }
 }

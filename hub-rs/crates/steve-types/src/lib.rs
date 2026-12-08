@@ -28,6 +28,7 @@ pub use item_delivery::{
     PullProof, UNPUSHED_COMMITS, UnpushedCommitsChoice,
 };
 pub mod attention;
+pub mod attention_intake;
 pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
@@ -126,6 +127,16 @@ mod r#gen;
 pub use attention::{
     AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse, DigestState,
     TodoDropReason,
+};
+pub use attention_intake::{
+    ATTENTION_TYPE_REVIEW_CHOICE_DISABLE, ATTENTION_TYPE_REVIEW_CHOICE_KEEP,
+    ATTENTION_TYPE_REVIEW_SUBJECT_TYPE, AUTO_OUTPUT_MIN_ACT_RATE, AUTO_OUTPUT_MIN_ACT_RATE_PCT,
+    AUTO_OUTPUT_REVIEW_MIN_SAMPLES, AUTO_OUTPUT_REVIEW_WINDOW_DAYS, AUTO_OUTPUT_REVIEW_WINDOW_MS,
+    AttentionCandidate, AttentionCandidateTypeSetting, AttentionNotedBucket, AttentionNotedEntry,
+    AttentionRecordReason, AttentionSourceSettingView, AttentionSpec, AttentionSubmitOutcome,
+    AttentionTypeReviewPrompt, CandidateKind, CandidateType, CandidateTypeId,
+    INFERRED_TODO_PER_SOURCE_PER_HOUR, INFERRED_TODO_RATE_WINDOW_MS, TodoDue, TodoOrigin,
+    TodoRequester, UpstreamState,
 };
 pub use automation::{
     AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,

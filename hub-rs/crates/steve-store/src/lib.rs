@@ -133,10 +133,10 @@ pub use contract::{
     StoredProposalCandidate, TagRows, W, WorkspaceSettings, Workspaces,
 };
 pub use contract::{
-    ActiveHumanNameIndex, NameMatch, accounts, bots, connections, decisions as decision_repo,
-    files as file_repo, flows as flow_repo, github, grants, item_proposals as item_proposal_repo,
-    items as item_repo, links as link_repo, mail, normalize_human_name, parties, projects,
-    sessions as session_repo, settings, sources,
+    ActiveHumanNameIndex, NameMatch, accounts, attention_intake, bots, connections,
+    decisions as decision_repo, files as file_repo, flows as flow_repo, github, grants,
+    item_proposals as item_proposal_repo, items as item_repo, links as link_repo, mail,
+    normalize_human_name, parties, projects, sessions as session_repo, settings, sources,
 };
 pub use contract::{AttrDef, AttrValue, Attributes, ContactQuery, NewDef, NewValue};
 pub use contract::{

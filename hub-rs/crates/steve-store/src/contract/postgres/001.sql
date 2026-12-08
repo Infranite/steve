@@ -595,7 +595,19 @@ CREATE TABLE todos (
     due_quote TEXT,
     state TEXT NOT NULL DEFAULT 'open',
     item_id TEXT,
-    source TEXT NOT NULL,
+    origin_kind TEXT NOT NULL CHECK (origin_kind IN ('requested', 'inferred', 'derived')),
+    origin_by TEXT CHECK (origin_by IS NULL OR origin_by IN ('owner', 'agent')),
+    origin_source_ref TEXT,
+    origin_parent_id TEXT,
+    source_connection TEXT,
+    source_dedupe_key TEXT,
+    source_candidate_type TEXT,
+    source_link TEXT,
+    source_link_label TEXT,
+    source_closed_label TEXT,
+    upstream_state TEXT CHECK (upstream_state IS NULL OR upstream_state IN ('open', 'done', 'cancelled')),
+    sync_detached BIGINT NOT NULL DEFAULT 0 CHECK (sync_detached IN (0, 1)),
+    requester TEXT,
     writer TEXT NOT NULL,
     packet_id TEXT,
     created BIGINT NOT NULL,
@@ -615,20 +627,99 @@ CREATE TABLE todos (
     inferred_kind TEXT CHECK (
         inferred_kind IS NULL OR inferred_kind IN ('self_commitment', 'request_to_owner', 'approval_waiting')
     ),
-    assignee TEXT NOT NULL DEFAULT 'owner' CHECK (assignee IN ('owner', 'steve'))
+    assignee TEXT NOT NULL DEFAULT 'owner' CHECK (assignee IN ('owner', 'steve')),
+    CHECK (COALESCE(
+        (origin_kind = 'requested' AND origin_by IS NOT NULL AND origin_by IN ('owner', 'agent') AND origin_source_ref IS NULL AND origin_parent_id IS NULL)
+        OR (origin_kind = 'inferred' AND origin_by IS NULL AND origin_parent_id IS NULL AND origin_source_ref IS NOT NULL AND length(trim(origin_source_ref)) > 0)
+        OR (origin_kind = 'derived' AND origin_by IS NULL AND origin_source_ref IS NULL AND origin_parent_id IS NOT NULL AND length(trim(origin_parent_id)) > 0),
+        false
+    ))
 );
 CREATE INDEX todos_ws ON todos(workspace_id, owner, state, created);
 CREATE INDEX todos_owner_assignee_state
     ON todos(workspace_id, owner, assignee, kind, state);
+CREATE UNIQUE INDEX todos_source_dedupe
+    ON todos(workspace_id, owner, source_connection, source_dedupe_key)
+    WHERE source_connection IS NOT NULL AND source_dedupe_key IS NOT NULL;
+CREATE INDEX todos_origin_kind
+    ON todos(workspace_id, owner, origin_kind, state, created);
 
 CREATE TABLE todo_waits (
     todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('item', 'decision', 'time', 'party')),
+    kind TEXT NOT NULL CHECK (kind IN ('item', 'decision', 'time', 'party', 'source')),
     ref TEXT NOT NULL,
     since BIGINT NOT NULL,
     PRIMARY KEY (todo_id, kind, ref)
 );
 CREATE INDEX todo_waits_lookup ON todo_waits(kind, ref);
+
+CREATE TABLE attention_type_settings (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    enabled BIGINT NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    complete_upstream BIGINT NOT NULL DEFAULT 0 CHECK (complete_upstream IN (0, 1)),
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, owner, source_id, candidate_type)
+);
+
+CREATE TABLE attention_tombstones (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, owner, scope_key, candidate_type)
+);
+
+CREATE TABLE attention_candidates_log (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_connection TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('owner_todo', 'item_candidate', 'fyi')),
+    dedupe_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    link TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('created', 'deduped', 'capped', 'recorded')),
+    reason TEXT,
+    todo_id TEXT,
+    created_at BIGINT NOT NULL,
+    acted_at BIGINT,
+    dismissed_at BIGINT
+);
+CREATE INDEX attention_candidates_rate
+    ON attention_candidates_log(workspace_id, owner, source_connection, outcome, created_at);
+CREATE INDEX attention_candidates_folded
+    ON attention_candidates_log(workspace_id, owner, outcome, dismissed_at, created_at);
+CREATE INDEX attention_candidates_act_rate
+    ON attention_candidates_log(workspace_id, owner, source_id, candidate_type, created_at);
+CREATE INDEX attention_candidates_todo
+    ON attention_candidates_log(workspace_id, todo_id)
+    WHERE todo_id IS NOT NULL;
+
+CREATE TABLE attention_type_reviews (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    decision_id TEXT UNIQUE,
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept')),
+    acted_count BIGINT NOT NULL,
+    total_count BIGINT NOT NULL,
+    window_start BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX attention_type_reviews_lookup
+    ON attention_type_reviews(workspace_id, owner, source_id, candidate_type, state);
 
 CREATE TABLE goal_proposals (
     id TEXT PRIMARY KEY,

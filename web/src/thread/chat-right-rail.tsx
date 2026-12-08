@@ -47,7 +47,6 @@ import {
 type SessionFileSummary = ReturnType<typeof aggregateSessionFiles>[number]
 import { DigestBatchCard, DigestRollupCard, inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { useItemGit, useItemGitDiff } from "@/item-workbench/state"
-import { drop } from "@/todos/parts"
 import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import {
@@ -1107,11 +1106,11 @@ function SessionOrTodoFallbackOverview({
               <h2 className="type-headline text-foreground">{todo.text}</h2>
               <div className="flex shrink-0 items-center gap-1">
                 <Badge tone={todo.state === "done" ? "success" : "info"} size="sm">
-                  {todo.source !== "you"
-                    ? inferredTodoBadgeLabel(t, todo.inferred_kind, todo.source)
+                  {todo.origin.kind !== "requested" || todo.origin.by !== "owner"
+                    ? inferredTodoBadgeLabel(t, todo.inferred_kind, todo.origin)
                     : t("pages:chatRight.todoMeta")}
                 </Badge>
-                {todo.state === "open" && todo.source === "steve" && (
+                {todo.state === "open" && todo.origin.kind === "inferred" && (
                   <Button
                     type="button"
                     size="icon-sm"
@@ -1120,7 +1119,7 @@ function SessionOrTodoFallbackOverview({
                     aria-label={t("todos:action.removeInferred")}
                     title={t("todos:action.removeInferred")}
                     data-todo-remove={todo.id}
-                    onClick={() => void drop(todo)}
+                    onClick={() => void dropNotMine(todo)}
                   >
                     <XIcon className="size-3.5" />
                   </Button>
@@ -1131,12 +1130,26 @@ function SessionOrTodoFallbackOverview({
               <div className="type-footnote text-muted-foreground">{todo.matter.title}</div>
             )}
           </div>
-          {(excerpt || (todo.sources?.length ?? 0) > 0) && (
+          {(excerpt || todo.source_link || (todo.sources?.length ?? 0) > 0) && (
             <section className="flex flex-col gap-2">
               <SectionLabel>{t("pages:chatRight.section.origin")}</SectionLabel>
               {excerpt && (
                 <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
                   {excerpt}
+                </div>
+              )}
+              {todo.source_link && (todo.source_link.startsWith("https://") || todo.source_link.startsWith("http://") || todo.source_link.startsWith("#/")) && (
+                <div className="type-footnote text-muted-foreground">
+                  <a
+                    href={todo.source_link}
+                    target={todo.source_link.startsWith("http") ? "_blank" : undefined}
+                    rel={todo.source_link.startsWith("http") ? "noopener noreferrer" : undefined}
+                    className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
+                    data-todo-source-link
+                  >
+                    <span>{todo.source_link_label?.trim() || todo.source_link}</span>
+                    <ExternalLinkIcon className="size-3" aria-hidden />
+                  </a>
                 </div>
               )}
               {todo.sources?.length > 0 && (

@@ -81,6 +81,7 @@ pub mod accept;
 pub mod adapters;
 pub mod after;
 pub mod api;
+pub mod attention;
 pub mod auth;
 pub mod change_request;
 pub mod ci_triage;
@@ -209,6 +210,8 @@ struct Inner {
     sessions: RwLock<Option<Arc<dyn SessionSink>>>,
     /// Items' git on their Nodes ([`push::GitNodes`]); none: the Hub's own git.
     git_nodes: RwLock<Option<Arc<dyn push::GitNodes>>>,
+    /// Unified attention intake submitter (`steve-core::Core`) for owner to-dos (`#1207`).
+    attention: RwLock<Option<Arc<dyn steve_modules::item_sources::AttentionSubmitter>>>,
 }
 
 impl GitHub {
@@ -234,6 +237,7 @@ impl GitHub {
             effect_wake: Default::default(),
             sessions: RwLock::new(None),
             git_nodes: RwLock::new(None),
+            attention: RwLock::new(None),
         }))
     }
 
@@ -288,6 +292,24 @@ impl GitHub {
             Some(s) => s.send(ws, item, session, text).await,
             None => tracing::warn!(item = ?item, "github: no session sink, message dropped"),
         }
+    }
+
+    /// Wires the shared attention intake gate (`steve-core::Core`, `#1207`).
+    pub fn set_attention_submitter(
+        &self,
+        submitter: Arc<dyn steve_modules::item_sources::AttentionSubmitter>,
+    ) {
+        *self.0.attention.write().unwrap_or_else(|e| e.into_inner()) = Some(submitter);
+    }
+
+    pub(crate) fn attention_submitter(
+        &self,
+    ) -> Option<Arc<dyn steve_modules::item_sources::AttentionSubmitter>> {
+        self.0
+            .attention
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Where signal events go (S1's `ingest`, wired by the integrator). Default: dropped.

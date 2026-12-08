@@ -2,9 +2,20 @@ import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
 import type { CiFailureProposalData } from "../gen/CiFailureProposalData.ts"
 import type { ProjectNodeAccessReason } from "../gen/ProjectNodeAccessReason.ts"
 import type { Said } from "../gen/Said.ts"
+import i18n from "i18next"
 import { t } from "./index.ts"
 
 const CI_HEADLINE_MAX_CHECKS = 3
+
+/** Optional UI translation for declared `AttentionSpec` labels/descriptions; falls back verbatim for plugins. */
+export function attentionSpecText(
+  bucket: "attentionSourceLabels" | "attentionTypeLabels" | "attentionTypeDescs",
+  id: string,
+  fallback: string,
+): string {
+  const key = `manage:notify.${bucket}.${id}`
+  return i18n.exists(key) ? i18n.t(key, { defaultValue: fallback }) : fallback
+}
 
 function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
   const names = failed.map((c) => c.name.trim()).filter(Boolean)
@@ -226,6 +237,14 @@ export function decisionText(said: Said): string {
       return t("views:decision.partyMerge", {
         handle: prompt.handle,
         intoName: prompt.into_name,
+      })
+    case "attention_type_review":
+      return t("views:decision.attentionTypeReview", {
+        source: attentionSpecText("attentionSourceLabels", prompt.source_id, prompt.source_label),
+        type: attentionSpecText("attentionTypeLabels", prompt.candidate_type, prompt.candidate_type_label),
+        acted: Number(prompt.acted_count),
+        total: Number(prompt.total_count),
+        days: Number(prompt.window_days),
       })
   }
 }

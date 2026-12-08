@@ -51,6 +51,7 @@ export const todosApi = {
     return modReq<{ ok: true; change: string; next: string | null }>("POST", `/digest/todos/${enc(id)}`, body)
   },
   link: (id: string, item: string, linked = true) => modReq<{ changed: boolean; change: string | null }>("POST", `/digest/todos/${enc(id)}/items`, { item, linked }),
+  keep: (id: string) => modReq<{ ok: true }>("POST", `/digest/todos/${enc(id)}/keep`, {}),
   undo: (change: string) => modReq<unknown>("POST", `/digest/changes/${enc(change)}/undo`, {}),
 }
 

@@ -338,7 +338,7 @@ test("hourly grid symbols are removed and buildTodayChecklistModel filters, sort
     due_quote: null,
     due_kind: null,
     due_date: null,
-    source: "you",
+    origin: { kind: "requested", by: "owner" },
     writer: "u1",
     created: at(0, 8, 0),
     updated: at(0, 8, 0),
@@ -363,7 +363,7 @@ test("hourly grid symbols are removed and buildTodayChecklistModel filters, sort
     baseTodo({
       id: "td_by_time",
       text: "Send notes",
-      source: "steve",
+      origin: { kind: "inferred", source: { kind: "flow_source", source: "digest" } },
       writer: "steve",
       due_kind: "time",
       due: at(0, 16, 0),

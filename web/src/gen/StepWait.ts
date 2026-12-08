@@ -3,8 +3,9 @@
 import type { DecisionId } from "./DecisionId";
 import type { ItemId } from "./ItemId";
 import type { PartyId } from "./PartyId";
+import type { SourceRef } from "./SourceRef";
 
 /**
  * Durable wait condition attached to a goal step (`todo_waits`).
  */
-export type StepWait = { "kind": "item", "ref": ItemId } | { "kind": "decision", "ref": DecisionId } | { "kind": "time", "ref": number } | { "kind": "party", "ref": PartyId };
+export type StepWait = { "kind": "item", "ref": ItemId } | { "kind": "decision", "ref": DecisionId } | { "kind": "time", "ref": number } | { "kind": "party", "ref": PartyId } | { "kind": "source", "ref": SourceRef };

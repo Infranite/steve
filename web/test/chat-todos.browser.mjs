@@ -114,11 +114,11 @@ const baseSessions = [
 ]
 
 const baseTodos = [
-  { id: "td_1", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(15, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 0), updated: at(8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "1", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
-  { id: "td_2", text: "回复李娜的架构评审邀请", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-06", source: "steve", writer: "steve", created: at(8, 10), updated: at(8, 10), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "mail_thread:m_arch", message: "2", name: "邮件", href: "#/mail/t/m_arch", excerpt: null }], people: [] },
-  { id: "td_3", text: "交 Q1 招聘计划", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", source: "you", writer: "u1", created: at(8, 20), updated: at(8, 20), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [{ conv: "doc:weekly", message: "3", name: "周会纪要", href: null, excerpt: null }], people: [] },
-  { id: "td_4", text: "确认值班排班表", state: "open", item_id: null, matter: null, due: Date.UTC(2026, 11, 7, 8 - 8, 30, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(8, 25), updated: at(8, 25), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "4", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
-  { id: "td_done1", text: "确认预发环境配额", state: "done", item_id: "ST-190", matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-12-06", source: "you", writer: "u1", created: at(7, 30), updated: at(9, 15), closed: at(9, 15), kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
+  { id: "td_1", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(15, 0), due_quote: null, due_kind: "time", due_date: null, origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(8, 0), updated: at(8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "1", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
+  { id: "td_2", text: "回复李娜的架构评审邀请", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-06", origin: { kind: "inferred", source: { kind: "flow_source", source: "digest" } }, writer: "steve", created: at(8, 10), updated: at(8, 10), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "mail_thread:m_arch", message: "2", name: "邮件", href: "#/mail/t/m_arch", excerpt: null }], people: [] },
+  { id: "td_3", text: "交 Q1 招聘计划", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(8, 20), updated: at(8, 20), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [{ conv: "doc:weekly", message: "3", name: "周会纪要", href: null, excerpt: null }], people: [] },
+  { id: "td_4", text: "确认值班排班表", state: "open", item_id: null, matter: null, due: Date.UTC(2026, 11, 7, 8 - 8, 30, 0), due_quote: null, due_kind: "time", due_date: null, origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(8, 25), updated: at(8, 25), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [{ conv: "calendar:work", message: "4", name: "日程", href: "#/calendar", excerpt: null }], people: [] },
+  { id: "td_done1", text: "确认预发环境配额", state: "done", item_id: "ST-190", matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-12-06", origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(7, 30), updated: at(9, 15), closed: at(9, 15), kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
 ]
 
 const chatMessages = [
@@ -290,7 +290,7 @@ async function openChat({
         due_quote: null,
         due_kind: body.due ? "time" : body.due_date ? "date" : null,
         due_date: body.due_date ?? null,
-        source: "you",
+        origin: { kind: "requested", by: "owner" },
         writer: "u1",
         created: NOW,
         updated: NOW,
@@ -526,7 +526,7 @@ try {
       due_quote: null,
       due_kind: "time",
       due_date: null,
-      source: "you",
+      origin: { kind: "requested", by: "owner" },
       writer: "u1",
       created: NOW - (i + 1) * 60_000,
       updated: NOW - (i + 1) * 60_000,
@@ -953,7 +953,7 @@ try {
       due_quote: null,
       due_kind: "date",
       due_date: "2026-12-08",
-      source: "steve",
+      origin: { kind: "inferred", source: { kind: "flow_source", source: "digest" } },
       writer: "bot_digest",
       created: NOW - 20 * 60_000,
       updated: NOW - 20 * 60_000,
@@ -981,7 +981,7 @@ try {
       due_quote: null,
       due_kind: null,
       due_date: null,
-      source: "you",
+      origin: { kind: "requested", by: "owner" },
       writer: "u1",
       created: NOW - 30 * 60_000,
       updated: NOW - 30 * 60_000,
@@ -1230,7 +1230,7 @@ try {
       due_quote: null,
       due_kind: null,
       due_date: null,
-      source: "steve",
+      origin: { kind: "inferred", source: { kind: "flow_source", source: "digest" } },
       writer: "steve",
       created: NOW - 30 * 60_000,
       updated,

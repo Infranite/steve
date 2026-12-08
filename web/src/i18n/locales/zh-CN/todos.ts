@@ -35,6 +35,7 @@ export default {
     isHanded: "已交给 Bot，变成事项 {{id}}。",
     created: "{{when}} 记下",
     matter: "所属的事",
+    syncDetached: "你已重新打开，后续来源完成不会再自动关闭这条待办。",
   },
   field: {
     due: "截止",
@@ -96,7 +97,8 @@ export default {
     rules: "按规则识别，不用模型",
   },
   due: { tomorrow: "明天" },
-  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的" },
+  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的", derived: "来自目标拆解" },
+  closedBy: { replied: "已回复", mergedOnGitHub: "已在 GitHub 合并" },
   inferred: {
     self_commitment: "推断 · 你的承诺",
     request_to_owner: "推断 · 请你处理",
@@ -112,6 +114,7 @@ export default {
     matter: "一件事",
     snoozedUntil: "推迟到 {{when}}",
     before: "{{time}} 前",
+    detached: "已断开自动同步",
   },
   goal: {
     notSplit: "还没拆",

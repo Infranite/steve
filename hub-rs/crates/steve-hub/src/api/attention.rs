@@ -13,7 +13,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
 use steve_store::{StoreError, attention};
-use steve_types::{AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse};
+use steve_types::{
+    AWAY_SUMMARY_MIN_GAP_MS, AttentionNotedBucket, AttentionSeenResponse, AttentionSinceResponse,
+    AttentionSourceSettingView,
+};
 
 pub fn routes() -> Router<Modules> {
     Router::new()
@@ -21,6 +24,13 @@ pub fn routes() -> Router<Modules> {
         .route("/me/attention/read", post(read))
         .route("/me/attention/seen", put(mark_seen))
         .route("/me/attention/since", get(since))
+        .route("/me/attention/sources", get(list_sources))
+        .route(
+            "/me/attention/sources/{source_id}/types/{candidate_type}",
+            put(update_source_type),
+        )
+        .route("/me/attention/noted", get(list_noted))
+        .route("/me/attention/noted/dismiss", post(dismiss_noted))
         .route("/me/attention/replies/{id}", get(reply))
 }
 fn error(e: StoreError) -> ApiError {
@@ -226,6 +236,163 @@ async fn since(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Attentio
         .await;
     metrics::histogram!("steve_attention_since_seconds").record(started.elapsed().as_secs_f64());
     res.map(Json)
+}
+
+/// `GET /api/me/attention/sources`: declared attention candidate types and this member's switches,
+/// generated purely from registered [`steve_types::AttentionSpec`] entries.
+async fn list_sources(
+    State(m): State<Modules>,
+    who: Caller,
+) -> ApiResult<Json<Vec<AttentionSourceSettingView>>> {
+    m.blocking(move |m| {
+        let now = m.clock.now().max(0);
+        m.store.read(|r| {
+            steve_store::feed::member(r, &who.ws, &who.me).map_err(error)?;
+            steve_modules::attention::list_source_settings(r, &m.registry, &who.ws, &who.me, now)
+        })
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSourceTypeBody {
+    enabled: Option<bool>,
+    complete_upstream: Option<bool>,
+}
+
+/// `PUT /api/me/attention/sources/{source_id}/types/{candidate_type}`: toggles `enabled` and/or
+/// opt-in `complete_upstream` write-back for one declared candidate type.
+async fn update_source_type(
+    State(m): State<Modules>,
+    who: Caller,
+    Path((source_id, candidate_type)): Path<(String, String)>,
+    Body(body): Body<UpdateSourceTypeBody>,
+) -> ApiResult<Json<AttentionSourceSettingView>> {
+    if body.enabled.is_none() && body.complete_upstream.is_none() {
+        return Err(ApiError::invalid("enabled"));
+    }
+    m.blocking(move |m| {
+        let Some(spec) = m
+            .registry
+            .attention_specs()
+            .into_iter()
+            .find(|s| s.source_id == source_id)
+        else {
+            return Err(ApiError::not_found(steve_i18n::t!(
+                "hub.not_found.attention_source"
+            )));
+        };
+        let Some(ct) = spec
+            .candidate_types
+            .iter()
+            .find(|ct| ct.id == candidate_type)
+        else {
+            return Err(ApiError::not_found(steve_i18n::t!(
+                "hub.not_found.attention_type"
+            )));
+        };
+        if body.complete_upstream == Some(true) && !spec.supports_complete_upstream {
+            return Err(ApiError::rule(
+                "source does not declare supports_complete_upstream",
+            ));
+        }
+        let now = m.clock.now().max(0);
+        m.store.write(|tx| {
+            steve_store::feed::member(tx, &who.ws, &who.me).map_err(error)?;
+            let existing = steve_store::attention_intake::get_type_setting(
+                tx,
+                &who.ws,
+                &who.me,
+                &source_id,
+                &candidate_type,
+            )?;
+            let next_enabled = body
+                .enabled
+                .unwrap_or_else(|| existing.as_ref().map_or(ct.default_enabled, |r| r.enabled));
+            let next_wb = if spec.supports_complete_upstream {
+                body.complete_upstream
+                    .unwrap_or_else(|| existing.as_ref().is_some_and(|r| r.complete_upstream))
+            } else {
+                false
+            };
+            steve_store::attention_intake::upsert_type_setting(
+                tx,
+                &who.ws,
+                &who.me,
+                &source_id,
+                &candidate_type,
+                next_enabled,
+                next_wb,
+                now,
+            )?;
+            let all = steve_modules::attention::list_source_settings(
+                tx,
+                &m.registry,
+                &who.ws,
+                &who.me,
+                now,
+            )?;
+            all.into_iter()
+                .find(|s| s.source_id == source_id)
+                .ok_or_else(|| {
+                    ApiError::not_found(steve_i18n::t!("hub.not_found.attention_source"))
+                })
+        })
+    })
+    .await
+    .map(Json)
+}
+
+/// `GET /api/me/attention/noted`: folded "Steve noted n from <source>" buckets for this member.
+async fn list_noted(
+    State(m): State<Modules>,
+    who: Caller,
+) -> ApiResult<Json<Vec<AttentionNotedBucket>>> {
+    m.blocking(move |m| {
+        m.store.read(|r| {
+            steve_store::feed::member(r, &who.ws, &who.me).map_err(error)?;
+            Ok(steve_store::attention_intake::list_noted_buckets(
+                r, &who.ws, &who.me,
+            )?)
+        })
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DismissNotedBody {
+    source_key: String,
+}
+
+/// `POST /api/me/attention/noted/dismiss`: dismisses active folded candidates for `source_key`.
+async fn dismiss_noted(
+    State(m): State<Modules>,
+    who: Caller,
+    Body(body): Body<DismissNotedBody>,
+) -> ApiResult<Json<Value>> {
+    let source_key = body.source_key.trim().to_owned();
+    if source_key.is_empty() {
+        return Err(ApiError::invalid("source_key"));
+    }
+    m.blocking(move |m| {
+        let now = m.clock.now().max(0);
+        let dismissed = m.store.write(|tx| {
+            steve_store::feed::member(tx, &who.ws, &who.me).map_err(error)?;
+            Ok::<_, ApiError>(steve_store::attention_intake::dismiss_noted_bucket(
+                tx,
+                &who.ws,
+                &who.me,
+                &source_key,
+                now,
+            )?)
+        })?;
+        Ok(Json(json!({ "ok": true, "dismissed": dismissed })))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -658,10 +825,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "you",
+                    origin: steve_types::TodoOrigin::requested_owner(),
                     writer: ME,
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: t0 + 1_000,
                 })?;
                 Todos(w).set_state(WS, &td_done, "done", None, t0 + 2_000)?;
@@ -673,10 +841,15 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "steve",
+                    origin: steve_types::TodoOrigin::inferred(steve_types::SourceRef::FlowSource {
+                        connection_id: None,
+                        source: "digest".into(),
+                        scope_ext_id: Some("space:s1".into()),
+                    }),
                     writer: "bot_digest",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: t0 + 3_000,
                 })?;
                 Ok::<(), steve_store::StoreError>(())
@@ -710,5 +883,433 @@ mod tests {
             call(&router, Some(&me), "GET", "/me/attention/since", None).await;
         assert_eq!(st, 200);
         assert_eq!(after_dismiss["show"], false);
+    }
+
+    #[tokio::test]
+    async fn attention_sources_noted_conformance_record_only_and_act_rate_review() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use steve_modules::attention::{evaluate_attention_act_rates, submit_owner_todo_in_tx};
+        use steve_modules::item_sources::{
+            ItemSourceProvider, SourceIntakeState, SourceOptionResult,
+        };
+        use steve_store::attention_intake;
+        use steve_store::digest::Todos;
+        use steve_types::{
+            ATTENTION_TYPE_REVIEW_SUBJECT_TYPE, AUTO_OUTPUT_REVIEW_MIN_SAMPLES, AttentionCandidate,
+            AttentionRecordReason, AttentionSpec, AttentionSubmitOutcome, CandidateKind,
+            CandidateType, SourceDecisionOption, SourceRef, UpstreamState,
+        };
+
+        struct StubProvider {
+            record_only: Arc<AtomicBool>,
+            supports_wb: Arc<AtomicBool>,
+            wb_calls: Arc<AtomicUsize>,
+        }
+        impl ItemSourceProvider for StubProvider {
+            fn id(&self) -> &'static str {
+                "stub_tracker"
+            }
+            fn supports(&self, source: &SourceRef) -> bool {
+                matches!(source, SourceRef::FlowSource { source, .. } if source == "stub_tracker")
+            }
+            fn intake_mode(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &SourceRef,
+            ) -> ApiResult<SourceIntakeState> {
+                Ok(if self.record_only.load(Ordering::SeqCst) {
+                    SourceIntakeState::RecordOnly
+                } else {
+                    SourceIntakeState::Propose
+                })
+            }
+            fn proposal_options(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &SourceRef,
+            ) -> ApiResult<Vec<SourceDecisionOption>> {
+                Ok(Vec::new())
+            }
+            fn apply_option(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &str,
+                _: &SourceRef,
+                _: &str,
+                _: i64,
+            ) -> ApiResult<SourceOptionResult> {
+                Ok(SourceOptionResult::default())
+            }
+            fn attention_spec(&self) -> Option<AttentionSpec> {
+                Some(AttentionSpec {
+                    source_id: "stub_tracker".into(),
+                    source_label: "Stub Tracker".into(),
+                    candidate_types: vec![CandidateType {
+                        id: "task_assigned".into(),
+                        label: "Task assigned".into(),
+                        description: None,
+                        default_enabled: true,
+                    }],
+                    supports_state_sync: true,
+                    supports_complete_upstream: self.supports_wb.load(Ordering::SeqCst),
+                })
+            }
+            fn complete_upstream(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &SourceRef,
+                _: &str,
+                _: &str,
+            ) -> ApiResult<bool> {
+                self.wb_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let record_only = Arc::new(AtomicBool::new(false));
+        let supports_wb = Arc::new(AtomicBool::new(false));
+        let wb_calls = Arc::new(AtomicUsize::new(0));
+        let ro_c = record_only.clone();
+        let wb_c = supports_wb.clone();
+        let cnt_c = wb_calls.clone();
+
+        let e = TestEnv::new(move |reg| {
+            reg.item_source(Box::new(StubProvider {
+                record_only: ro_c,
+                supports_wb: wb_c,
+                wb_calls: cnt_c,
+            }));
+        });
+        let router = routes().with_state(e.modules.clone());
+        let me = caller(WS, ME);
+        let t0 = 1_760_000_000_000_i64;
+        e.clock.set(t0);
+
+        let src = SourceRef::FlowSource {
+            connection_id: Some("conn_stub".into()),
+            source: "stub_tracker".into(),
+            scope_ext_id: Some("board_1".into()),
+        };
+        let mk = |dk: &str, kind: CandidateKind, upstream: UpstreamState| AttentionCandidate {
+            source: src.clone(),
+            dedupe_key: dk.into(),
+            candidate_type: "task_assigned".into(),
+            kind,
+            title: format!("Task {dk}"),
+            owner_user_id: ME.into(),
+            requester: None,
+            due: None,
+            upstream,
+            link: Some("https://example.test/t/1".into()),
+            link_label: Some("T-1".into()),
+            closed_label: Some("Stub Tracker".into()),
+            inferred_kind: None,
+        };
+
+        // 1. Settings list generated from AttentionSpec; unsupported write-back rejected 400; unknown 404.
+        let (st, list) = call(&router, Some(&me), "GET", "/me/attention/sources", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["source_id"], "stub_tracker");
+        let (bad_wb, _) = call(
+            &router,
+            Some(&me),
+            "PUT",
+            "/me/attention/sources/stub_tracker/types/task_assigned",
+            Some(&json!({"complete_upstream": true})),
+        )
+        .await;
+        assert_eq!(bad_wb, 400);
+        let (missing, _) = call(
+            &router,
+            Some(&me),
+            "PUT",
+            "/me/attention/sources/stub_tracker/types/no_such",
+            Some(&json!({"enabled": false})),
+        )
+        .await;
+        assert_eq!(missing, 404);
+
+        // 2. Real-gate conformance #1 (dedupe), #2 (upstream Done closes), #3 (reopen detaches).
+        let id1 = e
+            .store()
+            .write(|w| {
+                match submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("k1", CandidateKind::OwnerTodo, UpstreamState::Open),
+                    t0,
+                )? {
+                    AttentionSubmitOutcome::Created { todo_id } => {
+                        Ok::<_, steve_modules::ApiError>(todo_id)
+                    }
+                    other => panic!("expected Created: {other:?}"),
+                }
+            })
+            .unwrap();
+        let dup = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("k1", CandidateKind::OwnerTodo, UpstreamState::Open),
+                    t0 + 1,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            dup,
+            AttentionSubmitOutcome::Deduped {
+                todo_id: Some(id1.clone())
+            }
+        );
+        let closed = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("k1", CandidateKind::OwnerTodo, UpstreamState::Done),
+                    t0 + 2,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            closed,
+            AttentionSubmitOutcome::Closed {
+                todo_id: id1.clone(),
+                state: "done".into()
+            }
+        );
+        let row = e.store().read(|r| Todos(r).get(WS, &id1)).unwrap().unwrap();
+        assert_eq!(row.writer, "source:conn_stub");
+        e.store()
+            .write(|w| {
+                steve_digest::api::set_todo_state_with_registry(
+                    w,
+                    Some(&e.modules.registry),
+                    WS,
+                    ME,
+                    ME,
+                    &id1,
+                    "open",
+                    None,
+                    None,
+                    "you",
+                    t0 + 3,
+                )
+            })
+            .unwrap();
+        let detached = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("k1", CandidateKind::OwnerTodo, UpstreamState::Done),
+                    t0 + 4,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            detached,
+            AttentionSubmitOutcome::Detached {
+                todo_id: id1.clone()
+            }
+        );
+        let row2 = e.store().read(|r| Todos(r).get(WS, &id1)).unwrap().unwrap();
+        assert_eq!(row2.state, "open");
+        assert!(row2.sync_detached);
+
+        // 3. Real-gate conformance #4 (write-back ONLY when declared AND opted in).
+        supports_wb.store(true, Ordering::SeqCst);
+        e.store()
+            .write(|w| {
+                steve_digest::api::set_todo_state_with_registry(
+                    w,
+                    Some(&e.modules.registry),
+                    WS,
+                    ME,
+                    ME,
+                    &id1,
+                    "done",
+                    None,
+                    None,
+                    "you",
+                    t0 + 5,
+                )
+            })
+            .unwrap();
+        assert_eq!(wb_calls.load(Ordering::SeqCst), 0, "opt-in switch is off");
+
+        let (ok_wb, updated) = call(
+            &router,
+            Some(&me),
+            "PUT",
+            "/me/attention/sources/stub_tracker/types/task_assigned",
+            Some(&json!({"complete_upstream": true})),
+        )
+        .await;
+        assert_eq!(ok_wb, 200);
+        assert_eq!(updated["candidate_types"][0]["complete_upstream"], true);
+        let id2 = e
+            .store()
+            .write(|w| {
+                match submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("k2", CandidateKind::OwnerTodo, UpstreamState::Open),
+                    t0 + 6,
+                )? {
+                    AttentionSubmitOutcome::Created { todo_id } => {
+                        Ok::<_, steve_modules::ApiError>(todo_id)
+                    }
+                    other => panic!("{other:?}"),
+                }
+            })
+            .unwrap();
+        e.store()
+            .write(|w| {
+                steve_digest::api::set_todo_state_with_registry(
+                    w,
+                    Some(&e.modules.registry),
+                    WS,
+                    ME,
+                    ME,
+                    &id2,
+                    "done",
+                    None,
+                    None,
+                    "you",
+                    t0 + 7,
+                )
+            })
+            .unwrap();
+        assert_eq!(wb_calls.load(Ordering::SeqCst), 1, "declared + opted in");
+
+        // 4. Record-only source records every kind (OwnerTodo + Fyi).
+        record_only.store(true, Ordering::SeqCst);
+        for kind in [CandidateKind::OwnerTodo, CandidateKind::Fyi] {
+            let res = e
+                .store()
+                .write(|w| {
+                    submit_owner_todo_in_tx(
+                        w,
+                        &e.modules.registry,
+                        WS,
+                        &mk("ro_key", kind, UpstreamState::Open),
+                        t0 + 8,
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                res,
+                AttentionSubmitOutcome::Recorded {
+                    reason: AttentionRecordReason::RecordOnlySource
+                }
+            );
+        }
+        record_only.store(false, Ordering::SeqCst);
+
+        // 5. Hourly cap folds excess into GET /me/attention/noted and dismiss clears it.
+        for idx in 3..=7 {
+            let _ = e
+                .store()
+                .write(|w| {
+                    submit_owner_todo_in_tx(
+                        w,
+                        &e.modules.registry,
+                        WS,
+                        &mk(
+                            &format!("k{idx}"),
+                            CandidateKind::OwnerTodo,
+                            UpstreamState::Open,
+                        ),
+                        t0 + 10 + idx,
+                    )
+                })
+                .unwrap();
+        }
+        let (st, noted) = call(&router, Some(&me), "GET", "/me/attention/noted", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(noted[0]["count"], 2);
+        let (st, dis) = call(
+            &router,
+            Some(&me),
+            "POST",
+            "/me/attention/noted/dismiss",
+            Some(&json!({"source_key": "conn_stub"})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(dis["dismissed"], 2);
+        let (_, noted_after) = call(&router, Some(&me), "GET", "/me/attention/noted", None).await;
+        assert_eq!(noted_after.as_array().unwrap().len(), 0);
+
+        // 6. Low act-rate (<10% over 14d): create 20 unacted samples later so 2/25 = 8% < 10%.
+        let later = t0 + 2 * 3_600_000;
+        for batch in 0..4 {
+            let bt = later + batch * 2 * 3_600_000;
+            for j in 0..AUTO_OUTPUT_REVIEW_MIN_SAMPLES {
+                let dk = format!("low_{batch}_{j}");
+                let _ = e
+                    .store()
+                    .write(|w| {
+                        submit_owner_todo_in_tx(
+                            w,
+                            &e.modules.registry,
+                            WS,
+                            &mk(&dk, CandidateKind::OwnerTodo, UpstreamState::Open),
+                            bt + j as i64,
+                        )
+                    })
+                    .unwrap();
+            }
+        }
+        let eval_now = later + 10 * 3_600_000;
+        let opened = e
+            .store()
+            .write(|w| evaluate_attention_act_rates(w, &e.modules.registry, WS, ME, eval_now))
+            .unwrap();
+        assert_eq!(
+            opened.len(),
+            1,
+            "must open exactly one review decision card"
+        );
+        let dec = e
+            .store()
+            .read(|r| steve_store::DecisionRows(r).get(&opened[0]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec.subject_type, ATTENTION_TYPE_REVIEW_SUBJECT_TYPE);
+        let opened_again = e
+            .store()
+            .write(|w| {
+                evaluate_attention_act_rates(w, &e.modules.registry, WS, ME, eval_now + 1000)
+            })
+            .unwrap();
+        assert!(
+            opened_again.is_empty(),
+            "must not duplicate open review card"
+        );
+        assert!(
+            e.store()
+                .read(|r| attention_intake::count_recorded_by_reason(r, WS, ME, "record_only"))
+                .unwrap()
+                >= 2
+        );
     }
 }

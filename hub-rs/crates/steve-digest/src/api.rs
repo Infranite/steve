@@ -29,6 +29,7 @@ pub fn routes() -> Router<Modules> {
             "/digest/todos/{id}",
             get(read_todo).post(todo_state).patch(edit_todo),
         )
+        .route("/digest/todos/{id}/keep", post(keep_todo))
         .route("/digest/todos/{id}/items", post(link_todo_item))
         .route("/digest/briefing/today", get(briefing_today))
         .route(
@@ -513,13 +514,12 @@ async fn new_todo(
                     pri: b.pri,
                     star: b.star,
                     recur: b.recur.as_deref(),
-                    source: "you",
                     writer: &who.me,
                     refs: b.refs,
                     parties: b.parties,
                     assignee: b.assignee.unwrap_or_default(),
                     waits: b.waits,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 now,
             )
@@ -555,6 +555,9 @@ async fn edit_todo(
             let (before, after) = todo::edit(tx, &who.ws, &id, &p, now)
                 .map_err(todo_error)?
                 .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
+            let _ = steve_store::attention_intake::mark_todo_acted(tx, &who.ws, &id, now)?;
+            let _ =
+                steve_store::auto_outputs::mark_acted_for_target(tx, &who.ws, "todo", &id, now)?;
             Ok::<_, ApiError>(tx.digest_changes().record(NewChange {
                 ws: &who.ws,
                 run: &who.me,
@@ -571,6 +574,26 @@ async fn edit_todo(
     })
     .await
 }
+async fn keep_todo(
+    State(m): State<Modules>,
+    who: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    m.blocking(move |m| {
+        member(m, &who)?;
+        let now = m.clock.now();
+        m.store.write(|tx| {
+            own_todo(tx, &who, &id)?;
+            let _ = steve_store::attention_intake::mark_todo_acted(tx, &who.ws, &id, now)?;
+            let _ =
+                steve_store::auto_outputs::mark_acted_for_target(tx, &who.ws, "todo", &id, now)?;
+            Ok::<_, ApiError>(())
+        })?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TodoState {
@@ -595,8 +618,9 @@ async fn todo_state(
         let now = m.clock.now();
         let (change, next) = m.store.write(|tx| {
             own_todo(tx, &who, &id)?;
-            set_todo_state(
+            set_todo_state_with_registry(
                 tx,
+                Some(&m.registry),
                 &who.ws,
                 &who.me,
                 &who.me,
@@ -613,33 +637,10 @@ async fn todo_state(
     .await
 }
 
-fn todo_inferred_source_kind(todo: &Value) -> &'static str {
-    let first = todo
-        .get("sources")
-        .and_then(|s| s.as_array())
-        .and_then(|arr| arr.first());
-    let conv = first
-        .and_then(|s| s.get("conv"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if conv.starts_with("space:") {
-        "chat"
-    } else if conv.starts_with("mail_thread:") || conv.starts_with("mail:") {
-        "mail"
-    } else if !todo["block_event"].is_null()
-        || conv.starts_with("calendar:")
-        || conv.starts_with("cal:")
-    {
-        "calendar"
-    } else {
-        "other"
-    }
-}
-
 /// Sets a todo's state (a recurring one done makes the next) and records the undoable change:
 /// `(change, next)`. The caller has checked whose todo it is.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn set_todo_state(
+pub fn set_todo_state(
     tx: &mut steve_store::W<'_>,
     ws: &str,
     run: &str,
@@ -651,26 +652,95 @@ pub(crate) fn set_todo_state(
     closed_by: &'static str,
     now: i64,
 ) -> ApiResult<(String, Option<String>)> {
-    let t = todo::get(tx, ws, id)?
+    set_todo_state_with_registry(
+        tx, None, ws, run, writer, id, state, item, reason, closed_by, now,
+    )
+}
+
+/// Same as [`set_todo_state`], also dispatching opt-in upstream completion write-back when
+/// `registry` is supplied and the owner checks off an inferred to-do whose provider declared
+/// `supports_complete_upstream = true` and the owner switched it on.
+#[allow(clippy::too_many_arguments)]
+pub fn set_todo_state_with_registry(
+    tx: &mut steve_store::W<'_>,
+    registry: Option<&steve_modules::Registry>,
+    ws: &str,
+    run: &str,
+    writer: &str,
+    id: &str,
+    state: &str,
+    item: Option<&str>,
+    reason: Option<steve_types::TodoDropReason>,
+    closed_by: &'static str,
+    now: i64,
+) -> ApiResult<(String, Option<String>)> {
+    let row = steve_store::digest::Todos(tx)
+        .get(ws, id)?
         .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
-    if reason == Some(steve_types::TodoDropReason::NotMine)
-        && t.get("source").and_then(|v| v.as_str()) != Some("steve")
-    {
+    if reason == Some(steve_types::TodoDropReason::NotMine) && !row.origin.is_inferred() {
         return Err(ApiError::invalid("reason"));
     }
-    let prev_state = t["state"].as_str().unwrap_or("");
+    let prev_state = row.state.as_str();
+    let prev_detached = row.sync_detached;
     let next = todo::complete_by(tx, ws, id, state, item, writer, now).map_err(todo_error)?;
-    if matches!(state, "done" | "dropped") {
+
+    // Owner reopen of a source-closed to-do detaches future upstream auto-close (owner wins).
+    let reopened_from_source = prev_state != "open"
+        && state == "open"
+        && (row.writer.starts_with("source:")
+            || matches!(
+                row.upstream_state,
+                Some(steve_types::UpstreamState::Done | steve_types::UpstreamState::Cancelled)
+            ));
+    if reopened_from_source {
+        steve_store::digest::Todos(tx).set_sync_detached(ws, id, true, now)?;
+    }
+
+    // Track genuine owner action for 14-day act-rate evaluation; "Not mine" drops are NOT acted on.
+    if matches!(state, "done" | "handed") {
+        let _ = steve_store::attention_intake::mark_todo_acted(tx, ws, id, now)?;
+    }
+    if matches!(state, "done" | "handed")
+        || (state == "dropped" && reason != Some(steve_types::TodoDropReason::NotMine))
+    {
         let _ = steve_store::auto_outputs::mark_acted_for_target(tx, ws, "todo", id, now)?;
     }
-    if t["state"] == "open" && state == "dropped" && t["source"] == "steve" {
-        let source_kind = t["inferred_kind"].as_str().unwrap_or("steve").to_owned();
-        metrics::counter!(
-            "steve_todo_inferred_removed_total",
-            "source_kind" => source_kind,
-        )
-        .increment(1);
+
+    let mut tombstone_info: Option<Value> = None;
+    if state == "dropped"
+        && reason == Some(steve_types::TodoDropReason::NotMine)
+        && let Some(source_ref) = row.origin.source_ref()
+    {
+        let scope_key = source_ref.scope_key();
+        let candidate_type = row
+            .candidate_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("inferred");
+        steve_store::attention_intake::insert_tombstone(
+            tx,
+            ws,
+            &row.owner,
+            &scope_key,
+            candidate_type,
+            now,
+        )?;
+        tombstone_info = Some(json!({
+            "owner": row.owner,
+            "scope_key": scope_key,
+            "candidate_type": candidate_type,
+        }));
     }
+
+    if prev_state != state
+        && state == "done"
+        && closed_by == "you"
+        && let Some(reg) = registry
+    {
+        let _ =
+            steve_modules::attention::trigger_upstream_write_back_if_enabled(tx, reg, ws, &row)?;
+    }
+
     let next_updated = match &next {
         Some(n) => todo::fields(tx, ws, n)?.map(|x| x.2),
         None => None,
@@ -685,6 +755,9 @@ pub(crate) fn set_todo_state(
     if let Some(reason) = reason {
         after["reason"] = json!(reason.as_str());
     }
+    if let Some(tomb) = tombstone_info {
+        after["tombstone"] = tomb;
+    }
     let change = tx.digest_changes().record(NewChange {
         ws,
         run,
@@ -692,7 +765,12 @@ pub(crate) fn set_todo_state(
         op: "todo_state",
         target: id,
         packet: None,
-        before: &json!({"state": t["state"], "item": t["item_id"]}),
+        before: &json!({
+            "state": row.state,
+            "item": row.item_id,
+            "writer": row.writer,
+            "sync_detached": prev_detached,
+        }),
         after: &after,
         now,
     })?;
@@ -700,16 +778,13 @@ pub(crate) fn set_todo_state(
         let state_label = if state == "done" { "done" } else { "dropped" };
         metrics::counter!("steve_todo_closed_total", "by" => closed_by, "state" => state_label)
             .increment(1);
-        if state == "dropped"
-            && reason == Some(steve_types::TodoDropReason::NotMine)
-            && t["source"].as_str() == Some("steve")
-        {
-            metrics::counter!(
-                "steve_todo_inferred_removed_total",
-                "source_kind" => todo_inferred_source_kind(&t)
-            )
-            .increment(1);
-        }
+    }
+    if prev_state == "open" && state == "dropped" && row.origin.is_inferred() {
+        metrics::counter!(
+            "steve_todo_inferred_removed_total",
+            "source_kind" => row.origin.source_kind(),
+        )
+        .increment(1);
     }
     Ok((change, next))
 }

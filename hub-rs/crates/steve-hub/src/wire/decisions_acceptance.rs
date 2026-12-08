@@ -1972,6 +1972,135 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert!(rejected.goal_id.is_none());
     }
 
+    // Module N+1: attention_type_review (low act-rate proposal: non-owner 403, owner disable turns type off, undo restores, dismiss keeps)
+    {
+        use steve_store::attention_intake::{self, NewTypeReview};
+        covered_modules.insert(steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE.into());
+        let review_id = steve_store::uid("atr");
+        let d_review = store
+            .write(|tx| {
+                let (d, _) = DecisionRows(tx).open_in(&NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "propose".into(),
+                    subject_type: steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE.into(),
+                    subject_id: review_id.clone(),
+                    question: String::new(),
+                    question_template: Some(steve_types::DecisionPrompt::AttentionTypeReview(
+                        Box::new(steve_types::AttentionTypeReviewPrompt {
+                            source_id: "github".into(),
+                            source_label: "GitHub".into(),
+                            candidate_type: "review_requested".into(),
+                            candidate_type_label: "Review requested".into(),
+                            acted_count: 0,
+                            total_count: 8,
+                            window_days: steve_types::AUTO_OUTPUT_REVIEW_WINDOW_DAYS,
+                            min_act_rate_pct: steve_types::AUTO_OUTPUT_MIN_ACT_RATE_PCT,
+                        }),
+                    )),
+                    options: Some(vec![
+                        steve_types::ATTENTION_TYPE_REVIEW_CHOICE_DISABLE.into(),
+                        steve_types::ATTENTION_TYPE_REVIEW_CHOICE_KEEP.into(),
+                    ]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                })?;
+                attention_intake::insert_type_review(
+                    tx,
+                    &NewTypeReview {
+                        id: &review_id,
+                        ws,
+                        owner: "owner",
+                        source_id: "github",
+                        candidate_type: "review_requested",
+                        decision_id: Some(&d.id),
+                        acted_count: 0,
+                        total_count: 8,
+                        window_start: 1000,
+                        now: 2000,
+                    },
+                )?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        let member_err =
+            h.w.core
+                .decision_command(
+                    &member,
+                    &d_review.id,
+                    Some(d_review.revision),
+                    DecisionCommand::Resolve {
+                        choice: steve_types::ATTENTION_TYPE_REVIEW_CHOICE_DISABLE.into(),
+                        text: String::new(),
+                    },
+                )
+                .unwrap_err();
+        assert!(
+            matches!(member_err, steve_core::CoreError::Status(403, _)),
+            "non-owner must be refused 403, got {member_err:?}"
+        );
+
+        let resolved =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_review.id,
+                    Some(d_review.revision),
+                    DecisionCommand::Resolve {
+                        choice: steve_types::ATTENTION_TYPE_REVIEW_CHOICE_DISABLE.into(),
+                        text: String::new(),
+                    },
+                )
+                .expect("owner disable");
+        assert_eq!(resolved.status, DecisionStatus::Resolved);
+        let setting = store
+            .read(|r| {
+                attention_intake::get_type_setting(r, ws, "owner", "github", "review_requested")
+            })
+            .unwrap()
+            .expect("setting persisted");
+        assert!(!setting.enabled);
+        let row = store
+            .read(|r| attention_intake::get_type_review(r, ws, &review_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "disabled");
+
+        let undone =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_review.id,
+                    Some(resolved.revision),
+                    DecisionCommand::Undo,
+                )
+                .expect("owner undo restores setting");
+        assert_eq!(undone.status, DecisionStatus::Open);
+        let restored = store
+            .read(|r| {
+                attention_intake::get_type_setting(r, ws, "owner", "github", "review_requested")
+            })
+            .unwrap()
+            .expect("setting restored");
+        assert!(restored.enabled);
+
+        let kept =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_review.id,
+                    Some(undone.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss keeps type enabled");
+        assert_eq!(kept.status, DecisionStatus::Resolved);
+        let row_kept = store
+            .read(|r| attention_intake::get_type_review(r, ws, &review_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_kept.state, "kept");
+    }
+
     assert_eq!(
         covered_modules, registered,
         "every registered module decision subject must have a contract test"

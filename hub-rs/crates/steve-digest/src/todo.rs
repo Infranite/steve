@@ -26,12 +26,12 @@ use steve_store::base::{
     ObjRef,
     links::{LinkKey, Links, NewLink},
 };
-use steve_store::digest::{Matters, Todo, TodoInput, Todos};
+use steve_store::digest::{Matters, Todo, TodoInput, TodoSyncMeta, Todos};
 use steve_store::{
     ChannelSources, Contacts, DecisionRows, ItemReads, MailSources, Members, Read, StoreError,
     Views, W,
 };
-use steve_types::{GOAL_STEPS_MAX, STEVE_ACTIVE_GOALS_MAX, StepWait, TodoAssignee};
+use steve_types::{GOAL_STEPS_MAX, STEVE_ACTIVE_GOALS_MAX, StepWait, TodoAssignee, TodoOrigin};
 
 use crate::conv::ConvRef;
 
@@ -39,8 +39,6 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 pub const STATES: [&str; 4] = ["open", "done", "dropped", "handed"];
 pub const KINDS: [&str; 2] = ["todo", "goal"];
-/// `steve`: written from messages by the digest; `you`: by you; `agent`: by your agent in your own session.
-pub const SOURCES: [&str; 3] = ["steve", "you", "agent"];
 pub const TEXT_MAX: usize = 500;
 /// The highest priority (`pri`); 0 is none.
 pub const PRI_MAX: i64 = 3;
@@ -84,7 +82,7 @@ pub fn message(e: &StoreError) -> Option<String> {
     })
 }
 
-#[derive(Default)]
+/// Intentionally omits `Default`: every caller must pass a typed [`TodoOrigin`].
 pub struct NewTodo<'a> {
     pub ws: &'a str,
     pub owner: &'a str,
@@ -92,8 +90,8 @@ pub struct NewTodo<'a> {
     pub matter: Option<&'a str>,
     pub due: Option<i64>,
     pub due_quote: Option<&'a str>,
-    /// [`SOURCES`]
-    pub source: &'a str,
+    pub origin: TodoOrigin,
+    pub sync: TodoSyncMeta<'a>,
     pub writer: &'a str,
     pub packet: Option<&'a str>,
     pub refs: Vec<(ConvRef, String)>,
@@ -111,6 +109,39 @@ pub struct NewTodo<'a> {
     pub assignee: TodoAssignee,
     pub waits: Vec<StepWait>,
     pub inferred_kind: Option<steve_types::InferredTodoKind>,
+}
+
+impl<'a> NewTodo<'a> {
+    /// Constructs a blank template carrying an explicit [`TodoOrigin`] so struct-update syntax
+    /// remains ergonomic without implementing `Default` on `TodoOrigin`.
+    pub fn with_origin(origin: TodoOrigin) -> Self {
+        Self {
+            ws: "",
+            owner: "",
+            text: "",
+            matter: None,
+            due: None,
+            due_quote: None,
+            origin,
+            sync: TodoSyncMeta::default(),
+            writer: "",
+            packet: None,
+            refs: Vec::new(),
+            parties: Vec::new(),
+            kind: "",
+            parent: None,
+            target_date: None,
+            due_date: None,
+            remind_at: None,
+            snooze_until: None,
+            pri: 0,
+            star: false,
+            recur: None,
+            assignee: TodoAssignee::default(),
+            waits: Vec::new(),
+            inferred_kind: None,
+        }
+    }
 }
 
 /// What a person sets on a todo; validated as a whole ([`check`]) before it is written.
@@ -457,15 +488,18 @@ fn validate_waits(c: &mut impl Read, ws: &str, waits: &[StepWait]) -> Result<()>
                     return Err(bad("wait"));
                 }
             }
+            StepWait::Source(source_ref) => {
+                if source_ref.connection_key().trim().is_empty() {
+                    return Err(bad("wait"));
+                }
+            }
         }
     }
     Ok(())
 }
 
 pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
-    if !SOURCES.contains(&t.source) {
-        return Err(StoreError::Hook("invalid todo source".into()));
-    }
+    t.origin.validate().map_err(StoreError::Hook)?;
     if Members::new(tx).role(t.ws, t.owner)?.is_none() {
         return Err(StoreError::Hook("unknown todo owner".into()));
     }
@@ -508,7 +542,7 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
         }
     }
     // a deadline read from messages must be in their words; one you or your agent set is yours
-    if t.source == "steve" && (t.due.is_some() || t.due_date.is_some()) {
+    if t.origin.is_inferred() && (t.due.is_some() || t.due_date.is_some()) {
         let quote = t
             .due_quote
             .filter(|s| !s.trim().is_empty())
@@ -524,7 +558,7 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
                 "todo deadline quote not in source messages".into(),
             ));
         }
-    } else if t.source != "steve" {
+    } else if !t.origin.is_inferred() {
         f.due_quote = None;
     }
     let id = insert(
@@ -532,19 +566,15 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
         t.ws,
         t.owner,
         &f,
-        t.source,
+        t.origin.clone(),
+        t.sync.clone(),
         t.writer,
         t.packet,
         t.inferred_kind,
         now,
     )?;
-    let origin: &'static str = match t.source {
-        "steve" => "steve",
-        "agent" => "agent",
-        "you" => "you",
-        _ => "other",
-    };
-    let source_kind: &'static str = t.inferred_kind.map(|k| k.as_str()).unwrap_or(origin);
+    let origin_label = t.origin.kind_str();
+    let source_kind = t.origin.source_kind();
     let assignee_label = if f.assignee == TodoAssignee::Steve.as_str() {
         "steve"
     } else {
@@ -553,12 +583,12 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
     metrics::counter!(
         "steve_todo_created_total",
         "assignee" => assignee_label,
-        "origin" => origin,
+        "origin" => origin_label,
         "source_kind" => source_kind,
     )
     .increment(1);
     // the first todo a member writes themselves turns their morning brief on
-    if t.source != "steve" {
+    if !t.origin.is_inferred() {
         crate::brief::ensure(tx, t.ws, t.owner, now)?;
     }
     let mut todos = Todos(tx);
@@ -581,7 +611,8 @@ fn insert(
     ws: &str,
     owner: &str,
     f: &Fields,
-    source: &str,
+    origin: TodoOrigin,
+    sync: TodoSyncMeta<'_>,
     writer: &str,
     packet: Option<&str>,
     inferred_kind: Option<steve_types::InferredTodoKind>,
@@ -591,10 +622,11 @@ fn insert(
         ws,
         owner,
         fields: f,
-        source,
+        origin,
         writer,
         packet,
         inferred_kind,
+        sync,
         now,
     })?;
     crate::emit(tx, ws, &id);
@@ -794,7 +826,8 @@ pub fn complete_by(
     {
         return Err(bad("linked_open"));
     }
-    set_state(tx, ws, id, state, item, now)?;
+    let next_writer = row.writer.starts_with("source:").then_some(actor);
+    set_state_with_writer(tx, ws, id, state, item, next_writer, now)?;
     if state != "done" || row.state == "done" {
         return Ok(None);
     }
@@ -809,7 +842,8 @@ pub fn complete_by(
         ws,
         &row.owner,
         &next,
-        &row.source,
+        row.origin.clone(),
+        TodoSyncMeta::default(),
         &row.writer,
         None,
         row.inferred_kind,
@@ -1081,7 +1115,7 @@ fn json_of_with_at(
         (Vec::new(), None)
     };
     let mut out = json!(&row);
-    out["inferred"] = json!(row.source == "steve" || row.inferred_kind.is_some());
+    out["inferred"] = json!(row.origin.is_inferred() || row.inferred_kind.is_some());
     out["matter"] = json!(
         row.fields
             .matter

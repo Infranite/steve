@@ -122,8 +122,8 @@ const baseEvents = [
 ]
 
 const baseTodos = [
-  { id: "td_today", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(0, 18, 0), due_quote: null, due_kind: "time", due_date: null, source: "you", writer: "u1", created: at(0, 8, 0), updated: at(0, 8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [], people: [] },
-  { id: "td_tom", text: "确认对账窗口压测阈值", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", source: "you", writer: "u1", created: at(0, 9, 0), updated: at(0, 9, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: true, recur: null, progress: null, sources: [], people: [] },
+  { id: "td_today", text: "看 OnCall 交接文档", state: "open", item_id: null, matter: null, due: at(0, 18, 0), due_quote: null, due_kind: "time", due_date: null, origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(0, 8, 0), updated: at(0, 8, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 1, star: false, recur: null, progress: null, sources: [], people: [] },
+  { id: "td_tom", text: "确认对账窗口压测阈值", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: "date", due_date: "2026-12-07", origin: { kind: "requested", by: "owner" }, writer: "u1", created: at(0, 9, 0), updated: at(0, 9, 0), closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 2, star: true, recur: null, progress: null, sources: [], people: [] },
 ]
 
 const patchReconcile = [

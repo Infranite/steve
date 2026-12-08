@@ -35,6 +35,7 @@ export default {
     isHanded: "Handed to a Bot as item {{id}}.",
     created: "Noted {{when}}",
     matter: "Matter",
+    syncDetached: "Reopened by you — upstream completion will no longer close this to-do.",
   },
   field: {
     due: "Due",
@@ -96,7 +97,8 @@ export default {
     rules: "Read by fixed rules, no model",
   },
   due: { tomorrow: "Tomorrow" },
-  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent" },
+  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent", derived: "Step from a goal" },
+  closedBy: { replied: "replied", mergedOnGitHub: "merged on GitHub" },
   inferred: {
     self_commitment: "Inferred · Your commitment",
     request_to_owner: "Inferred · Requested of you",
@@ -112,6 +114,7 @@ export default {
     matter: "A matter",
     snoozedUntil: "Snoozed to {{when}}",
     before: "by {{time}}",
+    detached: "detached from source",
   },
   goal: {
     notSplit: "Not split yet",

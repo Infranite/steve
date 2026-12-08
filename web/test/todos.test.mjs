@@ -8,7 +8,7 @@ const at = (d, h = 0, m = 0) => new Date(2026, 10, d, h, m).getTime()
 let n = 0
 const todo = (extra = {}) => ({
   id: "td" + ++n, text: "todo " + n, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null,
-  source: "you", writer: "u1", created: NOW - n * 1000, updated: NOW - n * 1000, closed: null, kind: "todo", parent: null, target_date: null,
+  origin: { kind: "requested", by: "owner" }, writer: "u1", created: NOW - n * 1000, updated: NOW - n * 1000, closed: null, kind: "todo", parent: null, target_date: null,
   remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra,
 })
 

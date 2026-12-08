@@ -4,7 +4,13 @@ use steve_flow::sources::{ScopeMode, ScopePatch, SourcePatch, patch_tx, scope_mo
 use steve_modules::item_sources::{ItemSourceProvider, SourceIntakeState, SourceOptionResult};
 use steve_modules::{ApiError, ApiResult};
 use steve_store::PendingLinkSpec;
-use steve_types::{SourceDecisionOption, SourceRef};
+use steve_types::{AttentionSpec, CandidateType, SourceDecisionOption, SourceRef};
+
+/// Declared GitHub attention candidate types (`#1207`).
+pub const CANDIDATE_REVIEW_REQUESTED: &str = "review_requested";
+pub const CANDIDATE_PR_ASSIGNED: &str = "pr_assigned";
+pub const CANDIDATE_ISSUE_ASSIGNED: &str = "issue_assigned";
+pub const CANDIDATE_CI_FAILED_ON_MY_PR: &str = "ci_failed_on_my_pr";
 
 /// Single owner quick action exposed on GitHub-sourced `item_proposal` cards (#1191 Decision 3).
 pub const OPTION_REPO_EVENT_RECORD_ONLY: &str = "github.repo_event_record_only";
@@ -194,6 +200,49 @@ impl ItemSourceProvider for GithubItemSourceProvider {
             }
         }
         Ok(())
+    }
+
+    fn attention_spec(&self) -> Option<AttentionSpec> {
+        Some(AttentionSpec {
+            source_id: "github".to_owned(),
+            source_label: "GitHub".to_owned(),
+            candidate_types: vec![
+                CandidateType {
+                    id: CANDIDATE_REVIEW_REQUESTED.to_owned(),
+                    label: "Review requested".to_owned(),
+                    description: Some(
+                        "Pull requests requesting your review; closes when you submit a review or the PR closes.".to_owned(),
+                    ),
+                    default_enabled: true,
+                },
+                CandidateType {
+                    id: CANDIDATE_PR_ASSIGNED.to_owned(),
+                    label: "PR assigned".to_owned(),
+                    description: Some(
+                        "Open pull requests assigned to you; closes when unassigned, merged, or closed.".to_owned(),
+                    ),
+                    default_enabled: true,
+                },
+                CandidateType {
+                    id: CANDIDATE_ISSUE_ASSIGNED.to_owned(),
+                    label: "Issue assigned".to_owned(),
+                    description: Some(
+                        "Open issues assigned to you; closes when unassigned or closed.".to_owned(),
+                    ),
+                    default_enabled: true,
+                },
+                CandidateType {
+                    id: CANDIDATE_CI_FAILED_ON_MY_PR.to_owned(),
+                    label: "CI failed on my PR".to_owned(),
+                    description: Some(
+                        "Failing checks on your own pull requests not managed by a Steve goal or item; closes when checks pass or the PR closes.".to_owned(),
+                    ),
+                    default_enabled: true,
+                },
+            ],
+            supports_state_sync: true,
+            supports_complete_upstream: false,
+        })
     }
 }
 
