@@ -2507,3 +2507,160 @@ async fn structured_refs_routing_and_validation_over_http() {
     assert_eq!(offers.len(), 2);
     assert_eq!(offers[1]["deps"], json!(["t1"]));
 }
+
+#[tokio::test]
+async fn item_relations_http_crud_precreation_blocks_and_retype_safety() {
+    let e = start().await;
+    let (_, a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "前置或任务 A", "project": null})),
+        )
+        .await;
+    let (_, b) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "任务 B", "project": null})),
+        )
+        .await;
+    let id_a = a["id"].as_str().unwrap().to_string();
+    let id_b = b["id"].as_str().unwrap().to_string();
+
+    // 1. POST /api/items with initial `blocks` merges into initial `deps` BEFORE launch (0 sessions started on blocked C).
+    let (s, c) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "goal": "阻塞新建事项 C",
+                "project": null,
+                "relations": [{"target": id_a, "kind": "blocks", "reason": "必须先完成 A"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{c}");
+    let id_c = c["id"].as_str().unwrap().to_string();
+    let (_, det_c) = e.call("GET", &format!("/api/items/{id_c}"), None).await;
+    assert_eq!(
+        det_c["deps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| *x == &id_a)
+            .count(),
+        1
+    );
+    assert!(
+        det_c["sessionIds"].as_array().unwrap().is_empty(),
+        "pre-creation Blocks must prevent premature session launch: {det_c}"
+    );
+    assert!(
+        det_c["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a
+                && r["kind"] == "blocks"
+                && r["reason"] == "必须先完成 A")
+    );
+
+    // Cancel B and attach `relates` from A -> cancelled B.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_b}/actions"),
+            Some(json!({"action": "drop"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            Some(json!({"target": id_b, "kind": "relates", "reason": "引用已取消项"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // 2. Retype non-existent relation returns 404.
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_b}/relations/{id_c}"),
+            Some(json!({"from_kind": "from", "to_kind": "relates"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+
+    // 3. Cycle rollback on retype: `A relates C` -> `blocks` conflicts with `C blocks A`.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            Some(json!({"target": id_c, "kind": "relates", "reason": "互相关联"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, cyc) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_c}"),
+            Some(json!({"from_kind": "relates", "to_kind": "blocks"})),
+        )
+        .await;
+    assert_eq!(s, 400, "{cyc}");
+    let (_, det_a_after_cycle) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert!(
+        det_a_after_cycle["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_c && r["kind"] == "relates"),
+        "failed cycle retype must preserve relates edge: {det_a_after_cycle}"
+    );
+
+    // 4. Incoming Blocks -> From on A toward C (`C blocks A` -> `C from A`), orientation preserved!
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_c}"),
+            Some(json!({"from_kind": "blocks", "to_kind": "from", "direction": "incoming"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let (_, det_c_after) = e.call("GET", &format!("/api/items/{id_c}"), None).await;
+    assert!(
+        det_c_after["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a && r["kind"] == "from")
+    );
+    assert!(
+        !det_a["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_c && r["kind"] == "from")
+    );
+
+    // 5. List snapshot relations_count matches GET /api/items/{id} relations.len().
+    let (_, snap) = e.call("GET", "/api/snapshot", None).await;
+    let list_a = snap["views"]["item"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == id_a)
+        .unwrap();
+    let expected_a = det_a["relations"].as_array().unwrap().len();
+    assert_eq!(
+        list_a
+            .get("relations_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        expected_a
+    );
+}

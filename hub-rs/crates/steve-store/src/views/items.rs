@@ -37,7 +37,10 @@ fn select() -> SelectStatement {
             (SELECT max(id) FROM timeline WHERE item_id=items.id),
             (SELECT json_array(count(*), max(rowid)) FROM artifacts WHERE item_id=items.id),
             (SELECT json_array(count(*), max(updated)) FROM annotations WHERE item_id=items.id),
-            (SELECT follow FROM thread_dispatch_refs WHERE target_item_id=items.id AND effect_kind='create_item' LIMIT 1)
+            (SELECT follow FROM thread_dispatch_refs WHERE target_item_id=items.id AND effect_kind='create_item' LIMIT 1),
+            (SELECT json_array(count(*), max(created), group_concat(reason || ':' || source)) FROM item_deps WHERE item_id=items.id),
+            (SELECT json_array(count(*), max(created)) FROM links WHERE workspace_id=items.workspace_id AND subject_type='item' AND subject_id=items.id AND predicate IN ('related','from') AND object_type='item'),
+            (SELECT json_array(count(*), max(created)) FROM links WHERE workspace_id=items.workspace_id AND object_type='item' AND object_id=items.id AND predicate='related' AND subject_type='item')
         )"))
         .expr(Expr::cust("(SELECT fact FROM bot_placements WHERE item_id=items.id AND fact IS NOT NULL ORDER BY seq DESC LIMIT 1)"))
         .expr(Expr::cust("(SELECT json_group_array(json_object('repository',repository,'number',number,'target',target,'head',head,'base',base,'required',json(CASE required WHEN 1 THEN 'true' ELSE 'false' END))) FROM (SELECT repository,number,target,head,base,required FROM item_delivery_refs WHERE item_id=items.id AND cycle=items.cycle AND scope=COALESCE((SELECT MAX(version) FROM item_goals WHERE item_id=items.id),0) ORDER BY repository,number))"))
@@ -50,6 +53,18 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM decisions d WHERE d.workspace_id=items.workspace_id AND d.item_id=items.id AND d.status='open')"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM queued q JOIN sessions s ON s.id=q.session_id WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
         .expr(Expr::cust("items.cwd IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
+        .expr(Expr::cust("(
+            (SELECT COUNT(*) FROM item_deps d JOIN items t ON t.id=d.dep_id WHERE d.item_id=items.id AND t.workspace_id=items.workspace_id AND t.kind='task')
+            + (SELECT COUNT(*) FROM (
+                SELECT l.object_id AS tid FROM links l JOIN items t ON t.id=l.object_id AND t.workspace_id=l.workspace_id AND t.kind='task'
+                WHERE l.workspace_id=items.workspace_id AND l.subject_type='item' AND l.subject_id=items.id AND l.predicate='related' AND l.object_type='item'
+                UNION
+                SELECT l.subject_id AS tid FROM links l JOIN items t ON t.id=l.subject_id AND t.workspace_id=l.workspace_id AND t.kind='task'
+                WHERE l.workspace_id=items.workspace_id AND l.object_type='item' AND l.object_id=items.id AND l.predicate='related' AND l.subject_type='item'
+            ))
+            + (SELECT COUNT(*) FROM links l JOIN items t ON t.id=l.object_id AND t.workspace_id=l.workspace_id AND t.kind='task'
+               WHERE l.workspace_id=items.workspace_id AND l.subject_type='item' AND l.subject_id=items.id AND l.predicate='from' AND l.object_type='item')
+        )"))
         .and_where(Expr::col(Alias::new("kind")).eq("task"));
     q
 }
@@ -250,6 +265,7 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         goals: r.get::<i64>(26)? as u32,
         tags: r.get::<Json<Vec<_>>>(27)?.0,
         deps: r.get::<Json<Vec<_>>>(28)?.0,
+        relations_count: r.get::<i64>(42)? as u32,
         waits,
         prerequisite_wait,
         op_blockers: Vec::new(),

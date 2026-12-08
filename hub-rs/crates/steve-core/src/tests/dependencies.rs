@@ -979,3 +979,143 @@ fn ordinary_dependency_added_after_wakeup_rearms_the_saved_policy() {
         }
     }
 }
+
+#[test]
+fn relation_crud_atomicity_rollback_task_guard_and_noop_remove() {
+    use steve_types::{ItemRelationDirection, ItemRelationKind};
+
+    let k = Kit::new();
+    let a = k.item("run", "事项 A", None);
+    let b = k.item("run", "事项 B", None);
+    let c = k.item("run", "事项 C", None);
+    let chat_item = k
+        .db()
+        .store()
+        .items()
+        .create(
+            WS,
+            &steve_store::NewItem {
+                title: "Chat".into(),
+                goal: "chat".into(),
+                bot_id: "dev".into(),
+                project_id: None,
+                kind: Some("chat".into()),
+                phase: None,
+                source: None,
+                parent: None,
+                tags: Vec::new(),
+                requested_by: Some("me".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // Non-task item is rejected with 404.
+    assert!(matches!(
+        k.core.add_item_relation(
+            WS,
+            &a,
+            &chat_item,
+            ItemRelationKind::Relates,
+            "",
+            "manual",
+            "me",
+            None,
+        ),
+        Err(crate::CoreError::Status(404, _))
+    ));
+    assert!(matches!(
+        k.core.item_relations(WS, &chat_item),
+        Err(crate::CoreError::Status(404, _))
+    ));
+
+    // Removing non-existent blocks/relates writes zero timeline entries.
+    let tl_before = k.timeline_texts(&a).len();
+    k.core
+        .remove_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            "me",
+        )
+        .unwrap();
+    assert_eq!(k.timeline_texts(&a).len(), tl_before);
+
+    // Retype missing edge -> 404; cycle -> CoreError::DepCycle preserving old relates edge.
+    assert!(matches!(
+        k.core.retype_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::From,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            None,
+            "me",
+        ),
+        Err(crate::CoreError::Status(404, _))
+    ));
+    k.core
+        .add_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::Blocks,
+            "ab",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    k.core
+        .add_item_relation(
+            WS,
+            &b,
+            &c,
+            ItemRelationKind::Blocks,
+            "bc",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    k.core
+        .add_item_relation(
+            WS,
+            &c,
+            &a,
+            ItemRelationKind::Relates,
+            "ca",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        k.core.retype_item_relation(
+            WS,
+            &c,
+            &a,
+            ItemRelationKind::Relates,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            None,
+            "me",
+        ),
+        Err(crate::CoreError::DepCycle)
+    ));
+    assert!(
+        k.core
+            .item_relations(WS, &c)
+            .unwrap()
+            .iter()
+            .any(|r| r.item_id.as_str() == a && r.kind == ItemRelationKind::Relates)
+    );
+}
