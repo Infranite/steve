@@ -88,6 +88,7 @@ impl Action for StubReplyAs {
 struct H {
     env: TestEnv,
     _keys: TempDir,
+    core: Arc<FakeCore>,
     ch: Channels,
     fake: Arc<FakeChannel>,
     outbox: Arc<Outbox>,
@@ -174,6 +175,7 @@ async fn setup() -> H {
     let h = H {
         env,
         _keys: keys,
+        core,
         ch,
         fake,
         outbox,
@@ -1787,4 +1789,1039 @@ async fn v2_owner_reactions_suppress_and_supersede_across_source_ids_and_dual_co
 
 async fn settled_v2_checks(h: &H) {
     checked(h).await;
+}
+
+mod item_proposal_supersede_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use steve_flow::ports::{Core as _, ItemCandidateRequest};
+    use steve_store::{NewItem, PendingLinkSpec, ProposalStatus, item_proposal_repo};
+    use steve_types::{
+        DecisionPrompt, ItemIntakePath, ItemOrigin, ItemPhase, ItemProposalPrompt,
+        ItemProposalSample, ItemSourceKind, SourceRef,
+    };
+
+    type MetricMap = Arc<Mutex<BTreeMap<(String, Vec<(String, String)>), f64>>>;
+
+    struct CounterHandle {
+        values: MetricMap,
+        key: (String, Vec<(String, String)>),
+    }
+
+    impl metrics::CounterFn for CounterHandle {
+        fn increment(&self, value: u64) {
+            *self
+                .values
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_insert(0.0) += value as f64;
+        }
+        fn absolute(&self, value: u64) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(self.key.clone(), value as f64);
+        }
+    }
+
+    struct GaugeHandle {
+        values: MetricMap,
+        key: (String, Vec<(String, String)>),
+    }
+
+    impl metrics::GaugeFn for GaugeHandle {
+        fn increment(&self, value: f64) {
+            *self
+                .values
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_insert(0.0) += value;
+        }
+        fn decrement(&self, value: f64) {
+            *self
+                .values
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_insert(0.0) -= value;
+        }
+        fn set(&self, value: f64) {
+            self.values.lock().unwrap().insert(self.key.clone(), value);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LocalProposalMetrics {
+        values: MetricMap,
+    }
+
+    impl LocalProposalMetrics {
+        fn metric_key(key: &metrics::Key) -> (String, Vec<(String, String)>) {
+            let mut labels: Vec<(String, String)> = key
+                .labels()
+                .map(|l| (l.key().to_owned(), l.value().to_owned()))
+                .collect();
+            labels.sort();
+            (key.name().to_owned(), labels)
+        }
+
+        fn get(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
+            let mut sorted: Vec<(String, String)> = labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            sorted.sort();
+            self.values
+                .lock()
+                .unwrap()
+                .get(&(name.to_owned(), sorted))
+                .copied()
+                .unwrap_or(0.0)
+        }
+    }
+
+    impl metrics::Recorder for LocalProposalMetrics {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::from_arc(Arc::new(CounterHandle {
+                values: self.values.clone(),
+                key: Self::metric_key(key),
+            }))
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::from_arc(Arc::new(GaugeHandle {
+                values: self.values.clone(),
+                key: Self::metric_key(key),
+            }))
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    async fn open_channel_proposal(
+        h: &H,
+        ws: &str,
+        conn: &str,
+        space_id: &str,
+        path: ItemIntakePath,
+        message_ids: &[&str],
+        at: i64,
+    ) -> (String, String) {
+        let mut links = Vec::new();
+        for mid in message_ids {
+            links.push(PendingLinkSpec {
+                predicate: "from".into(),
+                object_kind: "chan_message".into(),
+                object_id: (*mid).to_owned(),
+                props: json!({}),
+                source: "chan".into(),
+                confidence: 1.0,
+            });
+        }
+        let source_ref = SourceRef::ChannelSpace {
+            connection_id: conn.into(),
+            adapter: "fake".into(),
+            space_id: space_id.into(),
+            thread_id: None,
+            sender_id: None,
+        };
+        let req = ItemCandidateRequest {
+            ws: ws.to_owned(),
+            title: "跟进故障排查".into(),
+            goal: "需要处理渠道消息提到的任务".into(),
+            bot: Some("steve".into()),
+            node_tag: None,
+            project: None,
+            tag_ids: Vec::new(),
+            source: ("开发群".into(), ItemSourceKind::Chan),
+            accept_auto: false,
+            run_id: String::new(),
+            title_fallback: false,
+            path,
+            source_ref: source_ref.clone(),
+            source_label: "开发群".into(),
+            sender_name: Some("李雷".into()),
+            space_id: Some(space_id.into()),
+            summary: "排查线上接口超时".into(),
+            link_host: None,
+            sample: Some(ItemProposalSample {
+                id: message_ids[0].to_owned(),
+                summary: "排查线上接口超时".into(),
+                sender_name: Some("李雷".into()),
+                url: None,
+                at,
+            }),
+            fold_key_override: Some(format!("test:{space_id}:{}", message_ids[0])),
+            ci_failure: None,
+            links,
+            tier_decide: Some(false),
+        };
+        let dec_id = match h
+            .core
+            .submit_item_candidate(req)
+            .await
+            .expect("submit proposal")
+        {
+            steve_types::IntakeOutcome::Proposed { decision_id } => decision_id,
+            other => panic!("expected Proposed, got {other:?}"),
+        };
+        if message_ids.len() > 1 {
+            let mut row = h
+                .env
+                .store()
+                .read(|r| item_proposal_repo::by_decision(r, ws, &dec_id))
+                .unwrap()
+                .expect("proposal row");
+            row.candidate.links = message_ids
+                .iter()
+                .map(|mid| PendingLinkSpec {
+                    predicate: "from".into(),
+                    object_kind: "chan_message".into(),
+                    object_id: (*mid).to_owned(),
+                    props: json!({}),
+                    source: "chan".into(),
+                    confidence: 1.0,
+                })
+                .collect();
+            let prompt = DecisionPrompt::ItemProposal(Box::new(ItemProposalPrompt {
+                path,
+                source_ref,
+                source_label: "开发群".into(),
+                sender_name: Some("李雷".into()),
+                space_id: Some(space_id.into()),
+                title: "跟进故障排查".into(),
+                summary: "排查线上接口超时".into(),
+                link_host: None,
+                recent: message_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, mid)| ItemProposalSample {
+                        id: (*mid).to_owned(),
+                        summary: format!("消息 {i}"),
+                        sender_name: Some("李雷".into()),
+                        url: None,
+                        at: at + i as i64 * 1_000,
+                    })
+                    .collect(),
+                total_count: message_ids.len() as u64,
+                first_at: at,
+                last_at: at + (message_ids.len() as i64 - 1) * 1_000,
+                tier_decide: false,
+                extra_options: Vec::new(),
+                ci_failure: None,
+            }));
+            h.env
+                .store()
+                .write(|w| {
+                    let dec = steve_store::DecisionRows(w)
+                        .get(&dec_id)?
+                        .expect("open dec");
+                    let draft = prompt
+                        .item_proposal()
+                        .map(ItemProposalPrompt::render_draft)
+                        .unwrap_or_default();
+                    let options = prompt
+                        .item_proposal()
+                        .map(ItemProposalPrompt::decision_options)
+                        .unwrap_or_default();
+                    steve_store::DecisionRows(w)
+                        .update_template_and_draft(&dec.id, &prompt, &draft, &options)?;
+                    item_proposal_repo::fold_update(
+                        w,
+                        ws,
+                        &row.id,
+                        &row.candidate,
+                        at + (message_ids.len() as i64 - 1) * 1_000,
+                        message_ids.len() as i64,
+                    )?;
+                    Ok::<_, steve_store::StoreError>(())
+                })
+                .unwrap();
+        }
+        let prop_id = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::by_decision(r, ws, &dec_id))
+            .unwrap()
+            .expect("proposal row")
+            .id;
+        (dec_id, prop_id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dm_owner_reply_and_bot_notice_supersede_open_item_proposal() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| {
+                spaces::set_account_rules(
+                    tx,
+                    &v,
+                    &me,
+                    &json!([{"when": {"kind": "mention_or_dm"}, "act": "create_item"}]),
+                    now,
+                )
+            })
+            .unwrap();
+
+        let peer = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "m_dm_prp", "ulilei", "帮我看下这个报错", 0),
+        )
+        .await;
+        let space_id = peer.space_id.clone();
+        let dec_id = peer
+            .response
+            .as_ref()
+            .and_then(|r| r.decision_id.clone())
+            .expect("create_item opens item_proposal decision in Propose mode");
+        let prop_id = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::by_decision(r, WS, &dec_id))
+            .unwrap()
+            .expect("proposal row")
+            .id;
+
+        // Owner replies directly in DM -> supersedes open item_proposal + records audit.
+        let _owner = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "o_dm_prp", "upx", "我直接看了", 10),
+        )
+        .await;
+        let (st, res) = decision(&h, &dec_id);
+        assert_eq!(st, "superseded");
+        assert_eq!(res["reason"], "owner_replied");
+        assert_eq!(res["superseded"], BY_YOU);
+        let prop = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::get(r, WS, &prop_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prop.status, ProposalStatus::Superseded);
+        let audits = h.env.store().audit_page(WS, ME, None, 100).unwrap();
+        assert!(
+            audits
+                .entries
+                .iter()
+                .any(|e| e.action == "item_proposal.superseded" && e.target == prop_id),
+            "expected item_proposal.superseded audit entry"
+        );
+
+        // Also verify BotNotice proposal + metrics recording inside local recorder.
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now + 20_000))
+            .unwrap();
+        let peer2 = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "m_dm_bn", "ulilei", "机器人通知建议", 25),
+        )
+        .await;
+        let (dec_bn, prop_bn) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::BotNotice,
+            &[&peer2.message_id],
+            now + 25_000,
+        )
+        .await;
+        let owner2 = push(&h, &me, msg(&h, "D_LI", "o_dm_bn", "upx", "我处理了", 30)).await;
+        let _ = (dec_bn, owner2);
+        // Settle dec_bn cleanly if push already settled it, OR test direct supersede_store metric emission on a third BotNotice.
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| item_proposal_repo::get(r, WS, &prop_bn))
+                .unwrap()
+                .unwrap()
+                .status,
+            ProposalStatus::Superseded
+        );
+
+        let peer3 = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "m_dm_m", "ulilei", "再发一条通知", 40),
+        )
+        .await;
+        let (dec_m, _prop_m) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::BotNotice,
+            &[&peer3.message_id],
+            now + 40_000,
+        )
+        .await;
+        your_line_in(&h, "D_LI")(now + 50_000);
+        let rec = LocalProposalMetrics::default();
+        let closed = metrics::with_local_recorder(&rec, || {
+            presence::supersede_store(
+                h.env.store(),
+                WS,
+                &space_id,
+                presence::Answering::YouThere {
+                    before: now + 50_000,
+                    now: now + 50_000,
+                },
+                BY_YOU,
+                "o_sync",
+                presence::SupersedeCaller::OwnerMessage,
+            )
+            .expect("supersede_store")
+        });
+        assert_eq!(closed, 1);
+        assert_eq!(decision(&h, &dec_m).0, "superseded");
+        assert_eq!(
+            rec.get(
+                "steve_item_proposal_settled_total",
+                &[("path", "bot_notice"), ("choice", "superseded")]
+            ),
+            1.0
+        );
+        assert_eq!(rec.get("steve_item_proposals_open", &[]), 0.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_direct_chain_sibling_and_merged_turn_replies_supersede_open_item_proposal() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now))
+            .unwrap();
+
+        // 1. Direct reply in group.
+        let p_direct = push(&h, &me, msg(&h, "C_DEV", "g_dir", "ulilei", "接口超时", 0)).await;
+        let space_id = p_direct.space_id.clone();
+        let (dec_dir, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&p_direct.message_id],
+            now,
+        )
+        .await;
+        let mut o_dir = msg(&h, "C_DEV", "o_dir", "upx", "我来看下", 10);
+        o_dir.reply_to = Some("g_dir".into());
+        push(&h, &me, o_dir).await;
+        let (st_dir, res_dir) = decision(&h, &dec_dir);
+        assert_eq!(st_dir, "superseded");
+        assert_eq!(res_dir["reason"], "owner_replied");
+
+        // 2. Sibling/reply-chain in group (parent + child from same sender; owner quotes parent).
+        let parent = push(&h, &me, msg(&h, "C_DEV", "g_par", "uhan", "部署背景", 20)).await;
+        let mut child_in = msg(&h, "C_DEV", "g_ch", "uhan", "具体报错在这里", 25);
+        child_in.reply_to = Some("g_par".into());
+        let _ = &parent;
+        let child = push(&h, &me, child_in).await;
+        let (dec_ch, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&child.message_id],
+            now + 25_000,
+        )
+        .await;
+        let mut o_par = msg(&h, "C_DEV", "o_par", "upx", "收到，我来修", 30);
+        o_par.reply_to = Some("g_par".into());
+        push(&h, &me, o_par).await;
+        assert_eq!(decision(&h, &dec_ch).0, "superseded");
+
+        // 3. Merged turn (`turn_of`): m1 claimed by m2; owner replies to m2 -> supersedes m1's proposal.
+        let m1 = push(&h, &me, msg(&h, "C_DEV", "g_t1", "ulilei", "第一段话", 40)).await;
+        let (dec_turn, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m1.message_id],
+            now + 40_000,
+        )
+        .await;
+        let m2 = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "g_t2", "ulilei", "第二段补充", 45),
+        )
+        .await;
+        h.env
+            .store()
+            .write(|tx| {
+                steve_store::channel_message_repo::turns::claim(
+                    tx,
+                    &m2.message_id,
+                    vec![m1.message_id.clone(), m2.message_id.clone()],
+                )
+            })
+            .unwrap();
+        let mut o_turn = msg(&h, "C_DEV", "o_turn", "upx", "已处理", 50);
+        o_turn.reply_to = Some("g_t2".into());
+        push(&h, &me, o_turn).await;
+        assert_eq!(decision(&h, &dec_turn).0, "superseded");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owner_reaction_supersedes_open_item_proposal_and_automated_reaction_does_not() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now))
+            .unwrap();
+
+        // 1. Group manual reaction supersedes open item_proposal + emits settled metric.
+        let g_msg = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "rx_g1", "ulilei", "请处理权限", 0),
+        )
+        .await;
+        let (dec_g, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &g_msg.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&g_msg.message_id],
+            now,
+        )
+        .await;
+        let rec = LocalProposalMetrics::default();
+        metrics::with_local_recorder(&rec, || {
+            h.ch.on_reaction(
+                WS,
+                &me,
+                reaction(
+                    "C_DEV",
+                    "rx_g1",
+                    "upx",
+                    "👌",
+                    ReactionOrigin::Manual,
+                    now + 5_000,
+                    false,
+                ),
+            )
+            .expect("manual group reaction")
+        });
+        let (st_g, res_g) = decision(&h, &dec_g);
+        assert_eq!(st_g, "superseded");
+        assert_eq!(res_g["reason"], "owner_reacted");
+        assert_eq!(res_g["superseded"], BY_REACTED);
+        assert_eq!(
+            rec.get(
+                "steve_item_proposal_settled_total",
+                &[("path", "channel_rule"), ("choice", "superseded")]
+            ),
+            1.0
+        );
+        assert_eq!(rec.get("steve_item_proposals_open", &[]), 0.0);
+
+        // 2. DM burst: b1 has open proposal, owner reacts to later burst message b2 -> supersedes b1.
+        let b1 = push(&h, &me, msg(&h, "D_LI", "rx_b1", "ulilei", "第一条", 20)).await;
+        let (dec_dm, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &b1.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&b1.message_id],
+            now + 20_000,
+        )
+        .await;
+        let _b2 = push(&h, &me, msg(&h, "D_LI", "rx_b2", "ulilei", "第二条", 25)).await;
+        h.ch.on_reaction(
+            WS,
+            &me,
+            reaction(
+                "D_LI",
+                "rx_b2",
+                "upx",
+                "👍",
+                ReactionOrigin::Manual,
+                now + 30_000,
+                false,
+            ),
+        )
+        .expect("dm burst reaction");
+        assert_eq!(decision(&h, &dec_dm).0, "superseded");
+
+        // 3. Automated reaction leaves open item_proposal untouched.
+        let g_auto = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "rx_auto", "uhan", "需要改配置", 40),
+        )
+        .await;
+        let (dec_auto, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &g_auto.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&g_auto.message_id],
+            now + 40_000,
+        )
+        .await;
+        h.ch.on_reaction(
+            WS,
+            &me,
+            reaction(
+                "C_DEV",
+                "rx_auto",
+                "upx",
+                "👀",
+                ReactionOrigin::Automated,
+                now + 45_000,
+                false,
+            ),
+        )
+        .expect("automated reaction");
+        assert_eq!(decision(&h, &dec_auto).0, "open");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unrelated_group_reply_live_presence_later_turn_and_other_space_leave_proposal_open() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now))
+            .unwrap();
+
+        // Owner spoke just before (`Engaged::Live` window), which must NOT supersede proposals.
+        let _owner_before = push(&h, &me, msg(&h, "C_DEV", "o_live", "upx", "我在群里", 0)).await;
+        let m_grp = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "p_live", "ulilei", "查一下报警", 10),
+        )
+        .await;
+        let (dec_grp, prop_grp) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &m_grp.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m_grp.message_id],
+            now + 10_000,
+        )
+        .await;
+
+        // Seed an unrelated open proposal in DM (`D_LI`).
+        let m_dm = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "p_dm_other", "ulilei", "私聊事项", 15),
+        )
+        .await;
+        let (dec_dm, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &m_dm.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m_dm.message_id],
+            now + 15_000,
+        )
+        .await;
+
+        // Owner posts an unrelated message mentioning Han (not Li) in group `C_DEV`.
+        let mut o_other = msg(&h, "C_DEV", "o_other", "upx", "@韩梅梅 中午一起吃饭", 20);
+        o_other.mentions.push(Mention {
+            handle: Some(FakeChannel::handle("uhan")),
+            name: "韩梅梅".into(),
+            is_connection: false,
+        });
+        push(&h, &me, o_other).await;
+
+        assert_eq!(decision(&h, &dec_grp).0, "open");
+        assert_eq!(decision(&h, &dec_dm).0, "open");
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| item_proposal_repo::get(r, WS, &prop_grp))
+                .unwrap()
+                .unwrap()
+                .status,
+            ProposalStatus::Open
+        );
+
+        // Peer `LaterTurn` (`Answering::Messages`) must never close item_proposals either.
+        let closed = presence::supersede_store(
+            h.env.store(),
+            WS,
+            &m_grp.space_id,
+            presence::Answering::Messages(std::slice::from_ref(&m_grp.message_id)),
+            BY_LATER,
+            "peer_next",
+            presence::SupersedeCaller::LaterTurn,
+        )
+        .expect("later turn supersede");
+        assert_eq!(closed, 0);
+        assert_eq!(decision(&h, &dec_grp).0, "open");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn folded_multi_message_proposal_requires_full_coverage_and_guards_toctou() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now))
+            .unwrap();
+
+        let f1 = push(&h, &me, msg(&h, "C_DEV", "f1", "ulilei", "问题 1", 0)).await;
+        let f2 = push(&h, &me, msg(&h, "C_DEV", "f2", "uhan", "问题 2", 5)).await;
+        let space_id = f1.space_id.clone();
+        let (dec_fold, prop_fold) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&f1.message_id, &f2.message_id],
+            now,
+        )
+        .await;
+
+        // Covering only f1 leaves the folded card open.
+        let mut o_f1 = msg(&h, "C_DEV", "o_f1", "upx", "我先看第一个", 10);
+        o_f1.reply_to = Some("f1".into());
+        push(&h, &me, o_f1).await;
+        assert_eq!(decision(&h, &dec_fold).0, "open");
+
+        // Now reacting to f2 completes full coverage (f1 via reply, f2 via reaction) -> supersedes!
+        h.ch.on_reaction(
+            WS,
+            &me,
+            reaction(
+                "C_DEV",
+                "f2",
+                "upx",
+                "👌",
+                ReactionOrigin::Manual,
+                now + 15_000,
+                false,
+            ),
+        )
+        .expect("react f2");
+        assert_eq!(decision(&h, &dec_fold).0, "superseded");
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| item_proposal_repo::get(r, WS, &prop_fold))
+                .unwrap()
+                .unwrap()
+                .status,
+            ProposalStatus::Superseded
+        );
+
+        // TOCTOU guard: if a new fold bumps `total_count`/`last_at` after `plan_supersede`, `apply_supersede` skips.
+        let f_dm = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "f_dm_t", "ulilei", "私聊 TOCTOU", 32),
+        )
+        .await;
+        let f_dm2 = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "f_dm_t2", "ulilei", "私聊追加", 34),
+        )
+        .await;
+        let dm_space = f_dm.space_id.clone();
+        let (dec_dm_t, prop_dm_t) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &dm_space,
+            ItemIntakePath::ChannelRule,
+            &[&f_dm.message_id],
+            now + 32_000,
+        )
+        .await;
+        your_line_in(&h, "D_LI")(now + 45_000);
+        let plan = h
+            .env
+            .store()
+            .read(|r| {
+                presence::plan_supersede(
+                    r,
+                    WS,
+                    &dm_space,
+                    presence::Answering::YouThere {
+                        before: now + 45_000,
+                        now: now + 45_000,
+                    },
+                )
+            })
+            .expect("plan before fold");
+        assert_eq!(plan.proposals.len(), 1);
+        let mut row = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::get(r, WS, &prop_dm_t))
+            .unwrap()
+            .unwrap();
+        row.candidate.links.push(PendingLinkSpec {
+            predicate: "from".into(),
+            object_kind: "chan_message".into(),
+            object_id: f_dm2.message_id,
+            props: json!({}),
+            source: "chan".into(),
+            confidence: 1.0,
+        });
+        h.env
+            .store()
+            .write(|w| {
+                item_proposal_repo::fold_update(w, WS, &prop_dm_t, &row.candidate, now + 46_000, 2)
+            })
+            .unwrap();
+        let applied = h
+            .env
+            .store()
+            .write(|tx| presence::apply_supersede(tx, WS, &dm_space, &plan, BY_YOU, "o_toctou"))
+            .expect("apply stale plan");
+        assert_eq!(applied.proposals_closed, 0);
+        assert_eq!(decision(&h, &dec_dm_t).0, "open");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn already_started_items_and_direct_items_are_never_cancelled() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| spaces::set_account_rules(tx, &v, &me, &json!([]), now))
+            .unwrap();
+
+        let m_started = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "m_act", "ulilei", "已经开始做的事", 0),
+        )
+        .await;
+        let m_open = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "m_opn", "uhan", "还没批准的提议", 5),
+        )
+        .await;
+        let space_id = m_started.space_id.clone();
+
+        let (dec_started, prop_started) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m_started.message_id],
+            now,
+        )
+        .await;
+        let (dec_open, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m_open.message_id],
+            now + 5_000,
+        )
+        .await;
+
+        // Materialize `prop_started` -> active started item (mirrors approved proposal -> active item).
+        let active_item = h
+            .env
+            .store()
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: "已开始处理的渠道事项".into(),
+                    goal: "执行中".into(),
+                    bot_id: "steve".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: Some(ItemPhase::Active),
+                    source: Some(("开发群".into(), ItemSourceKind::Chan)),
+                    parent: None,
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: ItemOrigin::Inferred {
+                        approval: steve_types::InferredApproval::Proposal {
+                            proposal_id: prop_started.clone(),
+                        },
+                    },
+                },
+            )
+            .unwrap()
+            .expect("created item");
+        h.env
+            .store()
+            .write(|w| {
+                let d = steve_store::DecisionRows(w)
+                    .get(&dec_started)?
+                    .expect("dec");
+                steve_store::DecisionRows(w).resolve_choice(
+                    &d,
+                    ME,
+                    "create",
+                    "create",
+                    &json!({"choice": "create", "item_id": active_item.id}),
+                    None,
+                )?;
+                item_proposal_repo::mark_created(w, WS, &prop_started, &active_item.id)?;
+                steve_store::channel_message_repo::ingress::link_item(
+                    w,
+                    &m_started.message_id,
+                    &active_item.id,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+
+        // Owner replies AND reacts to `m_started` and replies to `m_open`.
+        let mut o_started = msg(&h, "C_DEV", "o_act", "upx", "这个我回复过了", 20);
+        o_started.reply_to = Some("m_act".into());
+        push(&h, &me, o_started).await;
+        h.ch.on_reaction(
+            WS,
+            &me,
+            reaction(
+                "C_DEV",
+                "m_act",
+                "upx",
+                "👌",
+                ReactionOrigin::Manual,
+                now + 22_000,
+                false,
+            ),
+        )
+        .expect("react started");
+        let mut o_open = msg(&h, "C_DEV", "o_opn", "upx", "我直接处理这个提议", 25);
+        o_open.reply_to = Some("m_opn".into());
+        push(&h, &me, o_open).await;
+
+        assert_eq!(decision(&h, &dec_open).0, "superseded");
+        let kept_item = h.env.store().items().get(&active_item.id).unwrap().unwrap();
+        assert_eq!(kept_item.phase, ItemPhase::Active);
+        assert!(kept_item.closing.is_none());
+        let kept_prop = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::get(r, WS, &prop_started))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept_prop.status, ProposalStatus::Created);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_submit_create_item_skips_when_owner_replied_during_rule_eval() {
+        let h = setup().await;
+        let me = h.me.clone();
+        let now = h.ch.now();
+        let v = Viewer::bare(WS, ME);
+        h.env
+            .store()
+            .write(|tx| {
+                spaces::set_account_rules(
+                    tx,
+                    &v,
+                    &me,
+                    &json!([{"when": {"kind": "intent", "text": "需要建单"}, "act": "create_item"}]),
+                    now,
+                )
+            })
+            .unwrap();
+
+        // Seed the DM space row so `your_line_in` can insert the owner's concurrent reply during rule eval.
+        push(&h, &me, msg(&h, "D_LI", "m_seed", "ulilei", "在吗", -60)).await;
+        push(&h, &me, msg(&h, "D_LI", "o_seed", "upx", "在", -50)).await;
+
+        let answer_during = your_line_in(&h, "D_LI");
+        let fired = Arc::new(Mutex::new(Some(answer_during)));
+        let clock = h.env.clock.clone();
+        h.env
+            .gateway
+            .script(steve_channels::rules::INTENT_START, "{\"match\": true}");
+        h.env.gateway.on_run(move |_, prompt| {
+            if prompt.starts_with(steve_channels::rules::INTENT_START)
+                && let Some(f) = fired.lock().unwrap().take()
+            {
+                clock.advance(5_000);
+                f(now + 5_000);
+            }
+        });
+
+        let race = push(
+            &h,
+            &me,
+            msg(&h, "D_LI", "m_race_cr", "ulilei", "需要建单排查下", 0),
+        )
+        .await;
+        let resp = race.response.expect("response");
+        assert!(resp.decision_id.is_none(), "stale proposal must not open");
+        assert_eq!(resp.label, presence::LABEL_REPLIED);
+        assert!(h.core.candidates().is_empty());
+    }
 }
