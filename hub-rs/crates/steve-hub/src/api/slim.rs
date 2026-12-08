@@ -470,6 +470,7 @@ mod tests {
                 allow_free_text: false,
                 fallback_used: false,
             },
+            owner_user: None,
         };
         strip_decision_view_fences(&mut view);
         assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");

@@ -273,6 +273,11 @@ async function openChat({
       })
     }
     if (path === "/api/digest/todos" && req.method() === "GET") return json({ todos })
+    if (path.startsWith("/api/digest/todos/") && req.method() === "GET") {
+      const id = decodeURIComponent(path.split("/").pop() || "")
+      const found = todos.find((x) => x.id === id)
+      return found ? json({ ...found, children: todos.filter((x) => x.parent?.id === id), items: [] }) : json({ error: "not_found" }, 404)
+    }
     if (path === "/api/digest/todos" && req.method() === "POST") {
       const body = req.postDataJSON()
       const created = {
@@ -602,7 +607,7 @@ try {
       await pane.locator('[data-chat-todos-group-toggle="idle"]').click()
       await pane.locator('[data-chat-todos-group="idle"] [data-chat-todo-row="item:ST-209"]').waitFor()
       const txt = await pane.innerText()
-      for (const word of ["All projects", "Decisions", "My todos", "In progress", "No one on it", "Done today", "All items"]) {
+      for (const word of ["All projects", "Decisions", "My todos", "Steve is working on", "No one on it", "Done today", "All items"]) {
         assert.ok(txt.includes(word), `missing English label ${word}`)
       }
       assert.ok(!txt.includes("Needs pickup"), "legacy Needs pickup label must be removed")
@@ -1213,8 +1218,197 @@ try {
     }
   }
 
+  // 10. #1206 P2 Steve goals: auto-expand on exception, exceptions-first sort, inline steps + wake-up log, right-rail Goal detail
+  {
+    const mkSteveGoal = (id, text, updated, summary, goalLog = []) => ({
+      id,
+      text,
+      state: "open",
+      item_id: null,
+      matter: null,
+      due: null,
+      due_quote: null,
+      due_kind: null,
+      due_date: null,
+      source: "steve",
+      writer: "steve",
+      created: NOW - 30 * 60_000,
+      updated,
+      closed: null,
+      kind: "goal",
+      assignee: "steve",
+      parent: null,
+      target_date: null,
+      remind_at: null,
+      snooze_until: null,
+      block_event: null,
+      pri: 0,
+      star: false,
+      recur: null,
+      progress: {
+        done: summary.done_steps,
+        open: Math.max(0, summary.total_steps - summary.done_steps),
+        dropped: 0,
+        total: summary.total_steps,
+        pct: summary.total_steps ? Math.round((summary.done_steps / summary.total_steps) * 100) : 0,
+      },
+      goal_summary: summary,
+      goal_log: goalLog,
+      sources: [],
+      people: [],
+    })
+
+    const gNeeds = mkSteveGoal(
+      "td_steve_needs",
+      "推进 Q4 报销自动化上线",
+      NOW - 2 * 60_000,
+      {
+        goal_id: "td_steve_needs",
+        done_steps: 1,
+        total_steps: 2,
+        needs_owner_count: 1,
+        stuck_count: 0,
+        cancelled_count: 0,
+        top_state: { state: "needs_owner" },
+        preview_step: {
+          id: "td_s_wait_dec",
+          text: "确认生产审批流阈值",
+          state: { state: "needs_owner" },
+          item_id: "ST-205",
+          item_title: "并发拉取对账流水",
+          decision_id: "dec_1",
+          waits: [{ wait: { kind: "decision", ref: "dec_1" }, since: NOW - 5 * 60_000 }],
+          updated_at: NOW - 5 * 60_000,
+          done_via: null,
+        },
+        steps: [
+          {
+            id: "td_s_done_item",
+            text: "补齐报销单据校验规则",
+            state: { state: "done" },
+            item_id: "ST-201",
+            item_title: "补齐报销校验",
+            decision_id: null,
+            waits: [],
+            updated_at: NOW - 10 * 60_000,
+            done_via: "rule:item",
+          },
+          {
+            id: "td_s_wait_dec",
+            text: "确认生产审批流阈值",
+            state: { state: "needs_owner" },
+            item_id: "ST-205",
+            item_title: "并发拉取对账流水",
+            decision_id: "dec_1",
+            waits: [{ wait: { kind: "decision", ref: "dec_1" }, since: NOW - 5 * 60_000 }],
+            updated_at: NOW - 5 * 60_000,
+            done_via: null,
+          },
+        ],
+      },
+      [
+        {
+          id: "chg_goal_1",
+          at: NOW - 4 * 60_000,
+          target_id: "td_steve_needs",
+          kind: "goal_tick",
+          actor: "steve",
+          summary: "事项 ST-201 完成，下一步等待决策 dec_1",
+        },
+      ],
+    )
+
+    const gStuck = mkSteveGoal(
+      "td_steve_stuck",
+      "同步供应商发票对账表",
+      NOW - 8 * 60_000,
+      {
+        goal_id: "td_steve_stuck",
+        done_steps: 0,
+        total_steps: 1,
+        needs_owner_count: 0,
+        stuck_count: 1,
+        cancelled_count: 0,
+        top_state: { state: "stuck" },
+        preview_step: {
+          id: "td_s_stuck_1",
+          text: "联系财务对账机器人导出报表",
+          state: { state: "stuck" },
+          item_id: null,
+          item_title: null,
+          decision_id: null,
+          waits: [],
+          updated_at: NOW - 8 * 60_000,
+          done_via: null,
+        },
+        steps: [
+          {
+            id: "td_s_stuck_1",
+            text: "联系财务对账机器人导出报表",
+            state: { state: "stuck" },
+            item_id: null,
+            item_title: null,
+            decision_id: null,
+            waits: [],
+            updated_at: NOW - 8 * 60_000,
+            done_via: null,
+          },
+        ],
+      },
+      [],
+    )
+
+    const { context, page } = await openChat({
+      lang: "zh-CN",
+      width: 1512,
+      height: 982,
+      todosSeed: [...baseTodos, gNeeds, gStuck],
+    })
+    try {
+      const pane = page.locator("[data-chat-todos]")
+      await pane.locator('[data-chat-steve-goal="td_steve_needs"]').waitFor()
+      const runningToggle = pane.locator('[data-chat-todos-group-toggle="running"]')
+      assert.equal(await runningToggle.getAttribute("aria-expanded"), "true", "exception Steve goals must auto-expand Steve 在推进")
+      assert.ok((await runningToggle.innerText()).includes("Steve 在推进"))
+
+      // Exceptions-first: stuck goal appears above needs_owner goal inside Steve 在推进
+      const goalOrder = await pane.locator('[data-chat-todos-group="running"] [data-chat-steve-goal]').evaluateAll((els) =>
+        els.map((el) => el.getAttribute("data-chat-steve-goal")),
+      )
+      assert.deepEqual(goalOrder, ["td_steve_stuck", "td_steve_needs"])
+      assert.ok((await pane.locator('[data-chat-steve-goal="td_steve_stuck"]').innerText()).includes("卡住"))
+      assert.ok((await pane.locator('[data-chat-steve-goal="td_steve_needs"]').innerText()).includes("等你 1 项"))
+      // Decision cards stay strictly in 待我决定, never inside running
+      assert.equal(await pane.locator('[data-chat-todos-group="running"] [data-decision-card]').count(), 0)
+      // Steve goals/steps never leak into 我的待办
+      assert.equal(await pane.locator('[data-chat-todos-group="todo"] [data-chat-steve-goal]').count(), 0)
+
+      // Expand inline steps & wake-up log via chevron without triggering row navigation
+      await pane.locator('[data-chat-goal-toggle="td_steve_needs"]').click()
+      const expandedBox = pane.locator('[data-chat-goal-expanded="td_steve_needs"]')
+      await expandedBox.waitFor()
+      const expandedText = await expandedBox.innerText()
+      assert.ok(expandedText.includes("✓ 事项完成"), "done step must display ✓ 事项完成 annotation")
+      assert.ok(expandedText.includes("事项 ST-201 完成"), "expanded goal must render wake-up log summary")
+
+      // Click goal row to open Right-rail Goal Detail view
+      await pane.locator('[data-chat-steve-goal="td_steve_needs"] a').click()
+      const rightGoal = page.locator('[data-chat-right-goal="td_steve_needs"]')
+      await rightGoal.waitFor()
+      const rightTxt = await rightGoal.innerText()
+      assert.ok(rightTxt.includes("推进 Q4 报销自动化上线"))
+      assert.ok(rightTxt.includes("等你 1 项"))
+      assert.ok(rightTxt.includes("1/2"))
+      assert.ok(rightTxt.includes("✓ 事项完成"))
+      assert.ok(rightTxt.includes("事项 ST-201 完成"))
+      assert.equal(await rightGoal.locator('[data-chat-goal-step-decision="dec_1"]').count(), 1)
+    } finally {
+      await context.close()
+    }
+  }
+
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus", "p1-1205-states-away-1066"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["4-groups", "tags", "filter-menu-bounds", "urgent-fold", "reload-persist", "cap-5", "done-drawer", "quick-add", "1280-390-dark", "en", "sse-metadata-sync", "heartbeat-stable", "storage-ttl-fallback", "bottom-clear-focus", "p1-1205-states-away-1066", "p2-1206-steve-goals"] }))
 } finally {
   for (const res of sseClients) res.destroy()
   sseServer.close()

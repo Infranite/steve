@@ -23,7 +23,7 @@ import {
   type ReactNode,
 } from "react"
 import { cn } from "cn"
-import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
+import { browserTz, dateForName, dayIn, hmIn, resolveTodayTz, safeUrl, type Agenda } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -35,7 +35,7 @@ import { formatSteveToolFallback } from "@/data/steve-tool-display"
 import { useTranscripts } from "@/data/transcript"
 import type { Transcript } from "@/data/transcript-model"
 import { itemView, settled, useDecisionView, useOpenDecisions, useSettledVersion, useViewKinds } from "@/data/sync"
-import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
+import type { GoalSummary, ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { lang, useT } from "@/i18n"
 import { monthDayShort } from "@/i18n/format"
 import { inboxDecisionHref } from "@/inbox-link"
@@ -67,8 +67,8 @@ import {
   type Sess,
 } from "@/store"
 import { DecisionCard } from "@/thread/decision-card"
-import { useMinute } from "@/todos/data"
-import type { Todo } from "@/todos/model"
+import { todosApi, useMinute } from "@/todos/data"
+import { isSteveGoal, type Goal, type Todo } from "@/todos/model"
 import { complete, dropNotMine } from "@/todos/parts"
 import {
   Blank,
@@ -95,6 +95,11 @@ import {
   SectionRuleHeader,
   TodoCheckButton,
   WorkspaceTodosReader,
+  formatStepDoneVia,
+  formatStepStateLabel,
+  goalSummaryExceptionBadge,
+  stepStateBadgeTone,
+  stepStateDotClass,
   useMedia,
 } from "./attention-parts"
 import {
@@ -270,12 +275,16 @@ function ScrollPane({
 function MatterRightHeader({
   target,
   detailItem,
+  isTodoDetail,
+  todoIsSteveGoal,
   onSelectTab,
   onClearTarget,
   diffSummary,
 }: {
   target: SelectedChatTarget
   detailItem?: Item | null
+  isTodoDetail?: boolean
+  todoIsSteveGoal?: boolean
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
   diffSummary?: { added: number; removed: number } | null
@@ -284,6 +293,7 @@ function MatterRightHeader({
   const openDecs = useOpenDecisions()
   const isStandaloneDecision =
     target.entityKind === "decision" && !target.itemId && !target.sessionId
+  const hideTabs = isStandaloneDecision || Boolean(isTodoDetail)
   const isSessionDetail =
     !target.itemId &&
     (target.entityKind === "session" || (target.entityKind === "decision" && Boolean(target.sessionId)))
@@ -308,9 +318,13 @@ function MatterRightHeader({
         <ChevronLeftIcon className="size-3.5 shrink-0" aria-hidden />
         <span>{t("pages:chatRight.backToToday")}</span>
       </button>
-      {isStandaloneDecision ? (
+      {hideTabs ? (
         <span className="min-w-0 truncate type-callout font-medium text-foreground">
-          {t("pages:chatRight.decideMeta")}
+          {isStandaloneDecision
+            ? t("pages:chatRight.decideMeta")
+            : todoIsSteveGoal
+              ? t("pages:chatRight.goalMeta")
+              : t("pages:chatRight.todoMeta")}
         </span>
       ) : (
         <Segmented
@@ -324,7 +338,7 @@ function MatterRightHeader({
           ]}
         />
       )}
-      {!isStandaloneDecision && diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
+      {!hideTabs && diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
         <DiffCounts
           added={diffSummary.added}
           removed={diffSummary.removed}
@@ -347,7 +361,7 @@ function MatterRightHeader({
             <ArrowUpRightIcon className="size-3.5 shrink-0" aria-hidden />
           </a>
         )}
-        {!isStandaloneDecision && (
+        {!isStandaloneDecision && !todoIsSteveGoal && (
           <Button
             variant="ghost"
             size="icon-sm"
@@ -888,6 +902,164 @@ function ItemOverviewView({
   )
 }
 
+function SteveGoalRightOverview({ todo }: { todo: Todo }) {
+  const t = useT()
+  const userTz = useUserTimezone()?.effective || ""
+  const resolvedTz = resolveTodayTz(userTz)
+  const now = useMinute()
+  const [goalDetail, setGoalDetail] = useState<Goal | null>(null)
+
+  useEffect(() => {
+    let active = true
+    setGoalDetail(null)
+    todosApi.get(todo.id).then(
+      (detail) => {
+        if (active && detail.kind === "goal" && detail.id === todo.id) {
+          setGoalDetail(detail as Goal)
+        }
+      },
+      () => {
+        /* keep list snapshot summary if detail request fails */
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [todo.id, todo.updated])
+
+  const activeDetail = goalDetail?.id === todo.id ? goalDetail : null
+  const summary: GoalSummary = activeDetail?.goal_summary ??
+    todo.goal_summary ?? {
+      goal_id: todo.id,
+      done_steps: todo.progress?.done ?? 0,
+      total_steps: todo.progress?.total ?? 0,
+      needs_owner_count: 0,
+      stuck_count: 0,
+      cancelled_count: 0,
+      top_state: { state: "not_started" },
+      steps: [],
+    }
+  const rawLogEntries = activeDetail?.goal_log ?? todo.goal_log ?? []
+  const logEntries = [...rawLogEntries].reverse()
+  const exceptionBadge = goalSummaryExceptionBadge(t, summary)
+  const todayStr = dayIn(now, resolvedTz)
+
+  return (
+    <ScrollPane testAttr={{ "data-chat-right-panel": "overview" }}>
+      <div className="flex flex-col gap-4 px-4 pb-6 pt-4" data-chat-right-goal={todo.id}>
+        <div className="flex flex-col gap-1.5" data-chat-right-summary>
+          <div className="flex items-start justify-between gap-2">
+            <h2 className="type-headline text-foreground">{todo.text}</h2>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {exceptionBadge && (
+                <Badge tone={exceptionBadge.tone} size="sm" data-chat-right-goal-exception={exceptionBadge.kind}>
+                  {exceptionBadge.text}
+                </Badge>
+              )}
+              <Badge tone="neutral" size="sm" data-chat-right-goal-progress>
+                {summary.done_steps}/{summary.total_steps}
+              </Badge>
+            </div>
+          </div>
+          {todo.matter?.title && (
+            <div className="type-footnote text-muted-foreground">{todo.matter.title}</div>
+          )}
+        </div>
+
+        <section>
+          <SectionLabel>{t("pages:chatRight.section.goalSteps")}</SectionLabel>
+          {summary.steps.length === 0 ? (
+            <div className="type-footnote text-muted-foreground">
+              {t("pages:chatTodos.steveGoal.stepsEmpty")}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {summary.steps.map((step) => {
+                const doneText = formatStepDoneVia(t, step.done_via)
+                const stateLabel = formatStepStateLabel(t, step.state, step.waits, resolvedTz, now)
+                return (
+                  <div
+                    key={step.id}
+                    data-chat-right-goal-step={step.id}
+                    data-step-state={step.state.state}
+                    className="flex flex-col gap-1 rounded-xl border border-border/70 bg-card/60 px-3 py-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="flex min-w-0 items-baseline gap-2">
+                        <span
+                          className={cn("mt-1.5 size-2 shrink-0 rounded-full", stepStateDotClass(step.state))}
+                          aria-hidden
+                        />
+                        <span className="min-w-0 type-callout text-foreground">{step.text}</span>
+                      </span>
+                      <Badge tone={stepStateBadgeTone(step.state)} size="sm" className="shrink-0">
+                        {stateLabel}
+                      </Badge>
+                    </div>
+                    {(doneText || step.item_id || step.decision_id) && (
+                      <div className="flex flex-wrap items-center gap-2 pl-4 type-footnote text-muted-foreground">
+                        {doneText && <span>{doneText}</span>}
+                        {step.item_id && (
+                          <a
+                            href={`#/items/${step.item_id}`}
+                            data-chat-goal-step-item={step.item_id}
+                            className="inline-flex items-center gap-0.5 text-foreground/85 hover:underline"
+                          >
+                            <span>{step.item_title || t("pages:chatRight.openLinkedItem")}</span>
+                            <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />
+                          </a>
+                        )}
+                        {step.decision_id && (
+                          <a
+                            href={inboxDecisionHref(step.decision_id)}
+                            data-chat-goal-step-decision={step.decision_id}
+                            className="inline-flex items-center gap-0.5 font-medium text-attention hover:underline"
+                          >
+                            <span>{t("pages:chatRight.openLinkedDecision")}</span>
+                            <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />
+                          </a>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+
+        <section>
+          <SectionLabel>{t("pages:chatRight.section.goalLog")}</SectionLabel>
+          {logEntries.length === 0 ? (
+            <div className="type-footnote text-muted-foreground">
+              {t("pages:chatTodos.steveGoal.logEmpty")}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5" data-chat-right-goal-log={todo.id}>
+              {logEntries.map((entry) => {
+                const sameDay = dayIn(entry.at, resolvedTz) === todayStr
+                const timeText = sameDay
+                  ? hmIn(entry.at, resolvedTz)
+                  : `${monthDayShort(entry.at, resolvedTz)} ${hmIn(entry.at, resolvedTz)}`
+                return (
+                  <div
+                    key={entry.id}
+                    className="flex min-w-0 items-baseline gap-2 rounded-lg bg-muted/50 px-2.5 py-1.5 type-footnote"
+                  >
+                    <span className="shrink-0 font-mono tabular-nums text-tertiary">{timeText}</span>
+                    <span className="shrink-0 font-medium text-muted-foreground">{entry.actor}</span>
+                    <span className="min-w-0 flex-1 text-foreground/90">{entry.summary}</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </ScrollPane>
+  )
+}
+
 function SessionOrTodoFallbackOverview({
   target,
   todos,
@@ -923,6 +1095,9 @@ function SessionOrTodoFallbackOverview({
   const actions = useMemo(() => extractRecentActions(evGroups), [evGroups])
 
   if (todo) {
+    if (isSteveGoal(todo)) {
+      return <SteveGoalRightOverview key={todo.id} todo={todo} />
+    }
     const excerpt = todo.sources?.find((s) => s.excerpt)?.excerpt || todo.due_quote || ""
     return (
       <ScrollPane testAttr={{ "data-chat-right-panel": "overview" }}>
@@ -1822,12 +1997,18 @@ function SelectedMatterBody({
   const isStandaloneDecision =
     target.entityKind === "decision" && !target.itemId && !target.sessionId
 
+  const isTodoDetail = target.entityKind === "todo" && !target.itemId
+  const todoIsSteveGoal =
+    isTodoDetail && Boolean(wsTodos?.find((x) => x.id === target.entityId && isSteveGoal(x)))
+
   return (
     <>
       {target.entityKind === "todo" && <WorkspaceTodosReader onTodos={setWsTodos} />}
       <MatterRightHeader
         target={target}
         detailItem={detailItem ?? null}
+        isTodoDetail={isTodoDetail}
+        todoIsSteveGoal={todoIsSteveGoal}
         onSelectTab={onSelectTab}
         onClearTarget={onClearTarget}
         diffSummary={diffSummary}
@@ -1837,7 +2018,7 @@ function SelectedMatterBody({
           <Spinner className="mr-2 size-4" />
           <span>{t("pages:chatRight.loadingItem")}</span>
         </div>
-      ) : !isStandaloneDecision && target.tab === "changes" ? (
+      ) : !isStandaloneDecision && !isTodoDetail && target.tab === "changes" ? (
         <ItemChangesView
           key={detailItem?.id ?? target.key}
           item={detailItem ?? null}

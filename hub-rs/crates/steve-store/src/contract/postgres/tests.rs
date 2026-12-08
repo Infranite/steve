@@ -408,6 +408,7 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
     workflow_ledger_round_trip(f)?;
     stat_rebuilds_and_foreign_bot_round_trip(f)?;
     profile_round_trip(f)?;
+    goals_round_trip(f)?;
     Ok(())
 }
 
@@ -1105,6 +1106,111 @@ fn profile_round_trip(f: &mut Fixture) -> Result<()> {
                 crate::profile::STEVE_CHAT_SOURCE_ID.into()
             )]
         );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn goals_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::digest::{TodoFields, TodoInput, Todos};
+    use crate::goals::{
+        GoalPendingTicks, GoalProposals, NewGoalProposal, maybe_emit_decision_watch,
+    };
+
+    let at = 4_000_000_400_i64;
+    let (goal_id, step_id, prop_id, dec_id) = f.write(|w| {
+        let goal_id = Todos(w).insert(TodoInput {
+            ws: "w",
+            owner: "user",
+            fields: &TodoFields {
+                text: "PG Goal".into(),
+                kind: "goal".into(),
+                assignee: "steve".into(),
+                ..Default::default()
+            },
+            source: "you",
+            writer: "user",
+            packet: None,
+            inferred_kind: None,
+            now: at,
+        })?;
+        let step_id = Todos(w).insert(TodoInput {
+            ws: "w",
+            owner: "user",
+            fields: &TodoFields {
+                text: "PG Step".into(),
+                kind: "todo".into(),
+                assignee: "steve".into(),
+                parent: Some(goal_id.clone()),
+                ..Default::default()
+            },
+            source: "agent",
+            writer: "steve",
+            packet: None,
+            inferred_kind: None,
+            now: at + 1,
+        })?;
+        let prop_id = GoalProposals(w).insert(&NewGoalProposal {
+            ws: "w",
+            owner: "user",
+            text: "Proposed PG Goal",
+            target_date: Some("2026-12-20"),
+            matter_id: None,
+            reason: Some("Detected repeat work"),
+            now: at + 2,
+        })?;
+        let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+            workspace_id: "w".into(),
+            kind: "propose".into(),
+            subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+            subject_id: prop_id.clone(),
+            question: "Create goal?".into(),
+            options: Some(vec!["accept".into(), "dismiss".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })?;
+        GoalProposals(w).set_decision(&prop_id, &dec.id, at + 3)?;
+        assert!(Todos(w).add_wait(&step_id, "decision", &dec.id, at + 4)?);
+        assert!(maybe_emit_decision_watch(w, "w", &dec.id, None, true)?);
+        assert!(!GoalPendingTicks(w).upsert_coalesced(
+            "w",
+            &goal_id,
+            "user",
+            "step_ready",
+            at + 5,
+            60_000,
+        )?);
+        assert!(GoalPendingTicks(w).upsert_coalesced(
+            "w",
+            &goal_id,
+            "user",
+            "decision_opened",
+            at + 10,
+            60_000,
+        )?);
+        Ok((goal_id, step_id, prop_id, dec.id))
+    })?;
+
+    f.read(|r| {
+        let gp = GoalProposals(r)
+            .by_decision(&dec_id)?
+            .expect("proposal by decision");
+        assert_eq!(gp.id, prop_id);
+        assert_eq!(gp.state, "open");
+        assert_eq!(Todos(r).waits(&step_id)?.len(), 1);
+        let due = GoalPendingTicks(r).due(at + 65_000, 10)?;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].goal_id, goal_id);
+        assert_eq!(due[0].triggers, vec!["step_ready", "decision_opened"]);
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        GoalProposals(w).mark_accepted(&prop_id, &goal_id, at + 20)?;
+        GoalProposals(w).reopen(&prop_id, at + 21)?;
+        GoalProposals(w).mark_rejected(&prop_id, at + 22)?;
+        assert!(GoalPendingTicks(w).take("w", &goal_id)?.is_some());
+        assert!(GoalPendingTicks(w).get("w", &goal_id)?.is_none());
         Ok(())
     })?;
     Ok(())

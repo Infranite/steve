@@ -126,6 +126,7 @@ pub struct ThreadTask {
     pub receipt_id: Option<String>,
     pub created: i64,
     pub claimed_at: Option<i64>,
+    pub turn_cause: String,
     pub updated: i64,
 }
 
@@ -327,7 +328,7 @@ pub struct ThreadNotice {
 
 // ── Column projections & decoders ────────────────────────────────────────────
 
-const TASK_COLS: [&str; 30] = [
+const TASK_COLS: [&str; 31] = [
     "id",
     "workspace_id",
     "space",
@@ -357,6 +358,7 @@ const TASK_COLS: [&str; 30] = [
     "receipt_id",
     "created",
     "claimed_at",
+    "turn_cause",
     "refs_json",
 ];
 
@@ -391,8 +393,9 @@ fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
         receipt_id: r.get(26)?,
         created: r.get(27)?,
         claimed_at: r.get(28)?,
-        refs_json: r.get(29)?,
-        updated: r.get(30)?,
+        turn_cause: r.get(29)?,
+        refs_json: r.get(30)?,
+        updated: r.get(31)?,
     })
 }
 
@@ -1586,6 +1589,72 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
             ]),
     )?;
     task_by_id(w, &id)?.ok_or_else(|| StoreError::Storage("inserted revision task missing".into()))
+}
+
+/// Enqueues a silent `goal_tick` planning turn in the principal's main conversation without
+/// inserting a user chat message row.
+pub fn enqueue_goal_tick_task(
+    w: &mut W<'_>,
+    ws: &str,
+    user_id: &str,
+    goal_id: &str,
+    payload_json: &str,
+    at: i64,
+) -> Result<ThreadTask> {
+    let id = uid("tr");
+    let origin_key = format!("gt_{goal_id}_{}", uid("tk"));
+    let input_seq = next_input_seq(w, ws, MAIN_SPACE)?;
+    w.exec(
+        Query::insert()
+            .into_table("thread_reply_tasks")
+            .columns([
+                "id",
+                "workspace_id",
+                "space",
+                "origin_message_id",
+                "reply_revision",
+                "origin_version",
+                "input_seq",
+                "status",
+                "generation",
+                "user_id",
+                "forced_kind",
+                "route_json",
+                "turn_cause",
+                "created",
+                "updated",
+            ])
+            .values_panic([
+                id.as_str().into(),
+                ws.into(),
+                MAIN_SPACE.into(),
+                origin_key.into(),
+                0_i64.into(),
+                1_i64.into(),
+                input_seq.into(),
+                "queued".into(),
+                1_i64.into(),
+                Some(user_id).into(),
+                Some("goal_tick").into(),
+                Some(payload_json).into(),
+                steve_types::TurnCause::GoalTick.as_str().into(),
+                at.into(),
+                at.into(),
+            ]),
+    )?;
+    task_by_id(w, &id)?.ok_or_else(|| StoreError::Storage("inserted goal_tick task missing".into()))
+}
+
+pub fn goal_tick_task_count(r: &mut impl Read, ws: &str) -> Result<i64> {
+    Ok(r.one(
+        Query::select()
+            .expr(sea_query::Func::count(Expr::col("id")))
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("turn_cause").eq(steve_types::TurnCause::GoalTick.as_str())),
+        |row| row.get(0),
+    )?
+    .unwrap_or(0))
 }
 
 // ── Atomic commit & boot recovery ────────────────────────────────────────────

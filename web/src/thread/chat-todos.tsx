@@ -25,20 +25,21 @@ import {
 } from "lucide-react"
 import { dateForName, hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
+import { Badge } from "@/components/ui/badge"
 import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { openDecisions, sessionViews } from "@/data/sync"
 import { useRail } from "@/chat2"
-import type { AttentionSinceResponse, DigestState } from "@/gen"
+import type { AttentionSinceResponse, DigestState, GoalLogEntry } from "@/gen"
 import { useT } from "@/i18n"
 import { decisionText } from "@/i18n/decision"
 import { monthDayShort, span } from "@/i18n/format"
 import { permissionQuestion } from "@/permission-question"
 import { useWorkSummary } from "@/running-pill"
 import { getItems, itemRunning, st, useShellSelector, useUserTimezone } from "@/store"
-import { loadTodos, useMinute } from "@/todos/data"
-import { dueWhen, type Todo } from "@/todos/model"
+import { loadTodos, todosApi, useMinute } from "@/todos/data"
+import { dueWhen, type Goal, type Todo } from "@/todos/model"
 import { QuickAdd, complete, dropNotMine, useDueText } from "@/todos/parts"
 import { openSheet, useScrollMore } from "@/ui"
 import {
@@ -52,6 +53,10 @@ import {
   SectionRuleHeader,
   TodoCheckButton,
   WorkspaceTodosReader,
+  formatStepDoneVia,
+  formatStepStateLabel,
+  goalSummaryExceptionBadge,
+  stepStateDotClass,
 } from "./attention-parts"
 import type { TodayChecklistModel, TodayChecklistTime } from "./chat-right-model"
 import {
@@ -382,11 +387,229 @@ function MineEmptyState({
   )
 }
 
+function SteveGoalRowItem({
+  row,
+  activeSelected,
+  now,
+  tz,
+  expanded,
+  logEntries,
+  onToggleExpand,
+  onSelect,
+  onFirstAction,
+}: {
+  row: ChatTodoRow
+  activeSelected: string | null
+  now: number
+  tz?: string | null
+  expanded: boolean
+  logEntries?: readonly GoalLogEntry[]
+  onToggleExpand: (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => void
+  onSelect: (row: ChatTodoRow) => void
+  onFirstAction?: () => void
+}) {
+  const t = useT()
+  const sg = row.steveGoal!
+  const selected = activeSelected === row.key
+  const exceptionBadge = goalSummaryExceptionBadge(t, sg.summary)
+  const dotClass =
+    sg.stuckCount > 0
+      ? "bg-destructive"
+      : sg.needsYouCount > 0
+        ? "bg-attention"
+        : sg.cancelledCount > 0
+          ? "bg-tertiary/70"
+          : "bg-blue"
+  const previewText = sg.previewStep?.text ?? ""
+  const resolvedTz = resolveTodayTz(tz)
+  const entries = (logEntries ?? row.todo?.goal_log ?? []).slice(-5).reverse()
+
+  return (
+    <div
+      className={cn(
+        "rounded-lg transition-colors",
+        selected ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/70",
+      )}
+      data-chat-todo-row={row.key}
+      data-chat-todo-group={row.group}
+      data-chat-todo-project-id={row.projectId ?? ""}
+      data-chat-steve-goal={sg.goalId}
+      data-selected={selected ? "true" : undefined}
+    >
+      <div className="group/row relative grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 px-2 py-[5px]">
+        <span className="flex h-5 items-center justify-center" aria-hidden>
+          <span className={cn("size-2 rounded-full", dotClass)} />
+        </span>
+
+        <a
+          href={row.href}
+          aria-label={`${row.title} · ${sg.summary.done_steps}/${sg.summary.total_steps}`}
+          onClick={(e) => {
+            onFirstAction?.()
+            onSelect(row)
+            e.preventDefault()
+          }}
+          className="group/link min-w-0 text-left focus-visible:outline-none"
+        >
+          <span
+            className="absolute inset-0 rounded-lg group-focus-visible/link:ring-2 group-focus-visible/link:ring-ring group-focus-visible/link:ring-inset"
+            aria-hidden
+          />
+          <span className="block truncate type-callout font-medium text-foreground">
+            {row.title}
+          </span>
+        </a>
+
+        <span className="relative z-10 inline-flex items-center gap-1 justify-self-end pl-1">
+          <span
+            className="type-footnote tabular-nums text-tertiary"
+            data-chat-todo-time
+            data-todo-goal-progress=""
+          >
+            {sg.summary.done_steps}/{sg.summary.total_steps}
+          </span>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? t("pages:chatTodos.steveGoal.collapseSteps")
+                : t("pages:chatTodos.steveGoal.expandSteps")
+            }
+            data-chat-goal-toggle={sg.goalId}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              onFirstAction?.()
+              onToggleExpand(sg.goalId, row.todo?.updated, row.todo?.goal_log)
+            }}
+            className="flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ChevronRightIcon
+              className={cn("size-3.5 transition-transform duration-150", expanded && "rotate-90")}
+              aria-hidden
+            />
+          </button>
+        </span>
+
+        {(exceptionBadge || previewText || row.projectName) && (
+          <>
+            <span aria-hidden />
+            <span className="col-span-2 flex min-w-0 items-center gap-1.5 type-footnote text-muted-foreground">
+              {exceptionBadge && (
+                <Badge
+                  tone={exceptionBadge.tone}
+                  size="sm"
+                  className="shrink-0"
+                  data-steve-goal-badge={exceptionBadge.kind}
+                  data-steve-goal-stuck={exceptionBadge.kind === "stuck" ? "" : undefined}
+                  data-steve-goal-needs-you={exceptionBadge.kind === "needs_owner" ? String(sg.needsYouCount) : undefined}
+                  data-steve-goal-cancelled={exceptionBadge.kind === "cancelled" ? "" : undefined}
+                >
+                  {exceptionBadge.text}
+                </Badge>
+              )}
+              {row.projectTag && row.projectName && !exceptionBadge && (
+                <span className="inline-flex min-w-0 shrink-0 items-center gap-1">
+                  <ProjectTag tag={row.projectTag} />
+                </span>
+              )}
+              {previewText && (
+                <span className="min-w-0 flex-1 truncate" data-steve-goal-preview={sg.goalId}>
+                  {previewText}
+                </span>
+              )}
+            </span>
+          </>
+        )}
+      </div>
+
+      {expanded && (
+        <div
+          className="ml-6 mr-2 mb-1.5 flex flex-col gap-1.5 border-l border-sidebar-border/80 pl-2.5 pt-0.5 pb-1"
+          data-chat-goal-expanded={sg.goalId}
+        >
+          {sg.summary.steps.length === 0 ? (
+            <div className="type-footnote text-tertiary">
+              {t("pages:chatTodos.steveGoal.stepsEmpty")}
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-1">
+              {sg.summary.steps.map((step) => {
+                const doneText = formatStepDoneVia(t, step.done_via)
+                const stateLabel = formatStepStateLabel(
+                  t,
+                  step.state,
+                  step.waits,
+                  resolvedTz,
+                  now,
+                )
+                return (
+                  <li
+                    key={step.id}
+                    className="flex min-w-0 items-baseline gap-1.5 type-footnote"
+                    data-chat-goal-step={step.id}
+                    data-step-state={step.state.state}
+                  >
+                    <span
+                      className={cn(
+                        "mt-1.5 size-1.5 shrink-0 rounded-full",
+                        stepStateDotClass(step.state),
+                      )}
+                      aria-hidden
+                    />
+                    <span
+                      className={cn(
+                        "min-w-0 flex-1 truncate",
+                        step.state.state === "done" || step.state.state === "cancelled"
+                          ? "text-muted-foreground"
+                          : "text-foreground",
+                      )}
+                    >
+                      {step.text}
+                    </span>
+                    <span className="shrink-0 text-tertiary">
+                      {doneText ?? stateLabel}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+
+          {entries.length > 0 && (
+            <div className="mt-0.5 flex flex-col gap-0.5" data-chat-goal-log={sg.goalId}>
+              <div className="type-label text-tertiary">
+                {t("pages:chatTodos.steveGoal.logHeading")}
+              </div>
+              {entries.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex min-w-0 items-baseline gap-1.5 type-footnote text-muted-foreground"
+                >
+                  <span className="shrink-0 font-mono tabular-nums text-tertiary">
+                    {hmIn(entry.at, resolvedTz)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{entry.summary}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function AttentionRowItem({
   row,
   variant = "default",
   activeSelected,
   now,
+  tz,
+  goalExpanded,
+  goalLogs,
+  onToggleGoal,
   formatTime,
   onSelect,
   onFirstAction,
@@ -395,10 +618,33 @@ function AttentionRowItem({
   variant?: "default" | "folded" | "done"
   activeSelected: string | null
   now: number
+  tz?: string | null
+  goalExpanded?: boolean
+  goalLogs?: Record<string, { updated: number; entries: GoalLogEntry[] }>
+  onToggleGoal?: (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => void
   formatTime: (time: ChatTodoTime, now: number) => string
   onSelect: (row: ChatTodoRow) => void
   onFirstAction?: () => void
 }) {
+  if (row.steveGoal && variant === "default") {
+    return (
+      <SteveGoalRowItem
+        row={row}
+        activeSelected={activeSelected}
+        now={now}
+        tz={tz}
+        expanded={Boolean(goalExpanded)}
+        logEntries={
+          row.todo?.goal_log !== undefined
+            ? row.todo.goal_log
+            : goalLogs?.[row.steveGoal.goalId]?.entries
+        }
+        onToggleExpand={(goalId, updated, inlineLog) => onToggleGoal?.(goalId, updated, inlineLog)}
+        onSelect={onSelect}
+        onFirstAction={onFirstAction}
+      />
+    )
+  }
   const t = useT()
   const selected = activeSelected === row.key
   const timeText = row.goalProgress
@@ -571,6 +817,7 @@ function AttentionSectionsList({
   expandedUrgent,
   activeSelected,
   now,
+  tz,
   formatTime,
   onToggleCollapseGroup,
   onToggleExpandGroup,
@@ -591,6 +838,7 @@ function AttentionSectionsList({
   expandedUrgent: ReadonlySet<ChatTodoGroupId>
   activeSelected: string | null
   now: number
+  tz?: string | null
   formatTime: (time: ChatTodoTime, now: number) => string
   onToggleCollapseGroup: (id: ChatTodoGroupId) => void
   onToggleExpandGroup: (id: ChatTodoGroupId) => void
@@ -601,6 +849,99 @@ function AttentionSectionsList({
   onFirstAction?: () => void
 }) {
   const t = useT()
+  const wsId = useShellSelector(() => st.workspace?.id ?? "")
+  const [expandedGoals, setExpandedGoals] = useState<ReadonlySet<string>>(() => new Set())
+  const [goalLogs, setGoalLogs] = useState<
+    Record<string, { updated: number; entries: GoalLogEntry[] }>
+  >({})
+  const mountedRef = useRef(true)
+  const wsIdRef = useRef(wsId)
+  const inFlightRef = useRef<Map<string, number>>(new Map())
+  const goalUpdatedRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    wsIdRef.current = wsId
+    inFlightRef.current.clear()
+    goalUpdatedRef.current.clear()
+    setExpandedGoals(new Set())
+    setGoalLogs({})
+  }, [wsId])
+
+  goalUpdatedRef.current.clear()
+  for (const g of snapshot.groups) {
+    for (const row of g.visibleRows) {
+      if (row.steveGoal && row.todo) goalUpdatedRef.current.set(row.steveGoal.goalId, row.todo.updated)
+    }
+    for (const row of g.foldedUrgent) {
+      if (row.steveGoal && row.todo) goalUpdatedRef.current.set(row.steveGoal.goalId, row.todo.updated)
+    }
+  }
+
+  const fetchGoalLog = (goalId: string, expectedUpdated: number) => {
+    if (inFlightRef.current.get(goalId) === expectedUpdated) return
+    const reqWs = wsIdRef.current
+    inFlightRef.current.set(goalId, expectedUpdated)
+    todosApi.get(goalId).then(
+      (detail) => {
+        if (inFlightRef.current.get(goalId) === expectedUpdated) {
+          inFlightRef.current.delete(goalId)
+        }
+        if (!mountedRef.current || wsIdRef.current !== reqWs) return
+        if (detail.kind !== "goal" || detail.id !== goalId) return
+        const latestUpdated = goalUpdatedRef.current.get(goalId)
+        if (latestUpdated !== undefined && latestUpdated > expectedUpdated) return
+        const entries = (detail as Goal).goal_log ?? []
+        const storedUpdated = Math.max(detail.updated ?? expectedUpdated, expectedUpdated)
+        setGoalLogs((prev) => ({
+          ...prev,
+          [goalId]: { updated: storedUpdated, entries },
+        }))
+      },
+      () => {
+        if (inFlightRef.current.get(goalId) === expectedUpdated) {
+          inFlightRef.current.delete(goalId)
+        }
+      },
+    )
+  }
+
+  useEffect(() => {
+    if (expandedGoals.size === 0) return
+    for (const g of snapshot.groups) {
+      for (const row of [...g.visibleRows, ...g.foldedUrgent]) {
+        const goalId = row.steveGoal?.goalId
+        const todo = row.todo
+        if (!goalId || !todo || !expandedGoals.has(goalId)) continue
+        if (todo.goal_log !== undefined) continue
+        const cached = goalLogs[goalId]
+        if (!cached || cached.updated < todo.updated) {
+          fetchGoalLog(goalId, todo.updated)
+        }
+      }
+    }
+  }, [wsId, expandedGoals, snapshot, goalLogs])
+
+  const toggleGoal = (goalId: string, updated?: number, inlineLog?: GoalLogEntry[]) => {
+    const opening = !expandedGoals.has(goalId)
+    setExpandedGoals((prev) => {
+      const next = new Set(prev)
+      if (next.has(goalId)) next.delete(goalId)
+      else next.add(goalId)
+      return next
+    })
+    const targetUpdated = updated ?? 0
+    const cached = goalLogs[goalId]
+    if (opening && inlineLog === undefined && (!cached || cached.updated < targetUpdated)) {
+      fetchGoalLog(goalId, targetUpdated)
+    }
+  }
   const hasDone = snapshot.doneTodayCount > 0
   const doneCollapsed = collapsedGroups.has("done")
   const doneExpanded = expandedGroups.has("done")
@@ -707,6 +1048,10 @@ function AttentionSectionsList({
                         row={row}
                         activeSelected={activeSelected}
                         now={now}
+                        tz={tz}
+                        goalExpanded={row.steveGoal ? expandedGoals.has(row.steveGoal.goalId) : false}
+                        goalLogs={goalLogs}
+                        onToggleGoal={toggleGoal}
                         formatTime={formatTime}
                         onSelect={onSelectRow}
                         onFirstAction={onFirstAction}
@@ -807,6 +1152,68 @@ function AttentionSectionsList({
   )
 }
 
+function useAttentionCollapseState() {
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
+    () => new Set(DEFAULT_COLLAPSED_GROUPS),
+  )
+  const [runningAutoOverride, setRunningAutoOverride] = useState<"auto" | "collapsed" | "open">("auto")
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+  const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+
+  const isRunningCollapsed = (runningHasException: boolean) =>
+    runningAutoOverride === "auto"
+      ? (runningHasException ? false : collapsedGroups.has("running"))
+      : runningAutoOverride === "collapsed"
+
+  const resolveCollapsedGroups = (runningHasException: boolean): ReadonlySet<ChatTodoGroupId> => {
+    const next = new Set(collapsedGroups)
+    if (isRunningCollapsed(runningHasException)) next.add("running")
+    else next.delete("running")
+    return next
+  }
+
+  const toggleCollapseGroup = (id: ChatTodoGroupId, runningHasException: boolean) => {
+    if (id === "running") {
+      setRunningAutoOverride(isRunningCollapsed(runningHasException) ? "open" : "collapsed")
+      return
+    }
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleExpandGroup = (id: ChatTodoGroupId) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleUrgentFold = (id: ChatTodoGroupId) => {
+    setExpandedUrgent((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  return {
+    expandedGroups,
+    expandedUrgent,
+    setExpandedUrgent,
+    resolveCollapsedGroups,
+    toggleCollapseGroup,
+    toggleExpandGroup,
+    toggleUrgentFold,
+  }
+}
+
 export type ChatTodosPaneProps = {
   selectedKey?: string | null
   onSelectRow?: (row: ChatTodoRow) => void
@@ -873,11 +1280,15 @@ export function ChatTodosPane({
   const [menuOpen, setMenuOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
   const [internalSelected, setInternalSelected] = useState<string | null>(null)
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
-    () => new Set(DEFAULT_COLLAPSED_GROUPS),
-  )
-  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
-  const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
+  const {
+    expandedGroups,
+    expandedUrgent,
+    setExpandedUrgent,
+    resolveCollapsedGroups,
+    toggleCollapseGroup,
+    toggleExpandGroup,
+    toggleUrgentFold,
+  } = useAttentionCollapseState()
 
   const selectFilter = (next: ProjectFilter) => {
     const at = Date.now()
@@ -1011,6 +1422,7 @@ export function ChatTodosPane({
     () => applyProjectFilterAndCap(built, filter, expandedGroups, GROUP_VISIBLE_LIMIT),
     [built, filter, expandedGroups],
   )
+  const effectiveCollapsedGroups = resolveCollapsedGroups(snapshot.runningHasException)
 
   const selectedProject =
     filter.kind === "project"
@@ -1031,33 +1443,6 @@ export function ChatTodosPane({
       },
     })
   }, [onSummary, todos, wsId, built.decide.length, built.todo.length, built.running.length, built.idle.length, built.doneToday.length])
-
-  const toggleCollapseGroup = (id: ChatTodoGroupId) => {
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const toggleExpandGroup = (id: ChatTodoGroupId) => {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const toggleUrgentFold = (id: ChatTodoGroupId) => {
-    setExpandedUrgent((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
 
   const moveMenuFocus = (delta: number) => {
     const menuItems = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')
@@ -1348,7 +1733,7 @@ export function ChatTodosPane({
           data-chat-todos-quickadd
         >
           <QuickAdd
-            goals={todos ?? []}
+            goals={(todos ?? []).filter((x) => x.assignee !== "steve")}
             autoFocus
             placeholder={t("pages:chatTodos.quickAddPlaceholder")}
           />
@@ -1390,13 +1775,14 @@ export function ChatTodosPane({
           todayModel={todayModel}
           calendarConnected={calendarConnected}
           showTodayCompact={showTodayCompact}
-          collapsedGroups={collapsedGroups}
+          collapsedGroups={effectiveCollapsedGroups}
           expandedGroups={expandedGroups}
           expandedUrgent={expandedUrgent}
           activeSelected={activeSelected}
           now={now}
+          tz={resolvedTz}
           formatTime={formatTime}
-          onToggleCollapseGroup={toggleCollapseGroup}
+          onToggleCollapseGroup={(id) => toggleCollapseGroup(id, snapshot.runningHasException)}
           onToggleExpandGroup={toggleExpandGroup}
           onToggleUrgentFold={toggleUrgentFold}
           onSelectRow={handleSelectRow}
@@ -1475,12 +1861,15 @@ export function MobileAttentionStack({
   const decisions = openDecisions()
   const sessions = sessionViews()
 
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
-    () => new Set(DEFAULT_COLLAPSED_GROUPS),
-  )
-  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
-  const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
   const [addingTodo, setAddingTodo] = useState(false)
+  const {
+    expandedGroups,
+    expandedUrgent,
+    resolveCollapsedGroups,
+    toggleCollapseGroup,
+    toggleExpandGroup,
+    toggleUrgentFold,
+  } = useAttentionCollapseState()
 
   const built = useMemo(
     () =>
@@ -1515,6 +1904,7 @@ export function MobileAttentionStack({
     () => applyProjectFilterAndCap(built, { kind: "all" }, expandedGroups, GROUP_VISIBLE_LIMIT),
     [built, expandedGroups],
   )
+  const effectiveCollapsedGroups = resolveCollapsedGroups(snapshot.runningHasException)
 
   const summary = useMemo<ChatTodosSummary>(
     () => ({
@@ -1565,7 +1955,7 @@ export function MobileAttentionStack({
           data-chat-todos-quickadd
         >
           <QuickAdd
-            goals={todos ?? []}
+            goals={(todos ?? []).filter((x) => x.assignee !== "steve")}
             autoFocus
             placeholder={t("pages:chatTodos.quickAddPlaceholder")}
           />
@@ -1579,36 +1969,16 @@ export function MobileAttentionStack({
         todayModel={todayModel}
         calendarConnected={calendarConnected}
         showTodayCompact={Boolean(todayModel)}
-        collapsedGroups={collapsedGroups}
+        collapsedGroups={effectiveCollapsedGroups}
         expandedGroups={expandedGroups}
         expandedUrgent={expandedUrgent}
         activeSelected={selectedKey ?? null}
         now={now}
+        tz={resolvedTz}
         formatTime={formatTime}
-        onToggleCollapseGroup={(id) =>
-          setCollapsedGroups((prev) => {
-            const next = new Set(prev)
-            if (next.has(id)) next.delete(id)
-            else next.add(id)
-            return next
-          })
-        }
-        onToggleExpandGroup={(id) =>
-          setExpandedGroups((prev) => {
-            const next = new Set(prev)
-            if (next.has(id)) next.delete(id)
-            else next.add(id)
-            return next
-          })
-        }
-        onToggleUrgentFold={(id) =>
-          setExpandedUrgent((prev) => {
-            const next = new Set(prev)
-            if (next.has(id)) next.delete(id)
-            else next.add(id)
-            return next
-          })
-        }
+        onToggleCollapseGroup={(id) => toggleCollapseGroup(id, snapshot.runningHasException)}
+        onToggleExpandGroup={toggleExpandGroup}
+        onToggleUrgentFold={toggleUrgentFold}
         onSelectRow={(row) => {
           onFirstAction?.()
           onSelectRow?.(row)

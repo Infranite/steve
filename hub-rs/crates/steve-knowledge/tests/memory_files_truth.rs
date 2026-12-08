@@ -82,6 +82,7 @@ fn cx() -> McpCx {
         bot_id: "bot_dev".into(),
         item_id: Some("ST-12".into()),
         session_id: Some("ses_1".into()),
+        ..Default::default()
     }
 }
 

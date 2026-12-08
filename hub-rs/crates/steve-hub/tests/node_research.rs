@@ -500,6 +500,7 @@ fn request_for(
         mcp: None,
         models: Default::default(),
         ui: false,
+        turn_cause: Default::default(),
     }
 }
 

@@ -89,6 +89,9 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
         None,
     )?;
     super::emit(w, n.ws, n.space_id, &id);
+    if let Some(party_id) = n.sender_party_id {
+        crate::goals::maybe_emit_party_watch(w, n.ws, party_id, &id)?;
+    }
     Ok(Some(id))
 }
 

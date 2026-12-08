@@ -18,7 +18,7 @@ import {
   sourceKindForTodo,
   writeStoredProjectFilter,
 } from "../src/thread/chat-todos-model.ts"
-import { DECIDE_VISIBLE_MAX, DONE_VISIBLE_MAX } from "../src/thread/attention-placement.ts"
+import { DECIDE_VISIBLE_MAX, DONE_VISIBLE_MAX, STEVE_GOALS_VISIBLE_MAX } from "../src/thread/attention-placement.ts"
 
 const NOW = new Date(2026, 11, 6, 9, 41, 0).getTime()
 const MIN = 60_000
@@ -895,6 +895,118 @@ test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejec
   assert.equal(built.doneToday.find((r) => r.entityId === "ST-SIG")?.sourceKind, "signal")
   assert.equal(built.running.find((r) => r.entityId === "ST-MCP")?.sourceKind, "integration")
   assert.equal(built.running.find((r) => r.entityId === "ST-PROP")?.sourceKind, "chat")
+})
+
+test("#1206 Steve goals sort exceptions-first in running, flag runningHasException, keep decisions in decide, and cap at 3", () => {
+  const mkGoal = (id, updated, overrides = {}) => ({
+    id,
+    text: `Goal ${id}`,
+    state: "open",
+    item_id: null,
+    matter: null,
+    due: null,
+    due_quote: null,
+    due_kind: null,
+    due_date: null,
+    source: "steve",
+    writer: "steve",
+    created: NOW - 10 * MIN,
+    updated,
+    closed: null,
+    kind: "goal",
+    assignee: "steve",
+    parent: null,
+    target_date: null,
+    remind_at: null,
+    snooze_until: null,
+    block_event: null,
+    pri: 0,
+    star: false,
+    recur: null,
+    progress: { done: 1, open: 2, dropped: 0, total: 3, pct: 33 },
+    goal_summary: {
+      goal_id: id,
+      done_steps: 1,
+      total_steps: 3,
+      needs_owner_count: 0,
+      stuck_count: 0,
+      cancelled_count: 0,
+      top_state: { state: "running" },
+      preview_step: {
+        id: `${id}_s1`,
+        text: `Step for ${id}`,
+        state: { state: "running" },
+        item_id: null,
+        waits: [],
+        updated_at: updated,
+      },
+      steps: [],
+      ...overrides,
+    },
+    sources: [],
+    people: [],
+  })
+
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: "Asia/Shanghai",
+    projects: [{ id: "proj_1", name: "alpha", path: "/srv/alpha", archived: false }],
+    bots: {},
+    decisions: [
+      {
+        id: "dec_goal_1",
+        workspace_id: "ws_1",
+        item_id: null,
+        session_id: null,
+        requested_by: "steve",
+        kind: "choose",
+        subject_type: "goal_proposal",
+        subject_id: "gp_1",
+        question: { kind: "raw", text: "Approve approach?" },
+        context: "",
+        options: ["approve"],
+        recommended: null,
+        status: "open",
+        tier: "decide",
+        created: NOW - MIN,
+        updated: NOW - MIN,
+        decided_at: null,
+        decided_by: null,
+        answer: null,
+        space_id: null,
+        escalation_count: 0,
+      },
+    ],
+    items: [item({ id: "ST-RUN", t: "Bg item", st: "run", project: "proj_1", dispatching: true, updated: NOW })],
+    sessions: [],
+    todos: [
+      mkGoal("g_normal_1", NOW - 1 * MIN),
+      mkGoal("g_normal_2", NOW - 2 * MIN),
+      mkGoal("g_needs", NOW - 5 * MIN, { needs_owner_count: 1, top_state: { state: "needs_owner" } }),
+      mkGoal("g_stuck", NOW - 6 * MIN, { stuck_count: 1, top_state: { state: "stuck" } }),
+      {
+        ...mkGoal("g_needs_child_ignored", NOW - 1 * MIN),
+        kind: "todo",
+        parent: { id: "g_needs", text: "Goal g_needs" },
+        goal_summary: undefined,
+      },
+    ],
+  })
+
+  assert.equal(built.runningHasException, true)
+  assert.deepEqual(
+    built.running.map((r) => r.entityId),
+    ["g_stuck", "g_needs", "g_normal_1", "g_normal_2", "ST-RUN"],
+  )
+  assert.equal(built.decide.length, 1, "open decision stays strictly in decide")
+  assert.equal(built.running.find((r) => r.entityId === "g_needs")?.steveGoal?.needsYouCount, 1)
+  assert.equal(built.todo.some((r) => r.entityId.startsWith("g_")), false, "Steve goals/steps never enter Mine")
+
+  const snap = applyProjectFilterAndCap(built, { kind: "all" }, new Set(), GROUP_VISIBLE_LIMIT)
+  const runningGroup = snap.groups.find((g) => g.id === "running")
+  assert.equal(runningGroup.visibleRows.filter((r) => r.steveGoal).length, STEVE_GOALS_VISIBLE_MAX)
+  assert.equal(snap.runningHasException, true)
+  assert.equal(runningGroup.overflowCount, 1)
 })
 
 test("buildChatTodoRows and countActiveItemWork exclude folded digest_batch children", () => {

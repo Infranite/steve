@@ -98,6 +98,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | "agents_proposal"
         | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
         | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
+        steve_types::GOAL_PROPOSAL_SUBJECT_TYPE => d.kind == "propose",
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
@@ -216,6 +217,7 @@ fn select() -> SelectStatement {
     .column((D::Table, D::WaitOnTimeout))
     .column((D::Table, D::ResolvedBy))
     .column((D::Table, D::Card))
+    .column((Alias::new("gp"), Alias::new("owner")))
     .from(D::Table)
     .join_as(
         JoinType::LeftJoin,
@@ -235,6 +237,13 @@ fn select() -> SelectStatement {
         Alias::new("connections"),
         Alias::new("c"),
         Expr::cust("c.id = s.connection_id"),
+    )
+    .join_as(
+        JoinType::LeftJoin,
+        Alias::new("goal_proposals"),
+        Alias::new("gp"),
+        Expr::cust("gp.id = decisions.subject_id AND gp.workspace_id = decisions.workspace_id")
+            .and(d(D::SubjectType).eq(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE)),
     );
     decision_chat::join_source(&mut q);
     q
@@ -334,6 +343,7 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         wait,
         release_status,
         card,
+        owner_user: r.get(27)?,
     };
     Ok(Candidate {
         view,
@@ -554,7 +564,35 @@ mod tests {
                 &[],
                 false,
             ),
+            owner_user: None,
         }
+    }
+
+    #[test]
+    fn goal_proposal_visibility_fails_closed_for_non_owners_and_orphans() {
+        let shared = sample("ask", "item");
+        assert!(!shared.is_member_scoped());
+        assert!(shared.is_visible_to(Some("u1")));
+        assert!(shared.is_visible_to(None));
+
+        let mut scoped_other = sample("ask", "item");
+        scoped_other.owner_user = Some("u1".into());
+        assert!(scoped_other.is_member_scoped());
+        assert!(scoped_other.is_visible_to(Some("u1")));
+        assert!(!scoped_other.is_visible_to(Some("u2")));
+        assert!(!scoped_other.is_visible_to(None));
+
+        let mut owned_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        owned_gp.owner_user = Some("u1".into());
+        assert!(owned_gp.is_member_scoped());
+        assert!(owned_gp.is_visible_to(Some("u1")));
+        assert!(!owned_gp.is_visible_to(Some("u2")));
+        assert!(!owned_gp.is_visible_to(None));
+
+        let orphan_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        assert!(orphan_gp.is_member_scoped());
+        assert!(!orphan_gp.is_visible_to(Some("u1")));
+        assert!(!orphan_gp.is_visible_to(None));
     }
 
     #[test]
@@ -579,6 +617,7 @@ mod tests {
             ("ask", "no_executor"),
             ("ask", "handoff_unavailable"),
             ("propose", "agents_proposal"),
+            ("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE),
             ("ask", "stall"),
             ("ask", "turn_stall"),
             ("fail", "session_start"),

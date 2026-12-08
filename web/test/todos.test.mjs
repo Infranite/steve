@@ -115,3 +115,16 @@ test("a todo's hand keeps one send key until the todo changes", () => {
   assert.notEqual(handClientId(x), handClientId({ ...x, id: "td_b" }))
   assert.ok(handClientId({ id: "td_0123456789abcdef", updated: 9_999_999_999_999 }).length <= 80, "within the Hub's client_id limit")
 })
+
+test("personal todo buckets, dueCount, and upcoming ignore assignee='steve' entries", () => {
+  const xs = [
+    todo({ id: "mine_today", due: at(18, 12), assignee: "owner" }),
+    todo({ id: "steve_goal", kind: "goal", assignee: "steve", due_date: "2026-11-18" }),
+    todo({ id: "steve_step", kind: "todo", assignee: "steve", parent: { id: "steve_goal", text: "Steve goal" }, due_date: "2026-11-18" }),
+  ]
+  const gs = groups(xs, "today", NOW)
+  const flatIds = gs.flatMap(([, rows]) => rows.map((r) => r.id))
+  assert.deepEqual(flatIds, ["mine_today"])
+  assert.equal(dueCount(xs, NOW), 1)
+  assert.deepEqual(upcoming(xs, NOW, 7).map((x) => x.id), ["mine_today"])
+})
