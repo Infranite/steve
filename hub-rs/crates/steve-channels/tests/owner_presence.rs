@@ -469,7 +469,9 @@ async fn your_own_message_closes_older_drafts_and_cards() {
     );
     // the group's card waits: you spoke elsewhere
     assert_eq!(decision(&h, &ask).0, "open");
-    // and a line of yours in the group that answers nobody leaves it open too
+    // after another person speaks in the group, an unlinked line of yours leaves the card open
+    push(&h, &me, msg(&h, "C_DEV", "l2", "ulilei", "收到", 0)).await;
+    h.env.clock.advance(5_000);
     push(&h, &me, msg(&h, "C_DEV", "y2", "upx", "我先去开会", 0)).await;
     assert_eq!(decision(&h, &ask).0, "open");
     let mut answer = msg(&h, "C_DEV", "y3", "upx", "我负责", 0);
@@ -552,12 +554,10 @@ async fn in_a_busy_group_answering_one_person_leaves_the_others_draft() {
     assert_eq!(status(&h, &han_draft), "pending");
 }
 
-/// Case-shaped (a group of six the owner dismissed: only gaps and who spoke): someone @-s several
-/// people including you; you speak 27 s and 69 s later, quoting nobody and @-ing nobody, and the
-/// next voices are other people's. That is not an answer to them: the draft stays for you to
-/// decide. Quoting it is.
+/// Direct unblocked group reply after someone @-mentions you supersedes the open draft and card
+/// when nobody else spoke in between and your reply arrives within `OWNER_LIVE_MS`.
 #[tokio::test(flavor = "multi_thread")]
-async fn in_a_group_talking_after_a_cc_is_not_answering_it() {
+async fn in_a_group_unblocked_direct_reply_to_mention_closes_the_draft() {
     let h = setup().await;
     let me = h.me.clone();
     push(&h, &me, msg(&h, "C_DEV", "x0", "uhan", "早", -3600)).await;
@@ -570,17 +570,127 @@ async fn in_a_group_talking_after_a_cc_is_not_answering_it() {
     .response
     .unwrap();
     let draft = r.out_message_id.expect("draft");
-    h.env.clock.advance(27_000);
-    push(&h, &me, msg(&h, "C_DEV", "y1", "upx", "我在路上", 0)).await;
-    h.env.clock.advance(42_000);
-    push(&h, &me, msg(&h, "C_DEV", "y2", "upx", "十分钟到", 0)).await;
-    h.env.clock.advance(172_000);
-    push(&h, &me, msg(&h, "C_DEV", "h1", "uhan", "收到", 0)).await;
+    let card = r.decision_id.expect("card");
     assert_eq!(status(&h, &draft), "draft");
-    let mut quote = msg(&h, "C_DEV", "y3", "upx", "我晚点看", 0);
-    quote.reply_to = Some("l1".into());
-    push(&h, &me, quote).await;
+
+    // You reply directly 27 s later (no quote, no @), nobody spoke between -> closes draft & card.
+    h.env.clock.advance(27_000);
+    push(&h, &me, msg(&h, "C_DEV", "y1", "upx", "我看过了没问题", 0)).await;
     assert_eq!(status(&h, &draft), "discarded");
+    let (st, res) = decision(&h, &card);
+    assert_eq!(
+        (st.as_str(), res["superseded"].as_str()),
+        ("expired", Some(BY_YOU))
+    );
+}
+
+/// Negative bounds for unblocked group replies: a third party speaking in between, a message that
+/// did not @ you, replying after `OWNER_LIVE_MS`, or replying while @-ing/quoting someone else
+/// all keep the draft open.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_group_unblocked_direct_reply_negative_bounds() {
+    // 1. Third party speaks in between -> unlinked owner remark leaves draft open; quoting closes it.
+    let h = setup().await;
+    let me = h.me.clone();
+    push(&h, &me, msg(&h, "C_DEV", "x0", "uhan", "早", -3600)).await;
+    let r1 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l1", "ulilei", "接口今天能好吗", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d1 = r1.out_message_id.expect("d1");
+    h.env.clock.advance(10_000);
+    push(&h, &me, msg(&h, "C_DEV", "h1", "uhan", "午饭吃啥", 0)).await;
+    h.env.clock.advance(10_000);
+    push(&h, &me, msg(&h, "C_DEV", "y1", "upx", "我晚点回工位", 0)).await;
+    assert_eq!(status(&h, &d1), "draft", "interrupted by third party");
+    let mut quote1 = msg(&h, "C_DEV", "y1q", "upx", "今晚前好", 0);
+    quote1.reply_to = Some("l1".into());
+    push(&h, &me, quote1).await;
+    assert_eq!(status(&h, &d1), "discarded", "explicit quote closes it");
+
+    // 2. Reply past OWNER_LIVE_MS -> leaves draft open.
+    h.env.clock.advance(3_600_000);
+    let r2 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l2", "ulilei", "上线单看下", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d2 = r2.out_message_id.expect("d2");
+    h.env.clock.advance(presence::OWNER_LIVE_MS + 1_000);
+    push(&h, &me, msg(&h, "C_DEV", "y2", "upx", "好的", 0)).await;
+    assert_eq!(status(&h, &d2), "draft", "past OWNER_LIVE_MS");
+
+    // 3. Exclusively @-mentioning someone else -> leaves draft open.
+    h.env.clock.advance(3_600_000);
+    let r3 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l3", "ulilei", "压测报告呢", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d3 = r3.out_message_id.expect("d3");
+    h.env.clock.advance(10_000);
+    let mut at_han = msg(&h, "C_DEV", "y3", "upx", "@韩梅梅 看下构建", 0);
+    at_han.mentions.push(Mention {
+        handle: Some(FakeChannel::handle("uhan")),
+        name: "韩梅梅".into(),
+        is_connection: false,
+    });
+    push(&h, &me, at_han).await;
+    assert_eq!(status(&h, &d3), "draft", "@ someone else leaves open");
+
+    // 4. Quoting someone else's message -> leaves draft open.
+    h.env.clock.advance(3_600_000);
+    push(&h, &me, msg(&h, "C_DEV", "h4_src", "uhan", "构建挂了", 0)).await;
+    h.env.clock.advance(10_000);
+    let r4 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l4", "ulilei", "权限开通了吗", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d4 = r4.out_message_id.expect("d4");
+    h.env.clock.advance(10_000);
+    let mut quote_han = msg(&h, "C_DEV", "y4", "upx", "我看下报错", 0);
+    quote_han.reply_to = Some("h4_src".into());
+    push(&h, &me, quote_han).await;
+    assert_eq!(status(&h, &d4), "draft", "quoting someone else leaves open");
+
+    // 5. Group message that did NOT @ you -> unlinked owner reply leaves it unengaged; quoting answers it.
+    h.env.clock.advance(3_600_000);
+    let l5 = push(&h, &me, msg(&h, "C_DEV", "l5", "ulilei", "今天聚餐去哪", 0)).await;
+    h.env.clock.advance(10_000);
+    push(&h, &me, msg(&h, "C_DEV", "y5", "upx", "收到", 0)).await;
+    assert!(
+        h.env
+            .store()
+            .read(|r| presence::owner_engaged(r, WS, &l5.message_id, h.ch.now()))
+            .unwrap()
+            .is_none(),
+        "non-@ group message must stay unengaged on unlinked reply"
+    );
+    h.env.clock.advance(5_000);
+    let mut y5q = msg(&h, "C_DEV", "y5q", "upx", "我都可以", 0);
+    y5q.reply_to = Some("l5".into());
+    push(&h, &me, y5q).await;
+    assert!(matches!(
+        h.env
+            .store()
+            .read(|r| presence::owner_engaged(r, WS, &l5.message_id, h.ch.now()))
+            .unwrap(),
+        Some(presence::Engaged::Replied { .. })
+    ));
 }
 
 // ---------------------------------------------------------------- one sender's turn
@@ -1791,6 +1901,275 @@ async fn settled_v2_checks(h: &H) {
     checked(h).await;
 }
 
+/// Group sibling reply (same parent message posted by owner or third party, even outside the live
+/// window) and same-thread reply (quoting another message inside the same thread) supersede open
+/// drafts and hand-off cards; quoting a message outside the thread does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_group_sibling_and_same_thread_replies_supersede_draft_and_ask() {
+    let h = setup().await;
+    let me = h.me.clone();
+
+    // Part A: Sibling reply to same parent `p0` posted 1 hour earlier by a third party.
+    push(
+        &h,
+        &me,
+        msg(&h, "C_DEV", "p0", "uhan", "发版清单在这里", -3600),
+    )
+    .await;
+    let mut sib_q = at_you(msg(&h, "C_DEV", "l_sib", "ulilei", "我补了一条", 0));
+    sib_q.reply_to = Some("p0".into());
+    let sib_resp = push(&h, &me, sib_q).await.response.unwrap();
+    let sib_draft = sib_resp.out_message_id.expect("sib draft");
+    // Interrupting message prevents unblocked direct-reply rule from masking sibling detection.
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h_blk", "uhan", "先去吃饭", 0)).await;
+    h.env.clock.advance(10_000);
+    let mut owner_sib = msg(&h, "C_DEV", "y_sib", "upx", "我合进去了", 0);
+    owner_sib.reply_to = Some("p0".into());
+    push(&h, &me, owner_sib).await;
+    assert_eq!(
+        status(&h, &sib_draft),
+        "discarded",
+        "sibling reply to the same parent supersedes draft"
+    );
+
+    // Part B: Same-thread hand-off card: owner replies in the same thread quoting another thread
+    // message `h_in_th` -> supersedes `ask`. Quoting outside the thread keeps another `ask` open.
+    h.env.clock.advance(3_600_000);
+    let space = inspect::spaces::space_id_by_external_row(h.env.store(), "C_DEV").unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    handoff_here(&h, &space);
+
+    let mut out_msg = msg(&h, "C_DEV", "out_1", "uhan", "外部消息", 0);
+    out_msg.thread_key = Some("omt_other".into());
+    push(&h, &me, out_msg).await;
+
+    let mut th_a = at_you(msg(
+        &h,
+        "C_DEV",
+        "l_th_1",
+        "ulilei",
+        "thread 里需要你确认",
+        0,
+    ));
+    th_a.thread_key = Some("omt_t1".into());
+    let ask_1 = push(&h, &me, th_a)
+        .await
+        .response
+        .unwrap()
+        .decision_id
+        .expect("ask_1");
+
+    h.env.clock.advance(5_000);
+    let mut th_b = msg(&h, "C_DEV", "h_in_th", "uhan", "我补充一下上下文", 0);
+    th_b.thread_key = Some("omt_t1".into());
+    push(&h, &me, th_b).await;
+
+    // Owner posts in `omt_t1` but quotes `out_1` (outside `omt_t1`): must NOT supersede `ask_1`.
+    h.env.clock.advance(5_000);
+    let mut y_cross = msg(&h, "C_DEV", "y_cross", "upx", "回一下外面那条", 0);
+    y_cross.thread_key = Some("omt_t1".into());
+    y_cross.reply_to = Some("out_1".into());
+    push(&h, &me, y_cross).await;
+    assert_eq!(decision(&h, &ask_1).0, "open");
+
+    // Owner posts in `omt_t1` quoting `h_in_th` (same thread): supersedes `ask_1`.
+    h.env.clock.advance(5_000);
+    let mut y_same = msg(&h, "C_DEV", "y_same", "upx", "看到了 我处理", 0);
+    y_same.thread_key = Some("omt_t1".into());
+    y_same.reply_to = Some("h_in_th".into());
+    push(&h, &me, y_same).await;
+    let (st, res) = decision(&h, &ask_1);
+    assert_eq!(
+        (st.as_str(), res["superseded"].as_str()),
+        ("expired", Some(BY_YOU))
+    );
+}
+
+/// Group peer follow-up (`answered_back`): when an interrupting remark left an earlier draft or
+/// hand-off card open after you spoke, and the original sender follows up directly after you
+/// within `OWNER_LIVE_MS`, the stale draft/card is superseded. Unrelated peers, follow-ups past
+/// `OWNER_LIVE_MS`, and `History::Before` backfill messages do not supersede or take supersession
+/// write locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_group_peer_followup_within_live_window_supersedes_draft_and_ask() {
+    let h = setup().await;
+    let me = h.me.clone();
+
+    // 1. Draft case: peer `ulilei` @-s you -> opens draft; third party interrupts; owner speaks
+    // unlinked; `ulilei` follows up right after owner within `OWNER_LIVE_MS` -> closes draft & card.
+    push(&h, &me, msg(&h, "C_DEV", "x0", "uhan", "早", -3600)).await;
+    let r = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l1", "ulilei", "这个接口怎么配", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let draft = r.out_message_id.expect("draft");
+    let card = r.decision_id.expect("card");
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h1", "uhan", "我去接杯水", 0)).await;
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "y1", "upx", "用默认端口就行", 0)).await;
+    assert_eq!(
+        status(&h, &draft),
+        "draft",
+        "blocked by h1 before follow-up"
+    );
+
+    h.env.clock.advance(20_000);
+    push(&h, &me, msg(&h, "C_DEV", "l2", "ulilei", "收到 我试试", 0)).await;
+    assert_eq!(status(&h, &draft), "discarded");
+    let (st, res) = decision(&h, &card);
+    assert_eq!(
+        (st.as_str(), res["superseded"].as_str()),
+        ("expired", Some(BY_YOU))
+    );
+
+    // 2. Negative: a different peer speaking after owner does NOT close `ulilei`'s draft, and takes
+    // the exact same write transaction count as a space without open drafts (no supersession lock).
+    h.env.clock.advance(3_600_000);
+    let writes_plain_before = h.env.store().write_tx_count();
+    push(&h, &me, msg(&h, "C_DEV", "y_base", "upx", "在看", 0)).await;
+    h.env.clock.advance(10_000);
+    let writes_peer_baseline_before = h.env.store().write_tx_count();
+    push(&h, &me, msg(&h, "C_DEV", "h_base", "uhan", "好", 0)).await;
+    let baseline_peer_writes = h.env.store().write_tx_count() - writes_peer_baseline_before;
+    let _ = writes_plain_before;
+
+    h.env.clock.advance(3_600_000);
+    let r2 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l3", "ulilei", "权限审批帮看下", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d2 = r2.out_message_id.expect("d2");
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h2", "uhan", "今天降温了", 0)).await;
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "y2", "upx", "批了", 0)).await;
+    h.env.clock.advance(10_000);
+    let writes_mismatch_before = h.env.store().write_tx_count();
+    push(&h, &me, msg(&h, "C_DEV", "h3", "uhan", "确实冷", 0)).await;
+    let mismatch_writes = h.env.store().write_tx_count() - writes_mismatch_before;
+    assert_eq!(status(&h, &d2), "draft");
+    assert_eq!(
+        mismatch_writes, baseline_peer_writes,
+        "non-matching peer follow-up must not acquire a supersession write lock"
+    );
+
+    // 3. Negative: a follow-up strictly after `OWNER_LIVE_MS` leaves the draft open.
+    h.env.clock.advance(3_600_000);
+    let r3 = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l4", "ulilei", "周报发了吗", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d3 = r3.out_message_id.expect("d3");
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h4", "uhan", "我在写", 0)).await;
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "y3", "upx", "刚发", 0)).await;
+
+    h.env.clock.advance(presence::OWNER_LIVE_MS + 1_000);
+    push(
+        &h,
+        &me,
+        msg(&h, "C_DEV", "l4_late", "ulilei", "那我也看看", 0),
+    )
+    .await;
+    assert_eq!(
+        status(&h, &d3),
+        "draft",
+        "peer follow-up past OWNER_LIVE_MS leaves draft open"
+    );
+
+    // 4. Negative: `History::Before` peer follow-up even within `OWNER_LIVE_MS` of `y_hist` skips
+    // supersession cleanly.
+    h.env.clock.advance(3_600_000);
+    let r_hist = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l_hist_q", "ulilei", "历史边界看下", 0)),
+    )
+    .await
+    .response
+    .unwrap();
+    let d_hist = r_hist.out_message_id.expect("d_hist");
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h_hist_blk", "uhan", "等会", 0)).await;
+    h.env.clock.advance(5_000);
+    let y_hist_at = h.ch.now();
+    push(&h, &me, msg(&h, "C_DEV", "y_hist", "upx", "在看", 0)).await;
+    let enabled_at = y_hist_at + steve_channels::inbound::CLOCK_SKEW_MS + 60_000;
+    h.env
+        .store()
+        .write(|tx| steve_store::Connections(tx).set_enabled_at(&me, enabled_at))
+        .expect("set enabled_at");
+    let mut before_hist =
+        FakeChannel::message("C_DEV", "l_hist_before", "ulilei", "收到").backfill();
+    before_hist.created = y_hist_at + 5_000;
+    let before_res = push(&h, &me, before_hist).await;
+    assert_eq!(
+        before_res.history,
+        Some(steve_channels::inbound::History::Before)
+    );
+    assert_eq!(status(&h, &d_hist), "draft");
+    h.env
+        .store()
+        .write(|tx| steve_store::Connections(tx).set_enabled_at(&me, 0))
+        .expect("reset enabled_at");
+    h.env
+        .clock
+        .advance(steve_channels::inbound::CLOCK_SKEW_MS + 120_000);
+
+    // 5. Hand-off (`ask`) card case: same flow with `handoff` expires the `ask` card.
+    h.env.clock.advance(3_600_000);
+    let space = inspect::spaces::space_id_by_external_row(h.env.store(), "C_DEV").unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    handoff_here(&h, &space);
+    let ask = push(
+        &h,
+        &me,
+        at_you(msg(&h, "C_DEV", "l5", "ulilei", "上线前再确认下", 0)),
+    )
+    .await
+    .response
+    .unwrap()
+    .decision_id
+    .expect("ask");
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "h5", "uhan", "等下", 0)).await;
+    h.env.clock.advance(5_000);
+    push(&h, &me, msg(&h, "C_DEV", "y4", "upx", "可以了 没问题", 0)).await;
+    assert_eq!(decision(&h, &ask).0, "open");
+
+    h.env.clock.advance(15_000);
+    push(
+        &h,
+        &me,
+        msg(&h, "C_DEV", "l6", "ulilei", "好 我现在切流量", 0),
+    )
+    .await;
+    let (st, res) = decision(&h, &ask);
+    assert_eq!(
+        (st.as_str(), res["superseded"].as_str()),
+        ("expired", Some(BY_YOU))
+    );
+}
+
 mod item_proposal_supersede_tests {
     use super::*;
     use std::collections::BTreeMap;
@@ -2308,6 +2687,48 @@ mod item_proposal_supersede_tests {
         o_turn.reply_to = Some("g_t2".into());
         push(&h, &me, o_turn).await;
         assert_eq!(decision(&h, &dec_turn).0, "superseded");
+
+        // 4. PeerFollowUp (`#1222` `answered_back`) also triggers `has_pending_supersession` and
+        //    supersedes an open `item_proposal` even when no drafts/asks are open in the group.
+        h.env.clock.advance(3_600_000);
+        let t4 = h.ch.now();
+        let p_fup = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "g_fup_q", "ulilei", "发布窗口确认", 0),
+        )
+        .await;
+        let (dec_fup, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_id,
+            ItemIntakePath::ChannelRule,
+            &[&p_fup.message_id],
+            t4,
+        )
+        .await;
+        h.env.clock.advance(5_000);
+        push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "g_fup_blk", "uhan", "先买杯咖啡", 0),
+        )
+        .await;
+        h.env.clock.advance(5_000);
+        push(&h, &me, msg(&h, "C_DEV", "g_fup_y", "upx", "九点发布", 0)).await;
+        assert_eq!(decision(&h, &dec_fup).0, "open");
+        h.env.clock.advance(20_000);
+        push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "g_fup_back", "ulilei", "收到 九点见", 0),
+        )
+        .await;
+        let (st_fup, res_fup) = decision(&h, &dec_fup);
+        assert_eq!(st_fup, "superseded");
+        assert_eq!(res_fup["reason"], "owner_replied");
+        assert_eq!(res_fup["superseded"], BY_YOU);
     }
 
     #[tokio::test(flavor = "multi_thread")]

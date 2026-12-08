@@ -15,10 +15,12 @@
 //!
 //! You are engaged for a message when you said something after it (`Replied`) — in a private chat
 //! anything; in a group only what is linked to it ([`about`]): a reply to it or to its sender's
-//! message in its reply chain or its turn, @-mentioning its sender, or its sender going on right
-//! after you (nobody in between). Merely speaking in the group soon after it is not an answer: in a
-//! busy group your remark to someone else would silence everyone who spoke in the minutes before
-//! (the owner's decision of 2026-11-17, from the drafts they dismissed). Or you are engaged when you
+//! message in its reply chain or its turn, a sibling reply to the same parent message, a
+//! same-thread reply that does not target a message outside the thread, @-mentioning its sender,
+//! its sender going on right after you (nobody in between), or a direct unblocked reply within
+//! [`OWNER_LIVE_MS`] right after a message that @-mentioned you. Merely speaking in a busy group
+//! to someone else or after a third party interrupts is not an answer to earlier unrelated
+//! messages (the owner's decision from the drafts they dismissed). Or you are engaged when you
 //! said something shortly before it ([`OWNER_LIVE_MS`]) and it goes on with that conversation
 //! (`Live`): in a private chat always; in a group when it answers or @-mentions you, is in the reply
 //! chain of one of your messages, or nobody spoke between you and it. Spaces are judged by time, the
@@ -254,14 +256,33 @@ fn chain(target: &Said, around: &[&Said]) -> Vec<String> {
 }
 
 /// Is what you said in `o`, after `target`, an answer to it? In a group only by how it is linked,
-/// never by time alone: `o` replies to it or to its sender's message in its reply chain or turn
-/// ([`chain`]), is in its thread without replying to someone else, @-mentions its sender, or its
-/// sender goes on right after `o` (the next message in the space is theirs, within `live_ms`).
+/// never by unrelated chatter alone: `o` replies to it or to its sender's message in its reply
+/// chain or turn ([`chain`]), replies to the same parent message as `target`, is in its thread
+/// without replying outside the thread, @-mentions its sender, its sender goes on right after `o`
+/// (the next message in the space is theirs, within `live_ms`), or `target` @-mentioned you and
+/// `o` follows directly within `live_ms` without quoting/`@`-ing someone else and with no third
+/// party speaking in between.
 fn about(target: &Said, o: &Said, around: &[&Said], live_ms: i64) -> bool {
     let chain = chain(target, around);
     let replies = o.reply_to.as_ref().is_some_and(|r| chain.contains(r));
-    let in_thread =
-        target.thread_key.is_some() && o.thread_key == target.thread_key && o.reply_to.is_none();
+    let sibling_reply = target
+        .reply_to
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .is_some_and(|r| o.reply_to.as_deref() == Some(r));
+    let same_thread = target
+        .thread_key
+        .as_deref()
+        .filter(|tk| !tk.is_empty())
+        .is_some_and(|tk| o.thread_key.as_deref() == Some(tk));
+    let replies_outside_thread = o.reply_to.as_deref().is_some_and(|r| {
+        around.iter().any(|s| {
+            s.external_id.as_deref() == Some(r)
+                && s.thread_key != target.thread_key
+                && !chain.iter().any(|c| c == r)
+        })
+    });
+    let in_thread = same_thread && !replies_outside_thread;
     let mentions = target
         .sender_account
         .as_ref()
@@ -271,7 +292,25 @@ fn about(target: &Said, o: &Said, around: &[&Said], live_ms: i64) -> bool {
         .filter(|s| s.id != o.id && s.at > o.at)
         .min_by_key(|s| s.at)
         .is_some_and(|n| n.sender == target.sender && n.at - o.at <= live_ms);
-    replies || in_thread || mentions || answered_back
+    let direct_unblocked_mention_reply = target.mentions_owner
+        && o.at > target.at
+        && o.at - target.at <= live_ms
+        && o.reply_to.as_deref().is_none_or(str::is_empty)
+        && (o.mentions.is_empty() || mentions)
+        && !around.iter().any(|s| {
+            s.id != target.id
+                && s.id != o.id
+                && !s.owner
+                && (target.sender.is_empty() || s.sender != target.sender)
+                && s.at > target.at
+                && s.at < o.at
+        });
+    replies
+        || sibling_reply
+        || in_thread
+        || mentions
+        || answered_back
+        || direct_unblocked_mention_reply
 }
 
 /// Are you there for `target` at `now`? `around`: the space's other messages from `live_ms` before
@@ -560,6 +599,7 @@ pub enum Answering<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersedeCaller {
     OwnerMessage,
+    PeerFollowUp,
     Reaction,
     LaterTurn,
     Setting,
@@ -569,6 +609,7 @@ impl SupersedeCaller {
     pub const fn code(self) -> &'static str {
         match self {
             Self::OwnerMessage => "owner_message",
+            Self::PeerFollowUp => "peer_follow_up",
             Self::Reaction => "reaction",
             Self::LaterTurn => "later_turn",
             Self::Setting => "setting",
@@ -732,6 +773,32 @@ pub(crate) fn owner_handled_proposal_source(
 ) -> ChannelResult<Option<&'static str>> {
     let mut cache = HashMap::new();
     owner_handled_proposal_source_with_cache(r, ws, src, now, &mut cache)
+}
+
+/// Read-only check for whether `space` has any pending draft/failed reply, open `ask` hand-off
+/// card, or open `item_proposal` card for an inbound message written before `before`. Uses indexed
+/// read queries without loading message history or acquiring the writer lock.
+pub(crate) fn has_pending_supersession(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    before: i64,
+) -> ChannelResult<bool> {
+    let (drafts, asks) = repo::supersession(
+        r,
+        ws,
+        space,
+        repo::Supersede::Before(before),
+        SUBJECT_MESSAGE,
+    )?;
+    if !drafts.is_empty() || !asks.is_empty() {
+        return Ok(true);
+    }
+    let scope_key = format!("space:{space}");
+    let proposals = steve_store::item_proposal_repo::find_open_for_scope(r, ws, &scope_key)?;
+    Ok(proposals
+        .iter()
+        .any(|p| p.item_id.is_none() && p.first_at < before))
 }
 
 /// Read-only phase of supersession: finds pending drafts, open hand-off cards, and open
@@ -1418,12 +1485,11 @@ mod tests {
         }
     }
 
-    /// Case-shaped: a group of six; someone @-s several people including you; you speak 27 s later
-    /// and again a minute later, quoting nobody and @-ing nobody, and the next voices are other
-    /// people's. That is not an answer to them: the message still reaches you (a card or a draft),
-    /// where the old window rule silenced it. Had you quoted it, it would be answered.
+    /// Direct unblocked group reply after an @-mention counts within `W`; negative bounds
+    /// (third-party interruption, non-@ message, past `W`, mentioning/quoting someone else) stay
+    /// unanswered (`None`).
     #[test]
-    fn in_a_group_a_cc_is_not_answered_by_you_talking_nearby() {
+    fn in_a_group_unblocked_direct_reply_to_mention_counts_and_blockers_hold() {
         let mut t = s("t", 1_000_000, false, "b");
         t.mentions_owner = true;
         t.sender_account = Some("acc_b".into());
@@ -1431,11 +1497,161 @@ mod tests {
         let you2 = s("o2", 1_000_000 + 69_200, true, "me");
         let c = s("c", 1_000_000 + 241_300, false, "c");
         let d = s("d", 1_000_000 + 250_200, false, "d");
-        let around = [you1.clone(), you2.clone(), c.clone(), d.clone()];
-        assert_eq!(engaged(false, &t, &around, 1_000_000 + 600_000, W), None);
+
+        // Positive: nobody spoke strictly between t and you1 -> unblocked direct reply.
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                &[you1.clone(), you2.clone(), c.clone(), d.clone()],
+                1_000_000 + 600_000,
+                W,
+            ),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Positive: same sender sending a burst follow-up before you1 does not block it.
+        let b2 = s("b2", 1_000_000 + 10_000, false, "b");
+        assert!(matches!(
+            engaged(false, &t, &[b2, you1.clone()], 1_000_000 + 600_000, W,),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Negative 1: third party interrupts strictly between t and you1 -> still unanswered.
+        let blocker = s("blk", 1_000_000 + 12_000, false, "c");
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                &[blocker.clone(), you1.clone(), c.clone(), d.clone()],
+                1_000_000 + 600_000,
+                W,
+            ),
+            None
+        );
+        // Explicitly quoting t still counts even after an interruption.
         let mut quoted = you2.clone();
         quoted.reply_to = t.external_id.clone();
-        assert!(engaged(false, &t, &[you1, quoted, c, d], 1_000_000 + 600_000, W).is_some());
+        assert!(
+            engaged(
+                false,
+                &t,
+                &[blocker, you1.clone(), quoted, c, d],
+                1_000_000 + 600_000,
+                W,
+            )
+            .is_some()
+        );
+
+        // Negative 2: message did not @-mention you -> talking right after does not count.
+        let mut no_at = t.clone();
+        no_at.mentions_owner = false;
+        assert_eq!(
+            engaged(
+                false,
+                &no_at,
+                std::slice::from_ref(&you1),
+                1_000_000 + 600_000,
+                W
+            ),
+            None
+        );
+
+        // Negative 3: owner reply arrives past OWNER_LIVE_MS -> does not count.
+        let late_you = s("o_late", 1_000_000 + W + 1, true, "me");
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&late_you),
+                1_000_000 + W + 10_000,
+                W,
+            ),
+            None
+        );
+
+        // Negative 4: owner exclusively @-mentions someone else -> does not count for t.
+        let mut at_other = you1.clone();
+        at_other.mentions = vec!["acc_other".into()];
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&at_other),
+                1_000_000 + 600_000,
+                W,
+            ),
+            None
+        );
+
+        // Negative 5: owner quotes someone else's message -> does not count for t.
+        let other = s("other_msg", 1_000_000 - 10_000, false, "c");
+        let mut quote_other = you1;
+        quote_other.reply_to = other.external_id.clone();
+        assert_eq!(
+            engaged(false, &t, &[other, quote_other], 1_000_000 + 600_000, W),
+            None
+        );
+    }
+
+    #[test]
+    fn in_a_group_sibling_reply_and_same_thread_replies_count_as_answers() {
+        let mut t = s("t", 1_000_000, false, "a");
+        t.reply_to = Some("x_parent".into());
+        t.thread_key = Some("th_shared".into());
+
+        // Sibling reply to the same parent `x_parent` counts even when `parent` is absent from
+        // `around` (or authored by anyone) and thread_keys differ or are empty.
+        let mut o_sib = s("o_sib", 1_000_000 + 30_000, true, "me");
+        o_sib.reply_to = Some("x_parent".into());
+        o_sib.thread_key = Some("th_other".into());
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&o_sib),
+                1_000_000 + 600_000,
+                W
+            ),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same parent posted earlier by a third party in `around` also counts as sibling reply.
+        let parent = s("parent", 1_000_000 - 500_000, false, "p");
+        let mut t_p = s("t_p", 1_000_000, false, "a");
+        t_p.reply_to = parent.external_id.clone();
+        let mut o_p = s("o_p", 1_000_000 + 20_000, true, "me");
+        o_p.reply_to = parent.external_id.clone();
+        assert!(matches!(
+            engaged(false, &t_p, &[parent, o_p], 1_000_000 + 600_000, W),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same thread_key where `o` quotes another message inside the same thread (`m_in_th`).
+        let mut m_in_th = s("m_in_th", 1_000_000 + 5_000, false, "c");
+        m_in_th.thread_key = Some("th_shared".into());
+        let mut o_in_th = s("o_in_th", 1_000_000 + 20_000, true, "me");
+        o_in_th.thread_key = Some("th_shared".into());
+        o_in_th.reply_to = m_in_th.external_id.clone();
+        assert!(matches!(
+            engaged(false, &t, &[m_in_th, o_in_th], 1_000_000 + 600_000, W),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same thread_key where `o` quotes a thread root outside the loaded window also counts.
+        let mut o_old_root = s("o_old_root", 1_000_000 + 20_000, true, "me");
+        o_old_root.thread_key = Some("th_shared".into());
+        o_old_root.reply_to = Some("x_root_outside_window".into());
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&o_old_root),
+                1_000_000 + 600_000,
+                W
+            ),
+            Some(Engaged::Replied { .. })
+        ));
     }
 
     #[test]
