@@ -201,12 +201,28 @@ fn postgres_contract() -> Result<()> {
             w.events().add("s", "user", json!({}), Some(source), 3)?,
             None
         );
+        let expected_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: "确认执行测试操作？".into(),
+            impact: "确认后将记录测试结果".into(),
+            body: "- **范围**：Postgres contract 往返校验".into(),
+            sources: vec![],
+            options: vec![steve_types::CardOption {
+                id: "yes".into(),
+                label: "确认".into(),
+                effect: "完成测试确认".into(),
+                recommended: true,
+            }],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         let decision = DecisionRows(w).open(&NewDecision {
             workspace_id: "w".into(),
             kind: "confirm".into(),
             subject_type: "test".into(),
             subject_id: "subject".into(),
             options: Some(vec!["yes".into()]),
+            card: Some(expected_card.clone()),
             ..Default::default()
         })?;
         assert!(DecisionRows(w).settle(
@@ -281,9 +297,11 @@ fn postgres_contract() -> Result<()> {
         assert_eq!(r.events().latest_input_seq("s")?, Some(seq));
         assert!(r.transcript().exists("w", "s")?);
         assert_eq!(r.transcript().marks("s", 1)?.marks, [seq]);
+        let stored_decision = DecisionRows(r).get(&decision)?.unwrap();
+        assert_eq!(stored_decision.result, json!({"choice":"yes"}));
         assert_eq!(
-            DecisionRows(r).get(&decision)?.unwrap().result,
-            json!({"choice":"yes"})
+            stored_decision.card.as_ref().map(|c| c.title.as_str()),
+            Some("确认执行测试操作？")
         );
         assert_eq!(
             policy::active(r, "c", "chat", 5)?.as_deref(),

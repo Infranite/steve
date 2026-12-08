@@ -553,6 +553,8 @@ pub struct DecisionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub release_status: Option<ItemReleaseStatus>,
+    /// Validated structured owner-facing card payload.
+    pub card: crate::card::DecisionCard,
 }
 
 /// The text shown on a decision card.

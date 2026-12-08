@@ -529,6 +529,52 @@ fn gate_wait(
         .chars()
         .take(2000)
         .collect();
+    let options = gate_options(!grants.is_empty());
+    let mut sources = vec![steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Flow,
+        label: format!("流程：{flow_name}"),
+        href: Some(format!("#/flows/{}", run.flow_id)),
+    }];
+    if let Some(item_id) = run.work_item_id.as_deref() {
+        sources.push(steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {item_id}"),
+            href: Some(format!("#/items/{item_id}")),
+        });
+    }
+    let mut body = format!(
+        "- **执行流程**：{flow_name}\n- **待批准步骤**：{}",
+        node.name()
+    );
+    if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
+        body.push_str(&format!("\n- **说明**：{}", n.trim()));
+    }
+    if !draft.trim().is_empty() {
+        body.push_str(&format!("\n\n```json\n{draft}\n```"));
+    }
+    let mut synth = steve_store::card_fallback::synthesize_card(
+        "approve",
+        STEP_SUBJECT,
+        &run.id,
+        run.work_item_id.as_deref(),
+        None,
+        "",
+        None,
+        "",
+        &options,
+        false,
+    );
+    let node_short = steve_types::clip_display_chars(node.name(), 8);
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!("批准流程「{node_short}」这一步？"),
+        impact: "同意后，自动化流程将继续执行这项对外动作".into(),
+        body,
+        sources,
+        options: std::mem::take(&mut synth.options),
+        terms: synth.terms,
+        allow_free_text: false,
+        fallback_used: false,
+    });
     WaitSpec {
         mode: "decision",
         until: None,
@@ -540,17 +586,14 @@ fn gate_wait(
             subject_id: String::new(),
             item_id: run.work_item_id.clone(),
             session_id: None,
-            question: format!(
-                "「{flow_name}」要执行「{}」，这是对外动作。要执行吗？{}",
-                node.name(),
-                note.unwrap_or("")
-            ),
+            question: card.title.clone(),
             draft: Some(draft),
-            options: Some(gate_options(!grants.is_empty())),
+            options: Some(options),
             requested_by: "steve".into(),
             question_template: None,
             source: None,
             wait: None,
+            card: Some(card),
         }),
         output: json!({ "waiting": "approval" }),
     }
@@ -915,6 +958,45 @@ pub fn recover(cx: &FlowCx) -> FlowResult<Vec<String>> {
             let flow_name = FlowRows(w).identity(&r.flow_id)?.map_or_else(String::new, |(name, _)| name);
             let cursor = r.cursor.as_deref().unwrap_or("");
             let reruns = r.context["reruns"][cursor].as_u64().unwrap_or(0);
+            let recover_opts = vec![RETRY.into(), DROP.into()];
+            let mut recover_sources = vec![steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Flow,
+                label: format!("流程：{flow_name}"),
+                href: Some(format!("#/flows/{}", r.flow_id)),
+            }];
+            if let Some(item_id) = r.work_item_id.as_deref() {
+                recover_sources.push(steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Item,
+                    label: format!("事项 {item_id}"),
+                    href: Some(format!("#/items/{item_id}")),
+                });
+            }
+            let node_short = steve_types::clip_display_chars(&node_name, 10);
+            let recover_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                title: format!("「{node_short}」中断，重试吗？"),
+                impact: "重试会继续执行这一步（可能再次触发外部动作），放弃则终止运行".into(),
+                body: format!(
+                    "- **流程名称**：{flow_name}\n- **中断步骤**：{node_name}\n- **原因**：重启期间该对外动作处于运行中，结果未知"
+                ),
+                sources: recover_sources,
+                options: vec![
+                    steve_types::CardOption {
+                        id: RETRY.into(),
+                        label: "重试这一步".into(),
+                        effect: "从这一步重新执行，继续完成后续流程".into(),
+                        recommended: false,
+                    },
+                    steve_types::CardOption {
+                        id: DROP.into(),
+                        label: "停止运行".into(),
+                        effect: "保持未完成状态并终止本次流程运行".into(),
+                        recommended: false,
+                    },
+                ],
+                terms: vec![],
+                allow_free_text: false,
+                fallback_used: false,
+            });
             let d = DecisionRows(w).open(
                 &NewDecision {
                     workspace_id: r.workspace_id.clone(),
@@ -923,17 +1005,16 @@ pub fn recover(cx: &FlowCx) -> FlowResult<Vec<String>> {
                     subject_id: r.id.clone(),
                     item_id: r.work_item_id.clone(),
                     session_id: None,
-                    question: format!(
-                        "「{flow_name}」停在「{node_name}」这一步时 Hub 重启了，这一步可能没有完成。要重试吗？"
-                    ),
+                    question: recover_card.title.clone(),
                     draft: None,
-                    options: Some(vec![RETRY.into(), DROP.into()]),
+                    options: Some(recover_opts),
                     requested_by: "steve".into(),
                     question_template: None,
                     source: Some(steve_store::DecisionSource::Revision {
                         revision: format!("recover:{cursor}:{reruns}"),
                     }),
                     wait: None,
+                    card: Some(recover_card),
                 },
             )?;
             r.status = "failed".into();

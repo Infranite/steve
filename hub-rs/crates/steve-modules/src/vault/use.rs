@@ -777,6 +777,41 @@ impl SecretUses {
         } else {
             OPTIONS.iter().map(|s| s.to_string()).collect()
         };
+        let mut synth = steve_store::card_fallback::synthesize_card(
+            "approve",
+            SUBJECT,
+            &use_id,
+            work_item.as_deref(),
+            Some(session),
+            &question,
+            None,
+            &draft,
+            &options,
+            false,
+        );
+        let item_short = steve_types::clip_display_chars(&item.title, 8);
+        let vault_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!("允许使用密钥「{item_short}」？"),
+            impact: if item.template == BANK_CARD {
+                "同意后，本次操作将读取付款/银行卡机密，请注意核对金额与用途".into()
+            } else {
+                "同意后，助手将按限定用途使用这项保险箱密钥".into()
+            },
+            body: format!(
+                "- **发起方**：{bot_name}\n- **用途说明**：{}\n- **执行命令**：`{shown}`\n- **工作目录**：`{}`\n- **注入方式**：{}",
+                r.purpose.trim(),
+                cwd.display(),
+                injection_text(&pending.spec.injections)
+            ),
+            sources: std::mem::take(&mut synth.sources),
+            options: std::mem::take(&mut synth.options),
+            terms: vec![steve_types::CardTerm {
+                term: "worktree / 环境变量注入".into(),
+                plain: "仅向当前这一步子进程临时提供所需凭证，不会把明文写进对话历史".into(),
+            }],
+            allow_free_text: true,
+            fallback_used: false,
+        });
         lock(&self.0.pending).insert(use_id.clone(), pending);
         let opened = store.write(|tx| {
             UseRows(tx).insert(&row)?;
@@ -800,6 +835,7 @@ impl SecretUses {
                     steve_types::WaitTimeoutAction::Close,
                 )
                 .ok(),
+                card: Some(vault_card),
             })?;
             UseRows(tx).set_decision(&use_id, &d.id)?;
             tx.audit(

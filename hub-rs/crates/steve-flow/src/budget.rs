@@ -84,6 +84,44 @@ fn account(cx: &FlowCx, session_id: &str) -> FlowResult<Option<(String, String, 
                     .get(&run.flow_id)?
                     .filter(|flow| flow.kind == "schedule")
                     .map_or_else(String::new, |flow| flow.name);
+                let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                    title: "流程超出预算，要继续吗？".into(),
+                    impact: "同意继续会把当前上限翻倍并恢复流程，停止则会立即中止".into(),
+                    body: format!(
+                        "- **流程名称**：{name}\n- **当前花费 / 上限**：{} / {}\n- **关联事项**：`{item}`",
+                        usd(cost),
+                        usd(limit)
+                    ),
+                    sources: vec![
+                        steve_types::CardSource {
+                            kind: steve_types::CardSourceKind::Flow,
+                            label: format!("流程：{name}"),
+                            href: Some(format!("#/flows/{}", run.flow_id)),
+                        },
+                        steve_types::CardSource {
+                            kind: steve_types::CardSourceKind::Item,
+                            label: format!("事项 {item}"),
+                            href: Some(format!("#/items/{item}")),
+                        },
+                    ],
+                    options: vec![
+                        steve_types::CardOption {
+                            id: CONTINUE_ONCE.into(),
+                            label: "预算翻倍继续".into(),
+                            effect: "把本轮预算上限翻倍，立即恢复运行".into(),
+                            recommended: true,
+                        },
+                        steve_types::CardOption {
+                            id: STOP.into(),
+                            label: "停止运行".into(),
+                            effect: "中止这次超出预算的自动化流程".into(),
+                            recommended: false,
+                        },
+                    ],
+                    terms: vec![],
+                    allow_free_text: false,
+                    fallback_used: false,
+                });
                 let d = DecisionRows(w).open(&NewDecision {
                     workspace_id: ws.clone(),
                     kind: "fail".into(),
@@ -91,11 +129,7 @@ fn account(cx: &FlowCx, session_id: &str) -> FlowResult<Option<(String, String, 
                     subject_id: run.id.clone(),
                     item_id: Some(item.clone()),
                     session_id: None,
-                    question: format!(
-                        "「{name}」这次花了 {}，超过预算 {}，已暂停 {item}",
-                        usd(cost),
-                        usd(limit)
-                    ),
+                    question: card.title.clone(),
                     draft: None,
                     options: Some(vec![CONTINUE_ONCE.into(), STOP.into()]),
                     requested_by: "steve".into(),
@@ -104,6 +138,7 @@ fn account(cx: &FlowCx, session_id: &str) -> FlowResult<Option<(String, String, 
                         revision: limit.to_string(),
                     }),
                     wait: None,
+                    card: Some(card),
                 })?;
                 run.context[ASKED] = json!(limit);
                 opened = Some((ws.clone(), item.clone(), d.id));

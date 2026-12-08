@@ -1097,6 +1097,53 @@ pub(crate) async fn request_merge(
                 None,
             )?;
         }
+        let mut sources = vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::PullRequest,
+            label: format!("{} #{}", repo.full_name, pr.number),
+            href: Some(format!(
+                "https://github.com/{}/pull/{}",
+                repo.full_name, pr.number
+            )),
+        }];
+        if let Some(ref item_id) = pr.item_id {
+            sources.push(steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Item,
+                label: format!("事项 {item_id}"),
+                href: Some(format!("#/items/{item_id}")),
+            });
+        }
+        let merge_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "合并 {} #{}？",
+                steve_types::clip_display_chars(&repo.full_name, 10),
+                pr.number
+            ),
+            impact: "同意后，将把这个拉取请求正式合入目标分支".into(),
+            body: format!(
+                "- **目标仓库**：`{}`\n- **PR 编号**：`#{}`\n- **提交哈希**：`{}`",
+                repo.full_name,
+                pr.number,
+                steve_types::clip_display_chars(&body.head, 12)
+            ),
+            sources,
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: "批准合并 PR".into(),
+                    effect: "将该 PR 正式合入主线并更新事项状态".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: "暂不合并".into(),
+                    effect: "保持 PR 打开，先不执行合入操作".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         let decision = steve_store::DecisionRows(tx).open(&NewDecision {
             workspace_id: who.ws.clone(),
             kind: DecisionKind::Approve.code().into(),
@@ -1116,6 +1163,7 @@ pub(crate) async fn request_merge(
                 revision: body.head,
             }),
             wait: None,
+            card: Some(merge_card),
         })?;
         Ok(axum::Json(decision.id))
     })
@@ -1484,6 +1532,7 @@ mod tests {
             resolved: None,
             undo: None,
             resolved_by: None,
+            card: None,
             wait: steve_types::WaitContract::bounded(
                 steve_types::WaitOwner::Owner,
                 0,

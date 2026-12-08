@@ -1257,6 +1257,7 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store

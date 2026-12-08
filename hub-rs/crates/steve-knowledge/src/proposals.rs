@@ -13,8 +13,13 @@ use steve_modules::{ApiError, ApiResult, Body, Caller, Check, Modules};
 use steve_store::base::ObjRef;
 use steve_store::knowledge::{NewProjectProposal, ProjectProposal, ProjectProposals};
 use steve_store::{Decision, DecisionRows, Read, References, W};
+use steve_types::{
+    CARD_IMPACT_MAX_CHARS, CardOption, CardSource, CardSourceKind, CardTerm, DecisionCard,
+    TemplateCardInput, ValidationProfile, attach_missing_terms, build_template_card,
+    clip_display_chars, validate_card,
+};
 
-use crate::candidates::{EVIDENCE_MAX, Origin};
+use crate::candidates::{EVIDENCE_MAX, Origin, OriginKind};
 
 /// `subject_type` of project `AGENTS.md` / `SKILL.md` proposal decisions.
 pub const SUBJECT: &str = "agents_proposal";
@@ -33,6 +38,8 @@ pub struct NewProposal {
     pub text: String,
     pub reason: String,
     pub evidence: String,
+    /// Optional structured owner card authored and validated before opening the decision.
+    pub card: Option<DecisionCard>,
 }
 
 /// Public REST shape for one `AGENTS.md` or `SKILL.md` proposal (`GET /kb/proposals`).
@@ -101,6 +108,146 @@ pub(crate) fn proposal_out(c: &mut impl Read, p: &ProjectProposal) -> ApiResult<
     })
 }
 
+/// Clickable origin links for a project/skill proposal card (no raw verbatim quote dumps).
+pub fn proposal_sources(
+    o: &Origin,
+    project_id: Option<&str>,
+    target_label: &str,
+) -> Vec<CardSource> {
+    let mut sources = Vec::new();
+    let label = o.label.trim();
+    if !label.is_empty() {
+        let (kind, href) = match o.kind {
+            OriginKind::Item => (
+                CardSourceKind::Item,
+                (!o.id.trim().is_empty()).then(|| format!("#/items/{}", o.id.trim())),
+            ),
+            OriginKind::Mail => (
+                CardSourceKind::Mail,
+                (!o.id.trim().is_empty()).then(|| format!("#/mail/t/{}", o.id.trim())),
+            ),
+            OriginKind::Space => (
+                CardSourceKind::Chat,
+                (!o.id.trim().is_empty()).then(|| format!("#/channels/space/{}", o.id.trim())),
+            ),
+            OriginKind::Chat => (CardSourceKind::Chat, Some("#/".into())),
+            OriginKind::Tool => (CardSourceKind::Session, None),
+        };
+        sources.push(CardSource {
+            kind,
+            label: label.to_owned(),
+            href,
+        });
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push(CardSource {
+            kind: CardSourceKind::Project,
+            label: format!("项目：{target_label}"),
+            href: Some(format!("#/projects/{pid}")),
+        });
+    }
+    sources
+}
+
+/// Deterministic structured card template for `SKILL.md` / `AGENTS.md` proposals.
+pub fn fallback_template_for_proposal(
+    o: &Origin,
+    p: &NewProposal,
+    target_label: &str,
+    fallback_used: bool,
+) -> TemplateCardInput {
+    let topic = clip_display_chars(p.text.trim().trim_end_matches(['。', '.']), 9);
+    let target_path = if p.target_path.is_empty() {
+        if p.kind == KIND_SKILL_MD {
+            "SKILL.md"
+        } else {
+            "AGENTS.md"
+        }
+    } else {
+        p.target_path.as_str()
+    };
+    let why = p.reason.trim();
+    let sources = proposal_sources(o, p.project_id.as_deref(), target_label);
+    if p.kind == KIND_SKILL_MD {
+        let title = format!("把「{topic}」存成通用技能？");
+        let impact = "同意后，以后遇到同类任务的助手都会按这套步骤处理".to_owned();
+        let mut body = format!(
+            "- **拟定做法**：{}\n- **适用范围**：跨项目同类任务",
+            p.text.trim()
+        );
+        if !why.is_empty() {
+            body.push_str(&format!("\n- **为什么保留**：{why}"));
+        }
+        body.push_str(&format!("\n- **写入位置**：`{target_path}`（跨项目共享）"));
+        TemplateCardInput {
+            title,
+            impact,
+            body,
+            sources,
+            options: vec![
+                CardOption {
+                    id: "yes".into(),
+                    label: "存成技能".into(),
+                    effect: "写入通用技能手册，后续同类任务直接复用".into(),
+                    recommended: true,
+                },
+                CardOption {
+                    id: "no".into(),
+                    label: "不用".into(),
+                    effect: "放弃这条建议，不改动通用技能手册".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![CardTerm {
+                term: "SKILL.md".into(),
+                plain: "跨项目通用技能手册：记住后以后同类任务都会先参考这里".into(),
+            }],
+            allow_free_text: false,
+            fallback_used,
+        }
+    } else {
+        let title = format!("把「{topic}」写入项目规范？");
+        let impact = clip_display_chars(
+            &format!("同意后，以后在「{target_label}」工作的助手都会遵守"),
+            CARD_IMPACT_MAX_CHARS,
+        );
+        let mut body = format!(
+            "- **拟定规范**：{}\n- **目标项目**：{target_label}",
+            p.text.trim()
+        );
+        if !why.is_empty() {
+            body.push_str(&format!("\n- **为什么保留**：{why}"));
+        }
+        body.push_str(&format!("\n- **写入位置**：`{target_path}`"));
+        TemplateCardInput {
+            title,
+            impact,
+            body,
+            sources,
+            options: vec![
+                CardOption {
+                    id: "yes".into(),
+                    label: "写入项目规范".into(),
+                    effect: "记录到该项目的协作规范待合入清单里".into(),
+                    recommended: true,
+                },
+                CardOption {
+                    id: "no".into(),
+                    label: "不用".into(),
+                    effect: "放弃这条建议，不修改项目规范文件".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![CardTerm {
+                term: "AGENTS.md".into(),
+                plain: "项目协作规范：记录这个代码库的开发、构建与测试约束".into(),
+            }],
+            allow_free_text: false,
+            fallback_used,
+        }
+    }
+}
+
 /// Persists a project `AGENTS.md` or cross-repo `SKILL.md` proposal and opens its `confirm` decision.
 pub fn propose_in(tx: &mut W<'_>, o: &Origin, p: &NewProposal) -> ApiResult<ProjectProposal> {
     let evidence = cut(&p.evidence, EVIDENCE_MAX);
@@ -136,21 +283,31 @@ pub fn propose_in(tx: &mut W<'_>, o: &Origin, p: &NewProposal) -> ApiResult<Proj
             .unwrap_or_else(|| pid.to_string()),
         None => steve_i18n::t!("knowledge.proposal.skill_target"),
     };
-    let mut draft = format!("项目：{target_label}\n目标文件：{target_path}");
-    if !p.reason.trim().is_empty() {
-        draft.push_str(&format!("\n为什么值得写入：{}", p.reason.trim()));
-    }
-    if !o.label.trim().is_empty() {
-        draft.push_str(&format!("\n来源：{}", o.label.trim()));
-    }
-    if !evidence.is_empty() {
-        draft.push_str(&format!("\n原话：{evidence}"));
-    }
-    let question = format!("建议写入 {target_label} 的 {target_path}：{}", p.text);
-    let mut nd = decisions::confirm(&o.ws, SUBJECT, &row.id, &question, &o.writer);
-    nd.draft = Some(draft);
+    let fallback = fallback_template_for_proposal(o, p, &target_label, false);
+    let card = match p.card.as_ref() {
+        Some(authored) => {
+            let mut c = authored.clone();
+            if c.sources.is_empty() {
+                c.sources = fallback.sources.clone();
+            }
+            attach_missing_terms(&mut c);
+            if validate_card(&c, ValidationProfile::SystemBuilt).is_ok() {
+                c
+            } else {
+                build_template_card(&TemplateCardInput {
+                    fallback_used: true,
+                    ..fallback
+                })
+            }
+        }
+        None => build_template_card(&fallback),
+    };
+    let mut nd = decisions::confirm(&o.ws, SUBJECT, &row.id, &card.title, &o.writer);
+    nd.draft = (!card.body.is_empty()).then(|| card.body.clone());
+    nd.options = Some(card.options.iter().map(|opt| opt.id.clone()).collect());
     nd.session_id = o.session_id.clone();
     nd.source = Some(steve_store::DecisionSource::Record);
+    nd.card = Some(card);
     let d = DecisionRows(tx).open(&nd)?;
     ProjectProposals(tx).set_decision_id(&row.id, Some(&d.id))?;
     row.decision_id = Some(d.id);

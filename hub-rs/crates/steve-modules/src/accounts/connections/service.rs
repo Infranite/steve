@@ -2826,6 +2826,36 @@ impl Connections {
             &r.id,
             DecisionKind::Fail.code(),
         )?;
+        let reauth_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "{} 授权过期，重连吗？",
+                steve_types::clip_display_chars(&account, 10)
+            ),
+            impact: "重新授权后会恢复消息和日程同步，暂停则不再拉取该账号新消息".into(),
+            body: format!("- **外部账号**：{account}\n- **当前状态**：{question}"),
+            sources: vec![steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Account,
+                label: format!("账号：{account}"),
+                href: Some("#/accounts".into()),
+            }],
+            options: vec![
+                steve_types::CardOption {
+                    id: "reauth".into(),
+                    label: "重新授权".into(),
+                    effect: "前往账号页面重新完成授权登录恢复连接".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "pause".into(),
+                    label: "暂停接收".into(),
+                    effect: "暂停这个外部连接的新消息拉取".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         DecisionRows(tx).open(&NewDecision {
             workspace_id: r.workspace_id.clone(),
             kind: DecisionKind::Fail.code().into(),
@@ -2842,6 +2872,7 @@ impl Connections {
                 revision: format!("reauth:{settled}"),
             }),
             wait: None,
+            card: Some(reauth_card),
         })?;
         Ok(())
     }

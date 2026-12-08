@@ -1132,6 +1132,7 @@ impl Tx<'_> {
                                     + 1,
                             }),
                             wait: None,
+                            card: None,
                         })?;
                         self.mark_deliver(&i.workspace_id, item_id, &c.by, Some(&d.id));
                         self.request_delivery_close_in(

@@ -396,6 +396,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/190.sql"),
     // 191: Change-request review/merge pipeline state & timeline, project review settings, and item delivery payloads (#728).
     include_str!("../migrations/191.sql"),
+    // 192: persist validated structured owner decision card payload (`decisions.card`, #730).
+    include_str!("../migrations/192.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -118,6 +118,25 @@ pub fn strip_decision_view_fences(d: &mut DecisionView) {
     if d.subject_type != "chan_message" && !d.draft.is_empty() {
         d.draft = steve_core::strip_untrusted_fences(&d.draft);
     }
+    strip_decision_card_fences(&mut d.card, d.subject_type != "chan_message");
+}
+
+fn strip_decision_card_fences(card: &mut steve_types::DecisionCard, strip_body: bool) {
+    card.title = steve_core::strip_untrusted_fences(&card.title);
+    card.impact = steve_core::strip_untrusted_fences(&card.impact);
+    if strip_body && !card.body.is_empty() {
+        card.body = steve_core::strip_untrusted_fences(&card.body);
+    }
+    for opt in &mut card.options {
+        opt.label = steve_core::strip_untrusted_fences(&opt.label);
+        opt.effect = steve_core::strip_untrusted_fences(&opt.effect);
+    }
+    for term in &mut card.terms {
+        term.plain = steve_core::strip_untrusted_fences(&term.plain);
+    }
+    for src in &mut card.sources {
+        src.label = steve_core::strip_untrusted_fences(&src.label);
+    }
 }
 
 /// Strips model-only untrusted-content fences from a raw `Decision` JSON object returned by
@@ -140,6 +159,14 @@ pub fn strip_decision_obj_fences(o: &mut Obj) {
         && !draft.is_empty()
     {
         *draft = steve_core::strip_untrusted_fences(draft);
+    }
+    if let Some(card_val) = o.get_mut("card")
+        && let Ok(mut card) = serde_json::from_value::<steve_types::DecisionCard>(card_val.clone())
+    {
+        strip_decision_card_fences(&mut card, !is_chan_message);
+        if let Ok(encoded) = serde_json::to_value(card) {
+            *card_val = encoded;
+        }
     }
 }
 
@@ -433,11 +460,24 @@ mod tests {
             folded: None,
             revision: 1,
             wait: None,
+            card: steve_types::DecisionCard {
+                title: quote_untrusted("先给你方案"),
+                impact: quote_untrusted("影响"),
+                body: fenced.clone(),
+                sources: vec![],
+                options: vec![],
+                terms: vec![],
+                allow_free_text: false,
+                fallback_used: false,
+            },
         };
         strip_decision_view_fences(&mut view);
         assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");
         assert!(!view.draft.contains(UNTRUSTED_OPEN));
         assert!(!view.draft.contains(UNTRUSTED_CLOSE));
+        assert_eq!(view.card.title, "先给你方案");
+        assert_eq!(view.card.impact, "影响");
+        assert_eq!(view.card.body, "处理：{\"repo\":\"acme/widget\"}");
         assert_eq!(
             view.question,
             Said::Raw {

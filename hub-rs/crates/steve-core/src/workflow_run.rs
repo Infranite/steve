@@ -3530,6 +3530,18 @@ impl Tx<'_> {
             let source = DecisionSource::Revision {
                 revision: format!("{reason_code}:{}", run.run_revision),
             };
+            let card = steve_store::card_fallback::synthesize_card(
+                kind,
+                WF_RUN_SUBJECT,
+                &run.id,
+                Some(&run.parent_item_id),
+                parent_session.as_deref(),
+                "",
+                Some(&template),
+                &draft,
+                &option_strings,
+                false,
+            );
             let (dec, _) = DecisionRows(w).open_in(&NewDecision {
                 workspace_id: run.workspace_id.clone(),
                 kind: kind.into(),
@@ -3544,6 +3556,7 @@ impl Tx<'_> {
                 question_template: Some(template),
                 source: Some(source),
                 wait: None,
+                card: Some(card),
             })?;
             Ok((dec.id, run))
         })?;
