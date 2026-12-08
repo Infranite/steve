@@ -1063,6 +1063,27 @@ impl Core {
                 "only the workspace owner can answer this card".into(),
             ));
         }
+        if d.subject_type == steve_types::GOAL_PROPOSAL_SUBJECT_TYPE {
+            let proposal = self
+                .store()
+                .store()
+                .read(|r| {
+                    let mut gps = steve_store::goals::GoalProposals(r);
+                    let row = if let Some(p) = gps.by_decision(&d.id)? {
+                        Some(p)
+                    } else {
+                        gps.get(&d.subject_id)?
+                    };
+                    Ok::<_, steve_store::StoreError>(row.filter(|p| p.workspace_id == caller.ws))
+                })?
+                .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+            if proposal.owner != caller.me {
+                return Err(CoreError::Status(
+                    403,
+                    "only the goal proposal owner can answer this card".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1122,6 +1143,11 @@ impl Core {
                     metrics::counter!("steve_channel_fail_dismiss_total", "path" => "discard")
                         .increment(1);
                     return Ok(resolved);
+                }
+                DecisionCommand::Dismiss
+                    if d.subject_type == steve_types::GOAL_PROPOSAL_SUBJECT_TYPE =>
+                {
+                    return Ok(decisions::resolve(m, caller, id, revision, "dismiss", "")?);
                 }
                 DecisionCommand::Dismiss | DecisionCommand::Undo => {}
             }

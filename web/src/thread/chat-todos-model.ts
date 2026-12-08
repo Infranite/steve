@@ -9,14 +9,21 @@ import {
   DEFAULT_COLLAPSED_SLOT_KEYS,
   DONE_VISIBLE_MAX,
   MY_TODO_VISIBLE_MAX,
+  STEP_PREVIEW_PER_GOAL,
+  STEVE_GOALS_VISIBLE_MAX,
+  goalExceptionRank,
+  isGoalException,
   isMemDecision,
   isStandaloneSessionActive,
   placement,
 } from "./attention-placement.ts"
 import { byUrgency, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
+import type { GoalStepPreview } from "../gen/GoalStepPreview.ts"
+import type { GoalSummary } from "../gen/GoalSummary.ts"
 import type { ItemSourceKind } from "../gen/ItemSourceKind.ts"
 import type { SessionView } from "../gen/SessionView.ts"
+import type { StepState } from "../gen/StepState.ts"
 
 export const GROUP_VISIBLE_LIMIT = MY_TODO_VISIBLE_MAX
 export const FILTER_TTL_MS = 4 * 60 * 60 * 1000
@@ -85,6 +92,18 @@ export type ChatTodoBotInput = {
   harness?: string
 }
 
+export type SteveGoalRowData = {
+  goalId: string
+  summary: GoalSummary
+  hasException: boolean
+  exceptionRank: number
+  needsYouCount: number
+  stuckCount: number
+  cancelledCount: number
+  previewStep: GoalStepPreview | null
+  childSteps: GoalStepPreview[]
+}
+
 export type ChatTodoRow = {
   key: string
   group: ChatTodoGroupId
@@ -103,6 +122,7 @@ export type ChatTodoRow = {
   sourceAccount?: { id: string; label: string; adapter: string } | null
   isInferred?: boolean
   goalProgress?: { done: number; total: number } | null
+  steveGoal?: SteveGoalRowData
   doneBy?: "you" | "item"
   href: string
   harness: string | null
@@ -128,6 +148,7 @@ export type BuiltChatTodos = {
   running: ChatTodoRow[]
   idle: ChatTodoRow[]
   doneToday: ChatTodoRow[]
+  runningHasException: boolean
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -147,6 +168,7 @@ export type ChatTodosSnapshot = {
   visibleDoneToday: ChatTodoRow[]
   doneOverflowCount: number
   doneTodayCount: number
+  runningHasException: boolean
   projects: ProjectOption[]
   unattachedOpenCount: number
   totalOpenCount: number
@@ -535,11 +557,16 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     })
   }
 
-  /* 2. 我的待办 & 4a. 今日完成个人待办 (solely via placement()) */
+  /* 2. 我的待办、Steve 目标（进行中）& 4a. 今日完成个人待办 (solely via placement()) */
   const openMineTodos: Todo[] = []
+  const runningSteveGoals: Todo[] = []
   const closedToday: ChatTodoRow[] = []
   for (const td of todos ?? []) {
     const slot = placement({ kind: "todo", todo: td }, now, resolvedTz)
+    if (slot === "Left.Running") {
+      runningSteveGoals.push(td)
+      continue
+    }
     if (slot === "Left.DoneToday") {
       const closedAt = td.closed ?? td.updated
       const linked = td.item_id ? itemById.get(td.item_id) : undefined
@@ -613,9 +640,105 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     }
   })
 
-  /* 3. 进行中（运行中事项 + 独立运行中会话）、没人在做（active 但 idle）、异常回流待我决定 & 今日已完成事项 */
+  /* 3. 进行中（Steve 目标 + 运行中事项 + 独立运行中会话）、没人在做（active 但 idle）、异常回流待我决定 & 今日已完成事项 */
   const running: ChatTodoRow[] = []
   const idle: ChatTodoRow[] = []
+
+  const synthesizeGoalSummary = (goal: Todo): GoalSummary => {
+    if (goal.goal_summary) return goal.goal_summary
+    const children = (todos ?? []).filter((c) => c.parent?.id === goal.id && c.assignee === "steve")
+    const steps: GoalStepPreview[] = children.map((c) => ({
+      id: c.id,
+      text: c.text,
+      state:
+        c.step_state ??
+        (c.state === "done"
+          ? { state: "done" }
+          : c.state === "dropped"
+            ? { state: "cancelled" }
+            : { state: "not_started" }),
+      item_id: c.item_id ?? undefined,
+      waits: c.waits ?? [],
+      updated_at: c.updated,
+    }))
+    const done_steps = steps.filter((s) => s.state.state === "done").length
+    const needs_owner_count = steps.filter((s) => s.state.state === "needs_owner").length
+    const stuck_count = steps.filter((s) => s.state.state === "stuck").length
+    const cancelled_count = steps.filter((s) => s.state.state === "cancelled").length
+    const top_state: StepState =
+      stuck_count > 0
+        ? { state: "stuck" }
+        : needs_owner_count > 0
+          ? { state: "needs_owner" }
+          : cancelled_count > 0
+            ? { state: "cancelled" }
+            : (steps[0]?.state ?? { state: "not_started" })
+    const preview_step =
+      steps.find((s) => s.state.state === "stuck") ??
+      steps.find((s) => s.state.state === "needs_owner") ??
+      steps.find((s) => s.state.state === "running") ??
+      steps.find((s) => s.state.state !== "done" && s.state.state !== "cancelled") ??
+      steps[0]
+    return {
+      goal_id: goal.id,
+      done_steps,
+      total_steps: steps.length || goal.progress?.total || 0,
+      needs_owner_count,
+      stuck_count,
+      cancelled_count,
+      top_state,
+      preview_step,
+      steps,
+    }
+  }
+
+  for (const td of runningSteveGoals) {
+    const summary = synthesizeGoalSummary(td)
+    const previewStep = STEP_PREVIEW_PER_GOAL > 0 ? (summary.preview_step ?? summary.steps[0] ?? null) : null
+    const linkedItemId = td.item_id ?? previewStep?.item_id ?? summary.steps.find((s) => s.item_id)?.item_id ?? null
+    const linked = linkedItemId ? itemById.get(linkedItemId) : undefined
+    const proj = projectInfo(linked?.project ?? null)
+    const src = sourceKindForTodo(td)
+    const firstSource = td.sources?.[0]
+    const withSummary = td.goal_summary ? td : { ...td, goal_summary: summary }
+    const hasException = isGoalException(withSummary)
+    const exceptionRank = goalExceptionRank(withSummary)
+    running.push({
+      key: `todo:${td.id}`,
+      group: "running",
+      entityKind: "todo",
+      entityId: td.id,
+      itemId: null,
+      sessionId: null,
+      title: td.text,
+      note: previewStep?.item_title || previewStep?.text || "",
+      ...proj,
+      sourceKind: src.kind,
+      sourceLabel: src.label,
+      sourceHref: firstSource?.href ?? null,
+      sourceAccount: firstSource?.account ?? null,
+      goalProgress: { done: summary.done_steps, total: summary.total_steps },
+      steveGoal: {
+        goalId: td.id,
+        summary,
+        hasException,
+        exceptionRank,
+        needsYouCount: summary.needs_owner_count,
+        stuckCount: summary.stuck_count,
+        cancelledCount: summary.cancelled_count,
+        previewStep,
+        childSteps: summary.steps,
+      },
+      href: `#/todos/${td.id}`,
+      harness: null,
+      time: { kind: "none" },
+      dueUrgent: false,
+      urgent: hasException,
+      todo: td,
+      sortAt: td.updated,
+      priorityRank: exceptionRank,
+    })
+  }
 
   for (const item of items) {
     if (item.arch) continue
@@ -736,7 +859,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       dueUrgent: false,
       urgent: false,
       sortAt: startedAt,
-      priorityRank: 0,
+      priorityRank: 4,
     })
   }
 
@@ -767,7 +890,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       dueUrgent: false,
       urgent: false,
       sortAt: s.updated || s.created,
-      priorityRank: 0,
+      priorityRank: 4,
     })
   }
   decideCandidates.sort(
@@ -811,6 +934,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
     running,
     idle,
     doneToday,
+    runningHasException: running.some((r) => Boolean(r.steveGoal?.hasException)),
     projects: projectOptions,
     unattachedOpenCount,
     totalOpenCount: openRows.length,
@@ -837,6 +961,7 @@ export function applyProjectFilterAndCap(
   ]
   let hiddenOtherProjects = 0
   let hiddenUnattached = 0
+  let runningHasException = false
 
   const groups: FilteredGroup[] = openGroups.map(({ id, rows }) => {
     const matching: ChatTodoRow[] = []
@@ -852,9 +977,28 @@ export function applyProjectFilterAndCap(
         hiddenUnattached++
       }
     }
+    if (id === "running") {
+      runningHasException = matching.some((r) => Boolean(r.steveGoal?.hasException))
+    }
     const expanded = expandedGroups.has(id)
     const groupCap = id === "decide" ? Math.min(limit, DECIDE_VISIBLE_MAX) : limit
-    const visibleRows = expanded ? matching : matching.slice(0, groupCap)
+    let visibleRows: ChatTodoRow[]
+    if (expanded) {
+      visibleRows = matching
+    } else if (id === "running") {
+      visibleRows = []
+      let steveGoalsShown = 0
+      for (const row of matching) {
+        if (visibleRows.length >= groupCap) break
+        if (row.steveGoal) {
+          if (steveGoalsShown >= STEVE_GOALS_VISIBLE_MAX) continue
+          steveGoalsShown++
+        }
+        visibleRows.push(row)
+      }
+    } else {
+      visibleRows = matching.slice(0, groupCap)
+    }
     const overflowCount = Math.max(0, matching.length - visibleRows.length)
     return {
       id,
@@ -877,6 +1021,7 @@ export function applyProjectFilterAndCap(
     visibleDoneToday,
     doneOverflowCount,
     doneTodayCount,
+    runningHasException,
     projects: built.projects,
     unattachedOpenCount: built.unattachedOpenCount,
     totalOpenCount: built.totalOpenCount,

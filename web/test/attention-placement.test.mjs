@@ -11,6 +11,7 @@ import {
   TODAY_UPCOMING_MAX,
   countTomorrowItems,
   placement,
+  sortSteveGoals,
 } from "../src/thread/attention-placement.ts"
 import { buildTodayChecklistModel } from "../src/thread/chat-right-model.ts"
 import {
@@ -499,4 +500,61 @@ test("countTomorrowItems counts only tomorrow's valid meetings and open non-snoo
     ],
   })
   assert.equal(count, 2)
+})
+
+test("placement and sortSteveGoals isolate Steve goals into Left.Running exceptions-first", () => {
+  const nowMs = Date.UTC(2026, 11, 6, 1, 41, 0)
+  const baseTd = {
+    item_id: null,
+    matter: null,
+    due: null,
+    due_quote: null,
+    due_kind: null,
+    due_date: "2026-12-06",
+    source: "steve",
+    writer: "steve",
+    created: nowMs - HOUR,
+    updated: nowMs - MIN,
+    closed: null,
+    parent: null,
+    target_date: null,
+    remind_at: null,
+    snooze_until: null,
+    block_event: null,
+    pri: 0,
+    star: false,
+    recur: null,
+    progress: null,
+    sources: [],
+    people: [],
+  }
+  const steveGoal = { ...baseTd, id: "g_steve", text: "Ship P2", kind: "goal", state: "open", assignee: "steve" }
+  const steveStep = { ...baseTd, id: "s_1", text: "Wait for CI", kind: "todo", state: "open", assignee: "steve", parent: { id: "g_steve", text: "Ship P2" } }
+  const derivedOwnerTodo = { ...baseTd, id: "td_owner", text: "Review PR", kind: "todo", state: "open", assignee: "owner", due_date: null }
+  const closedSteveGoal = { ...steveGoal, id: "g_closed", state: "done", closed: nowMs - MIN }
+
+  assert.equal(placement({ kind: "todo", todo: steveGoal }, nowMs, "Asia/Shanghai"), "Left.Running")
+  assert.equal(placement({ kind: "todo", todo: steveStep }, nowMs, "Asia/Shanghai"), "None")
+  assert.equal(placement({ kind: "todo", todo: closedSteveGoal }, nowMs, "Asia/Shanghai"), "None")
+  assert.equal(placement({ kind: "todo", todo: derivedOwnerTodo }, nowMs, "Asia/Shanghai"), "Left.Mine")
+  assert.equal(countTomorrowItems({ events: [], todos: [{ ...steveGoal, kind: "todo", due_date: "2026-12-07" }], nowMs, tz: "Asia/Shanghai" }), 0)
+
+  const summary = (goal_id, opts) => ({
+    goal_id,
+    done_steps: 0,
+    total_steps: 1,
+    needs_owner_count: 0,
+    stuck_count: 0,
+    cancelled_count: 0,
+    top_state: { state: "running" },
+    steps: [],
+    ...opts,
+  })
+  const ordered = sortSteveGoals([
+    { ...steveGoal, id: "g_active", updated: nowMs, goal_summary: summary("g_active", {}) },
+    { ...steveGoal, id: "g_cancelled", updated: nowMs - 10, goal_summary: summary("g_cancelled", { cancelled_count: 1 }) },
+    { ...steveGoal, id: "g_needs", updated: nowMs - 20, goal_summary: summary("g_needs", { needs_owner_count: 1 }) },
+    { ...steveGoal, id: "g_stuck", updated: nowMs - 30, goal_summary: summary("g_stuck", { stuck_count: 1 }) },
+  ])
+  assert.deepEqual(ordered.map((x) => x.id), ["g_stuck", "g_needs", "g_cancelled", "g_active"])
 })

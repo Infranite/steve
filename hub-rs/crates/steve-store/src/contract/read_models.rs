@@ -457,6 +457,7 @@ impl<C: Read> AttentionReads<'_, C> {
         let memory_confirm = Expr::col(("decisions", "kind"))
             .eq("confirm")
             .and(Expr::col(("decisions", "subject_type")).eq("mem"));
+        let goal_proposal_subject = steve_types::GOAL_PROPOSAL_SUBJECT_TYPE;
         let count = self
             .0
             .one(
@@ -470,9 +471,26 @@ impl<C: Read> AttentionReads<'_, C> {
                                 .equals(("decisions", "workspace_id")),
                         ),
                     )
+                    .left_join(
+                        "goal_proposals",
+                        Expr::col(("goal_proposals", "id"))
+                            .equals(("decisions", "subject_id"))
+                            .and(
+                                Expr::col(("goal_proposals", "workspace_id"))
+                                    .equals(("decisions", "workspace_id")),
+                            )
+                            .and(
+                                Expr::col(("decisions", "subject_type")).eq(goal_proposal_subject),
+                            ),
+                    )
                     .and_where(Expr::col(("decisions", "workspace_id")).eq(ws))
                     .and_where(Expr::col(("decisions", "status")).eq("open"))
                     .and_where(memory_confirm.not())
+                    .and_where(
+                        Expr::col(("decisions", "subject_type"))
+                            .ne(goal_proposal_subject)
+                            .or(Expr::col(("goal_proposals", "owner")).eq(user)),
+                    )
                     .and_where(
                         item.is_null().or(Expr::col(("items", "archived"))
                             .eq(0_i64)

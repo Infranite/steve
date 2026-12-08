@@ -61,6 +61,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod digest;
 mod event_payload;
+pub mod goals;
 mod ingest;
 pub mod item_gate;
 pub mod knowledge;
