@@ -5513,6 +5513,7 @@ impl Discovery for LocalNode {
                     FEATURE_SECRET_FILE.into(),
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
+                    FEATURE_GIT_UNPUSHED.into(),
                     FEATURE_EXEC_POLICY_CONTRACT.into(),
                     FEATURE_REPO_ACCESS_CHECK.into(),
                 ];
