@@ -233,7 +233,7 @@ try {
     await page.goto(base + "/#/chat")
     await shellDone
     await page.waitForSelector("[data-chat-page]")
-    await page.locator('[data-cycle-reopen="ST-251"]').waitFor()
+    await page.locator('[data-supplement-summary="ST-270"]').waitFor()
     await page.waitForTimeout(50)
 
     // 0. Async `@` menu shrink while highlighted beyond new tail must clamp on Enter (no TypeError).
@@ -296,10 +296,30 @@ try {
     assert.equal(Array.from(sentPayloads[0].refs[2].title).length, 200)
 
     // 2. Render OfferRelations, CycleReopenCards (read-only), CancelledRouteCards (read-only), and SupplementSummaries
-    await page.locator('[data-offer-relations]').waitFor()
-    await page.locator('[data-cycle-reopen="ST-251"] [data-cycle-reopen-timeline="ST-251"]').waitFor()
-    await page.locator('[data-cancelled-route="ST-260"]').waitFor()
-    await page.locator('[data-supplement-summary="ST-270"] [data-supplement-timeline="ST-270"]').waitFor()
+    // Sending the new message auto-scrolls the virtualized thread to the bottom; scan top-to-bottom so cards mount reliably regardless of font/column width.
+    const waitVirtualized = async (selector) => {
+      await page.locator('[data-chat-scroll]').evaluate((el) => {
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -800 }))
+        el.scrollTop = 0
+        el.dispatchEvent(new Event("scroll"))
+      })
+      await page.waitForFunction((sel) => {
+        if (document.querySelector(sel)) return true
+        const el = document.querySelector("[data-chat-scroll]")
+        if (!el) return false
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (el.scrollTop < maxTop) {
+          el.scrollTop = Math.min(maxTop, el.scrollTop + Math.max(200, Math.floor(el.clientHeight * 0.7)))
+          el.dispatchEvent(new Event("scroll"))
+        }
+        return Boolean(document.querySelector(sel))
+      }, selector)
+      await page.locator(selector).waitFor()
+    }
+    await waitVirtualized('[data-cycle-reopen="ST-251"] [data-cycle-reopen-timeline="ST-251"]')
+    await waitVirtualized('[data-cancelled-route="ST-260"]')
+    await waitVirtualized('[data-offer-relations]')
+    await waitVirtualized('[data-supplement-summary="ST-270"] [data-supplement-timeline="ST-270"]')
 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     await page.close()
