@@ -28,6 +28,7 @@ pub use item_delivery::{
     PullProof,
 };
 pub mod attention;
+pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
 pub mod backup;
@@ -50,17 +51,25 @@ pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod profile;
 pub mod projects;
 pub mod raw;
 pub mod routes;
 pub mod settings;
 pub mod stats;
 pub mod stream;
+pub mod thread_routing;
 pub mod vault;
 pub mod view;
 pub mod wait;
 pub mod work;
 
+pub use auto_output::{
+    AskKind, AudienceKind, AutoOutput, AutoOutputSeverity, DigestBatchSummary, DigestInputConv,
+    DigestRollup, DigestRollupAuditChange, DigestRollupChild, DigestRollupExposure,
+    DigestRollupNeedsOwner, DigestRollupProgress, DigestRollupRecorded, InferredTodoKind,
+    ItemOriginView, ProducerKind,
+};
 pub use error::{
     ALL_REASONS, Code, Error, HttpErrorBody, NOW_MAX_ATTEMPTS, Param, Params, Reason, ReasonCode,
     ReasonDef, ReasonSet, Retry,
@@ -90,12 +99,12 @@ pub use orchestration::{
 };
 pub use placement::*;
 pub use projects::{
-    PROJECT_NODE_ACCESS_ALERT_OPTIONS, PROJECT_NODE_ACCESS_ALERT_SUBJECT,
-    PROJECT_NODE_BINDING_PROPOSAL_OPTIONS, PROJECT_NODE_BINDING_PROPOSAL_SUBJECT,
-    ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
-    ProjectNodeBindingStatus, ProjectNodeBindingsResponse, ProjectNodeCandidate,
-    ProposeProjectNodeBindingRequest, PruneProjectNodeBindingsResponse,
-    UpsertProjectNodeBindingRequest,
+    GitBranchNameError, MAX_GIT_BRANCH_NAME_LEN, PROJECT_NODE_ACCESS_ALERT_OPTIONS,
+    PROJECT_NODE_ACCESS_ALERT_SUBJECT, PROJECT_NODE_BINDING_PROPOSAL_OPTIONS,
+    PROJECT_NODE_BINDING_PROPOSAL_SUBJECT, ProjectNodeAccessReason, ProjectNodeAccessStatus,
+    ProjectNodeBinding, ProjectNodeBindingMode, ProjectNodeBindingStatus,
+    ProjectNodeBindingsResponse, ProjectNodeCandidate, ProposeProjectNodeBindingRequest,
+    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest, validate_git_branch_name,
 };
 pub use raw::RawJson;
 pub use stream::StreamControl;
@@ -104,9 +113,9 @@ pub use view::{
     CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
     DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
     ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
-    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome,
-    ReleaseTargetKind, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot,
-    SnapshotViews, View, ViewKind, WfBudgetScope,
+    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag,
+    PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
+    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
@@ -157,7 +166,13 @@ pub use people::{
     AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
     TimezoneSource, UserTimezone,
 };
+pub use profile::*;
 pub use stats::StatsEvent;
+pub use thread_routing::{
+    ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
+    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
+    ThreadRouteRefSource, ThreadSupplementSummary,
+};
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{
     ThreadLiveSnapshot, ThreadLiveThought, ThreadLiveTool, ThreadPlanEntry, ThreadPlanStatus,

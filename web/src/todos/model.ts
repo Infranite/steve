@@ -6,6 +6,7 @@
 
 import type { GoalLogEntry } from "../gen/GoalLogEntry.ts"
 import type { GoalSummary } from "../gen/GoalSummary.ts"
+import type { InferredTodoKind } from "../gen/InferredTodoKind.ts"
 import type { StepState } from "../gen/StepState.ts"
 import type { StepWaitRow } from "../gen/StepWaitRow.ts"
 import type { TodoAssignee } from "../gen/TodoAssignee.ts"
@@ -18,6 +19,7 @@ export type Todo = {
   matter: { id: string; title: string | null } | null
   due: number | null; due_quote: string | null; due_kind: "time" | "date" | null; due_date: string | null
   source: "steve" | "you" | "agent"; writer: string; created: number; updated: number; closed: number | null
+  inferred_kind?: InferredTodoKind | null
   kind: "todo" | "goal"; parent: { id: string; text: string | null } | null; target_date: string | null
   remind_at: number | null; snooze_until: number | null; block_event: string | null
   pri: number; star: boolean; recur: string | null; progress: Progress | null

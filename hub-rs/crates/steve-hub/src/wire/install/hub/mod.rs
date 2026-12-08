@@ -25,6 +25,7 @@ ordered_installers! { MODULES: fn(&mut HubRegistry, &HubEnv<'_>) -> Result<(), B
     auth::install,
     mod mcp; install,
     mod stats; install,
+    mod profile; install,
     mod backup; install,
     mod admin; install,
     mod retention; install,

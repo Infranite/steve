@@ -41,6 +41,7 @@ pub mod outbox_work;
 pub mod placement;
 pub mod proof;
 mod quota;
+mod relations;
 pub mod release;
 pub mod repo;
 pub mod runtime;
@@ -71,9 +72,9 @@ pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tie
 pub use intake::{CoreItemOrigin, ItemCandidate};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
-    CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
-    WorkspaceBotMemoryMode, WorkspaceBotRemoval, compose_fenced_goal, design_pending,
-    split_goal_trust,
+    CreateItem, DecisionCommand, DigestBatchCreateRequest, DigestBatchCreated, Forked,
+    GoalTrustParts, ItemAction, SendNow, SupplementMode, WorkspaceBotMemoryMode,
+    WorkspaceBotRemoval, compose_fenced_goal, design_pending, split_goal_trust,
 };
 pub use quota::has_quota_reset;
 pub use release::{

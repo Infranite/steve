@@ -493,12 +493,21 @@ try {
     assert.equal(await page.locator('[data-msg="m_offer_batch"] [data-card-link]').count(), 0, "batch offer message must not repeat card links after batch summary/card messages exist")
     const scroller = page.locator('[data-chat-scroll]')
     const savedScrollTop = await scroller.evaluate((el) => el.scrollTop)
-    await scroller.evaluate((el) => {
-      el.scrollTop = el.scrollHeight
-      el.dispatchEvent(new Event("scroll"))
+    const batchCardQuotesHandle = await page.waitForFunction(() => {
+      const el = document.querySelector("[data-chat-scroll]")
+      if (el) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (Math.abs(el.scrollTop - maxTop) > 1) {
+          el.scrollTop = el.scrollHeight
+          el.dispatchEvent(new Event("scroll"))
+        }
+      }
+      const quotes = Array.from(
+        document.querySelectorAll('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]'),
+      ).map((node) => (node instanceof HTMLElement ? node.innerText.trim() : ""))
+      return quotes.length === 2 && quotes.every(Boolean) ? quotes : null
     })
-    await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]').nth(1).waitFor()
-    const batchCardQuotes = await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]').allInnerTexts()
+    const batchCardQuotes = await batchCardQuotesHandle.jsonValue()
     assert.equal(batchCardQuotes.length, 2, `each batch card_only message must quote m_offer_batch: ${JSON.stringify(batchCardQuotes)}`)
     assert.match(batchCardQuotes[0], /Steve .* 推荐的「后端接口」/)
     assert.match(batchCardQuotes[1], /Steve .* 推荐的「前端页面」/)

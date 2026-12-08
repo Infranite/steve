@@ -1,6 +1,7 @@
 //! Persistence for conversation digest.
 
 mod alerts;
+mod batches;
 mod briefings;
 mod changes;
 mod matters;
@@ -12,10 +13,11 @@ mod todos;
 mod windows;
 
 pub use alerts::{Alert, Alerts, Rollup};
+pub use batches::{BatchRun, Batches, DailyParent, NewBatchRun, NewDailyParent, batches_on};
 pub use briefings::{Briefings, NewBriefing};
-pub use changes::{Change, Changes, NewChange};
+pub use changes::{Change, Changes, NewChange, changes_on};
 pub use matters::{Matter, MatterEvent, Matters};
-pub use packets::{Batching, Chunk, ChunkRow, NewPacket, Packet, Packets};
+pub use packets::{Batching, Chunk, ChunkRow, NewPacket, Packet, Packets, packets_on};
 pub use profiles::{Profiles, Stored};
 pub use segments::{Segment, SegmentInput, Segments};
 pub use summaries::{NewSummary, Summaries, Summary};

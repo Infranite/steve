@@ -692,6 +692,7 @@ fn pure_step_state_covers_all_9_states_and_p90_stale() {
                     source: "agent",
                     writer: "steve",
                     packet: None,
+                    inferred_kind: None,
                     now: env.t0,
                 })?;
                 Todos(w).add_wait(&tid, "time", "0", env.t0)?;

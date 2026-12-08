@@ -224,6 +224,23 @@ pub fn owner_personal_mems(
     viewer: &Viewer,
     now: i64,
 ) -> ApiResult<(Vec<Hit>, String)> {
+    owner_personal_mems_inner(c, viewer, now, true)
+}
+
+/// Returns only the owner's `me` personal memory hits without assembling or charging budget for
+/// the deterministic profile header. Used by channel cross-context composition where only the
+/// `me` hits enter the outbound reasoning prompt.
+pub fn owner_personal_mem_hits(c: &mut R<'_>, viewer: &Viewer, now: i64) -> ApiResult<Vec<Hit>> {
+    let (hits, _) = owner_personal_mems_inner(c, viewer, now, false)?;
+    Ok(hits)
+}
+
+fn owner_personal_mems_inner(
+    c: &mut R<'_>,
+    viewer: &Viewer,
+    now: i64,
+    include_header: bool,
+) -> ApiResult<(Vec<Hit>, String)> {
     let ws = viewer.ws.as_str();
     let multi_member = Members::new(c).count(ws)? > 1;
     let me_party = if !viewer.user.is_empty() {
@@ -239,13 +256,25 @@ pub fn owner_personal_mems(
     if let Some(me) = me_party.as_deref() {
         me_anchors.push(ObjRef::new("party", me));
     }
+    let profile_header =
+        if include_header && !multi_member && !viewer.is_service() && !viewer.user.is_empty() {
+            crate::profile::build_prompt_header(c, ws, &viewer.user, now)?
+        } else {
+            None
+        };
+    let mem_budget = L1_ME_MAX_CHARS
+        .saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 2));
     let mut me_hits = if me_anchors.is_empty() {
         Vec::new()
     } else {
-        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
+        anchor_mems(c, viewer, &me_anchors, mem_budget, multi_member, now)?
     };
     for (i, h) in me_hits.iter_mut().enumerate() {
         h.n = i + 1;
+    }
+
+    if !include_header {
+        return Ok((me_hits, String::new()));
     }
 
     let address = if !multi_member && !viewer.user.is_empty() {
@@ -261,6 +290,9 @@ pub fn owner_personal_mems(
 
     let build_user = |hits: &[Hit]| -> String {
         let mut parts = Vec::new();
+        if let Some(ref header) = profile_header {
+            parts.push(header.clone());
+        }
         if !address.is_empty() {
             parts.push(address.clone());
         }
@@ -437,10 +469,17 @@ pub fn chat_context(
     {
         me_anchors.push(ObjRef::new("party", &me));
     }
+    let profile_header = if !multi_member && !viewer.is_service() && !viewer.user.is_empty() {
+        crate::profile::build_prompt_header(c, &viewer.ws, &viewer.user, now)?
+    } else {
+        None
+    };
+    let mem_budget = L1_ME_MAX_CHARS
+        .saturating_sub(profile_header.as_ref().map_or(0, |h| h.chars().count() + 1));
     let rules = if me_anchors.is_empty() {
         Vec::new()
     } else {
-        anchor_mems(c, viewer, &me_anchors, L1_ME_MAX_CHARS, multi_member, now)?
+        anchor_mems(c, viewer, &me_anchors, mem_budget, multi_member, now)?
     };
     let mut q = Query::new(kb.store(), viewer, &query, Purpose::Chat);
     q.k = CHAT_K;
@@ -454,13 +493,29 @@ pub fn chat_context(
     } else {
         None
     };
-    if hits.is_empty() && !found.semantic_down && address.is_none() {
+    if hits.is_empty() && !found.semantic_down && address.is_none() && profile_header.is_none() {
         return Ok(None);
     }
     // keywords only: said even when nothing was found, so “no knowledge” is not taken as the whole
-    let mut text = render_snippets(CHAT_HEAD, CHAT_RULES, "", &hits);
+    let mut text = if hits.is_empty() && !found.semantic_down {
+        String::new()
+    } else {
+        render_snippets(CHAT_HEAD, CHAT_RULES, "", &hits)
+    };
     if let Some(name) = address {
-        text = format!("对本人说话时称呼：{name}。对外介绍使用对外称呼，不沿用内部昵称。\n{text}");
+        let addr_line = format!("对本人说话时称呼：{name}。对外介绍使用对外称呼，不沿用内部昵称。");
+        if text.is_empty() {
+            text = addr_line;
+        } else {
+            text = format!("{addr_line}\n{text}");
+        }
+    }
+    if let Some(header) = profile_header {
+        if text.is_empty() {
+            text = header;
+        } else {
+            text = format!("{header}\n{text}");
+        }
     }
     if found.semantic_down {
         if !text.is_empty() {
@@ -627,4 +682,101 @@ impl PromptContext for KnowledgeContext {
 /// A boxed provider for `Registry::prompt_context`.
 pub fn provider(store: Store, kb: Knowledge) -> Box<dyn PromptContext> {
     Box::new(KnowledgeContext::new(store, kb))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_modules::testkit::ME;
+    use steve_store::base::{Level, ObjRef, Viewer, Visibility, mems::NewMem};
+    use steve_store::knowledge::Memories;
+    use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
+    use steve_store::{Members, NoPublisher, Store, UserRows, Workspaces};
+    use steve_types::ProfileFactOrigin;
+
+    #[test]
+    fn multi_member_omits_profile_header_and_mem_hits_skips_header_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(dir.path().join("ctx.sqlite3"), NoPublisher).expect("open store");
+        let ws = "ws_ctx";
+        let now = 1_800_000_000_000_i64;
+        let body_a = format!("Alpha {}", "a".repeat(489));
+        let body_b = format!("Beta {}", "b".repeat(490));
+        let body_c = format!("Gamma {}", "c".repeat(489));
+        store
+            .write(|tx| {
+                Workspaces(tx).insert(ws, "Context WS", now)?;
+                UserRows(tx).insert(ME, ws, "dev", "Dev", "owner", now)?;
+                Members::new(tx).add(ws, ME, "owner", now)?;
+                ProfileFacts(tx).upsert(&ProfileFactRow {
+                    workspace_id: ws.to_owned(),
+                    user_id: ME.to_owned(),
+                    field: ProfileFactKey::OverrideTitle,
+                    origin_class: ProfileFactOrigin::OwnerExplicit,
+                    value_json: serde_json::to_string("Principal Systems Architect (Platform)")
+                        .unwrap(),
+                    computed_at: now,
+                    sample_days: 0,
+                    updated_at: now,
+                })?;
+                for body in [&body_a, &body_b, &body_c] {
+                    Memories(tx).create(
+                        ws,
+                        &NewMem {
+                            kind: "preference".to_owned(),
+                            text: body.clone(),
+                            source_type: "me".to_owned(),
+                            visibility: Visibility::Workspace,
+                            level: Level::Reasoning,
+                            created_by: ME.to_owned(),
+                            about: vec![ObjRef::new("me", "me")],
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .expect("seed owner facts and me memories");
+
+        let viewer = Viewer::bare(ws, ME);
+        // Single-member workspace: `owner_personal_mems` builds the header (charging its chars
+        // against L1_ME_MAX_CHARS=1500 so only 2 of the three 495-char hits fit), whereas
+        // `owner_personal_mem_hits` skips the header and fits all 3 hits inside the full budget.
+        let (mems_hits_single, header_single) =
+            crate::read_api(&store, |r| owner_personal_mems(r, &viewer, now))
+                .expect("single owner_personal_mems");
+        assert!(
+            header_single.contains("Principal Systems Architect (Platform)"),
+            "{header_single}"
+        );
+        assert_eq!(mems_hits_single.len(), 2);
+
+        let direct_hits_single =
+            crate::read_api(&store, |r| owner_personal_mem_hits(r, &viewer, now))
+                .expect("single owner_personal_mem_hits");
+        assert_eq!(direct_hits_single.len(), 3);
+
+        // Multi-member workspace: `owner_personal_mems` omits the owner profile header completely
+        // and recovers the full L1_ME_MAX_CHARS budget for `me` hits.
+        store
+            .write(|tx| {
+                UserRows(tx).insert("usr_second", ws, "bob", "Second Member", "member", now)?;
+                Members::new(tx).add(ws, "usr_second", "member", now)
+            })
+            .expect("add second member");
+        let (mems_hits_multi, header_multi) =
+            crate::read_api(&store, |r| owner_personal_mems(r, &viewer, now))
+                .expect("multi owner_personal_mems");
+        assert!(
+            !header_multi.contains("Principal Systems Architect (Platform)")
+                && !header_multi.starts_with("Owner:"),
+            "expected multi-member user_context to omit profile header, got: {header_multi}"
+        );
+        assert_eq!(mems_hits_multi.len(), 3);
+
+        let direct_hits_multi =
+            crate::read_api(&store, |r| owner_personal_mem_hits(r, &viewer, now))
+                .expect("multi owner_personal_mem_hits");
+        assert_eq!(direct_hits_multi.len(), 3);
+    }
 }

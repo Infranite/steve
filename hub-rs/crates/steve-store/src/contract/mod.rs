@@ -18,6 +18,7 @@ pub(crate) mod alarms;
 pub mod approval;
 mod attribute_rows;
 pub mod audit;
+pub mod auto_outputs;
 pub(crate) mod automation;
 mod backend;
 pub mod backup_policy;
@@ -79,6 +80,7 @@ mod party_rows;
 mod passkey_rows;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
 pub(crate) mod read_models;

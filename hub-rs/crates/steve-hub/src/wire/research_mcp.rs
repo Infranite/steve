@@ -2754,6 +2754,7 @@ mod tests {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,

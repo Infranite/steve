@@ -96,6 +96,8 @@ function uninstalled(id: string, name: string, install_hint: string, managedPkg?
     install_hint,
     installed: false,
     error: null,
+    takeover: "unmanaged",
+    sessions_30d: 0,
     setup: managedPkg
       ? {
           state: "not_installed",
@@ -127,6 +129,9 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@agentclientprotocol/claude-agent-acp",
       installed: true,
       error: null,
+      takeover: "managed",
+      serving_bots: [{ bot_id: "bot_dev", name: "开发 Bot", model: "claude-sonnet-4-6", follows_default: false }],
+      sessions_30d: 18,
       setup: {
         state: "ready",
         components: [
@@ -163,6 +168,9 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@agentclientprotocol/codex-acp",
       installed: true,
       error: null,
+      takeover: "managed",
+      serving_bots: [{ bot_id: "bot_review", name: "评审 Bot", follows_default: true }],
+      sessions_30d: 9,
       setup: {
         state: "ready",
         components: [
@@ -196,6 +204,8 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@google/gemini-cli",
       installed: true,
       error: null,
+      takeover: "standby",
+      sessions_30d: 0,
       setup: null,
     },
     {
@@ -217,10 +227,12 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@opencode/cli",
       installed: true,
       error: null,
+      takeover: "standby",
+      sessions_30d: 0,
       setup: null,
     },
 
-    // Section 2: Needs attention (4 — auth required, service PATH mismatch, version outdated, session unavailable)
+    // Broken & actively managed vs broken & unused ("unmanaged" collapses cleanly)
     {
       id: "antigravity",
       name: "Antigravity CLI",
@@ -232,6 +244,8 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
       installed: true,
       error: "the adapter's command is missing",
+      takeover: "managed",
+      sessions_30d: 4,
       missing_command: {
         kind: "command_not_in_service_path",
         command: "agy",
@@ -253,6 +267,9 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@moonshot-ai/kimi-code",
       installed: true,
       error: null,
+      takeover: "managed",
+      sessions_30d: 2,
+      manual_login_command: "kimi login",
       setup: {
         state: "unavailable",
         components: [
@@ -278,6 +295,8 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@openma/pi-acp",
       installed: true,
       error: null,
+      takeover: "managed",
+      sessions_30d: 3,
       setup: {
         state: "unavailable",
         components: [
@@ -311,6 +330,8 @@ export const MACBOOK_HARNESS_REPORT = {
       install_hint: "@tencent-ai/codebuddy-code",
       installed: true,
       error: "session/new failed: no active model provider configured",
+      takeover: "unmanaged",
+      sessions_30d: 0,
       setup: null,
     },
 
@@ -425,6 +446,7 @@ export const MACBOOK_HARNESS_UPDATES = {
   },
   at: MACBOOK_NOW - 120_000,
   runs: {},
+  auto_failed: {},
   retryable_unknown: [],
   auto_upgrade: { enabled: false, harnesses: { "claude-code": true } },
   error: null,
@@ -456,6 +478,8 @@ export const DIAG_DENIED_HARNESS_REPORT = {
       install_hint: "@openma/pi-acp",
       installed: true,
       error: "the adapter's command is missing",
+      takeover: "managed",
+      sessions_30d: 2,
       missing_command: {
         kind: "adapter_package_missing",
         command: "openma-pi-acp",
@@ -498,6 +522,8 @@ export const DIAG_DENIED_HARNESS_REPORT = {
       install_hint: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
       installed: true,
       error: "the adapter's command is missing",
+      takeover: "managed",
+      sessions_30d: 2,
       missing_command: {
         kind: "command_not_in_service_path",
         command: "agy",
@@ -520,9 +546,11 @@ export const DIAG_DENIED_HARNESS_REPORT = {
       install_hint: "@agentclientprotocol/codex-acp",
       installed: true,
       error: "adapter exited with status 1 before answering initialize",
+      takeover: "managed",
+      sessions_30d: 2,
       setup: null,
     },
-    // 4. Both CLI and adapter missing (`cursor`) -> Not installed section
+    // 4. Both CLI and adapter missing (`cursor`) -> Collapsed section
     uninstalled("cursor", "Cursor", "curl https://cursor.com/install -fsS | bash"),
   ],
 } satisfies NodeHarnessReportView
@@ -555,6 +583,7 @@ export const DIAG_DENIED_HARNESS_UPDATES = {
   },
   at: MACBOOK_NOW - 10_000,
   runs: {},
+  auto_failed: {},
   retryable_unknown: [],
   auto_upgrade: { enabled: false, harnesses: {} },
   error: null,
@@ -582,6 +611,8 @@ export const DIAG_ALLOWED_HARNESS_REPORT = {
       install_hint: "@openma/pi-acp",
       installed: true,
       error: "the adapter's command is missing",
+      takeover: "managed",
+      sessions_30d: 2,
       missing_command: {
         kind: "adapter_package_missing",
         command: "openma-pi-acp",
@@ -622,6 +653,7 @@ export const DIAG_ALLOWED_HARNESS_UPDATES = {
   },
   at: MACBOOK_NOW - 10_000,
   runs: {},
+  auto_failed: {},
   retryable_unknown: [],
   auto_upgrade: { enabled: false, harnesses: {} },
   error: null,

@@ -660,6 +660,17 @@ pub(crate) fn set_todo_state(
     }
     let prev_state = t["state"].as_str().unwrap_or("");
     let next = todo::complete_by(tx, ws, id, state, item, writer, now).map_err(todo_error)?;
+    if matches!(state, "done" | "dropped") {
+        let _ = steve_store::auto_outputs::mark_acted_for_target(tx, ws, "todo", id, now)?;
+    }
+    if t["state"] == "open" && state == "dropped" && t["source"] == "steve" {
+        let source_kind = t["inferred_kind"].as_str().unwrap_or("steve").to_owned();
+        metrics::counter!(
+            "steve_todo_inferred_removed_total",
+            "source_kind" => source_kind,
+        )
+        .increment(1);
+    }
     let next_updated = match &next {
         Some(n) => todo::fields(tx, ws, n)?.map(|x| x.2),
         None => None,

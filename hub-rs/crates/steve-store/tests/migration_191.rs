@@ -7,11 +7,11 @@ const WS: &str = steve_store::WS;
 const ME: &str = "usr_1";
 
 #[test]
-fn migration_187_adds_goal_tables_constraints_and_alarm_triggers() {
+fn migration_191_adds_goal_tables_constraints_and_alarm_triggers() {
     let idx = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("CREATE TABLE todo_waits"))
-        .expect("187.sql migration registered");
+        .expect("191.sql migration registered");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");
 
@@ -62,6 +62,7 @@ fn migration_187_adds_goal_tables_constraints_and_alarm_triggers() {
                 source: "you",
                 writer: ME,
                 packet: None,
+                inferred_kind: None,
                 now: 200,
             })?;
             let step_id = Todos(w).insert(TodoInput {
@@ -77,6 +78,7 @@ fn migration_187_adds_goal_tables_constraints_and_alarm_triggers() {
                 source: "agent",
                 writer: "steve",
                 packet: None,
+                inferred_kind: None,
                 now: 201,
             })?;
             assert!(Todos(w).add_wait(&step_id, "time", "999999", 202)?);

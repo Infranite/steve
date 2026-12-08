@@ -8,6 +8,8 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
+import { stripStevePrefix } from "./data/steve-tool-display"
+
 /* One visual vocabulary for built-in tools in session cards, conversation steps and capability lists. */
 const ICONS: Record<string, LucideIcon> = {
   steve_update: ListChecksIcon,
@@ -75,8 +77,8 @@ const ICONS: Record<string, LucideIcon> = {
   steve_onboard_done: CircleCheckIcon,
 }
 
-/** MCP server prefixes (including legacy `mcp__steve__*` stored records) are transport details; unknown names keep the caller's neutral fallback. */
+/** MCP server prefixes (including legacy `mcp__steve__*` and `mcp_steve_*` stored records) are transport details; unknown names keep the caller's neutral fallback. */
 export function steveToolIcon(name: string): LucideIcon | undefined {
-  const short = name.replace(/^mcp__.+?__/, "")
+  const short = stripStevePrefix(name)
   return Object.hasOwn(ICONS, short) ? ICONS[short] : undefined
 }

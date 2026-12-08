@@ -155,7 +155,7 @@ export function NodeResources({ v }: { v: NodeView }) {
                     return (
                       <tr key={sv.session_id} data-node-session-vital={sv.session_id}>
                         <td className="max-w-[14rem] truncate py-2 pr-3">
-                          <a href={"#/sessions/" + sv.session_id} className="text-foreground hover:text-blue hover:underline" title={sess?.title ?? sv.session_id}>
+                          <a href={"#/sessions/" + sv.session_id} className="devices-link" title={sess?.title ?? sv.session_id}>
                             {sess?.title ?? sv.session_id}
                           </a>
                         </td>

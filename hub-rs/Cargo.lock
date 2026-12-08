@@ -5859,6 +5859,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "metrics",
  "regex",
  "reqwest",
  "rquickjs",

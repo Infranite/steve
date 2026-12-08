@@ -30,6 +30,8 @@ pub mod compact;
 mod contract;
 pub use contract::approval;
 pub use contract::audit as audit_repo;
+pub use contract::auto_outputs;
+pub use contract::auto_outputs::{AutoOutputError, NewAutoOutput};
 pub use contract::backup_policy;
 pub use contract::channel_feed;
 pub use contract::channel_messages as channel_message_repo;
@@ -97,6 +99,7 @@ pub use contract::node_environment;
 pub use contract::node_sessions;
 pub use contract::node_turns;
 pub use contract::operations::{self as operation_repo, ItemOperation};
+pub use contract::profile;
 pub use contract::read_models::{
     AttentionReads, FeedReads, ItemEventFields, ItemHead, ItemReads, NotificationPolicies,
     QuietPolicy, TimelineRows, TimezoneSettings,
@@ -224,6 +227,9 @@ pub enum StoreError {
     /// storage contract: the same write fails again.
     #[error("{0}")]
     Rejected(String),
+    /// Adding this item dependency would create a self-loop or dependency cycle.
+    #[error("dep_cycle")]
+    DepCycle,
     /// A Steve-authored message in the main conversation (`space = 'steve'`) without an item
     /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
     #[error("Steve message in main thread without item_id requires a non-empty metadata object")]

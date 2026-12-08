@@ -32,6 +32,8 @@ try {
       if(u.pathname==="/api/notifications") return r.fulfill({json:[]})
       if(u.pathname==="/api/runtimes") return r.fulfill({json:[{id:"claude-code",name:"Claude Code",ok:true},{id:"codex",name:"Codex",ok:true}]})
       if(u.pathname==="/api/conversations/channels") return r.fulfill({json:{channels:[]}})
+      if(u.pathname==="/api/me/attention/since") return r.fulfill({json:{show:false,seen_at:1,now:1,away_ms:0,done_count:0,new_todos_count:0,inferred_todos_count:0,new_decisions_count:0}})
+      if(u.pathname==="/api/me/attention/seen" && r.request().method()==="PUT") return r.fulfill({json:{seen_at:1}})
       // Refresh and history are read-only fixture background traffic, isolated from a real Hub.
       if(r.request().method()==="GET") return r.fulfill({json:{messages:[],more:false}})
       unexpected.push(u.pathname);return r.abort()

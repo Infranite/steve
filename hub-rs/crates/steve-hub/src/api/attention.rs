@@ -661,6 +661,7 @@ mod tests {
                     source: "you",
                     writer: ME,
                     packet: None,
+                    inferred_kind: None,
                     now: t0 + 1_000,
                 })?;
                 Todos(w).set_state(WS, &td_done, "done", None, t0 + 2_000)?;
@@ -675,6 +676,7 @@ mod tests {
                     source: "steve",
                     writer: "bot_digest",
                     packet: None,
+                    inferred_kind: None,
                     now: t0 + 3_000,
                 })?;
                 Ok::<(), steve_store::StoreError>(())

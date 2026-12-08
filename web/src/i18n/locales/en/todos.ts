@@ -58,6 +58,7 @@ export default {
     more: "More for “{{text}}”",
     open: "Open",
     hand: "Hand to a Bot",
+    removeInferred: "Dismiss inferred todo",
     star: "Star",
     unstar: "Remove star",
     drop: "Drop",
@@ -95,7 +96,12 @@ export default {
     rules: "Read by fixed rules, no model",
   },
   due: { tomorrow: "Tomorrow" },
-  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent", from: "{{who}} · from {{from}}" },
+  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent" },
+  inferred: {
+    self_commitment: "Inferred · Your commitment",
+    request_to_owner: "Inferred · Requested of you",
+    approval_waiting: "Inferred · Waiting approval",
+  },
   row: {
     openItem: "Open item {{id}}",
     handed: "{{id}} · {{title}}",

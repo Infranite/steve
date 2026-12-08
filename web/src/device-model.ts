@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeUpgrade, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
+import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeBoundBot, RNodeUpgrade, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
 import { bytesLine, formatBytes, percentOf } from "./devices-install.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
@@ -93,6 +93,11 @@ export type NodeView = {
   /** Live replacement drain state for the colocated local service Node. */
   localUpdating?: RLocalNodeUpdating | null
   fingerprint?: string
+  autoArchived?: boolean
+  sessions30d?: number
+  queuedSessions?: number
+  exclusiveBotCount?: number
+  boundBots?: RNodeBoundBot[]
 }
 
 /** True when this Node's live link only serves the frozen upgrade channel due to protocol mismatch. */
@@ -125,6 +130,11 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
       localUpdating: resolvedLocalUpdating,
       fingerprint: localNode?.fingerprint,
+      autoArchived: localNode?.auto_archived,
+      sessions30d: localNode?.sessions_30d,
+      queuedSessions: localNode?.queued_sessions,
+      exclusiveBotCount: localNode?.exclusive_bot_count,
+      boundBots: localNode?.bound_bots,
     })
   }
   const seen = new Set<string>([LOCAL_NODE])
@@ -139,6 +149,11 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       version: n.upgrade?.stale ? null : (n.node_version ?? null),
       hubVersion: n.hub_version ?? (hubVersion || null),
       fingerprint: n.fingerprint,
+      autoArchived: n.auto_archived,
+      sessions30d: n.sessions_30d,
+      queuedSessions: n.queued_sessions,
+      exclusiveBotCount: n.exclusive_bot_count,
+      boundBots: n.bound_bots,
     })
   }
   return out

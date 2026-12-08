@@ -120,7 +120,7 @@ try {
     const f = await open([external, discovered, ready, provider, failed, interrupted], lang, width), p = f.page
     try {
       const ext = card(p, external.id), component = ext.locator('[data-node-harness-component="adapter"]')
-      const foldBtn = p.locator('[data-harness-section-toggle="not_installed"]')
+      const foldBtn = p.locator('[data-harness-section-toggle="collapsed"]')
       if (await foldBtn.count() && await foldBtn.getAttribute("aria-expanded") === "false") await foldBtn.click()
       for (const r of [external, discovered, provider]) await card(p, r.id).locator("[data-node-harness-details] summary").click()
       assert.equal(await component.locator("[data-component-status]").getAttribute("data-component-status"), "unknown")
@@ -165,11 +165,11 @@ try {
     const f = await open([missing]), p = f.page
     const old = gate([runtime("ready")]), fresh = gate()
     try {
-      await p.locator('[data-harness-section-toggle="not_installed"]').waitFor()
+      await p.locator('[data-harness-section-toggle="collapsed"]').waitFor()
       f.probeGates.push(old)
       await p.locator("[data-node-harness-refresh]").click()
       await entered(old)
-      await p.locator('[data-harness-section-toggle="not_installed"]').click()
+      await p.locator('[data-harness-section-toggle="collapsed"]').click()
       f.probeGates.push(fresh)
       const accepted = p.waitForResponse(r => r.url().endsWith("/install") && r.request().method() === "POST")
       await card(p).locator('[data-harness-install="registry-fixture"]').click()

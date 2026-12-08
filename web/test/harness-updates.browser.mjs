@@ -116,6 +116,7 @@ const report = (id, version) => ({
   runs: {},
   retryable_unknown: [],
   auto_upgrade: { enabled: false, harnesses: {} },
+  auto_failed: {},
   at: Date.now(),
   error: null,
   code: null,
@@ -168,11 +169,14 @@ await page.route("**/*", async (route) => {
           stale: false,
           refreshing: false,
           checked_at: Date.now(),
-          harnesses: [{ id: "fixture", name: "Fixture Runtime", available: true, version: "2.0.0", adapter_version: "2.0.0", models: [id + "/model"] }],
+          harnesses: [{ id: "fixture", name: "Fixture Runtime", available: true, version: "2.0.0", adapter_version: "2.0.0", default_model: id + "/model", models: [id + "/model"], takeover: "managed", sessions_30d: 3 }],
         },
       },
     })
   }
+
+  if (p === "/api/nodes/maintenance-log") return route.fulfill({ json: { entries: [] } })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return route.fulfill({ json: { node_id: p.split("/")[3], bots: [] } })
 
   const response = p === "/api/nodes" ? { nodes: [node("local"), node("remote")] }
     : p === "/api/node-harnesses" ? {
@@ -183,7 +187,7 @@ await page.route("**/*", async (route) => {
           stale: false,
           refreshing: false,
           checked_at: Date.now(),
-          harnesses: [{ id: "fixture", name: "Fixture Runtime", available: true, version: id === "local" ? "1.0.0" : "1.5.0", adapter_version: id === "local" ? "1.0.0" : "1.5.0", models: [id + "/model"] }],
+          harnesses: [{ id: "fixture", name: "Fixture Runtime", available: true, version: id === "local" ? "1.0.0" : "1.5.0", adapter_version: id === "local" ? "1.0.0" : "1.5.0", default_model: id + "/model", models: [id + "/model"], takeover: "managed", sessions_30d: 3 }],
         },
       ])),
     }
@@ -261,10 +265,13 @@ try {
   assert.ok(harnessProbes > probesBefore, "completed upgrade automatically re-probes Node harnesses")
   await page.reload()
   await panel().locator("[data-harness-upgrade-result=succeeded]").waitFor()
+  assert.equal(await panel().locator("[data-harness-upgrade=fixture]").count(), 0, "current runtime never shows succeeded receipt alongside upgrade button")
   assert.equal(writes.length, 1, "refresh only reads the persisted receipt")
 
-  // 4. Standalone check-on-upgrade CLI triggers self_update explicitly
-  await panel().locator("[data-harness-upgrade=self_updater]").click()
+  // 4. Standalone check-on-upgrade CLI has no top-level upgrade button; triggers self_update explicitly inside Details
+  assert.equal(await panel().locator("[data-harness-upgrade=self_updater]").count(), 0, "check_on_upgrade never shows top-level upgrade action")
+  await panel().locator("[data-harness-update=self_updater] [data-node-harness-details] summary").click()
+  await panel().locator("[data-harness-upgrade-manual=self_updater]").click()
   await panel().locator("[data-harness-update=self_updater] [data-harness-upgrade-result=running]").waitFor()
   assert.equal(writes.length, 2)
   assert.equal(writes[1].harness, "self_updater")
@@ -325,8 +332,9 @@ try {
     { id: "remote", harness: "fixture", mode: "inherit" },
   ])
 
-  // 8. Overview "Needs your attention" shows harness update and shares the exact same upgrade action
+  // 8. Overview "Needs your attention" shows managed harness update when auto-upgrade is off and shares the exact same upgrade action
   delete data.remote.runs.fixture
+  data.remote.auto_upgrade.enabled = false
   const writesBeforeOverview = writes.length
   await open("remote", "overview")
   await page.locator('[data-node-action="harnessUpdatesAvailable"]').waitFor()

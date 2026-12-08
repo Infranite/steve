@@ -558,6 +558,7 @@ mod tests {
                     source: "you",
                     writer: "u1",
                     packet: None,
+                    inferred_kind: None,
                     now: since - 100,
                 })?;
                 let _ = td_old;
@@ -572,6 +573,7 @@ mod tests {
                     source: "you",
                     writer: "u1",
                     packet: None,
+                    inferred_kind: None,
                     now: since + 50,
                 })?;
                 Todos(w).set_state("default", &td_done, "done", None, since + 200)?;
@@ -586,6 +588,7 @@ mod tests {
                     source: "you",
                     writer: "u1",
                     packet: None,
+                    inferred_kind: None,
                     now: since + 300,
                 })?;
                 Todos(w).insert(TodoInput {
@@ -599,6 +602,7 @@ mod tests {
                     source: "steve",
                     writer: "bot_digest",
                     packet: None,
+                    inferred_kind: None,
                     now: since + 400,
                 })?;
                 // Snoozed todo past `now` must be excluded from new & inferred away counts.
@@ -614,6 +618,7 @@ mod tests {
                     source: "steve",
                     writer: "bot_digest",
                     packet: None,
+                    inferred_kind: None,
                     now: since + 420,
                 })?;
                 // Another user's todo must not leak into u1's counts.
@@ -628,6 +633,7 @@ mod tests {
                     source: "steve",
                     writer: "bot_digest",
                     packet: None,
+                    inferred_kind: None,
                     now: since + 450,
                 })?;
 

@@ -384,11 +384,19 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/184.sql"),
     // 185: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, pending comment effects, and gh_deliveries.automation (#1204).
     include_str!("../migrations/185.sql"),
-    // 186: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    // 186: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
     include_str!("../migrations/186.sql"),
-    // 187: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
-    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    // 187: per-Node harness takeover overrides and Node/harness maintenance audit log (#733).
     include_str!("../migrations/187.sql"),
+    // 188: private owner profile derived cache (`profile_facts`) and source exclusions (#1208).
+    include_str!("../migrations/188.sql"),
+    // 189: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
+    include_str!("../migrations/189.sql"),
+    // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    include_str!("../migrations/190.sql"),
+    // 191: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
+    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    include_str!("../migrations/191.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

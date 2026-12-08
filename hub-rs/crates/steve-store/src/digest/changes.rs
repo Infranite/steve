@@ -51,6 +51,10 @@ impl W<'_> {
     }
 }
 
+pub fn changes_on<C: Read>(c: &mut C) -> Changes<'_, C> {
+    Changes(c)
+}
+
 fn changes(ws: &str) -> SelectStatement {
     Query::select()
         .columns([

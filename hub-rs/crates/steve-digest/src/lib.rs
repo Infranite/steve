@@ -47,6 +47,7 @@ pub mod memindex;
 pub mod normalize;
 pub mod profile;
 pub mod queue;
+pub mod rollup;
 pub mod todo;
 pub mod todo_alarms;
 pub mod todo_tools;

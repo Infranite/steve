@@ -181,15 +181,16 @@ async fn start_with_extra(extra_module_routes: axum::Router) -> Env {
 #[tokio::test(flavor = "multi_thread")]
 async fn finishing_through_the_api_runs_an_item_flow_once_through_the_outbox() {
     let e = start().await;
-    // all three consumers were registered while wiring, from the beginning of their topics
-    // (`flow.item_events` and `channels.notifications` on `work.item.done`, `work.tidy` on `work.item.lifecycle`)
+    // Four consumers register at startup with `Since::Now` (`since_seq` initialized):
+    // - `flow.item_events` and `channels.notifications` on `work.item.done`
+    // - `work.tidy` and `digest.batch_close` (`BatchCloseConsumer`) on `work.item.lifecycle`
     assert_eq!(
         outbox_checks::outbox_consumers_count_work_item_done_with_since_seq(&e.db).unwrap(),
         2
     );
     assert_eq!(
         outbox_checks::outbox_consumers_count_work_item_lifecycle_with_since_seq(&e.db).unwrap(),
-        1
+        2
     );
     // An explicit personal log policy exercises real completion -> wired dispatcher -> inbox.
     let (s, v) = e
@@ -249,8 +250,8 @@ async fn finishing_through_the_api_runs_an_item_flow_once_through_the_outbox() {
         outbox_checks::outbox_events_count_by_topic(&e.db, "work.item.done").unwrap(),
         1
     );
-    eventually_sync("All three outbox consumers save their receipts.", || {
-        outbox_checks::outbox_receipts_count(&e.db).unwrap() == 3
+    eventually_sync("All four outbox consumers save their receipts.", || {
+        outbox_checks::outbox_receipts_count(&e.db).unwrap() == 4
     })
     .await;
     eventually_sync("The flow run started by the outbox completes.", || {

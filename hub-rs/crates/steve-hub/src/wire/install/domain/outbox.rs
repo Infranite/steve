@@ -35,6 +35,11 @@ install! { install(reg, cx) [flow, gh, mail, outbox, ov] => [dispatcher, flow, g
     module_consumers.push(Arc::new(steve_digest::goals::GoalAlarmConsumer::new(
         Arc::new(CoreGoalTickSink(core.clone())),
     )));
+    // update daily digest parent summary and close day container once batches drain
+    module_consumers.push(crate::wire::digest_bot::BatchCloseConsumer::new(
+        store.clone(),
+        core.clone(),
+    ));
     let mirror = steve_knowledge::openviking::Mirror::ID;
     let mirrored_before = store
         .read(|c| steve_store::outbox::is_registered(c, mirror))
