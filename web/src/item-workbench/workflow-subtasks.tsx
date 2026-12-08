@@ -152,11 +152,29 @@ export function WorkflowSubtasks({
         <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />
       </a>
     ) : undefined
-    const childSubtasks = (m.childSessions ?? []).flatMap((cs) => cs.subtasks ?? [])
-    const childLive = (m.childSessions ?? []).some((cs) => cs.status === "running" || cs.status === "waiting") || m.status === "running"
+    const childRowKeys = new Map<object, string>()
+    const seenRowKeys = new Set<string>()
+    const childSubtasks = (m.childSessions ?? []).flatMap((cs) =>
+      (cs.subtasks ?? []).map((subtask, idx) => {
+        const entry = { ...subtask }
+        const baseKey = `${cs.session_id}:${subtask.id}`
+        const uniqueKey = seenRowKeys.has(baseKey) ? `${baseKey}:${idx}` : baseKey
+        seenRowKeys.add(uniqueKey)
+        childRowKeys.set(entry, uniqueKey)
+        return entry
+      }),
+    )
+    const childLive = (m.childSessions ?? []).some(
+      (cs) => cs.status === "starting" || cs.status === "running" || cs.status === "waiting",
+    ) || m.status === "running"
     const nestedChildren = childSubtasks.length > 0 ? (
       <div data-wf-subtask-sessions={m.childItemId ?? m.callId}>
-        <SessionSubtasks subtasks={childSubtasks} live={childLive} nested />
+        <SessionSubtasks
+          subtasks={childSubtasks}
+          live={childLive}
+          nested
+          rowKey={(subtask) => childRowKeys.get(subtask) ?? subtask.id}
+        />
       </div>
     ) : undefined
 

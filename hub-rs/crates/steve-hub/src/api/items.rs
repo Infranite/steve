@@ -551,22 +551,39 @@ pub async fn get_one(
             })
             .unwrap_or_default();
         let t0 = std::time::Instant::now();
-        let session_subtasks = r.session_subtasks_summaries(&session_ids)?;
-        let outcome = if session_subtasks.values().any(|list| !list.is_empty()) {
-            "ok"
-        } else {
-            "empty"
+        let session_subtasks = match r.session_subtasks_summaries(&c.ws, &session_ids) {
+            Ok(map) => {
+                let outcome = if map.values().any(|list| !list.is_empty()) {
+                    "ok"
+                } else {
+                    "empty"
+                };
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => outcome
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => outcome
+                )
+                .increment(1);
+                map
+            }
+            Err(err) => {
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => "error"
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => "error"
+                )
+                .increment(1);
+                return Err(err.into());
+            }
         };
-        metrics::histogram!(
-            "steve_item_session_subtasks_read_seconds",
-            "outcome" => outcome
-        )
-        .record(t0.elapsed().as_secs_f64());
-        metrics::counter!(
-            "steve_item_session_subtasks_queries_total",
-            "outcome" => outcome
-        )
-        .increment(1);
         out.insert(
             "sessionSubtasks".into(),
             serde_json::to_value(&session_subtasks)

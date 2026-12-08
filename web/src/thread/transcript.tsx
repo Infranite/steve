@@ -33,7 +33,7 @@ import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
 import { getTranscript, loadOlderTranscript, useTranscript, useTranscriptSelector } from "@/data/transcript"
-import { isActiveSubtaskStatus, partitionWork, segmentsOf, sessionSubtasksOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
+import { isActiveSubtaskStatus, mergeSessionBlockSubtasks, partitionWork, segmentsOf, sessionSubtasksEqual, sessionSubtasksOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { recordTranscriptOpen } from "@/perf"
 import { VirtualList } from "@/components/virtual-list"
@@ -613,37 +613,6 @@ export function RunBar({ k, className, idleFallback }: { k: string; className?: 
 const expanded = new Set<string>(), collapsedLive = new Set<string>()
 /** a reply as one line of plain text: the Markdown marks of its first lines dropped */
 const plainLine = (md: string) => md.replace(/```[\s\S]*?```/g, " ").replace(/[`*_>#|]/g, "").replace(/\s+/g, " ").trim()
-function sessionSubtasksEqual(a: SessionSubtaskSummary[], b: SessionSubtaskSummary[]): boolean {
-  if (a === b) return true
-  if (a.length !== b.length) return false
-  for (let idx = 0; idx < a.length; idx++) {
-    const x = a[idx], y = b[idx]
-    if (
-      x.id !== y.id ||
-      x.status !== y.status ||
-      x.title !== y.title ||
-      x.progress !== y.progress ||
-      x.summary !== y.summary ||
-      x.error !== y.error ||
-      x.duration_ms !== y.duration_ms ||
-      x.updated_at !== y.updated_at ||
-      (x.usage == null) !== (y.usage == null) ||
-      x.usage?.input !== y.usage?.input ||
-      x.usage?.output !== y.usage?.output ||
-      x.usage?.cache_read !== y.usage?.cache_read ||
-      x.usage?.cache_write !== y.usage?.cache_write ||
-      x.usage?.reasoning !== y.usage?.reasoning ||
-      x.usage?.total_tokens !== y.usage?.total_tokens ||
-      x.usage?.cost?.decimal !== y.usage?.cost?.decimal ||
-      x.usage?.cost?.currency !== y.usage?.cost?.currency
-    ) return false
-  }
-  return true
-}
-
-const maxSubtaskUpdated = (list: SessionSubtaskSummary[]): number =>
-  list.reduce((m, s) => Math.max(m, s.updated_at ?? 0), 0)
-
 export function SessionBlock({ k, defaultOpen, replies, subtasks }: { k: string; defaultOpen?: boolean; /** comments' replies the feed shows on their own */ replies?: Reply[]; /** persisted session-layer subagents / background tasks from GET /api/items/{id} */ subtasks?: SessionSubtaskSummary[] }) {
   const t = useT()
   const [, f] = useState(0)
@@ -652,11 +621,11 @@ export function SessionBlock({ k, defaultOpen, replies, subtasks }: { k: string;
   const liveSubtasks = useTranscriptSelector(live ? k : null, sessionSubtasksOf, sessionSubtasksEqual)
   const fallbackSubtasks = subtasks ?? []
   const cachedSubtasks = !live ? sessionSubtasksOf(getTranscript(k)) : []
-  const shownSubtasks = liveSubtasks.length > 0
-    ? liveSubtasks
-    : cachedSubtasks.length > 0 && maxSubtaskUpdated(cachedSubtasks) >= maxSubtaskUpdated(fallbackSubtasks)
-      ? cachedSubtasks
-      : fallbackSubtasks
+  const shownSubtasks = mergeSessionBlockSubtasks(
+    fallbackSubtasks,
+    live ? liveSubtasks : cachedSubtasks,
+    live,
+  )
   const open = expanded.has(k) ? true : collapsedLive.has(k) ? false : (defaultOpen ?? live)
   const toggle = () => { if (open) { expanded.delete(k); collapsedLive.add(k) } else { expanded.add(k); collapsedLive.delete(k) } f((x) => x + 1) }
   const devices = useDeviceInventory(open && !!s?.node)

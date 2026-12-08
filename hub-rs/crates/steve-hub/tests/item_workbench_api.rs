@@ -1424,11 +1424,30 @@ async fn item_and_workflow_subtasks_preserve_usage_and_child_session_nesting() {
                     "status": "done",
                     "title": "Subagent",
                     "duration_ms": 0,
-                    "usage": { "reasoning": 75 }
+                    "usage": {
+                        "reasoning": 75,
+                        "cost": { "decimal": "   ", "currency": "USD" }
+                    }
                 }
             }),
         )
         .expect("sub_parent_usage sparse repeat");
+    e.store
+        .events()
+        .add(
+            &parent_sess.id,
+            "subtask",
+            serde_json::json!({
+                "subtask": {
+                    "id": "sub_parent_context_only",
+                    "origin": "subagent",
+                    "status": "done",
+                    "title": "Context meter only",
+                    "usage": { "context_used": 4096, "context_limit": 128000 }
+                }
+            }),
+        )
+        .expect("sub_parent_context_only");
     e.store
         .events()
         .add(
@@ -1522,7 +1541,7 @@ async fn item_and_workflow_subtasks_preserve_usage_and_child_session_nesting() {
     let parent_subs = session_subtasks
         .get(&parent_sess.id)
         .expect("parent session subtasks");
-    assert_eq!(parent_subs.len(), 2);
+    assert_eq!(parent_subs.len(), 3);
     assert_eq!(parent_subs[0].id, "sub_parent_usage");
     assert_eq!(parent_subs[0].title, "Audit security");
     assert_eq!(parent_subs[0].actor.as_deref(), Some("reviewer"));
@@ -1538,12 +1557,37 @@ async fn item_and_workflow_subtasks_preserve_usage_and_child_session_nesting() {
     assert_eq!(usage.reasoning, Some(75));
     assert_eq!(
         usage.cost.as_ref().map(|c| c.decimal.as_str()),
-        Some("0.0125")
+        Some("0.0125"),
+        "blank cost decimal must not overwrite prior valid cost"
     );
-    assert_eq!(parent_subs[1].id, "sub_parent_no_usage");
+    assert_eq!(parent_subs[1].id, "sub_parent_context_only");
+    let ctx_usage = parent_subs[1]
+        .usage
+        .as_ref()
+        .expect("context_used/context_limit alone must be retained");
+    assert_eq!(ctx_usage.context_used, Some(4096));
+    assert_eq!(ctx_usage.context_limit, Some(128000));
+    assert!(ctx_usage.cost.is_none());
+    assert_eq!(parent_subs[2].id, "sub_parent_no_usage");
     assert!(
-        parent_subs[1].usage.is_none(),
+        parent_subs[2].usage.is_none(),
         "unreported subtask usage must stay None"
+    );
+
+    // Cross-workspace isolation: querying parent_sess.id under another workspace returns empty.
+    let cross_ws = e
+        .store
+        .read(|r| {
+            steve_store::item_repo::session_subtasks_summaries(
+                r,
+                "other-workspace",
+                std::slice::from_ref(&parent_sess.id),
+            )
+        })
+        .expect("cross-workspace query");
+    assert!(
+        cross_ws.is_empty(),
+        "session_subtasks_summaries must filter by sessions.workspace_id, got {cross_ws:?}"
     );
 
     let (wf_status, _, wf_body) = send_req(

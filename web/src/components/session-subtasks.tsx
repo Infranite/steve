@@ -8,10 +8,12 @@ import type { SessionSubtaskOrigin } from "@/gen/SessionSubtaskOrigin"
 import type { SessionSubtaskSummary } from "@/gen/SessionSubtaskSummary"
 import { useT } from "@/i18n"
 import { clockDur, msDur } from "@/i18n/format"
+import { toast } from "@/store"
 import {
   COMPLETED_SUBTASKS_VISIBLE_MAX,
   isFoldableSubtaskStatus,
   partitionFoldableSubtasks,
+  runGuardedCancel,
   SUBTASK_STATUS_DOT,
   toAttemptStatus,
   toSubtaskDotTone,
@@ -48,6 +50,7 @@ export function SessionSubtasks({
   onCancel,
   onSelect,
   selectedId = null,
+  rowKey,
 }: {
   subtasks: SessionSubtaskSummary[]
   live?: boolean
@@ -56,6 +59,8 @@ export function SessionSubtasks({
   onCancel?: (subtaskId: string) => void | Promise<void>
   onSelect?: (subtaskId: string) => void
   selectedId?: string | null
+  /** Optional React key disambiguator (e.g. `session_id:subtask.id`) keeping `data-session-subtask` as `subtask.id`. */
+  rowKey?: (subtask: SessionSubtaskSummary) => string
 }) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
@@ -88,7 +93,19 @@ export function SessionSubtasks({
 
   if (!subtasks.length) return null
 
+  const setCancelPending = (key: string, active: boolean) => {
+    setCancelling((m) => {
+      if (active) return { ...m, [key]: true }
+      const next = { ...m }
+      delete next[key]
+      return next
+    })
+  }
+
+  const subtaskIdByKey = new Map<string, string>()
   const attempts: Attempt[] = visible.map((s) => {
+    const attemptKey = rowKey ? rowKey(s) : s.id
+    subtaskIdByKey.set(attemptKey, s.id)
     const active = live && (s.status === "running" || s.status === "queued" || s.status === "needs_you")
     const status = toAttemptStatus(s.status, live || s.status !== "running")
     const originLabel = subtaskOriginText(s.origin, t)
@@ -124,7 +141,7 @@ export function SessionSubtasks({
       : undefined
     const canCancel = !!onCancel && !!s.can_cancel && active
     return {
-      id: s.id,
+      id: attemptKey,
       name: s.title || originLabel,
       model: nested ? undefined : (s.model ?? undefined),
       approach,
@@ -140,25 +157,21 @@ export function SessionSubtasks({
           size="xs"
           variant="outline"
           className="shrink-0 whitespace-nowrap"
-          disabled={!!cancelling[s.id]}
+          disabled={!!cancelling[attemptKey]}
           data-subtask-cancel={s.id}
           onClick={(ev) => {
             ev.stopPropagation()
-            if (cancellingRef.current.has(s.id)) return
-            cancellingRef.current.add(s.id)
-            setCancelling((m) => ({ ...m, [s.id]: true }))
-            void Promise.resolve(onCancel(s.id)).finally(() => {
-              cancellingRef.current.delete(s.id)
-              setCancelling((m) => {
-                const next = { ...m }
-                delete next[s.id]
-                return next
-              })
-            })
+            void runGuardedCancel(
+              attemptKey,
+              cancellingRef.current,
+              setCancelPending,
+              () => onCancel(s.id),
+              (err) => toast((err instanceof Error ? err.message : undefined) || t("core:error.generic")),
+            )
           }}
         >
           <SquareIcon className="size-3" />
-          {cancelling[s.id] ? t("core:subtask.cancelling") : t("core:subtask.cancel")}
+          {cancelling[attemptKey] ? t("core:subtask.cancelling") : t("core:subtask.cancel")}
         </Button>
       ) : undefined,
       attrs: {
@@ -207,7 +220,7 @@ export function SessionSubtasks({
         attempts={attempts}
         labels={labels}
         selected={selectedId}
-        onSelect={onSelect ? (a) => onSelect(a.id) : undefined}
+        onSelect={onSelect ? (a) => onSelect(subtaskIdByKey.get(a.id) ?? a.id) : undefined}
         footer={foldFooter}
       />
     </div>

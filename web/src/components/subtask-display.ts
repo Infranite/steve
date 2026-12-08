@@ -115,17 +115,20 @@ export function hasReportedSubtaskUsage(usage: SubtaskUsageFields | null | undef
     usage.cache_write != null ||
     usage.reasoning != null ||
     usage.total_tokens != null ||
-    !!usage.cost?.decimal
+    !!usage.cost?.decimal.trim()
   )
 }
 
 function formatReportedCost(cost: { decimal: string; currency: string }): string {
-  const numeric = Number(cost.decimal)
-  if (!Number.isFinite(numeric)) return `${cost.currency} ${cost.decimal}`.trim()
-  if (cost.currency.toUpperCase() === "USD") {
+  const decimal = cost.decimal.trim()
+  if (!decimal) return ""
+  const currency = cost.currency.trim()
+  const numeric = Number(decimal)
+  if (!Number.isFinite(numeric)) return `${currency} ${decimal}`.trim()
+  if (currency.toUpperCase() === "USD") {
     return `$${numeric < 0.01 && numeric > 0 ? numeric.toFixed(4) : numeric.toFixed(2)}`
   }
-  return `${cost.currency} ${cost.decimal}`.trim()
+  return `${currency} ${decimal}`.trim()
 }
 
 export function formatSubtaskUsageItems(usage: SubtaskUsageFields | null | undefined): SubtaskUsageItem[] {
@@ -141,6 +144,27 @@ export function formatSubtaskUsageItems(usage: SubtaskUsageFields | null | undef
   if (usage.reasoning != null && usage.reasoning > 0) {
     items.push({ kind: "reasoningTokens", n: formatCompactTokenCount(usage.reasoning) })
   }
-  if (usage.cost?.decimal) items.push({ kind: "cost", text: formatReportedCost(usage.cost) })
+  if (usage.cost?.decimal.trim()) items.push({ kind: "cost", text: formatReportedCost(usage.cost) })
   return items
+}
+
+/** Run a per-subtask cancel callback with re-entrancy guard, catching both sync throws and async rejections. */
+export async function runGuardedCancel(
+  key: string,
+  inFlight: Set<string>,
+  setPending: (key: string, active: boolean) => void,
+  action: () => void | Promise<void>,
+  onError: (err: unknown) => void,
+): Promise<void> {
+  if (inFlight.has(key)) return
+  inFlight.add(key)
+  setPending(key, true)
+  try {
+    await action()
+  } catch (err) {
+    onError(err)
+  } finally {
+    inFlight.delete(key)
+    setPending(key, false)
+  }
 }

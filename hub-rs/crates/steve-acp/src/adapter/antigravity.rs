@@ -334,10 +334,18 @@ impl AntigravityAdapter {
         let exit_code = extract_exit_code(fact, header);
         let is_sync_exit = exit_code.is_some();
         let raw_indicates_bg = header.is_some_and(indicates_background_task);
-        let task_id = extract_task_id(fact, header);
+        let structured_task_id = extract_structured_task_id(fact);
+        let task_id = structured_task_id
+            .clone()
+            .or_else(|| extract_header_task_id(header));
         let key = format!("bg:{raw_id}");
         let already_tracked = ctx.state.subtasks.contains_key(&key);
-        if fact.phase == ToolPhase::Succeeded && is_sync_exit && !is_daemon && !already_tracked {
+        if (fact.phase == ToolPhase::Succeeded
+            || (fact.phase == ToolPhase::Failed && structured_task_id.is_none()))
+            && is_sync_exit
+            && !is_daemon
+            && !already_tracked
+        {
             return vec![];
         }
         let output_indicates_bg = raw_indicates_bg && !(is_sync_exit && !is_daemon);
@@ -377,7 +385,11 @@ impl AntigravityAdapter {
                 }
                 v.status = match fact.phase {
                     ToolPhase::Pending | ToolPhase::Running => SubtaskStatus::Running,
-                    ToolPhase::Succeeded if is_daemon || output_indicates_bg => {
+                    ToolPhase::Succeeded
+                        if is_daemon
+                            || output_indicates_bg
+                            || (task_id.is_some() && !is_sync_exit) =>
+                    {
                         SubtaskStatus::Running
                     }
                     ToolPhase::Succeeded if exit_code.is_some_and(|c| c != 0) => {
@@ -451,7 +463,13 @@ impl AntigravityAdapter {
                 };
                 let header = split_command_output(out).0;
                 let lower = header.to_ascii_lowercase();
-                let next_status = if lower.contains("exited with code 0")
+                let exit_code = extract_exit_code(fact, Some(header));
+                let existing_active = ctx
+                    .state
+                    .subtasks
+                    .get(&key)
+                    .is_some_and(|t| !crate::adapter::is_terminal(t.view.status));
+                let next_status = if exit_code == Some(0)
                     || lower.contains("completed")
                     || lower.contains("finished successfully")
                     || lower.contains("status: done")
@@ -462,12 +480,13 @@ impl AntigravityAdapter {
                     || lower.contains("canceled")
                 {
                     Some(SubtaskStatus::Cancelled)
-                } else if lower.contains("exited with code")
+                } else if exit_code.is_some_and(|c| c != 0)
+                    || lower.contains("exited with code")
                     || lower.contains("status: failed")
                     || lower.contains("failed")
                 {
                     Some(SubtaskStatus::Failed)
-                } else if already_tracked || lower.contains("status: running") {
+                } else if existing_active || lower.contains("status: running") {
                     Some(SubtaskStatus::Running)
                 } else {
                     None
@@ -569,12 +588,13 @@ impl AntigravityAdapter {
             .filter(|s| !s.is_empty())
             .unwrap_or("Workflow");
         let output = tool_text_output(fact);
-        let task_id = extract_task_id(fact, output.as_deref());
+        let header = output.as_deref().map(|o| split_command_output(o).0);
+        let task_id = extract_task_id(fact, header);
         let wait_ms = input
             .get("WaitMsBeforeAsync")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let output_indicates_bg = output.as_deref().is_some_and(indicates_background_task);
+        let output_indicates_bg = header.is_some_and(indicates_background_task);
         let async_workflow_launch = output_indicates_bg || (wait_ms == 0 && output.is_none());
         let subtask = ctx.state.upsert(
             &key,
@@ -675,18 +695,24 @@ impl AntigravityAdapter {
 /// as adapter metadata.
 fn split_command_output(output: &str) -> (&str, &str) {
     let lower = output.to_ascii_lowercase();
-    for marker in ["command output:", "log output:"] {
-        let mut start = 0;
-        while let Some(rel) = lower[start..].find(marker) {
-            let idx = start + rel;
-            let at_line_start = idx == 0 || matches!(output.as_bytes()[idx - 1], b'\n' | b'\r');
-            if at_line_start {
-                return (&output[..idx], &output[idx + marker.len()..]);
+    ["command output:", "log output:"]
+        .into_iter()
+        .filter_map(|marker| {
+            let mut start = 0;
+            while let Some(rel) = lower[start..].find(marker) {
+                let idx = start + rel;
+                let at_line_start = idx == 0 || matches!(output.as_bytes()[idx - 1], b'\n' | b'\r');
+                if at_line_start {
+                    return Some((idx, marker.len()));
+                }
+                start = idx + marker.len();
             }
-            start = idx + marker.len();
-        }
-    }
-    (output, "")
+            None
+        })
+        .min_by_key(|&(idx, _)| idx)
+        .map_or((output, ""), |(idx, len)| {
+            (&output[..idx], &output[idx + len..])
+        })
 }
 
 fn extract_exit_code(fact: &ToolFact, header: Option<&str>) -> Option<i64> {
@@ -774,20 +800,27 @@ fn extract_conversation_id(fact: &ToolFact, output: Option<&str>) -> Option<Stri
     })
 }
 
-fn extract_task_id(fact: &ToolFact, header: Option<&str>) -> Option<String> {
-    if let Some(obj) = fact.raw.get("rawOutput").and_then(Value::as_object) {
-        for key in ["taskId", "task_id", "TaskId", "workflowId", "workflow_id"] {
-            if let Some(id) = obj
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(id.to_string());
-            }
+fn extract_structured_task_id(fact: &ToolFact) -> Option<String> {
+    let obj = fact.raw.get("rawOutput").and_then(Value::as_object)?;
+    for key in ["taskId", "task_id", "TaskId", "workflowId", "workflow_id"] {
+        if let Some(id) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
         }
     }
+    None
+}
+
+fn extract_header_task_id(header: Option<&str>) -> Option<String> {
     header.and_then(|text| extract_labelled_token(text, &["task id:", "taskid:", "task_id:"]))
+}
+
+fn extract_task_id(fact: &ToolFact, header: Option<&str>) -> Option<String> {
+    extract_structured_task_id(fact).or_else(|| extract_header_task_id(header))
 }
 
 fn extract_labelled_token(text: &str, labels: &[&str]) -> Option<String> {

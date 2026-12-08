@@ -1445,6 +1445,207 @@ fn claude_cross_turn_rfd_subagent_update_preserves_title_and_duration() {
     assert_eq!(preserved.duration_ms, Some(3410));
 }
 
+#[test]
+fn antigravity_r2_marker_order_seeded_terminal_structured_task_id_and_workflow_header() {
+    // 1. split_command_output picks the earliest line-start marker: echoed `Command output:` inside
+    // `Log output:` body must not expose earlier log lines (`exited with code 0`) as metadata header.
+    let mut norm = Normalizer::new("/tmp/repo", "agy-r2-1", meter())
+        .for_harness("antigravity")
+        .root_session("agy-r2");
+    let log_first = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-log-first",
+            "name": "manage_task",
+            "kind": "other",
+            "title": "Run manage_task",
+            "status": "completed",
+            "rawInput": { "Action": "status", "TaskId": "task-log-1" },
+            "rawOutput": "Status: running\nLog output:\nChild exited with code 0\nCommand output:\nstill streaming"
+        }),
+    );
+    assert!(
+        log_first.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Running
+        )),
+        "Log output: before echoed Command output: must keep Status: running, got {log_first:?}"
+    );
+
+    // 2. `exited with code 01` must map to Failed, never Done via substring `exited with code 0`.
+    let code_01 = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-code-01",
+            "name": "manage_task",
+            "kind": "other",
+            "title": "Run manage_task",
+            "status": "completed",
+            "rawInput": { "Action": "status", "TaskId": "task-log-1" },
+            "rawOutput": "Task exited with code 01.\nLog output:\nok"
+        }),
+    );
+    assert!(
+        code_01.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Failed
+        )),
+        "exited with code 01 must settle to Failed, got {code_01:?}"
+    );
+
+    // 3. Seeded cross-turn terminal subtask must NOT regress to Running on unknown headers
+    // (`Task expired`, `Task not found`, `Status: idle`), only on explicit `Status: running`.
+    let exported = norm.export_subtasks();
+    let mut turn2 = Normalizer::new("/tmp/repo", "agy-r2-2", meter())
+        .for_harness("antigravity")
+        .root_session("agy-r2")
+        .seed_subtasks(&exported);
+    for (call_id_str, raw_output) in [
+        ("call-exp", "Task expired"),
+        ("call-nf", "Task not found"),
+        ("call-idle", "Status: idle"),
+    ] {
+        let facts = turn2.update_for_session(
+            Some("agy-r2"),
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id_str,
+                "name": "manage_task",
+                "kind": "other",
+                "title": "Run manage_task",
+                "status": "completed",
+                "rawInput": { "Action": "status", "TaskId": "task-log-1" },
+                "rawOutput": raw_output
+            }),
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|f| !matches!(f, Fact::Event(EventBody::SubtaskChanged { .. }))),
+            "unknown status header {raw_output:?} must not downgrade terminal seeded task: {facts:?}"
+        );
+    }
+    let resumed = turn2.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-resume",
+            "name": "manage_task",
+            "kind": "other",
+            "title": "Run manage_task",
+            "status": "completed",
+            "rawInput": { "Action": "status", "TaskId": "task-log-1" },
+            "rawOutput": "Status: running"
+        }),
+    );
+    assert!(
+        resumed.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Running
+        )),
+        "explicit Status: running must still update seeded task, got {resumed:?}"
+    );
+
+    // 4. Pure structured rawOutput `{ "taskId": "bg-struct-1" }` (no exit_code, no text phrase)
+    // launches as Running, not Done.
+    let struct_bg = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-struct-bg",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "Run build",
+            "status": "completed",
+            "rawInput": { "CommandLine": "make build", "WaitMsBeforeAsync": 5000, "toolSummary": "Build" },
+            "rawOutput": { "taskId": "bg-struct-1" }
+        }),
+    );
+    assert!(
+        struct_bg.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Running
+                    && subtask.external_id.as_deref() == Some("bg-struct-1")
+        )),
+        "structured taskId without exit_code must be Running, got {struct_bg:?}"
+    );
+
+    // 5. Failed synchronous run_command without structured taskId must not synthesize a ghost task
+    // even when output lacks `Command output:` header and echoes `task id:`.
+    let failed_sync = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-failed-sync",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "Check script",
+            "status": "failed",
+            "rawInput": { "CommandLine": "grep task_id foo.log", "WaitMsBeforeAsync": 5000 },
+            "rawOutput": "Command exited with code 1\nError reading task id: ghost-123"
+        }),
+    );
+    assert!(
+        failed_sync
+            .iter()
+            .all(|f| !matches!(f, Fact::Event(EventBody::SubtaskChanged { .. }))),
+        "failed sync exit without structured taskId must not synthesize ghost subtask: {failed_sync:?}"
+    );
+
+    // Failed run_command WITH structured taskId still records a Failed background subtask.
+    let failed_struct = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-failed-struct",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "Start worker",
+            "status": "failed",
+            "rawInput": { "CommandLine": "worker --bg", "WaitMsBeforeAsync": 5000 },
+            "rawOutput": { "taskId": "bg-fail-1", "exit_code": 1 }
+        }),
+    );
+    assert!(
+        failed_struct.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Failed
+                    && subtask.external_id.as_deref() == Some("bg-fail-1")
+        )),
+        "failed command with structured taskId must record Failed subtask, got {failed_struct:?}"
+    );
+
+    // 6. observe_workflow slices header via split_command_output so echoed body markers stay ignored.
+    let wf_sync = norm.update_for_session(
+        Some("agy-r2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-wf-sync",
+            "name": "run_workflow",
+            "kind": "other",
+            "title": "Run workflow",
+            "status": "completed",
+            "rawInput": { "Description": "Audit files", "WaitMsBeforeAsync": 5000 },
+            "rawOutput": "Workflow completed.\nCommand output:\nrunning in the background\ntask id: fake-wf-id"
+        }),
+    );
+    assert!(
+        wf_sync.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == SubtaskStatus::Done && subtask.external_id.is_none()
+        )),
+        "observe_workflow must ignore background phrases echoed after Command output:, got {wf_sync:?}"
+    );
+}
+
 /// Live local-machine smoke probe (never fails when CLIs are absent; skips unauthenticated harnesses).
 /// Uses isolated temporary directories only and never touches `~/.steve*`.
 #[tokio::test]

@@ -517,13 +517,16 @@ struct StoredSubtask {
     usage: Option<SessionSubtaskUsage>,
 }
 
-fn non_empty_usage(u: SessionSubtaskUsage) -> Option<SessionSubtaskUsage> {
+fn non_empty_usage(mut u: SessionSubtaskUsage) -> Option<SessionSubtaskUsage> {
+    u.cost = u.cost.filter(|c| !c.decimal.trim().is_empty());
     let has_any = u.input.is_some()
         || u.output.is_some()
         || u.cache_read.is_some()
         || u.cache_write.is_some()
         || u.reasoning.is_some()
         || u.total_tokens.is_some()
+        || u.context_used.is_some()
+        || u.context_limit.is_some()
         || u.cost.is_some();
     has_any.then_some(u)
 }
@@ -532,7 +535,10 @@ fn merge_subtask_usage(
     prev: Option<SessionSubtaskUsage>,
     next: Option<SessionSubtaskUsage>,
 ) -> Option<SessionSubtaskUsage> {
-    match (prev, next) {
+    match (
+        prev.and_then(non_empty_usage),
+        next.and_then(non_empty_usage),
+    ) {
         (None, n) => n,
         (p, None) => p,
         (Some(p), Some(n)) => non_empty_usage(SessionSubtaskUsage {
@@ -549,13 +555,14 @@ fn merge_subtask_usage(
     }
 }
 
-/// Batch read-only summary of persisted session-layer subtasks per session id (zero writes).
+/// Batch read-only summary of persisted session-layer subtasks per session id within `ws` (zero writes).
 ///
 /// Reduces chronological `kind = 'subtask'` events to each subtask's latest snapshot while
 /// retaining first-observed `started_at`, latest `updated_at`, and explicitly reported
 /// `UsageScope::Subtask` metrics without estimating missing usage.
 pub fn session_subtasks_summaries(
     r: &mut impl Read,
+    ws: &str,
     session_ids: &[String],
 ) -> Result<HashMap<String, Vec<SessionSubtaskSummary>>> {
     let mut seen = HashSet::new();
@@ -571,12 +578,19 @@ pub fn session_subtasks_summaries(
     let id_array = r.db().dialect().text_array(&unique_ids)?;
     let rows: Vec<(String, i64, String)> = r.all(
         Query::select()
-            .columns(["session_id", "ts", "data"])
+            .column(("events", "session_id"))
+            .column(("events", "ts"))
+            .column(("events", "data"))
             .from("events")
-            .and_where(Expr::col("kind").eq("subtask"))
-            .and_where(Expr::col("session_id").in_subquery(id_array))
-            .order_by("session_id", Order::Asc)
-            .order_by("seq", Order::Asc),
+            .inner_join(
+                "sessions",
+                Expr::col(("sessions", "id")).equals(("events", "session_id")),
+            )
+            .and_where(Expr::col(("sessions", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("events", "kind")).eq("subtask"))
+            .and_where(Expr::col(("events", "session_id")).in_subquery(id_array))
+            .order_by(("events", "session_id"), Order::Asc)
+            .order_by(("events", "seq"), Order::Asc),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
 
@@ -742,7 +756,7 @@ pub fn workflow_child_summaries(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let sess_ids: Vec<String> = sess_rows.iter().map(|(sid, _, _)| sid.clone()).collect();
-    let mut subtasks_by_sess = session_subtasks_summaries(r, &sess_ids)?;
+    let mut subtasks_by_sess = session_subtasks_summaries(r, ws, &sess_ids)?;
     let mut sessions_by_item: HashMap<String, Vec<ItemWorkflowChildSession>> = HashMap::new();
     for (session_id, item_id, status) in sess_rows {
         if let Some(subtasks) = subtasks_by_sess.remove(&session_id)

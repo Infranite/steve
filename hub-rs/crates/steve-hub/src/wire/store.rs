@@ -774,10 +774,11 @@ impl StoreBackend {
     /// Batch read-only summary of persisted session-layer subtasks per session id (zero writes).
     pub fn session_subtasks_summaries(
         &self,
+        ws: &str,
         ids: &[String],
     ) -> BResult<HashMap<String, Vec<steve_types::SessionSubtaskSummary>>> {
         self.0
-            .read(|r| steve_store::item_repo::session_subtasks_summaries(r, ids))
+            .read(|r| steve_store::item_repo::session_subtasks_summaries(r, ws, ids))
             .map_err(err)
     }
     pub fn deps_of(&self, item: &str) -> BResult<Vec<String>> {

@@ -1,7 +1,7 @@
 /* Unified view for subagents, background tasks and harness-native workflows inside a session turn.
  * Renders only what the harness adapter actually reported — unknown usage stays omitted, and Cancel
  * is shown only when the adapter advertises per-subtask cancellation (`can_cancel`). */
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { BotIcon, ChevronDownIcon, ChevronUpIcon, SquareIcon, TerminalIcon, WorkflowIcon } from "lucide-react"
 import { api, type RSubtaskOrigin, type RSubtaskUsage, type RSubtaskView } from "@/api"
@@ -10,6 +10,7 @@ import { Markdown } from "@/components/markdown"
 import {
   COMPLETED_SUBTASKS_VISIBLE_MAX,
   partitionFoldableSubtasks,
+  runGuardedCancel,
   SUBTASK_STATUS_DOT,
   toAttemptStatus,
   toSubtaskDotTone,
@@ -78,22 +79,28 @@ export function SubtaskList({
   const [selected, setSelected] = useState<string | null>(() => defaultOpenId)
   const [expanded, setExpanded] = useState(false)
   const [cancelling, setCancelling] = useState<Record<string, boolean>>({})
+  const cancellingRef = useRef(new Set<string>())
 
   const { visible, hiddenCount, totalFoldable } = useMemo(
     () => partitionFoldableSubtasks(entries, (e) => e.subtask.status, expanded, COMPLETED_SUBTASKS_VISIBLE_MAX),
     [entries, expanded],
   )
 
-  const handleCancel = async (subtaskId: string) => {
-    setCancelling((m) => ({ ...m, [subtaskId]: true }))
-    try {
-      await api.cancelSubtask(sessionId, subtaskId)
-    } catch (err) {
-      toast((err as Error).message || t("core:error.generic"))
-    } finally {
-      setCancelling((m) => { const next = { ...m }; delete next[subtaskId]; return next })
-    }
-  }
+  const handleCancel = (subtaskId: string) =>
+    runGuardedCancel(
+      subtaskId,
+      cancellingRef.current,
+      (key, active) => {
+        setCancelling((m) => {
+          if (active) return { ...m, [key]: true }
+          const next = { ...m }
+          delete next[key]
+          return next
+        })
+      },
+      async () => { await api.cancelSubtask(sessionId, subtaskId) },
+      (err) => toast((err instanceof Error ? err.message : undefined) || t("core:error.generic")),
+    )
 
   const labels: Partial<PacLabels> = useMemo(() => ({
     working: t("core:subtask.status.running"),
@@ -123,7 +130,7 @@ export function SubtaskList({
       ? s.duration_ms
       : active && entry.started
         ? Math.max(0, now - entry.started)
-        : entry.started && entry.ended && entry.ended >= entry.started
+        : entry.started && entry.ended && entry.ended > entry.started
           ? entry.ended - entry.started
           : undefined
     const durText = durMs != null ? fmtTime(durMs) : ""
