@@ -129,6 +129,9 @@ impl Core {
                 .cloned()
                 .collect();
 
+            let mut tx = self.tx();
+            let item = tx.own_task(ws, id)?;
+
             let is_fail_closing = item.phase == CLOSING
                 && item
                     .closing
@@ -177,16 +180,15 @@ impl Core {
                 let prev_closed_reason = item.closed_reason.clone();
                 let prev_archived = item.archived;
 
-                let reopened = self.tx().start_new_cycle(id, actor, None)?;
-                let _ = self.tx().ensure_cwd(id);
-                let disp_id = self.forward_slot(id, text, files, mid, &slot)?;
+                let reopened = tx.start_new_cycle(id, actor, None)?;
+                let _ = tx.ensure_cwd(id);
 
                 let reopen_reason = steve_i18n::t!(
                     "core.relation.reopen_from_cycle",
                     prev = prev_cycle,
                     next = reopened.cycle
                 );
-                self.tx().attach_routing_relation(
+                let _ = tx.attach_routing_relation(
                     ws,
                     id,
                     id,
@@ -199,7 +201,8 @@ impl Core {
                         "origin_message_id": mid,
                     })),
                 )?;
-                self.apply_item_relations(ws, id, extra_relations, actor);
+                let added_relations = tx.apply_item_relations(ws, id, extra_relations, actor);
+                let disp_id = tx.forward_slot(id, text, files, mid, &slot)?;
 
                 cycle_reopens.push(ThreadCycleReopen {
                     item_id: id.into(),
@@ -215,7 +218,7 @@ impl Core {
                     summary: summary.clone(),
                     truncated,
                     state: ThreadCycleReopenState::Active,
-                    extra_relations: item_extra_relations,
+                    extra_relations: added_relations,
                 });
                 ack_lines.push(steve_i18n::t!(
                     "core.thread.reopened_cycle",
@@ -228,8 +231,8 @@ impl Core {
                 record_route_metric(ref_source, ThreadRouteDelivery::SupplementNewCycle);
                 primary_delivery.get_or_insert(ThreadRouteDelivery::SupplementNewCycle);
             } else {
-                let disp_id = self.forward_slot(id, text, files, mid, &slot)?;
-                self.apply_item_relations(ws, id, extra_relations, actor);
+                let _ = tx.apply_item_relations(ws, id, extra_relations, actor);
+                let disp_id = tx.forward_slot(id, text, files, mid, &slot)?;
                 supplement_summaries.push(ThreadSupplementSummary {
                     item_id: id.into(),
                     item_title: item.title.clone(),
@@ -358,7 +361,10 @@ impl Core {
                         CoreError::Status(400, steve_i18n::t!("core.thread.route_action_no_reopen"))
                     })?;
                 if reopens[pos].state == ThreadCycleReopenState::Undone {
-                    return Err(CoreError::Status(409, "already".into()));
+                    return Err(CoreError::Status(
+                        409,
+                        steve_i18n::t!("core.thread.route_action_already"),
+                    ));
                 }
                 let reopen = reopens[pos].clone();
                 let origin_mid = msg
@@ -367,23 +373,6 @@ impl Core {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| msg.id.clone());
-
-                let item = self.tx().own_task(ws, item_id)?;
-                let has_cycle_progress = self
-                    .store()
-                    .store()
-                    .read(|r| steve_store::has_cycle_progress_in(r, item_id, reopen.new_cycle))?;
-                if item.cycle != reopen.new_cycle
-                    || item.phase == CLOSED
-                    || item.phase == CLOSING
-                    || item.delivery_revision > 0
-                    || has_cycle_progress
-                {
-                    return Err(CoreError::Status(
-                        409,
-                        steve_i18n::t!("core.thread.undo_reopen_progressed", id = item_id),
-                    ));
-                }
 
                 let lw = steve_store::LifecycleWrite {
                     phase: CLOSED,
@@ -395,16 +384,19 @@ impl Core {
                     closed_at: reopen.prev_closed_at,
                     closed_reason: reopen.prev_closed_reason.clone(),
                 };
-                self.tx().undo_cycle_reopen_in(
-                    ws,
-                    item_id,
-                    &lw,
-                    reopen.prev_archived,
-                    reopen.new_cycle,
-                    &origin_mid,
-                    &reopen.extra_relations,
-                    actor,
-                )?;
+                {
+                    let mut tx = self.tx();
+                    tx.undo_cycle_reopen_in(
+                        ws,
+                        item_id,
+                        &lw,
+                        reopen.prev_archived,
+                        reopen.new_cycle,
+                        &origin_mid,
+                        &reopen.extra_relations,
+                        actor,
+                    )?;
+                }
 
                 reopens[pos].state = ThreadCycleReopenState::Undone;
                 self.store()
@@ -435,7 +427,10 @@ impl Core {
                         )
                     })?;
                 if routes[pos].state != ThreadCancelledChoice::Open {
-                    return Err(CoreError::Status(409, "already".into()));
+                    return Err(CoreError::Status(
+                        409,
+                        steve_i18n::t!("core.thread.route_action_already"),
+                    ));
                 }
                 let origin_mid = routes[pos].origin_message_id.clone();
                 let om = self
@@ -449,45 +444,44 @@ impl Core {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-
-                let item = self.tx().own_task(ws, item_id)?;
-                if item.phase == CLOSING {
-                    return Err(CoreError::Status(
-                        409,
-                        steve_i18n::t!("core.thread.item_closing_wait", id = item_id),
-                    ));
-                }
                 let extra_rels = decode_extra_relations(&routes[pos].extra_relations);
-
                 let slot = format!("cancelled_reopen:{item_id}");
-                if item.phase == CLOSED {
-                    let prev_cycle = item.cycle;
-                    let reopened = self.tx().start_new_cycle(item_id, actor, None)?;
-                    let _ = self.tx().ensure_cwd(item_id);
-                    let _ = self.forward_slot(item_id, &om.text, &files, &om.id, &slot)?;
-                    let reason = steve_i18n::t!(
-                        "core.relation.reopen_from_cycle",
-                        prev = prev_cycle,
-                        next = reopened.cycle
-                    );
-                    self.tx().attach_routing_relation(
-                        ws,
-                        item_id,
-                        item_id,
-                        ItemRelationKind::From,
-                        &reason,
-                        "structured",
-                        Some(json!({
-                            "prev_cycle": prev_cycle,
-                            "new_cycle": reopened.cycle,
-                            "origin_message_id": om.id,
-                        })),
-                    )?;
-                } else {
-                    let _ = self.forward_slot(item_id, &om.text, &files, &om.id, &slot)?;
-                }
-                if !extra_rels.is_empty() {
-                    self.apply_item_relations(ws, item_id, &extra_rels, actor);
+                {
+                    let mut tx = self.tx();
+                    let item = tx.own_task(ws, item_id)?;
+                    if item.phase == CLOSING {
+                        return Err(CoreError::Status(
+                            409,
+                            steve_i18n::t!("core.thread.item_closing_wait", id = item_id),
+                        ));
+                    }
+                    if item.phase == CLOSED {
+                        let prev_cycle = item.cycle;
+                        let reopened = tx.start_new_cycle(item_id, actor, None)?;
+                        let _ = tx.ensure_cwd(item_id);
+                        let reason = steve_i18n::t!(
+                            "core.relation.reopen_from_cycle",
+                            prev = prev_cycle,
+                            next = reopened.cycle
+                        );
+                        let _ = tx.attach_routing_relation(
+                            ws,
+                            item_id,
+                            item_id,
+                            ItemRelationKind::From,
+                            &reason,
+                            "structured",
+                            Some(json!({
+                                "prev_cycle": prev_cycle,
+                                "new_cycle": reopened.cycle,
+                                "origin_message_id": om.id,
+                            })),
+                        )?;
+                    }
+                    if !extra_rels.is_empty() {
+                        let _ = tx.apply_item_relations(ws, item_id, &extra_rels, actor);
+                    }
+                    let _ = tx.forward_slot(item_id, &om.text, &files, &om.id, &slot)?;
                 }
 
                 routes[pos].state = ThreadCancelledChoice::Reopened;
@@ -520,7 +514,10 @@ impl Core {
                         )
                     })?;
                 if routes[pos].state != ThreadCancelledChoice::Open {
-                    return Err(CoreError::Status(409, "already".into()));
+                    return Err(CoreError::Status(
+                        409,
+                        steve_i18n::t!("core.thread.route_action_already"),
+                    ));
                 }
                 let origin_mid = routes[pos].origin_message_id.clone();
                 let om = self
@@ -625,7 +622,53 @@ impl crate::Tx<'_> {
         actor: &str,
     ) -> Result<()> {
         let db = self.db().clone();
-        db.store().write(|w| {
+        let undone_sessions = db.store().write::<_, CoreError>(|w| {
+            let item = steve_store::item_get_in(w, item_id)?
+                .filter(|i| i.workspace_id == ws && i.kind == "task")
+                .ok_or_else(not_found)?;
+            let has_cycle_progress = steve_store::has_cycle_progress_in(w, item_id, new_cycle)?;
+            if item.cycle != new_cycle
+                || item.phase == CLOSED
+                || item.phase == CLOSING
+                || item.delivery_revision > 0
+                || has_cycle_progress
+            {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.thread.undo_reopen_progressed", id = item_id),
+                ));
+            }
+            for rel in extra_relations {
+                if rel.kind == ItemRelationKind::Blocks {
+                    let _ = steve_store::dep_remove_in(w, item_id, rel.item_id.as_str())?;
+                } else {
+                    let _ = steve_store::remove_link_in(
+                        w,
+                        ws,
+                        item_id,
+                        rel.item_id.as_str(),
+                        rel.kind,
+                    )?;
+                }
+            }
+            let _ = steve_store::remove_cycle_reopen_from_in(w, ws, item_id, new_cycle)?;
+            let _ = steve_store::delete_dependency_waits_from_cycle_in(w, item_id, new_cycle)?;
+            let _ = thread::take_forwarded(w, item_id)?;
+            let _ = steve_store::delete_deferred_openings_in(w, item_id, new_cycle)?;
+
+            // Match `item_dependencies_completion_gate` so an unrelated unfinished prerequisite
+            // added during the reopened cycle yields a clean 409 (and rolls back above cleanup)
+            // instead of aborting the statement as 500.
+            let gated_completion = lw.phase == CLOSED
+                && lw.outcome.as_deref() == Some("completed")
+                && lw.acceptance.as_deref() != Some("owner");
+            if gated_completion && steve_store::has_open_deps_in(w, item_id)? {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.thread.undo_reopen_progressed", id = item_id),
+                ));
+            }
+
             steve_store::lifecycle_write_in(w, item_id, lw)?;
             if prev_archived {
                 steve_store::item_set_archived_in(w, item_id, true)?;
@@ -648,26 +691,13 @@ impl crate::Tx<'_> {
                 &format!("ref:{item_id}"),
                 ts,
             )?;
-            Ok::<_, steve_store::StoreError>(())
+            let sessions = steve_store::retire_undone_cycle_sessions_in(w, item_id, new_cycle)?;
+            Ok(sessions)
         })?;
-        for s in db.sessions_of_item(item_id)? {
-            if s.cycle >= new_cycle {
-                if s.status != "ended" {
-                    self.end_and_release(&s.id)?;
-                }
-                db.store()
-                    .write(|w| steve_store::discard_queue_in(w, &s.id))?;
-            }
-        }
-        db.item_relations()
-            .remove_cycle_reopen_from(ws, item_id, new_cycle)?;
-        for rel in extra_relations {
-            if rel.kind == ItemRelationKind::Blocks {
-                let _ = db.dep_remove(item_id, rel.item_id.as_str());
-            } else {
-                let _ =
-                    db.item_relations()
-                        .remove_link(ws, item_id, rel.item_id.as_str(), rel.kind);
+        self.c.cancel_inflight_dispatch(item_id);
+        for (sid, active) in undone_sessions {
+            if active {
+                self.end_and_release(&sid)?;
             }
         }
         let tl_text = steve_i18n::t!("core.thread.undo_reopen_timeline", cycle = new_cycle);

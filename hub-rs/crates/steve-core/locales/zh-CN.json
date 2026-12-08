@@ -394,6 +394,7 @@
   "core.thread.researcher_unavailable": "（研究无法执行：当前未挂载本机 Node 研究能力，请检查本机 Node 状态后重试）",
   "core.thread.researcher_unavailable_guest": "（当前暂时无法执行深入研究，请稍后再试）",
   "core.thread.resume_missing": "恢复回合不存在",
+  "core.thread.route_action_already": "这个路由操作已经处理过了。",
   "core.thread.route_action_no_cancelled": "这条回复里没有对应的已取消事项卡片。",
   "core.thread.route_action_no_reopen": "这条回复里没有可撤销的开新一轮记录。",
   "core.thread.route_failed": "（消息判断失败，请稍后重试或检查当前路由模型配置）",

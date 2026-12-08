@@ -12,7 +12,7 @@ use steve_store::{StoreError, Views};
 
 use super::{
     ApiResult, AppState, Ctx, Noun, blocking, check_file_ids, check_len, json_body, objs, ok,
-    ok_true, own, sess_out, str_of,
+    ok_true, own, sess_out,
 };
 use crate::error::ApiError;
 use crate::wire::store::Obj;
@@ -378,20 +378,43 @@ pub async fn link(
     own_session(&st, &c.ws, &id).await?;
     let req: LinkBody = json_body(&b)?;
     st.write(move |r| {
-        let i = own(r.item_get(&req.item)?, &c.ws, Noun::Item)?;
-        if i.get("phase").and_then(Value::as_str) == Some("closed") {
-            return Err(ApiError::Json(
-                409,
-                steve_i18n::t!("hub.item_gate.item_closed"),
-            ));
-        }
-        let iid = str_of(&i, "id");
-        let item_cycle = i.get("cycle").and_then(Value::as_i64).unwrap_or(1);
-        let mut p = Obj::new();
-        p.insert("item_id".into(), json!(iid));
-        p.insert("cycle".into(), json!(item_cycle));
-        p.insert("no".into(), json!(r.sessions_of_item(&iid)?.len() + 1));
-        r.session_patch(&id, &p)?;
+        let iid =
+            r.raw_store()
+                .write::<_, ApiError>(|w| {
+                    match steve_store::link_session_to_item_in(w, &c.ws, &id, &req.item)? {
+                        Ok(iid) => Ok(iid),
+                        Err(steve_store::SessionLinkRefusal::SessionNotFound) => {
+                            Err(ApiError::not_found(Noun::Session.missing()))
+                        }
+                        Err(steve_store::SessionLinkRefusal::ItemNotFound) => {
+                            Err(ApiError::not_found(Noun::Item.missing()))
+                        }
+                        Err(steve_store::SessionLinkRefusal::AlreadyBound) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_already_bound"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::Ended) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_ended"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::Readonly) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.imported_readonly"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemNotTask) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_item_not_task"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemClosed) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.item_gate.item_closed"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemClosing) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.item_gate.item_closing"),
+                        )),
+                    }
+                })?;
         super::items::add_coded_timeline(
             r,
             &iid,

@@ -205,9 +205,10 @@ impl Tx<'_> {
         text: &str,
         at: i64,
     ) -> Result<Option<String>> {
+        let current = self.item(&i.id)?;
         let Some(s) = self.db().session(sid)?.filter(|s| s.status != "ended") else {
             self.diagnostic_item(
-                i,
+                &current,
                 "takeover.evaluated",
                 "session_unavailable",
                 true,
@@ -215,6 +216,17 @@ impl Tx<'_> {
             );
             return Ok(Some(why.into()));
         };
+        if s.item_id.as_deref() != Some(current.id.as_str()) || s.cycle != current.cycle {
+            self.diagnostic_session(
+                &s.id,
+                None,
+                "takeover.evaluated",
+                "stale_cycle",
+                true,
+                Default::default(),
+            );
+            return Ok(None);
+        }
         /* the stop was answered already: a turn runs or a message waits for the session */
         if self.busy(&s.id) || !self.db().queued(&s.id)?.is_empty() {
             self.diagnostic_session(
@@ -229,7 +241,7 @@ impl Tx<'_> {
         }
         /* looked at again right before a continue is spent: the stop may be old news (a probe
          * that came back late, a unit that started meanwhile), and a waiting item is not continued */
-        if self.turn_has_wait_at(&self.item(&i.id)?, false, at)? {
+        if self.turn_has_wait_at(&current, false, at)? {
             self.diagnostic_session(
                 &s.id,
                 None,

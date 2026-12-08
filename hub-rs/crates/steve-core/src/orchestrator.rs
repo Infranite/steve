@@ -5089,6 +5089,20 @@ impl Tx<'_> {
             (m == Mark::Approval && (end.is_none() || self.runs_now(turn.as_ref(), end.as_ref())))
                 .then_some(m)
         });
+        let Some(item) = self.db().item(item_id)? else {
+            return Ok(());
+        };
+        if session.cycle != item.cycle {
+            self.diagnostic_session(
+                &session.id,
+                t.attempt.as_deref(),
+                "turn.end_evaluated",
+                "stale_cycle",
+                true,
+                Default::default(),
+            );
+            return Ok(());
+        }
         /* the turn answered something forwarded from the conversation: its reply goes back there.
          * A question you asked it there (not an instruction) is answered on purpose, not continued */
         let is_cancelled_or_stalled = stop_reason == "cancelled" || is_stall_stop;
@@ -5110,9 +5124,6 @@ impl Tx<'_> {
                 );
             }
         }
-        let Some(item) = self.db().item(item_id)? else {
-            return Ok(());
-        };
         let receipt = self.turn_receipt(&item, &session, t.attempt.as_deref())?;
         /* a closing waits for this turn (among others): look at it again; what it still waits on is said */
         if item.phase == crate::cycle::CLOSING {
@@ -8219,7 +8230,10 @@ impl Tx<'_> {
                 .db()
                 .store()
                 .read(|r| steve_store::bot_dispatch::is_dispatching(r, item_id))?;
-        let deferred = if dispatching {
+        let waiting_deps =
+            self.dependency_waiting(item_id)? || !deps_open(self.db(), item_id)?.is_empty();
+        let defer_for_deps = waiting_deps && s.is_none() && mode != SupplementMode::New;
+        let deferred = if dispatching || defer_for_deps {
             None
         } else {
             self.db().store().write::<_, CoreError>(|w| {
@@ -8233,10 +8247,13 @@ impl Tx<'_> {
         let s = match s {
             Some(s) if mode != SupplementMode::New => s,
             _ => {
-                if dispatching {
+                if dispatching || defer_for_deps {
                     let kind = format!("deferred_supplement:{}", item.cycle);
                     self.db()
                         .timeline_add_files(item_id, actor, &kind, text, None, files)?;
+                    if defer_for_deps && !self.dependency_waiting(item_id)? {
+                        self.db().store().dependency_waits().arm(item_id)?;
+                    }
                     return Ok(());
                 }
                 self.start_session_files(
@@ -9412,9 +9429,6 @@ impl Tx<'_> {
             return Ok(());
         }
         let (text, fail) = match &item {
-            Some(i) if i.is_closed() => {
-                ("Hub 重启，这一回合被中断。事项已结束，不自动继续。", false)
-            }
             Some(i) if self.dependency_waiting(&i.id)? => {
                 ("Hub 重启，事项仍在等待前置完成，不恢复执行。", false)
             }

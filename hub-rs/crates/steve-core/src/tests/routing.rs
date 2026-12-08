@@ -7740,16 +7740,454 @@ async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
                 .iter()
                 .any(|l| l.predicate == "from" && l.object_id == cancelled)
         );
-        // Double CreateNew returns 409 already.
-        assert!(matches!(
-            k.core.thread_route_action(
+        // Double CreateNew returns localized 409 (never raw "already").
+        let dup_err = k
+            .core
+            .thread_route_action(
                 WS,
                 &ms2[3].id,
                 &cancelled,
                 ThreadRouteAction::CreateNew,
                 Some("me"),
-            ),
-            Err(crate::CoreError::Status(409, _))
-        ));
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&dup_err, crate::CoreError::Status(409, msg) if msg != "already" && !msg.is_empty()),
+            "expected localized 409, got: {dup_err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn route_action_undo_with_open_blocks_preserves_prior_relations_and_retires_session_cycle() {
+    use steve_types::{ItemRelationKind, ThreadRef, ThreadRouteAction};
+
+    let has_relates = |k: &Kit, a: &str, b: &str| -> bool {
+        let links = k.db().store().links();
+        links
+            .from(WS, "item", a)
+            .unwrap()
+            .into_iter()
+            .chain(links.from(WS, "item", b).unwrap())
+            .any(|l| {
+                l.predicate == "related"
+                    && ((l.subject_id == a && l.object_id == b)
+                        || (l.subject_id == b && l.object_id == a))
+            })
+    };
+
+    // Part A: UndoReopen with unfinished `Blocks` (passes `item_dependencies_completion_gate`),
+    // cleans up waits/forwarded/deferred_supplement/downgraded Relates, rejects extra manual open
+    // dep with atomic 409 rollback, and preserves pre-existing cycle-1 deps & links (even when updated).
+    {
+        let k = Kit::new();
+        let prior_dep = k.item("done", "第一轮已完成前置", None);
+        let prior_rel = k.item("run", "第一轮既有关联", None);
+        let cyclic_rel = k.item("run", "第一轮既有且成环目标", None);
+        let cyclic_new = k.item("run", "第二轮新增成环目标", None);
+        let open_dep = k.item("run", "第二轮未完成前置", None);
+        let manual_dep = k.item("run", "第二轮手动新增前置", None);
+        let closed_id = k.item("done", "带既有关系的已完成项", None);
+
+        // Ensure `acceptance IS NOT 'owner'` so `item_dependencies_completion_gate` trigger is active.
+        assert_ne!(
+            k.db()
+                .item(&closed_id)
+                .unwrap()
+                .unwrap()
+                .acceptance
+                .as_deref(),
+            Some("owner")
+        );
+        k.db()
+            .dep_add_checked_with_meta(&closed_id, &prior_dep, "第一轮前置", "manual")
+            .unwrap();
+        k.db()
+            .item_relations()
+            .upsert_link(
+                WS,
+                &closed_id,
+                &prior_rel,
+                ItemRelationKind::Relates,
+                "第一轮关联",
+                "manual",
+                None,
+            )
+            .unwrap();
+        k.db()
+            .item_relations()
+            .upsert_link(
+                WS,
+                &closed_id,
+                &cyclic_rel,
+                ItemRelationKind::Relates,
+                "第一轮成环关联",
+                "manual",
+                None,
+            )
+            .unwrap();
+        // Make `cyclic_rel` and `cyclic_new` depend on `closed_id` so `closed_id -> *` cycles.
+        k.db()
+            .dep_add_checked_with_meta(&cyclic_rel, &closed_id, "反向前置", "manual")
+            .unwrap();
+        k.db()
+            .dep_add_checked_with_meta(&cyclic_new, &closed_id, "反向前置", "manual")
+            .unwrap();
+
+        k.core
+            .say_to(
+                WS,
+                None,
+                "第二轮补充并附带未完成前置与成环关系",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: closed_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: prior_dep.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("更新第一轮前置说明".into()),
+                        },
+                        ThreadRef::Item {
+                            id: prior_rel.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("更新第一轮关联说明".into()),
+                        },
+                        ThreadRef::Item {
+                            id: cyclic_rel.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("成环降级但第一轮已有".into()),
+                        },
+                        ThreadRef::Item {
+                            id: cyclic_new.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("成环降级且为新增".into()),
+                        },
+                        ThreadRef::Item {
+                            id: open_dep.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("新未完成前置".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        assert_eq!(reply.meta["cycle_reopens"][0]["new_cycle"], 2);
+        // Only the two genuinely newly inserted relations (`cyclic_new` as downgraded `relates`,
+        // and `open_dep` as `blocks`) should be recorded on the reopen card.
+        let persisted = reply.meta["cycle_reopens"][0]["extra_relations"]
+            .as_array()
+            .expect("extra_relations array");
+        assert_eq!(persisted.len(), 2, "got: {persisted:?}");
+        assert!(
+            persisted
+                .iter()
+                .any(|r| r["item_id"] == cyclic_new && r["kind"] == "relates")
+        );
+        assert!(
+            persisted
+                .iter()
+                .any(|r| r["item_id"] == open_dep && r["kind"] == "blocks")
+        );
+        assert!(
+            k.db().sessions_of_item(&closed_id).unwrap().is_empty(),
+            "unfinished Blocks dep applied pre-forward must prevent cycle-2 session launch"
+        );
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&closed_id)
+                .unwrap()
+                .is_some_and(|w| w.cycle == 2 && w.state == "waiting")
+        );
+        assert!(has_relates(&k, &closed_id, &cyclic_new));
+
+        // Unrelated manual open prerequisite added during cycle 2 -> clean 409 with atomic rollback.
+        k.db()
+            .dep_add_checked_with_meta(&closed_id, &manual_dep, "手动前置", "manual")
+            .unwrap();
+        let blocked_undo = k.core.thread_route_action(
+            WS,
+            &reply.id,
+            &closed_id,
+            ThreadRouteAction::UndoReopen,
+            Some("me"),
+        );
+        assert!(
+            matches!(blocked_undo, Err(crate::CoreError::Status(409, _))),
+            "expected 409 when extra manual open dep exists, got: {blocked_undo:?}"
+        );
+        assert!(
+            k.db().deps_of(&closed_id).unwrap().contains(&open_dep),
+            "rolled-back UndoReopen must not drop open_dep"
+        );
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&closed_id)
+                .unwrap()
+                .is_some(),
+            "rolled-back UndoReopen must keep dependency wait"
+        );
+        k.db().dep_remove(&closed_id, &manual_dep).unwrap();
+
+        // UndoReopen now succeeds without hitting SQLite trigger 500.
+        let undone = k
+            .core
+            .thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(undone.state, "undone");
+        let restored = k.db().item(&closed_id).unwrap().unwrap();
+        assert!(restored.is_closed());
+        assert_eq!(restored.outcome.as_deref(), Some("completed"));
+        assert_eq!(restored.cycle, 1);
+        assert_eq!(k.db().deps_of(&closed_id).unwrap(), vec![prior_dep.clone()]);
+        assert!(has_relates(&k, &closed_id, &prior_rel));
+        assert!(has_relates(&k, &closed_id, &cyclic_rel));
+        assert!(!has_relates(&k, &closed_id, &cyclic_new));
+        assert!(
+            k.db()
+                .store()
+                .write(|w| steve_store::thread::take_forwarded(w, &closed_id))
+                .unwrap()
+                .is_none(),
+            "forwarded entry must be cleared on UndoReopen"
+        );
+        assert!(
+            k.db()
+                .timeline(&closed_id)
+                .unwrap()
+                .into_iter()
+                .all(|e| e.kind != "deferred_supplement:2"),
+            "deferred_supplement:2 must be cleaned up on UndoReopen"
+        );
+        // Reopening later to cycle 2 must not encounter a leftover cycle-2 dependency wait.
+        let reopened_again = k.core.tx().start_new_cycle(&closed_id, "me", None).unwrap();
+        assert_eq!(reopened_again.cycle, 2);
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&closed_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Part B: Undone cycle-2 session gets `cycle = 0` and cannot be resurrected when item later
+    // reopens to cycle 2 with no new session yet; old `forwarded` does not fire on later turn.
+    {
+        let k = Kit::new();
+        let closed_id = k.item("done", "撤销后再重开不复活旧会话", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "误触发的第二轮问题？",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closed_id.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        let s2_undone = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("cycle 2 session");
+        let prompts_before_undo = k.rt.prompts_of(&s2_undone.id).len();
+
+        k.core
+            .thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            )
+            .unwrap();
+        let after_undo = k.db().session(&s2_undone.id).unwrap().unwrap();
+        assert_eq!(after_undo.status, "ended");
+        assert_eq!(after_undo.cycle, steve_store::UNDONE_SESSION_CYCLE);
+
+        // Localized duplicate 409 check across both en and zh-CN.
+        for locale in [steve_i18n::EN, steve_i18n::ZH_CN] {
+            let err = steve_i18n::with(locale, || {
+                k.core
+                    .thread_route_action(
+                        WS,
+                        &reply.id,
+                        &closed_id,
+                        ThreadRouteAction::UndoReopen,
+                        Some("me"),
+                    )
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(&err, crate::CoreError::Status(409, m) if m != "already" && !m.is_empty()),
+                "locale {locale}: expected localized 409, got {err:?}"
+            );
+        }
+
+        // Legitimately reopen to cycle 2 (no session created yet).
+        let reopened = k.core.tx().start_new_cycle(&closed_id, "me", None).unwrap();
+        assert_eq!(reopened.cycle, 2);
+        assert!(k.core.tx().active_session(&closed_id).unwrap().is_none());
+
+        // queued_send_now targeting the undone session is refused in both idle and ended states.
+        k.db()
+            .session_patch(&s2_undone.id, crate::patch![status: "idle"])
+            .unwrap();
+        k.db()
+            .queue_add(&s2_undone.id, "残留排队", "me", &[])
+            .unwrap();
+        let qid = k.db().queued(&s2_undone.id).unwrap().pop().unwrap().id;
+        assert!(k.core.queued_send_now(&s2_undone.id, &qid).is_err());
+        k.db()
+            .session_patch(&s2_undone.id, crate::patch![status: "ended"])
+            .unwrap();
+        assert!(k.core.queued_send_now(&s2_undone.id, &qid).is_err());
+
+        // session_message targeting the undone session must start a brand-new cycle-2 session,
+        // never resurrecting `s2_undone`.
+        k.core
+            .session_message(&s2_undone.id, "合法第二轮消息", false, &[], "me")
+            .unwrap();
+        let still_dead = k.db().session(&s2_undone.id).unwrap().unwrap();
+        assert_eq!(still_dead.status, "ended");
+        assert_eq!(still_dead.cycle, steve_store::UNDONE_SESSION_CYCLE);
+        assert_eq!(k.rt.prompts_of(&s2_undone.id).len(), prompts_before_undo);
+        let fresh = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("fresh cycle 2 session");
+        assert_ne!(fresh.id, s2_undone.id);
+        assert_eq!(fresh.cycle, 2);
+
+        // Ending the fresh cycle-2 turn must not flow back the undone origin's forwarded reference.
+        assert!(
+            k.db()
+                .store()
+                .write(|w| steve_store::thread::take_forwarded(w, &closed_id))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Part C: CancelledRouteCards::Reopen applies `Blocks` BEFORE `forward_slot`, deferring launch
+    // until prerequisite completes and delivering the supplement verbatim once unblocked.
+    {
+        let k = Kit::new();
+        let cancelled = k.item("drop", "带前置的取消重开项", None);
+        let prereq = k.item("run", "必须先完成的前置", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "等前置完成后重开执行这段完整需求",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: cancelled.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: prereq.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let res = k
+            .core
+            .thread_route_action(
+                WS,
+                &ms[1].id,
+                &cancelled,
+                ThreadRouteAction::Reopen,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(res.state, "reopened");
+        assert_eq!(k.db().deps_of(&cancelled).unwrap(), vec![prereq.clone()]);
+        assert!(
+            k.db().sessions_of_item(&cancelled).unwrap().is_empty(),
+            "Blocks relation must block session launch during CancelledRouteCards::Reopen"
+        );
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&cancelled)
+                .unwrap()
+                .is_some_and(|w| w.cycle == 2 && w.state == "waiting")
+        );
+        assert!(
+            k.db()
+                .timeline(&cancelled)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "deferred_supplement:2"
+                    && e.text == "等前置完成后重开执行这段完整需求")
+        );
+
+        // Complete prerequisite -> lifecycle_tick starts cycle-2 session carrying deferred supplement.
+        k.finish(&prereq).unwrap();
+        k.core.lifecycle_tick().unwrap();
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&cancelled)
+            .unwrap()
+            .expect("session launched after prerequisite finished");
+        assert_eq!(s2.cycle, 2);
+        let prompts = k.rt.prompts_of(&s2.id).join("\n");
+        assert!(
+            prompts.contains("等前置完成后重开执行这段完整需求"),
+            "expected deferred supplement in opening prompt, got: {prompts}"
+        );
     }
 }

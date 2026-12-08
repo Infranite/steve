@@ -131,7 +131,26 @@ impl DependencyWaits<'_> {
     pub fn arm(&self, item: &str) -> Result<()> {
         self.0.write(|w| rearm_in(w, item))
     }
+}
 
+/// Deletes dependency wait rows for `item_id` at or above `min_cycle` inside the caller's write
+/// transaction (used when undoing an auto-opened cycle before restoring closed state).
+pub fn delete_dependency_waits_from_cycle_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    min_cycle: i64,
+) -> Result<u64> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::delete()
+            .from_table("item_dependency_waits")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle)),
+    )
+}
+
+impl DependencyWaits<'_> {
     pub fn take_workspace_wait(
         &self,
         item: &str,

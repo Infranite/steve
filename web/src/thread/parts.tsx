@@ -1146,13 +1146,18 @@ export function ComposerBars() {
 export function CycleReopenCards({ m }: { m: Msg }) {
   const t = useT()
   const [busyId, setBusyId] = useState<string | null>(null)
+  const busyRef = useRef(false)
   const items = m.cycleReopens ?? []
   if (!items.length) return null
   const undo = async (itemId: string) => {
-    if (!m.id || busyId) return
+    if (!m.id || busyRef.current || busyId) return
+    busyRef.current = true
     setBusyId(itemId)
     try { await runThreadRouteAction(m.id, itemId, "undo_reopen") }
-    finally { setBusyId(null) }
+    finally {
+      busyRef.current = false
+      setBusyId(null)
+    }
   }
   return (
     <div className="mt-2.5 flex flex-col gap-2" data-cycle-reopens>
@@ -1215,13 +1220,18 @@ export function CycleReopenCards({ m }: { m: Msg }) {
 export function CancelledRouteCards({ m }: { m: Msg }) {
   const t = useT()
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const busyRef = useRef(false)
   const items = m.cancelledRoutes ?? []
   if (!items.length) return null
   const act = async (itemId: string, action: "reopen" | "create_new") => {
-    if (!m.id || busyKey) return
+    if (!m.id || busyRef.current || busyKey) return
+    busyRef.current = true
     setBusyKey(`${itemId}:${action}`)
     try { await runThreadRouteAction(m.id, itemId, action) }
-    finally { setBusyKey(null) }
+    finally {
+      busyRef.current = false
+      setBusyKey(null)
+    }
   }
   return (
     <div className="mt-2.5 flex flex-col gap-2" data-cancelled-routes>

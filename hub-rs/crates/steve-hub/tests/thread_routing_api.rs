@@ -2569,7 +2569,80 @@ async fn cycle_isolation_session_link_and_route_action_over_http() {
     assert_eq!(s, 200, "{link_ok}");
     assert_eq!(store.sessions().get(&adhoc.id).unwrap().unwrap().cycle, 2);
 
-    // UndoReopen over HTTP -> restores cycle 1 closed item, ends cycle 2 sessions, rejects double click with 409.
+    // Historical cycle-1 session already bound to `done_id` cannot be re-linked to mutate cycle -> 409.
+    let hist_c1 = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: Some(done_id.clone()),
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "hist-c1".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, relink_self) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", hist_c1.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{relink_self}");
+    assert_eq!(store.sessions().get(&hist_c1.id).unwrap().unwrap().cycle, 1);
+
+    // Another item's bound session cannot be hijacked via /link -> 409.
+    let (s, other_item) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "他项", "goal": "防止劫持", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{other_item}");
+    let other_id = other_item["id"].as_str().unwrap().to_string();
+    let (s, hijack) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc.id),
+            Some(json!({"item": other_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{hijack}");
+    assert_eq!(
+        store
+            .sessions()
+            .get(&adhoc.id)
+            .unwrap()
+            .unwrap()
+            .item_id
+            .as_deref(),
+        Some(done_id.as_str())
+    );
+
+    // Cross-workspace route-action returns 404 without mutating state.
+    let (s, other_ws) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "隔离空间"})))
+        .await;
+    assert_eq!(s, 200, "{other_ws}");
+    let other_ws_id = other_ws["id"].as_str().unwrap().to_string();
+    let (s, cross_ws_undo) = e
+        .call_ws(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            &other_ws_id,
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 404, "{cross_ws_undo}");
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 2);
+
+    // UndoReopen over HTTP -> restores cycle 1 closed item, ends cycle 2 sessions (with cycle=0),
+    // and rejects double click with localized 409 (never raw "already").
     let (s, undo_res) = e
         .call(
             "POST",
@@ -2581,6 +2654,9 @@ async fn cycle_isolation_session_link_and_route_action_over_http() {
     assert_eq!(undo_res["state"], "undone");
     assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 1);
     assert!(store.items().get(&done_id).unwrap().unwrap().is_closed());
+    let adhoc_after = store.sessions().get(&adhoc.id).unwrap().unwrap();
+    assert_eq!(adhoc_after.status, "ended");
+    assert_eq!(adhoc_after.cycle, steve_store::UNDONE_SESSION_CYCLE);
     let (s, undo_dup) = e
         .call(
             "POST",
@@ -2589,8 +2665,9 @@ async fn cycle_isolation_session_link_and_route_action_over_http() {
         )
         .await;
     assert_eq!(s, 409, "{undo_dup}");
+    assert_ne!(undo_dup["error"].as_str(), Some("already"), "{undo_dup}");
 
-    // Linking a session to an already closed item returns 409.
+    // Linking an unbound live session to an already closed or closing item returns 409.
     let adhoc2 = store
         .sessions()
         .create(&steve_store::NewSession {
@@ -2614,4 +2691,148 @@ async fn cycle_isolation_session_link_and_route_action_over_http() {
         )
         .await;
     assert_eq!(s, 409, "{link_closed}");
+
+    steve_store::core_fixture::item(
+        &store,
+        &other_id,
+        steve_store::core_fixture::ItemState::Phase("closing"),
+    );
+    let (s, link_closing) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": other_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_closing}");
+
+    // Target item with kind != "task" returns 409.
+    let non_task = store
+        .items()
+        .create(
+            steve_store::WS,
+            &steve_store::NewItem {
+                title: "非任务事项".into(),
+                goal: "目标".into(),
+                bot_id: "steve".into(),
+                project_id: None,
+                kind: Some("goal".into()),
+                phase: Some(steve_types::ItemPhase::Active),
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let (s, link_non_task) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": non_task.id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_non_task}");
+
+    // Ended or readonly imported session cannot be linked to an open task -> 409.
+    let (s, open_task) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "开放任务", "goal": "校验会话状态", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{open_task}");
+    let open_task_id = open_task["id"].as_str().unwrap().to_string();
+
+    store
+        .sessions()
+        .patch(
+            &adhoc2.id,
+            &steve_store::SessionPatch {
+                status: Some("ended".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, link_ended) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_ended}");
+
+    let imported_id = store
+        .sessions()
+        .insert_imported(&steve_store::ImportedSession {
+            workspace_id: steve_store::WS.into(),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "readonly-import".into(),
+            source: "local".into(),
+            import_key: steve_store::uid("imp"),
+            created: steve_store::now(),
+        })
+        .unwrap();
+    // Set non-ended so the test exercises the `readonly` check specifically, not `ended`.
+    store
+        .sessions()
+        .patch(
+            &imported_id,
+            &steve_store::SessionPatch {
+                status: Some("idle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, link_ro) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{imported_id}/link"),
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_ro}");
+
+    // Cross-workspace session link (both foreign session and foreign target item) returns 404.
+    let (s, link_cross_ws) = e
+        .call_ws(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            &other_ws_id,
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 404, "{link_cross_ws}");
+    let other_ws_session = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: other_ws_id.clone(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "other-ws-adhoc".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_cross_item) = e
+        .call_ws(
+            "POST",
+            &format!("/api/sessions/{}/link", other_ws_session.id),
+            &other_ws_id,
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 404, "{link_cross_item}");
 }

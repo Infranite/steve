@@ -349,7 +349,152 @@ impl Sessions<'_> {
             Ok(())
         })
     }
+}
 
+/// Sentinel cycle assigned to sessions of an undone reopen so they never match any live
+/// item cycle (`items.cycle >= 1`) even if the item later reopens to the same cycle number.
+pub const UNDONE_SESSION_CYCLE: i64 = 0;
+
+/// Permanently isolates every session of `item_id` at or above `min_cycle` by setting
+/// `cycle = UNDONE_SESSION_CYCLE` (`0`) and discarding queued messages inside `w`.
+/// Returns `(session_id, was_not_ended)` so the caller can stop/end/release active runtimes.
+pub fn retire_undone_cycle_sessions_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    min_cycle: i64,
+) -> Result<Vec<(String, bool)>> {
+    use crate::contract::Q;
+    use sea_query::{Expr, ExprTrait, Order, Query};
+
+    let rows: Vec<(String, String, String)> = w.all(
+        Query::select()
+            .columns(["id", "workspace_id", "status"])
+            .from("sessions")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle))
+            .order_by("no", Order::Asc),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let at = now();
+    w.exec(
+        Query::update()
+            .table("sessions")
+            .value("cycle", UNDONE_SESSION_CYCLE)
+            .value("updated", at)
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle)),
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (sid, ws, status) in rows {
+        let _ = discard_queue_in(w, &sid)?;
+        w.emit(steve_types::DomainEvent::from(
+            steve_types::WorkEvent::Session {
+                ws: ws.into(),
+                id: sid.clone().into(),
+                item_id: Some(Some(item_id.into())),
+            },
+        ));
+        out.push((sid, status != "ended"));
+    }
+    Ok(out)
+}
+
+/// Typed refusal reasons for [`link_session_to_item_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLinkRefusal {
+    SessionNotFound,
+    ItemNotFound,
+    AlreadyBound,
+    Ended,
+    Readonly,
+    ItemNotTask,
+    ItemClosed,
+    ItemClosing,
+}
+
+/// Atomically verifies session & target item preconditions and links an unbound, live, writable
+/// session to an open `task` item's current cycle inside `w`.
+pub fn link_session_to_item_in(
+    w: &mut crate::W<'_>,
+    ws: &str,
+    session_id: &str,
+    item_id: &str,
+) -> Result<std::result::Result<String, SessionLinkRefusal>> {
+    use crate::contract::Q;
+    use sea_query::{Expr, ExprTrait, Func, Query};
+
+    let session: Option<(String, Option<String>, String, i64)> = w.one(
+        Query::select()
+            .columns(["workspace_id", "item_id", "status", "readonly"])
+            .from("sessions")
+            .and_where(Expr::col("id").eq(session_id)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let Some((s_ws, s_item, s_status, s_readonly)) = session.filter(|(s_ws, ..)| s_ws == ws) else {
+        return Ok(Err(SessionLinkRefusal::SessionNotFound));
+    };
+    if s_item.as_deref().is_some_and(|v| !v.is_empty()) {
+        return Ok(Err(SessionLinkRefusal::AlreadyBound));
+    }
+    if s_status == "ended" {
+        return Ok(Err(SessionLinkRefusal::Ended));
+    }
+    if s_readonly != 0 {
+        return Ok(Err(SessionLinkRefusal::Readonly));
+    }
+
+    let item: Option<(String, String, String, String, i64)> = w.one(
+        Query::select()
+            .columns(["id", "workspace_id", "kind", "phase", "cycle"])
+            .from("items")
+            .and_where(Expr::col("id").eq(item_id)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let Some((iid, _, kind, phase, cycle)) = item.filter(|(_, i_ws, ..)| i_ws == ws) else {
+        return Ok(Err(SessionLinkRefusal::ItemNotFound));
+    };
+    if kind != "task" {
+        return Ok(Err(SessionLinkRefusal::ItemNotTask));
+    }
+    if phase == "closed" {
+        return Ok(Err(SessionLinkRefusal::ItemClosed));
+    }
+    if phase == "closing" {
+        return Ok(Err(SessionLinkRefusal::ItemClosing));
+    }
+
+    let count: i64 = w
+        .one(
+            Query::select()
+                .expr(Func::count(Expr::col("id")))
+                .from("sessions")
+                .and_where(Expr::col("item_id").eq(&iid)),
+            |r| r.get(0),
+        )?
+        .unwrap_or(0);
+    w.exec(
+        Query::update()
+            .table("sessions")
+            .value("item_id", iid.as_str())
+            .value("cycle", cycle)
+            .value("no", count + 1)
+            .value("updated", now())
+            .and_where(Expr::col("id").eq(session_id)),
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Session {
+            ws: s_ws.into(),
+            id: session_id.into(),
+            item_id: Some(Some(iid.clone().into())),
+        },
+    ));
+    Ok(Ok(iid))
+}
+
+impl Sessions<'_> {
     /// How the session's last turn ended and whether you stopped it (`session_stops`).
     pub fn stop(&self, id: &str) -> Result<Option<SessionStop>> {
         self.0.read_conn(|c| {

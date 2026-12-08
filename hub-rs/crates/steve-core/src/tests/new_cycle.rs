@@ -254,3 +254,84 @@ fn b2_cycle_isolation_guards_all_session_entry_points_and_reverse_revert() {
             .is_err()
     );
 }
+
+#[test]
+fn secondary_cycle_isolation_guards_quota_takeover_and_turn_end() {
+    use crate::repo::WS;
+
+    let k = Kit::new();
+    let (id, old_sid) = reopened(&k);
+    k.core
+        .supplement(&id, "第二轮开始", crate::SupplementMode::Auto, &[], "me")
+        .unwrap();
+    let cur = k
+        .core
+        .tx()
+        .active_session(&id)
+        .unwrap()
+        .expect("cycle 2 session");
+    k.rt.end_turn(&k.core, &cur.id, "end_turn", None);
+
+    // Simulate a leftover non-ended cycle-1 session (e.g. crash/race before end_and_release).
+    k.db()
+        .session_patch(&old_sid, crate::patch![status: "idle"])
+        .unwrap();
+    let old_prompts = k.rt.prompts_of(&old_sid).len();
+    let cur_prompts = k.rt.prompts_of(&cur.id).len();
+
+    // 1. quota_wake must ignore stale-cycle session even when non-ended and idle.
+    let wake_at = crate::util::now() + 1_000;
+    k.core
+        .tx()
+        .quota_wait(&id, &old_sid, wake_at, "429 rate limit")
+        .unwrap();
+    let woken = k.core.tx().quota_wake(wake_at + 1).unwrap();
+    assert!(
+        woken.is_empty(),
+        "stale-cycle session must not wake: {woken:?}"
+    );
+    assert_eq!(k.rt.prompts_of(&old_sid).len(), old_prompts);
+
+    // 2. takeover must ignore stale-cycle session without prompting or opening a card.
+    let cards_before = open_cards(&k, &id);
+    let card = k
+        .core
+        .tx()
+        .takeover(
+            &id,
+            &old_sid,
+            crate::takeover::Stop::Idle {
+                why: "stale idle".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        card.is_none(),
+        "stale-cycle takeover must not open card: {card:?}"
+    );
+    assert_eq!(k.rt.prompts_of(&old_sid).len(), old_prompts);
+    assert_eq!(k.rt.prompts_of(&cur.id).len(), cur_prompts);
+    assert_eq!(open_cards(&k, &id), cards_before);
+
+    // 3. Late turn_ended on stale-cycle session must not steal cycle-2 `forwarded` marker
+    //    or create a stop/failure card on cycle 2.
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::thread::set_forwarded(w, &id, WS, "msg_c2", "0", crate::util::now())
+        })
+        .unwrap();
+    k.rt.end_turn(&k.core, &old_sid, "end_turn", Some("stale error"));
+    let still_forwarded = k
+        .db()
+        .store()
+        .write(|w| steve_store::thread::take_forwarded(w, &id))
+        .unwrap();
+    assert_eq!(
+        still_forwarded.as_ref().map(|(m, _)| m.as_str()),
+        Some("msg_c2"),
+        "stale-cycle turn_ended must not consume cycle-2 forwarded entry"
+    );
+    assert_eq!(open_cards(&k, &id), cards_before);
+    assert_eq!(k.rt.prompts_of(&old_sid).len(), old_prompts);
+}
