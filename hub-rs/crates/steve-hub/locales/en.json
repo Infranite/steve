@@ -444,6 +444,7 @@
   "hub.project.binding_remote_required": "Remote Git bindings require the project to have a Git remote URL.",
   "hub.project.browse_owner_only": "Only the instance owner can browse this machine's directories",
   "hub.project.dir_missing": "Directory doesn't exist: %{path}",
+  "hub.project.integration_branch_owner_only": "Only this workspace’s owner can change a project’s integration branch.",
   "hub.project.no_release": "This project has no release method, so there is nothing to set a done condition on",
   "hub.project.node_remote_unsupported": "A project can only be created on the Hub's built-in Node for now: sessions do not run on other Nodes yet",
   "hub.project.project_dir_missing": "Project directory doesn't exist: %{path}",

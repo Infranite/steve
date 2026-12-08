@@ -894,6 +894,7 @@ mod tests {
                 cwd: ".".into(),
                 title: label.to_owned(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap();
         store
@@ -1050,6 +1051,7 @@ mod tests {
                 cwd: ".".into(),
                 title: label.to_owned(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap();
         (item.id, sess.id)
