@@ -67,7 +67,8 @@ export function DiskLowDecisionBody({
                       <span className="font-mono tabular-nums">{it.item_id}</span> {it.title}
                     </a>
                     <span className="text-tertiary">
-                      · {t(`views:decision.diskLowPhase.${it.phase}` as "views:decision.diskLowPhase.closed", { defaultValue: it.phase })}
+                      <span className="hidden sm:inline">· </span>
+                      {t(`views:decision.diskLowPhase.${it.phase}` as "views:decision.diskLowPhase.closed", { defaultValue: it.phase })}
                       {" · "}
                       {t(`views:decision.diskLowLocation.${it.location}` as "views:decision.diskLowLocation.scratch", { defaultValue: it.location })}
                     </span>

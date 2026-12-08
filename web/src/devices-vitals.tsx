@@ -54,7 +54,7 @@ export function NodeFigures({ v, action }: { v: NodeView; action?: ReactNode }) 
           <Figure label={t("devices:vitals.mem")} value={mp != null ? `${mp}%` : "—"} fill={mp != null ? mp / 100 : null} data-vital="memory"
             sub={l?.mem_total && l.mem_available != null ? t("devices:vitals.memSub", { used: Math.round((l.mem_total - l.mem_available) / GIB), total: Math.round(l.mem_total / GIB) }) : undefined} />
           {disk
-            ? <Figure label={<>{t("devices:vitals.disk")} <span className="type-code text-tertiary">{disk.name}</span></>} value={t("devices:vitals.diskFree", { n: num(disk.free) })} fill={disk.used} data-vital="disk"
+            ? <Figure label={<span className="inline-flex max-w-full min-w-0 items-baseline gap-1"><span className="shrink-0">{t("devices:vitals.disk")}</span><span className="min-w-0 truncate type-code text-tertiary" title={disk.name}>{disk.name}</span></span>} value={t("devices:vitals.diskFree", { n: num(disk.free) })} fill={disk.used} data-vital="disk"
                 sub={t("devices:vitals.diskTotal", { n: num(disk.total) })} />
             : <Figure label={t("devices:vitals.disk")} value="—" data-vital="disk" />}
         </div>
@@ -230,10 +230,10 @@ export function NodeResources({ v }: { v: NodeView }) {
                           {d.locations.map((loc, idx) => (
                             <li
                               key={`${loc.kind}:${loc.path ?? idx}`}
-                              className="flex items-baseline justify-between gap-3 type-footnote text-muted-foreground"
+                              className="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3 type-footnote text-muted-foreground"
                               data-volume-location={loc.kind}
                             >
-                              <span className="min-w-0 truncate">
+                              <span className="min-w-0 sm:truncate">
                                 <span className="text-foreground/85">{volumeLocationLabel(loc, t)}</span>
                                 {loc.bytes != null && loc.bytes > 0 && (
                                   <> · <span className="tabular-nums">{t("devices:resources.volumeLocationBytes", { bytes: fmtBytes(loc.bytes) })}</span></>
@@ -242,7 +242,7 @@ export function NodeResources({ v }: { v: NodeView }) {
                                   <> · <span className="tabular-nums text-attention">{t("devices:resources.volumeLocationReclaimable", { bytes: fmtBytes(loc.reclaimable_bytes) })}</span></>
                                 )}
                               </span>
-                              {loc.path && <span className="max-w-48 shrink-0 truncate type-code text-tertiary" title={loc.path}>{loc.path}</span>}
+                              {loc.path && <span className="truncate type-code text-tertiary sm:max-w-48 sm:shrink-0" title={loc.path}>{loc.path}</span>}
                             </li>
                           ))}
                         </ul>
