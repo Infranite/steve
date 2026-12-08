@@ -1596,9 +1596,12 @@ impl CoreDomain {
         trigger: steve_core::ReclaimTrigger,
         actor: &str,
     ) -> BResult<Value> {
+        // Keep manual/HTTP reclaim to a single bounded `disk_reclaim` RPC (the Settings page
+        // immediately follows up with `GET /api/system/workspaces`, and `watch_workspaces`
+        // reconciles `disk_low` alerts periodically).
         let r = self
             .core
-            .reclaim_workspaces_as_async(trigger, actor, None, true)
+            .reclaim_workspaces_as_async(trigger, actor, None, false)
             .await
             .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
