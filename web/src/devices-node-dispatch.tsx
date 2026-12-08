@@ -1,7 +1,7 @@
 /* Dispatch eligibility panel for a single Node: shows every workspace Bot with its real avatar,
  * one concise status line explaining whether tasks can land here, and either a bind Switch (when
  * toggleable) or a direct remediation action link/button. */
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Switch } from "@/components/affect/switch-clean"
 import { Button } from "@/components/ui/button"
@@ -45,36 +45,50 @@ export function NodeDispatchSection({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [savingBot, setSavingBot] = useState<string | null>(null)
+  const seqRef = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++seqRef.current
     setError("")
+    setLoading(true)
     try {
       const next = await api.nodeDispatch(nodeId)
+      if (seqRef.current !== seq) return
       setView(next)
     } catch (e) {
+      if (seqRef.current !== seq) return
       setError((e as Error).message)
     } finally {
-      setLoading(false)
+      if (seqRef.current === seq) setLoading(false)
     }
   }, [nodeId])
 
   useEffect(() => {
+    setView(null)
+    setError("")
+    setSavingBot(null)
     setLoading(true)
     void load()
+    return () => {
+      seqRef.current += 1
+    }
   }, [load])
 
   const toggleBind = async (bot: NodeBotEligibility, bound: boolean) => {
     if (!st.owner || savingBot) return
+    const seq = seqRef.current
     setSavingBot(bot.bot_id)
     try {
       const next = await api.setNodeBotBinding(nodeId, bot.bot_id, { bound })
+      if (seqRef.current !== seq) return
       setView(next)
       reloadNodes()
       reloadHarnesses()
     } catch (e) {
+      if (seqRef.current !== seq) return
       toast((e as Error).message)
     } finally {
-      setSavingBot(null)
+      if (seqRef.current === seq) setSavingBot(null)
     }
   }
 

@@ -389,7 +389,7 @@ export function HarnessUpgradeBanner({
   const showReceipt = isReceiptVisible(receipt, canAction, finishedAtMs)
   const status = showReceipt ? receiptStatus(receipt) : null
   const activeSessions = h.active_sessions ?? 0
-  const autoErrLines = autoFailed ? Object.entries(autoFailed) : []
+  const autoFailedTargets = autoFailed ? Object.entries(autoFailed) : []
   const blockedReason = suppressExecDenied && h.blocked_reason === "exec_denied" ? undefined : h.blocked_reason
   const detail =
     receipt?.state.state === "unknown"
@@ -403,7 +403,7 @@ export function HarnessUpgradeBanner({
     .map((c) => `${c.name} ${c.installed ?? "—"} < ${c.minimum ?? "—"}`)
     .join(" · ")
 
-  if (!canAction && !showReceipt && !requesting && !blockedReason && autoErrLines.length === 0 && !requirementUnmet) return null
+  if (!canAction && !showReceipt && !requesting && !blockedReason && autoFailedTargets.length === 0 && !requirementUnmet) return null
 
   const upgradableSummary = Object.keys(versions).length > 0
     ? h.components
@@ -434,14 +434,16 @@ export function HarnessUpgradeBanner({
           {t("devices:harnessUpdates.requirementUnmetNotice", { detail: unmetDetail || h.name })}
         </p>
       )}
-      {autoErrLines.length > 0 && (
+      {autoFailedTargets.length > 0 && (
         <div
           className="rounded-lg bg-destructive/10 px-3 py-1.5 type-footnote text-destructive"
           role="alert"
           data-harness-auto-failed={h.harness}
         >
           {t("devices:harnessUpdates.autoFailedNote", {
-            detail: autoErrLines.map(([comp, msg]) => `${comp}: ${msg}`).join("; "),
+            detail: autoFailedTargets
+              .map(([compId, version]) => `${h.components.find((c) => c.id === compId)?.name ?? compId} → ${version}`)
+              .join("; "),
           })}
         </div>
       )}

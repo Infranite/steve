@@ -283,7 +283,18 @@ function TailcatSwitch({ s, onChange }: { s: RTailcat | null; onChange: (s: RTai
   }
   return <div className="flex flex-col gap-2 rounded-xl bg-muted/60 px-4 py-3 type-callout" data-tailcat>
     {s.enabled && !s.running ? <p className="text-muted-foreground">{s.error ? <span className="text-destructive">{s.error}</span> : t("devices:add.tailcatStarting")}</p>
-      : st.owner ? <label className="flex items-center justify-between gap-3"><span>{t("devices:add.tailcatEnable")}</span><Switch size="sm" checked={s.enabled} disabled={busy} onChange={() => void turnOn()} data-tailcat-switch /></label>
+      : st.owner ? (
+        <Switch
+          size="sm"
+          placement="end"
+          className="w-full"
+          label={t("devices:add.tailcatEnable")}
+          checked={s.enabled}
+          disabled={busy}
+          onChange={() => void turnOn()}
+          data-tailcat-switch
+        />
+      )
       : <p className="text-muted-foreground">{t("devices:add.tailcatNeedsOwner")}</p>}
     {error && <p role="alert" className="text-destructive">{error}</p>}
   </div>

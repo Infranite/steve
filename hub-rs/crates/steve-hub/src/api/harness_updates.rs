@@ -549,7 +549,7 @@ fn record_finished_notice_in(
     {
         tracing::warn!("harness upgrade notice failed: {e}");
     }
-    let _ = steve_store::nodes::append_maintenance_log(
+    if let Err(e) = steve_store::nodes::append_maintenance_log(
         tx,
         steve_store::nodes::NewMaintenanceLog {
             at: crate::nodes::now(),
@@ -571,7 +571,13 @@ fn record_finished_notice_in(
             summary: &text,
             detail: (info.outcome != na::Outcome::Succeeded).then_some(info.error.as_str()),
         },
-    );
+    ) {
+        tracing::warn!(
+            node_id,
+            harness_id,
+            "harness upgrade maintenance log write failed: {e}"
+        );
+    }
 }
 
 /// Automatically re-probe the Node's harness version & availability after a successful upgrade.
@@ -1103,6 +1109,9 @@ pub fn select_auto_upgrades(
     out
 }
 
+/// Dynamic lookup of harnesses referenced by workspace model roles.
+pub type ReferencedHarnesses = Arc<dyn Fn(&str) -> BTreeSet<String> + Send + Sync>;
+
 /// Periodic Hub background task: evaluates Nodes that have auto-upgrade enabled (Node-level or
 /// per-harness) and triggers idle upgrades through the exact same durable operation path.
 pub fn auto_upgrade_task(
@@ -1110,6 +1119,7 @@ pub fn auto_upgrade_task(
     local: Option<Arc<dyn na::Node>>,
     svc: Option<Arc<NodeService>>,
     bus: Bus,
+    referenced_harnesses: ReferencedHarnesses,
 ) -> steve_runtime::Task {
     steve_runtime::every(
         "nodes.harness_auto_upgrade",
@@ -1121,8 +1131,10 @@ pub fn auto_upgrade_task(
             let local = local.clone();
             let svc = svc.clone();
             let bus = bus.clone();
+            let roles = referenced_harnesses(WS);
             async move {
-                run_auto_upgrade_pass(&store, local.as_ref(), svc.as_ref(), Some(&bus)).await;
+                run_auto_upgrade_pass(&store, local.as_ref(), svc.as_ref(), Some(&bus), &roles)
+                    .await;
             }
         },
     )
@@ -1134,6 +1146,7 @@ pub async fn run_auto_upgrade_pass(
     local: Option<&Arc<dyn na::Node>>,
     svc: Option<&Arc<NodeService>>,
     bus: Option<&Bus>,
+    local_role_harnesses: &BTreeSet<String>,
 ) {
     let store_c = store.clone();
     let owner_and_nodes = tokio::task::spawn_blocking(move || {
@@ -1169,7 +1182,7 @@ pub async fn run_auto_upgrade_pass(
     }
 
     for (node_id, node) in targets {
-        auto_upgrade_one_node(store, &owner, &node_id, &node, bus).await;
+        auto_upgrade_one_node(store, &owner, &node_id, &node, bus, local_role_harnesses).await;
     }
 }
 
@@ -1179,6 +1192,7 @@ async fn auto_upgrade_one_node(
     node_id: &str,
     node: &Arc<dyn na::Node>,
     bus: Option<&Bus>,
+    local_role_harnesses: &BTreeSet<String>,
 ) {
     let (s, n) = (store.clone(), node_id.to_string());
     let Ok(Ok(mut saved)) = tokio::task::spawn_blocking(move || s.read(|db| load(db, &n))).await
@@ -1190,12 +1204,8 @@ async fn auto_upgrade_one_node(
     if !any_auto_enabled {
         return;
     }
-    let caps = tokio::time::timeout(NODE_RPC_TIMEOUT, node.probe(false))
-        .await
-        .ok()
-        .and_then(Result::ok);
     let model_role_harnesses = if node_id == "local" {
-        BTreeSet::from([steve_harness_spec::DEFAULT_ADAPTER.0.to_owned()])
+        local_role_harnesses.clone()
     } else {
         BTreeSet::new()
     };
@@ -1228,6 +1238,18 @@ async fn auto_upgrade_one_node(
             publish_node_changed(bus, store, node_id).await;
         }
     }
+    // Reload `saved` after reconciliation/reprobe so freshly recorded `auto_failed` entries,
+    // finished run receipts, and refreshed reports govern this same pass.
+    let (s, n) = (store.clone(), node_id.to_string());
+    let Ok(Ok(reloaded)) = tokio::task::spawn_blocking(move || s.read(|db| load(db, &n))).await
+    else {
+        return;
+    };
+    saved = reloaded;
+    let caps = tokio::time::timeout(NODE_RPC_TIMEOUT, node.probe(false))
+        .await
+        .ok()
+        .and_then(Result::ok);
     let managed_available = {
         let s = store.clone();
         let nid = node_id.to_string();
@@ -1249,8 +1271,9 @@ async fn auto_upgrade_one_node(
         .iter()
         .map(|(h, r)| (h.clone(), r.receipt.clone()))
         .collect();
+    let effective_report = saved.report.as_ref().unwrap_or(&report);
     let candidates = select_auto_upgrades(
-        &report,
+        effective_report,
         &saved.auto_upgrade,
         &receipts,
         &saved.auto_failed,

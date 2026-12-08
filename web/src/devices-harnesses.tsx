@@ -408,7 +408,7 @@ export function NodeHarnesses({
   const updatesUnavailable = !!updates?.data?.error || !!updates?.error
   const upgradableCount = showUpdatesChrome ? availableUpgradableHarnesses(updates?.data, r).length : 0
   const nodeOs = v.node?.host?.os ?? (v.local ? v.device?.os : null) ?? null
-  const execAllowed = v.local ? true : r?.exec_allowed !== false
+  const execAllowed = r?.exec_allowed !== false
 
   const effectiveHub = v.hubVersion || hubVersion || ""
   const older = v.protocolOlder ?? v.node?.protocol_older ?? null

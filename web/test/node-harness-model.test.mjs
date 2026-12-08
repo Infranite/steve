@@ -216,4 +216,16 @@ test("partitionNodeHarnesses separates inUse, available, and collapsed determini
   assert.equal(fleet.length, 1)
   assert.equal(fleet[0].hasDefaultDrift, true)
   assert.equal(fleet[0].sessions30d, 7)
+
+  const localPolicyDenied = aggregateToolsAcrossNodes(
+    [{ id: "local", name: "Hub", local: true, state: "active", linked: true }],
+    {
+      local: {
+        ...report([harness("claude-code", true, { takeover: "managed" })]),
+        exec_allowed: false,
+      },
+    },
+  )
+  assert.equal(localPolicyDenied.length, 1)
+  assert.equal(localPolicyDenied[0].perNode[0].execAllowed, false)
 })

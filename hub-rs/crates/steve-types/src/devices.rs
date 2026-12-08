@@ -1280,7 +1280,8 @@ pub struct HarnessUpdatesResponse {
     pub retryable_unknown: Vec<String>,
     #[serde(default)]
     pub auto_upgrade: HarnessAutoUpgradePolicy,
-    /// Harness id -> component id -> error message from failed background auto-upgrade.
+    /// Harness id -> component id -> target version whose background auto-upgrade failed
+    /// (suppresses repeating the same failed target version automatically).
     #[serde(default)]
     pub auto_failed: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub error: Option<String>,

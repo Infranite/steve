@@ -9,6 +9,7 @@ import type { HarnessUpgradeReceipt } from "./HarnessUpgradeReceipt";
  */
 export type HarnessUpdatesResponse = { report: HarnessUpdateReportView | null, at: number, runs: { [key in string]: HarnessUpgradeReceipt }, retryable_unknown: Array<string>, auto_upgrade: HarnessAutoUpgradePolicy, 
 /**
- * Harness id -> component id -> error message from failed background auto-upgrade.
+ * Harness id -> component id -> target version whose background auto-upgrade failed
+ * (suppresses repeating the same failed target version automatically).
  */
 auto_failed: { [key in string]: { [key in string]: string } }, error: string | null, code: string | null, };

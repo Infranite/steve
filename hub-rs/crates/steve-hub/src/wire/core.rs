@@ -2266,10 +2266,16 @@ impl CoreDomain {
     pub async fn node_dispatch(
         &self,
         ws: &str,
+        me: &str,
         node_id: &str,
     ) -> BResult<steve_types::devices::NodeDispatchEligibilityView> {
-        let (rt, ws, node_id) = (self.routed.clone(), ws.to_string(), node_id.to_string());
-        blocking(move || rt.node_dispatch(&ws, &node_id)).await
+        let (rt, ws, me, node_id) = (
+            self.routed.clone(),
+            ws.to_string(),
+            me.to_string(),
+            node_id.to_string(),
+        );
+        blocking(move || rt.node_dispatch(&ws, &me, &node_id)).await
     }
 
     pub async fn bot_harnesses(

@@ -574,15 +574,25 @@ async fn enrich_report(st: &AppState, ws: &str, node_id: &str, mut report: Repor
     let nid = node_id.to_owned();
     let ws_owned = ws.to_owned();
     let roles = model_roles.clone();
-    let ctx = tokio::task::spawn_blocking(move || {
+    let ctx = match tokio::task::spawn_blocking(move || {
         compute_node_context(&store, Some(&ws_owned), &nid, &roles)
     })
     .await
-    .ok()
-    .and_then(Result::ok);
-    let Some((overrides, mut serving_map, sessions_map)) = ctx else {
-        return report;
+    {
+        Ok(Ok(ctx)) => ctx,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                node_id,
+                "compute_node_context failed while enriching report: {e}"
+            );
+            return report;
+        }
+        Err(e) => {
+            tracing::warn!(node_id, "compute_node_context task panicked: {e}");
+            return report;
+        }
     };
+    let (overrides, mut serving_map, sessions_map) = ctx;
     for h in &mut report.harnesses {
         let ov = overrides.get(&h.id);
         let bots = serving_map.remove(&h.id).unwrap_or_default();
@@ -607,11 +617,17 @@ pub(crate) fn managed_available_harnesses(
     model_role_harnesses: &BTreeSet<String>,
     capabilities: Option<&[HarnessCapability]>,
 ) -> BTreeSet<String> {
-    let Ok((overrides, serving, sessions)) =
-        compute_node_context(store, None, node_id, model_role_harnesses)
-    else {
-        return BTreeSet::new();
-    };
+    let (overrides, serving, sessions) =
+        match compute_node_context(store, None, node_id, model_role_harnesses) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                tracing::warn!(
+                    node_id,
+                    "compute_node_context failed for auto-upgrade filter: {e}"
+                );
+                return BTreeSet::new();
+            }
+        };
     let mut avail_map: BTreeMap<String, Option<bool>> = BTreeMap::new();
     if let Some(caps) = capabilities {
         for c in caps.iter().cloned() {
@@ -952,12 +968,26 @@ pub async fn set_state(
     Path((id, tool_id)): Path<(String, String)>,
     Json(body): Json<SetNodeHarnessState>,
 ) -> Result<Json<NodeHarnessRefreshResponse>, ApiError> {
+    const MAX_HARNESS_ID_LEN: usize = 80;
+    if tool_id.is_empty()
+        || tool_id.len() > MAX_HARNESS_ID_LEN
+        || tool_id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ApiError::bad_request("invalid harness id"));
+    }
     let store = authorize_owner_node(&st, &caller, &id).await?;
     let actor = caller.me.clone();
+    let ws = caller.ws.clone();
+    let t = targets(&st, caller)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
     let nid = id.clone();
     let target_tool = tool_id.clone();
     let desired = body.state;
     let store_w = store.clone();
+    let log_actor = actor.clone();
     tokio::task::spawn_blocking(move || {
         store_w.write(|tx| {
             let now_ms = crate::nodes::now();
@@ -991,7 +1021,7 @@ pub async fn set_state(
                 steve_store::nodes::NewMaintenanceLog {
                     at: now_ms,
                     node_id: &nid,
-                    actor: &actor,
+                    actor: &log_actor,
                     category: MaintenanceLogCategory::Harness.as_str(),
                     action: match desired {
                         HarnessOverrideAction::Enabled => "enable",
@@ -1019,14 +1049,8 @@ pub async fn set_state(
     st.bus
         .publish(steve_types::DomainEvent::from(DevicesEvent::Node {
             id: steve_types::NodeId::from(id.clone()),
-            user: steve_types::UserId::from(caller.me.clone()),
+            user: steve_types::UserId::from(actor),
         }));
-    let ws = caller.ws.clone();
-    let t = targets(&st, caller)
-        .await?
-        .into_iter()
-        .find(|t| t.id == id)
-        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
     let raw = st.node_harnesses.view(&t).await;
     let report = enrich_report(&st, &ws, &id, raw).await;
     Ok(Json(NodeHarnessRefreshResponse {

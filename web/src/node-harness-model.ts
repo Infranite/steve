@@ -327,7 +327,7 @@ export function aggregateToolsAcrossNodes(
   for (const v of liveNodes) {
     const report = harnessesByNode?.[v.id]
     if (!report) continue
-    const execAllowed = v.local ? true : report.exec_allowed !== false
+    const execAllowed = report.exec_allowed !== false
     for (const h of report.harnesses) {
       let bucket = byId.get(h.id)
       if (!bucket) {

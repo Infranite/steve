@@ -361,9 +361,29 @@ pub fn off_router() -> Router {
         )
         .route(
             "/nodes/maintenance-log",
-            get(|| async {
-                crate::error::json_response(200, &serde_json::json!({ "entries": [] }))
-            }),
+            get(
+                |axum::Extension(c): axum::Extension<crate::api::Ctx>| async move {
+                    if !crate::api::is_hub_admin(&c) {
+                        ::metrics::counter!(
+                            "steve_hub_node_maintenance_log_reads_total",
+                            "outcome" => "forbidden"
+                        )
+                        .increment(1);
+                        return axum::response::IntoResponse::into_response(
+                            crate::error::ApiError::Json(
+                                403,
+                                steve_i18n::t!("hub.nodes.maintenance_owner_only"),
+                            ),
+                        );
+                    }
+                    ::metrics::counter!(
+                        "steve_hub_node_maintenance_log_reads_total",
+                        "outcome" => "ok"
+                    )
+                    .increment(1);
+                    crate::error::json_response(200, &serde_json::json!({ "entries": [] }))
+                },
+            ),
         )
         .route("/nodes/pairings", any(node_off_response))
         .route("/nodes/tailcat", any(node_off_response))
@@ -423,15 +443,40 @@ mod off_router_tests {
                 .unwrap();
         assert_eq!(nodes_body, serde_json::json!({ "nodes": [], "off": true }));
 
-        let log_res = app
-            .clone()
-            .oneshot(
-                Request::get("/nodes/maintenance-log")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let member_ctx = || {
+            let mut user = serde_json::Map::new();
+            user.insert("id".into(), Value::String("usr_member".into()));
+            user.insert("role".into(), Value::String("member".into()));
+            crate::api::Ctx {
+                user,
+                me: "usr_member".into(),
+                ws: steve_store::WS.into(),
+                client: None,
+            }
+        };
+        let mut member_req = Request::get("/nodes/maintenance-log")
+            .body(Body::empty())
             .unwrap();
+        member_req.extensions_mut().insert(member_ctx());
+        let member_log_res = app.clone().oneshot(member_req).await.unwrap();
+        assert_eq!(member_log_res.status(), StatusCode::FORBIDDEN);
+
+        let owner_ctx = || {
+            let mut user = serde_json::Map::new();
+            user.insert("id".into(), Value::String("usr_owner".into()));
+            user.insert("role".into(), Value::String("owner".into()));
+            crate::api::Ctx {
+                user,
+                me: "usr_owner".into(),
+                ws: steve_store::WS.into(),
+                client: None,
+            }
+        };
+        let mut owner_req = Request::get("/nodes/maintenance-log")
+            .body(Body::empty())
+            .unwrap();
+        owner_req.extensions_mut().insert(owner_ctx());
+        let log_res = app.clone().oneshot(owner_req).await.unwrap();
         assert_eq!(log_res.status(), StatusCode::OK);
         let log_body: Value =
             serde_json::from_slice(&to_bytes(log_res.into_body(), usize::MAX).await.unwrap())

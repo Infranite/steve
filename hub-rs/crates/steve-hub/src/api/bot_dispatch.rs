@@ -409,7 +409,7 @@ pub async fn node_dispatch(
     Extension(cx): Extension<Ctx>,
     Path(node_id): Path<String>,
 ) -> ApiResult {
-    let view = st.domain.node_dispatch(&cx.ws, &node_id).await?;
+    let view = st.domain.node_dispatch(&cx.ws, &cx.me, &node_id).await?;
     Ok(Json(view).into_response())
 }
 
@@ -432,7 +432,7 @@ pub async fn set_node_bot_binding(
             "hub.dispatch.not_found"
         )));
     }
-    let eligibility = st.domain.node_dispatch(&cx.ws, &node_id).await?;
+    let eligibility = st.domain.node_dispatch(&cx.ws, &cx.me, &node_id).await?;
     let entry = eligibility
         .bots
         .iter()
@@ -450,12 +450,13 @@ pub async fn set_node_bot_binding(
     let bid = bot_id.clone();
     let ws = cx.ws.clone();
     let ws_after = ws.clone();
+    let me_after = cx.me.clone();
     let actor = cx.me.clone();
     let bound = body.bound;
     operate(move || {
         let result: Result<Value, DispatchWriteError> = s_w.write(|tx| {
             require_owner(tx, &cx)?;
-            if nid != "local" && !crate::wire::node_binding::node_takes(tx, &nid, &ws)? {
+            if bound && nid != "local" && !crate::wire::node_binding::node_takes(tx, &nid, &ws)? {
                 return Err(
                     ApiError::Json(409, steve_i18n::t!("hub.dispatch.not_candidate")).into(),
                 );
@@ -506,7 +507,10 @@ pub async fn set_node_bot_binding(
         "outcome" => if bound { "bound" } else { "unbound" }
     )
     .increment(1);
-    let updated = st.domain.node_dispatch(&ws_after, &node_id).await?;
+    let updated = st
+        .domain
+        .node_dispatch(&ws_after, &me_after, &node_id)
+        .await?;
     Ok(Json(updated).into_response())
 }
 

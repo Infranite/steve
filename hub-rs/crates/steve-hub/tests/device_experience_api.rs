@@ -469,8 +469,23 @@ async fn full_range_roundtrip_pause_resume_validation_and_concurrent_cas() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn node_experience_redesign_apis_enforce_owner_and_state_contracts() {
-    // 1. Inert off_router mounts explicit routes without panicking on dispatch routes.
+    // 1. Inert off_router mounts explicit routes without panicking on dispatch routes,
+    //    and enforces admin privilege on /nodes/maintenance-log.
     let off = start(false).await;
+    let off_store = off.store();
+    let off_member = off_store
+        .users()
+        .create("off-member-754", "Off Member", None, "member")
+        .unwrap();
+    off_store
+        .auth_sessions()
+        .create(&off_member, "off-member-754-tok", 86_400_000)
+        .unwrap();
+    let off_member_cookie = "steve_session=off-member-754-tok";
+    let (s, _) = off
+        .get("/api/nodes/maintenance-log", Some(off_member_cookie), None)
+        .await;
+    assert_eq!(s, 403);
     let (s, nodes_off) = off.get("/api/nodes", Some(&off.owner_cookie), None).await;
     assert_eq!(s, 200);
     assert_eq!(nodes_off, json!({ "nodes": [], "off": true }));
@@ -512,7 +527,35 @@ async fn node_experience_redesign_apis_enforce_owner_and_state_contracts() {
         .await;
     assert_eq!(s, 200, "{probe_res}");
 
-    // PUT /api/node-harnesses/{id}/{harness}/state: member 403, owner disabled -> enabled -> auto.
+    // PUT /api/node-harnesses/{id}/{harness}/state: validation, unknown node, member 403, owner disabled -> enabled -> auto.
+    let (s, _) = e
+        .put(
+            "/api/node-harnesses/local/bad%20tool/state",
+            Some(&e.owner_cookie),
+            json!({ "state": "disabled" }),
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert!(
+        store
+            .read(|r| steve_store::nodes::list_harness_overrides(r, "local"))
+            .unwrap()
+            .is_empty()
+    );
+    let (s, _) = e
+        .put(
+            "/api/node-harnesses/node_missing_754/claude-code/state",
+            Some(&e.owner_cookie),
+            json!({ "state": "disabled" }),
+        )
+        .await;
+    assert_eq!(s, 403);
+    assert!(
+        store
+            .read(|r| steve_store::nodes::list_harness_overrides(r, "node_missing_754"))
+            .unwrap()
+            .is_empty()
+    );
     let (s, _) = e
         .put(
             "/api/node-harnesses/local/claude-code/state",
@@ -735,5 +778,165 @@ async fn node_experience_redesign_apis_enforce_owner_and_state_contracts() {
             .iter()
             .any(|row| row["category"] == "dispatch" && row["action"] == "unbind_bot"),
         "expected unbind_bot in maintenance log: {log_after}"
+    );
+
+    // Cross-member isolation on GET /api/nodes/{id}/dispatch and unbinding paused/unauthorized remote Node.
+    let owner_remote = "node_owner_754";
+    let member_remote = "node_member_754";
+    store
+        .write(|tx| {
+            let now_ms = 1_700_000_000_000;
+            steve_store::nodes::create_pairing_as(
+                tx,
+                "owner-code-hash",
+                &owner_id,
+                now_ms,
+                now_ms + 600_000,
+                true,
+            )?;
+            let pub_owner = [8u8; 32];
+            let claimed_owner = steve_store::nodes::claim_pairing(
+                tx,
+                "owner-code-hash",
+                &steve_store::nodes::NewNode {
+                    node_id: owner_remote,
+                    name: "Owner Remote",
+                    pubkey: &pub_owner,
+                    fingerprint: "fp_owner_754",
+                },
+                now_ms,
+            )?;
+            assert!(claimed_owner.is_some());
+
+            steve_store::nodes::create_pairing_as(
+                tx,
+                "member-code-hash",
+                &member,
+                now_ms,
+                now_ms + 600_000,
+                true,
+            )?;
+            let pub_member = [9u8; 32];
+            let claimed_member = steve_store::nodes::claim_pairing(
+                tx,
+                "member-code-hash",
+                &steve_store::nodes::NewNode {
+                    node_id: member_remote,
+                    name: "Member Remote",
+                    pubkey: &pub_member,
+                    fingerprint: "fp_member_754",
+                },
+                now_ms,
+            )?;
+            assert!(claimed_member.is_some());
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    // Cross-owner dispatch reads fail closed with 404 while each owner can inspect their own Node.
+    assert_eq!(
+        e.get(
+            &format!("/api/nodes/{owner_remote}/dispatch"),
+            Some(member_cookie),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        e.get(
+            &format!("/api/nodes/{member_remote}/dispatch"),
+            Some(&e.owner_cookie),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        e.get(
+            &format!("/api/nodes/{owner_remote}/dispatch"),
+            Some(&e.owner_cookie),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        e.get(
+            &format!("/api/nodes/{member_remote}/dispatch"),
+            Some(member_cookie),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Pause `owner_remote` and bind `bot` to it: re-binding refuses 409, unbinding succeeds 200.
+    store
+        .write(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                owner_remote,
+                &owner_id,
+                "active",
+                "paused",
+            )?);
+            steve_store::bot_admin::set_bindings(
+                tx,
+                steve_store::WS,
+                &bot.id,
+                &[owner_remote.to_string()],
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let (s, _) = e
+        .put(
+            &format!("/api/nodes/{owner_remote}/bots/{}", bot.id),
+            Some(&e.owner_cookie),
+            json!({ "bound": true }),
+        )
+        .await;
+    assert_eq!(s, 409);
+    let (s, unbound_remote) = e
+        .put(
+            &format!("/api/nodes/{owner_remote}/bots/{}", bot.id),
+            Some(&e.owner_cookie),
+            json!({ "bound": false }),
+        )
+        .await;
+    assert_eq!(s, 200, "{unbound_remote}");
+    let ur_row = unbound_remote["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["bot_id"] == bot.id)
+        .unwrap();
+    assert_eq!(ur_row["bound"], false);
+    assert!(
+        !store
+            .read(|r| steve_store::bot_dispatch::bindings(r, steve_store::WS, &bot.id))
+            .unwrap()
+            .contains(&owner_remote.to_string())
+    );
+    let (s, log_remote) = e
+        .get(
+            &format!("/api/nodes/maintenance-log?node_id={owner_remote}"),
+            Some(&e.owner_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{log_remote}");
+    assert!(
+        log_remote["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["category"] == "dispatch" && row["action"] == "unbind_bot"),
+        "expected remote unbind_bot in maintenance log: {log_remote}"
     );
 }
