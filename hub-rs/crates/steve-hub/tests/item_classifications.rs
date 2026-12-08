@@ -410,6 +410,8 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -429,6 +431,8 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();

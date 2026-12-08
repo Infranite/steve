@@ -42,6 +42,10 @@ pub struct NewProject {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub review_skill_id: Option<String>,
+    #[serde(default)]
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -85,6 +89,14 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub default_branch: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_skill_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 pub struct Projects<'a>(&'a Store);

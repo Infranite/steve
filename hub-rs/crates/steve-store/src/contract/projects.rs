@@ -85,7 +85,7 @@ pub struct UpsertProjectNodeBinding<'a> {
     pub decision_id: Option<&'a str>,
 }
 
-const PROJECT_COLUMNS: [&str; 15] = [
+const PROJECT_COLUMNS: [&str; 17] = [
     "id",
     "workspace_id",
     "name",
@@ -101,6 +101,8 @@ const PROJECT_COLUMNS: [&str; 15] = [
     "updated",
     "remote_url",
     "default_branch",
+    "review_skill_id",
+    "pre_merge_checks",
 ];
 
 fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
@@ -108,6 +110,13 @@ fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
     let release = match release_raw.as_deref() {
         None | Some("") => None,
         Some(raw) => serde_json::from_str::<Option<Release>>(raw)?,
+    };
+    let pre_merge_raw: Option<String> = r.get(16)?;
+    let pre_merge_checks = match pre_merge_raw.as_deref().map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+            StoreError::Storage(format!("corrupt project pre_merge_checks JSON: {e}"))
+        })?,
     };
     Ok(Project {
         id: r.get(0)?,
@@ -125,6 +134,8 @@ fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
         updated: r.get(12)?,
         remote_url: r.get(13)?,
         default_branch: r.get(14)?,
+        review_skill_id: r.get(15)?,
+        pre_merge_checks,
     })
 }
 
@@ -154,6 +165,12 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let review_skill_id = p
+        .review_skill_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pre_merge_checks = crate::repo::to_json(&p.pre_merge_checks)?;
     w.exec(
         Query::insert()
             .into_table("projects")
@@ -170,6 +187,8 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
                 "release",
                 "remote_url",
                 "default_branch",
+                "review_skill_id",
+                "pre_merge_checks",
                 "created",
                 "updated",
             ])
@@ -186,6 +205,8 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
                 release.as_deref().into(),
                 remote_url.into(),
                 default_branch.into(),
+                review_skill_id.into(),
+                pre_merge_checks.as_str().into(),
                 t.into(),
                 t.into(),
             ]),
@@ -251,6 +272,12 @@ pub fn patch_in(w: &mut W<'_>, id: &str, p: &ProjectPatch, author: &str) -> Resu
     };
     let remote_url = trimmed_opt(&p.remote_url);
     let default_branch = trimmed_opt(&p.default_branch);
+    let review_skill_id = trimmed_opt(&p.review_skill_id);
+    let pre_merge_checks = p
+        .pre_merge_checks
+        .as_ref()
+        .map(crate::repo::to_json)
+        .transpose()?;
     let ts = now();
     let mut upd = Query::update();
     upd.table("projects");
@@ -297,6 +324,14 @@ pub fn patch_in(w: &mut W<'_>, id: &str, p: &ProjectPatch, author: &str) -> Resu
     }
     if let Some(v) = &default_branch {
         upd.value("default_branch", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &review_skill_id {
+        upd.value("review_skill_id", v.as_deref());
+        has_changes = true;
+    }
+    if let Some(v) = &pre_merge_checks {
+        upd.value("pre_merge_checks", v.as_str());
         has_changes = true;
     }
     let mut cleared_node_id: Option<String> = None;
@@ -1300,5 +1335,43 @@ pub fn active_names(c: &mut impl Read, ws: &str) -> Result<Vec<(String, String)>
             .and_where(Expr::col("archived").eq(0_i64))
             .order_by("name", Order::Asc),
         |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectReviewSettings {
+    pub review_skill_id: Option<String>,
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
+}
+
+/// Review skill override and declarative pre-merge checks configured for `id`.
+pub fn review_settings(
+    c: &mut impl Read,
+    ws: &str,
+    id: &str,
+) -> Result<Option<ProjectReviewSettings>> {
+    c.one(
+        Query::select()
+            .columns(["review_skill_id", "pre_merge_checks"])
+            .from("projects")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+        |r| {
+            let review_skill_id: Option<String> = r.get(0)?;
+            let raw_checks: String = r.get(1)?;
+            let pre_merge_checks = if raw_checks.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&raw_checks).map_err(|e| {
+                    crate::StoreError::Storage(format!(
+                        "corrupt project pre_merge_checks JSON: {e}"
+                    ))
+                })?
+            };
+            Ok(ProjectReviewSettings {
+                review_skill_id: review_skill_id.filter(|s| !s.trim().is_empty()),
+                pre_merge_checks,
+            })
+        },
     )
 }

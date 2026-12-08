@@ -1402,6 +1402,8 @@ fn project_node_binding_due_checks_and_decision_tiers() {
                 release: None,
                 default_branch: Some("main".into()),
                 remote_url: Some("https://github.com/example/live.git".into()),
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -1616,6 +1618,8 @@ fn project_node_binding_due_checks_and_decision_tiers() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();

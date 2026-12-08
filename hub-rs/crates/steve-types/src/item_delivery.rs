@@ -102,3 +102,34 @@ impl ClosePolicy {
         }
     }
 }
+
+/// Decision `subject_type` opened when automatic acceptance is blocked by unpushed branch
+/// commits without a pull request.
+pub const UNPUSHED_COMMITS: &str = "unpushed_commits";
+
+/// Owner choices on an [`UNPUSHED_COMMITS`] decision card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpushedCommitsChoice {
+    OpenPr,
+    Discard,
+}
+
+impl UnpushedCommitsChoice {
+    pub const OPTIONS: [&'static str; 2] = [Self::OpenPr.as_str(), Self::Discard.as_str()];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenPr => "open_pr",
+            Self::Discard => "discard",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "open_pr" => Some(Self::OpenPr),
+            "discard" => Some(Self::Discard),
+            _ => None,
+        }
+    }
+}

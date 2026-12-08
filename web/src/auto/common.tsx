@@ -10,7 +10,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { formatBotName, st } from "@/store"
 import { t, useT } from "@/i18n"
 
-export const SOURCE_ICON: Record<string, LucideIcon> = { mail: MailIcon, cal: CalendarIcon, im: MessageSquareIcon, github: GitPullRequestIcon, webhook: SirenIcon, time: ClockIcon, item: ListTodoIcon, manual: HandIcon, notify: BellIcon }
+export const SOURCE_ICON: Record<string, LucideIcon> = { mail: MailIcon, cal: CalendarIcon, im: MessageSquareIcon, github: GitPullRequestIcon, change_request: GitPullRequestIcon, webhook: SirenIcon, time: ClockIcon, item: ListTodoIcon, manual: HandIcon, notify: BellIcon }
 export const srcIcon = (s: string | null | undefined) => (s && SOURCE_ICON[s]) || RadioIcon
 
 /** compact select with an accessible name */

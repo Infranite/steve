@@ -40,6 +40,14 @@ const MAX_PROJECT_PATH_LEN: usize = 4096;
 const MAX_RELEASE_CMD_LEN: usize = 2000;
 /// Timeout (ms) for LLM project directory description generation.
 const DESCRIBE_LLM_TIMEOUT_MS: u64 = 60_000;
+/// Maximum declarative pre-merge check rules allowed on one project.
+const MAX_PRE_MERGE_RULES: usize = 20;
+const MAX_PRE_MERGE_RULE_NAME_LEN: usize = 80;
+const MAX_PRE_MERGE_PATH_LEN: usize = 300;
+const MAX_PRE_MERGE_GLOBS: usize = 20;
+const MAX_PRE_MERGE_GLOB_LEN: usize = 200;
+const MAX_PRE_MERGE_INSTRUCTION_LEN: usize = 2000;
+const MAX_REVIEW_SKILL_ID_LEN: usize = 100;
 
 /// `path.normalize`: folds `.`/`..` and repeated slashes, keeps a trailing slash.
 pub fn normalize(p: &str) -> String {
@@ -484,6 +492,8 @@ impl Registration {
                         release: None,
                         remote_url: remote_url.clone(),
                         default_branch,
+                        review_skill_id: None,
+                        pre_merge_checks: Vec::new(),
                     },
                 )?;
                 if let Some(nid) = node_id.as_deref()
@@ -567,6 +577,9 @@ struct PatchBody {
     remote_url: Patch<String>,
     #[serde(default)]
     default_branch: Patch<String>,
+    #[serde(default)]
+    review_skill_id: Patch<String>,
+    pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -860,6 +873,9 @@ pub async fn patch_one(
         Patch::Value(None) => Some("clear"),
         Patch::Value(Some(_)) => Some("update"),
     };
+    let review_config_changed =
+        !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed;
     let (before, is_owner, has_live_local, is_hub_admin) = st
         .read(move |r| {
             let out: Result<_, BindingWriteError> = r.0.read(|tx| {
@@ -876,7 +892,7 @@ pub async fn patch_one(
                 } else {
                     false
                 };
-                let is_hub_admin = if release_action.is_some() || has_live_local {
+                let is_hub_admin = if owner_gated || has_live_local {
                     super::is_hub_admin_in_db(tx, &me)?
                 } else {
                     true
@@ -886,12 +902,14 @@ pub async fn patch_one(
             out.map_err(ApiError::from)
         })
         .await?;
-    if let Some(action) = release_action
+    if owner_gated
         && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
             || !super::is_hub_admin(&c)
             || !is_hub_admin)
     {
-        record_release_config_metric(action, "forbidden");
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "forbidden");
+        }
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.release_owner_only"),
@@ -1011,12 +1029,41 @@ pub async fn patch_one(
             }
         }
     }
+    match req.review_skill_id {
+        Patch::Missing => {}
+        Patch::Value(None) => {
+            patch.review_skill_id = Some(None);
+        }
+        Patch::Value(Some(sid)) => {
+            let trimmed = sid.trim().to_string();
+            if trimmed.is_empty() {
+                patch.review_skill_id = Some(None);
+            } else if !check_len(&trimmed, 1, MAX_REVIEW_SKILL_ID_LEN) {
+                bad.push("review_skill_id".into());
+            } else {
+                patch.review_skill_id = Some(Some(trimmed));
+            }
+        }
+    }
+    if let Some(checks) = req.pre_merge_checks {
+        if checks.len() > MAX_PRE_MERGE_RULES || !validate_pre_merge_checks(&checks) {
+            bad.push("pre_merge_checks".into());
+        } else {
+            patch.pre_merge_checks = Some(checks);
+        }
+    }
     if !bad.is_empty() {
         if let Some(action) = release_action {
             record_release_config_metric(action, "invalid");
         }
         return Err(ApiError::Invalid(bad));
     }
+    let review_detail = review_config_changed.then(|| {
+        json!({
+            "review_skill_id": patch.review_skill_id.as_ref().and_then(Option::as_deref),
+            "pre_merge_checks_updated": patch.pre_merge_checks.is_some(),
+        })
+    });
 
     let before_archived = before.archived;
     let next_archived = req.archived.unwrap_or(before_archived);
@@ -1157,10 +1204,10 @@ pub async fn patch_one(
                         )
                         .into());
                     }
-                    if let Some(action) = release_action
-                        && !steve_store::approval::release_owner(tx, &c.ws, &c.me)?
-                    {
-                        record_release_config_metric(action, "forbidden");
+                    if owner_gated && !steve_store::approval::release_owner(tx, &c.ws, &c.me)? {
+                        if let Some(action) = release_action {
+                            record_release_config_metric(action, "forbidden");
+                        }
                         return Err(ApiError::Json(
                             403,
                             steve_i18n::t!("hub.project.release_owner_only"),
@@ -1172,6 +1219,14 @@ pub async fn patch_one(
                         && !steve_store::BotRows(tx).serves(&c.ws, bot)?
                     {
                         return Err(ApiError::not_found(Noun::Bot.missing()).into());
+                    }
+                    if let Some(sid) = patch.review_skill_id.as_ref().and_then(Option::as_deref)
+                        && !sid.is_empty()
+                        && !steve_store::caps::skills::Skills(tx)
+                            .get(sid)?
+                            .is_some_and(|sk| sk.workspace_id == c.ws)
+                    {
+                        return Err(ApiError::not_found(Noun::Skill.missing()).into());
                     }
                     let effective_remote_url: Option<&str> = match &patch.remote_url {
                         Some(opt) => opt.as_deref(),
@@ -1294,6 +1349,9 @@ pub async fn patch_one(
                     if let Some((audit_action, detail)) = release_audit {
                         tx.audit(&c.ws, &c.me, audit_action, &id, &detail)?;
                     }
+                    if let Some(detail) = review_detail {
+                        tx.audit(&c.ws, &c.me, "project.review_config.update", &id, &detail)?;
+                    }
                     let should_refresh_local = (archiving || restoring) && has_local_now;
                     Ok((updated, archive_remote_dirs, should_refresh_local))
                 });
@@ -1327,6 +1385,35 @@ pub async fn patch_one(
         }
     }
     ok(body)
+}
+
+fn validate_pre_merge_checks(rules: &[steve_types::PreMergeCheckRule]) -> bool {
+    rules.iter().all(|rule| match rule {
+        steve_types::PreMergeCheckRule::MonotonicLockFile {
+            name,
+            path,
+            line_regex,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && check_len(path, 1, MAX_PRE_MERGE_PATH_LEN)
+                && !path.starts_with('/')
+                && !path.contains("..")
+                && steve_flow::change_request::pre_merge::compile_pre_merge_regex(name, line_regex)
+                    .is_ok()
+        }
+        steve_types::PreMergeCheckRule::ReviewRequirement {
+            name,
+            path_globs,
+            instruction,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && path_globs.len() <= MAX_PRE_MERGE_GLOBS
+                && path_globs
+                    .iter()
+                    .all(|g| check_len(g, 1, MAX_PRE_MERGE_GLOB_LEN))
+                && check_len(instruction, 1, MAX_PRE_MERGE_INSTRUCTION_LEN)
+        }
+    })
 }
 
 /// Let Steve draft a description from what is in the directory (read on the target Node).

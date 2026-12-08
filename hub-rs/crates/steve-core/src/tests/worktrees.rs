@@ -953,6 +953,7 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
                 } else {
                     Some("deadbeef".into())
                 },
+                ..Default::default()
             })
             .collect();
         Ok(steve_node_api::DiskInspectResponse {
@@ -1818,6 +1819,8 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -1839,6 +1842,8 @@ async fn remote_and_remote_git_worktrees_tidy_reclaim_tidied_and_backfill_withou
                 release: None,
                 remote_url: Some("https://github.com/org/repo.git".into()),
                 default_branch: Some("main".into()),
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();

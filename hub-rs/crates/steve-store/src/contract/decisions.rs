@@ -714,6 +714,19 @@ pub fn open_for(
     )
 }
 
+pub fn open_for_type(c: &mut impl Read, ws: &str, kind: &str) -> Result<Vec<Decision>> {
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq(kind))
+            .and_where(Expr::col("status").eq("open"))
+            .order_by("created", Order::Asc),
+        decode,
+    )
+}
+
 pub fn for_item_actor(
     c: &mut impl Read,
     ws: &str,

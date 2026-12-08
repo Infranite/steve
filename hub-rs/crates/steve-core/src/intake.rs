@@ -360,6 +360,7 @@ impl<'a> Tx<'a> {
                         required_specialties: candidate.required_specialties.clone(),
                         excluded_bots: candidate.excluded_bots.clone(),
                         project: candidate.project.clone(),
+                        branch: None,
                         source: Some(candidate.source.clone()),
                         parent: None,
                         tag_ids: candidate.tag_ids.clone(),

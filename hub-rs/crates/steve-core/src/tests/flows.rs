@@ -4625,6 +4625,8 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -4645,6 +4647,8 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 release: None,
                 remote_url: Some("https://github.com/org/repo.git".into()),
                 default_branch: Some("main".into()),
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
