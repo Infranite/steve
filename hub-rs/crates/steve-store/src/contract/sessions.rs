@@ -107,3 +107,38 @@ pub fn device(r: &mut impl Read, ws: &str, session: &str) -> Result<Option<Strin
         |row| row.get(0),
     )
 }
+
+/// Workspace, item, and optional project bound to a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionItemContext {
+    pub workspace_id: String,
+    pub item_id: String,
+    pub project_id: Option<String>,
+}
+
+/// Returns the item binding context for `session`, if any.
+pub fn session_item_context(
+    r: &mut impl Read,
+    session: &str,
+) -> Result<Option<SessionItemContext>> {
+    r.one(
+        Query::select()
+            .columns([("i", "workspace_id"), ("i", "id"), ("i", "project_id")])
+            .from_as("sessions", "s")
+            .join_as(
+                sea_query::JoinType::InnerJoin,
+                "items",
+                "i",
+                Expr::col(("i", "id")).eq(Expr::col(("s", "item_id"))),
+            )
+            .and_where(Expr::col(("s", "id")).eq(session))
+            .limit(1),
+        |row| {
+            Ok(SessionItemContext {
+                workspace_id: row.get(0)?,
+                item_id: row.get(1)?,
+                project_id: row.get(2)?,
+            })
+        },
+    )
+}
