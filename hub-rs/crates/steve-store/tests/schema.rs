@@ -911,7 +911,7 @@ fn open_pre_thread_routing(path: &std::path::Path) -> (Connection, usize) {
 }
 
 #[test]
-fn migration_188_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
+fn migration_189_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve.sqlite3");
     {
@@ -1018,7 +1018,7 @@ fn migration_188_backfills_session_cycles_with_same_ms_boundary_and_adds_relatio
 }
 
 #[test]
-fn migration_188_skips_orphan_session_without_null_constraint_error() {
+fn migration_189_skips_orphan_session_without_null_constraint_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("orphan.sqlite3");
     let (c, before) = open_pre_thread_routing(&path);

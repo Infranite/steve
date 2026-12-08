@@ -1,51 +1,47 @@
--- 188: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
-ALTER TABLE sessions ADD COLUMN cycle INTEGER NOT NULL DEFAULT 1;
-UPDATE sessions
-   SET cycle = MIN(
-       (SELECT i.cycle FROM items i WHERE i.id = sessions.item_id),
-       1 + (
-           SELECT COUNT(*)
-             FROM item_cycles ic
-            WHERE ic.item_id = sessions.item_id
-              AND (
-                  ic.closed < sessions.created
-                  OR (
-                      ic.closed = sessions.created
-                      AND (
-                          sessions.updated > ic.closed
-                          OR (
-                              sessions.status <> 'ended'
-                              AND NOT EXISTS (
-                                  SELECT 1
-                                    FROM events e
-                                   WHERE e.session_id = sessions.id
-                                     AND e.ts < ic.closed
-                              )
-                          )
-                          OR (
-                              SELECT COUNT(*)
-                                FROM sessions s0
-                               WHERE s0.item_id = sessions.item_id
-                                 AND s0.created = ic.closed
-                                 AND (
-                                     s0.no < sessions.no
-                                     OR (s0.no = sessions.no AND s0.rowid < sessions.rowid)
-                                 )
-                          ) >= (
-                              SELECT COUNT(*)
-                                FROM item_cycles ic0
-                               WHERE ic0.item_id = sessions.item_id
-                                 AND ic0.closed = ic.closed
-                                 AND ic0.cycle <= ic.cycle
-                          )
-                      )
-                  )
-              )
-       )
-   )
- WHERE item_id IS NOT NULL
-   AND EXISTS (SELECT 1 FROM items i WHERE i.id = sessions.item_id)
-   AND EXISTS (SELECT 1 FROM item_cycles ic WHERE ic.item_id = sessions.item_id);
-ALTER TABLE thread_reply_tasks ADD COLUMN refs_json TEXT;
-ALTER TABLE item_deps ADD COLUMN reason TEXT NOT NULL DEFAULT '';
-ALTER TABLE item_deps ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+-- 185: private owner profile derived cache (`profile_facts`) and per-source exclusion switches (`profile_source_exclusions`) (#1208).
+
+CREATE TABLE profile_facts (
+    workspace_id TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    field        TEXT NOT NULL CHECK (field IN (
+        'online_hours',
+        'languages',
+        'recent_results',
+        'directory_work_location',
+        'directory_manager',
+        'directory_department_chain',
+        'override_name',
+        'override_title',
+        'override_department_chain',
+        'override_manager',
+        'override_work_location',
+        'owner_help_with',
+        'owner_interests'
+    )),
+    origin_class TEXT NOT NULL CHECK (origin_class IN (
+        'computed',
+        'directory_sync',
+        'owner_explicit'
+    )),
+    value_json   TEXT NOT NULL,
+    computed_at  INTEGER NOT NULL,
+    sample_days  INTEGER NOT NULL DEFAULT 0 CHECK (sample_days >= 0),
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, field)
+);
+
+CREATE INDEX profile_facts_ws_computed
+    ON profile_facts (workspace_id, field, computed_at);
+
+CREATE TABLE profile_source_exclusions (
+    workspace_id TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
+    source_kind  TEXT NOT NULL CHECK (source_kind IN (
+        'channel_space',
+        'mail_connection',
+        'steve_chat'
+    )),
+    source_id    TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, user_id, source_kind, source_id)
+);
