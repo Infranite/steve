@@ -319,6 +319,10 @@ function AttentionSinceReader({
       client.since(nextController.signal).then(
         (res) => {
           if (cancelled || nextController.signal.aborted || mySeq !== seq) return
+          if (!res || typeof res.show !== "boolean") {
+            onSince(null)
+            return
+          }
           onSince(res)
           if (res.seen_at == null) {
             void client.seen().catch(() => {})

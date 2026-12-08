@@ -1449,8 +1449,8 @@ function TodayChecklistItemRow({
         <span className="flex h-5 items-center justify-center" aria-hidden>
           <span className="h-3.5 w-[3px] rounded-full bg-foreground/45" />
         </span>
-        <span className="min-w-0">
-          <span className="flex items-baseline gap-2" data-chat-right-event-row>
+        <span className="block min-w-0">
+          <span className="flex min-w-0 items-baseline gap-2" data-chat-right-event-row>
             <span
               data-chat-right-event-time
               className="shrink-0 font-mono type-footnote tabular-nums text-muted-foreground"
@@ -1459,7 +1459,7 @@ function TodayChecklistItemRow({
             </span>
             <span
               data-chat-right-event-title
-              className="min-w-0 truncate type-callout font-medium text-foreground"
+              className="min-w-0 flex-1 truncate type-callout font-medium text-foreground"
             >
               {row.title}
             </span>

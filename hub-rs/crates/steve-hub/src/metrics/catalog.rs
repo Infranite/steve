@@ -110,11 +110,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
-    MetricSpec::counter(
-        "steve_auto_output_total",
-        Count,
-        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
-    ),
     MetricSpec::gauge(
         "steve_attention_rows",
         Count,
@@ -125,6 +120,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Seconds,
         Buckets::Default,
         "Latency of GET /api/me/attention/since.",
+    ),
+    MetricSpec::counter(
+        "steve_auto_output_total",
+        Count,
+        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
     ),
     MetricSpec::gauge(
         "steve_backup_destination_available_bytes",

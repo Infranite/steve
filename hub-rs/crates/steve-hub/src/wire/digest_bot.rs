@@ -86,7 +86,7 @@ fn compute_digest_state(
 async fn read(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
     m.blocking(move |m| {
         owner(m, &who)?;
-        let (id, mut diagnostics, digest_state) = m.store.read::<_, ApiError>(|r| {
+        let (id, diagnostics, digest_state) = m.store.read::<_, ApiError>(|r| {
             let id = r.digest_packets().schedule(&who.ws)?;
             let owner_id = r.members().owner(&who.ws)?;
             let mut diagnostics: Vec<Value> = match &id {
