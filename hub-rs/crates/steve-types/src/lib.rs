@@ -149,7 +149,7 @@ pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+    AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, SessionOpenReason,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;

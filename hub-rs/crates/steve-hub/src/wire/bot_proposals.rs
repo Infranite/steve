@@ -562,6 +562,7 @@ mod tests {
             required_specialties: vec!["readonly-inspect".into()],
             excluded_bots: vec![],
             project: Some(None),
+            branch: None,
             source: None,
             parent: None,
             tag_ids: vec![],

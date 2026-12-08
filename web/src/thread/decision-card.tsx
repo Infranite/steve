@@ -38,7 +38,10 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
   const foot = (c: ReactNode) => <CardFooter className="flex-wrap justify-end gap-2 bg-muted/50 px-4 py-3! dark:bg-muted/40">{c}</CardFooter>
   let body: ReactNode = null
   if (FLOW_SUBJECTS.includes(w.subject)) body = <FlowDecisionBody w={w} act={(c) => void act(c)} busy={busy} head={head} foot={foot} />
-  else if (w.subject === "no_executor") body = <NoExecutorDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
+  else if (w.subject === "no_executor") {
+    const proposal = w.prompt?.code === "no_executor" ? w.prompt.proposal : undefined
+    body = <NoExecutorDecisionBody key={`${w.decision}:${proposal?.id ?? ""}:${proposal?.revision ?? 0}`} w={w} act={act} busy={busy} head={head} foot={foot} />
+  }
   else if (w.subject === "health_alert") body = <HealthAlertDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
   else if (w.type === "confirm" && w.subject === "mem") body = <>{head(memAsk(w.q))}<MemConfirm q={w.q} draft={w.draft} busy={busy} act={(c, t) => void act(c, t)} /></>
   else if (isPeopleDecision(w)) body = <>{head(w.q)}<PeopleDecisionBody w={w} busy={busy} act={(c) => void act(c)} /></>

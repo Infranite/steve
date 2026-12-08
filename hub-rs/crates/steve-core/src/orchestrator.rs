@@ -1051,6 +1051,7 @@ impl Core {
                 | steve_types::HEALTH_ALERT
                 | crate::workflow_run::WF_RUN_SUBJECT
                 | steve_types::UNPUSHED_COMMITS
+                | steve_types::NODE_ACTION_SUBJECT
                 | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
                 | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
@@ -1111,6 +1112,9 @@ impl Core {
                     if d.subject_type == steve_store::views::ABOUT_CHAT_MESSAGE
                         && d.kind == "approve" =>
                 {
+                    return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
+                }
+                DecisionCommand::Dismiss if d.subject_type == steve_types::NODE_ACTION_SUBJECT => {
                     return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
                 }
                 DecisionCommand::Dismiss
@@ -1414,6 +1418,18 @@ impl Core {
             .store()
             .decision(id)?
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+        if d.subject_type == steve_types::NODE_ACTION_SUBJECT
+            && let Some(m) = self.modules()
+            && m.registry.handles_decision(&d.subject_type)
+        {
+            let caller = steve_modules::Caller {
+                ws: d.workspace_id.clone(),
+                me: actor.to_string(),
+            };
+            return Ok(steve_modules::decisions::resolve(
+                m, &caller, id, d.revision, "no", "",
+            )?);
+        }
         self.tx().dismiss_decision_at(id, d.revision, actor)
     }
     /// Expire an open non-module decision whose `WaitContract` has reached its deadline.
@@ -3641,15 +3657,19 @@ impl Tx<'_> {
                         return Err(steve_modules::ApiError::invalid("text").into());
                     }
                     let (started, wakeups) = store.write::<_, CoreError>(|w| {
-                        let is_ws_owner =
-                            steve_store::Members::new(w).role(ws, cx.actor)?.as_deref()
-                                == Some("owner");
+                        let is_ws_owner = steve_store::Members::new(w).is_owner(ws, cx.actor)?;
                         if !is_ws_owner
                             || !steve_store::bot_dispatch::bot_owned_by(w, bot_id, cx.actor)?
                         {
                             return Err(CoreError::Status(
                                 403,
                                 steve_i18n::t!("core.bot.not_owned_for_join"),
+                            ));
+                        }
+                        if db.bot_in_workspace(bot_id, ws)? {
+                            return Err(CoreError::Status(
+                                409,
+                                steve_i18n::t!("core.bot.already_in_workspace"),
                             ));
                         }
                         let bot = db

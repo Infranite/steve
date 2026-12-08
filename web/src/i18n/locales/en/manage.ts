@@ -68,7 +68,7 @@ export default {
       targetNode: "Target Node: {{node}}",
       assignLabel: "Assign a workspace Bot and start",
       assignAction: "Assign & start",
-      joinLabel: "Option 1: Add an existing Bot to this workspace and start",
+      joinLabel: "Add an existing Bot to this workspace and start",
       joinAction: "Join workspace & start",
       pickJoinBot: "Choose an existing Bot to join",
       retryDispatch: "Retry Steve dispatch",

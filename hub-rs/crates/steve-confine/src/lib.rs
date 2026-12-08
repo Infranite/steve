@@ -324,7 +324,15 @@ impl Confine {
         match &self.sandbox {
             Backend::Off(why) => Err(format!("read-only exec sandbox unavailable: {why}")),
             Backend::Seatbelt { rules, .. } => {
-                let profile = profile::seatbelt_readonly_exec(rules, readable, &writable)
+                let real_home = canonical_path(user_home);
+                let mut hidden = Vec::with_capacity(SENSITIVE_HOME_DIRS.len() * 2);
+                for rel in SENSITIVE_HOME_DIRS {
+                    hidden.push(user_home.join(rel));
+                    if real_home != user_home {
+                        hidden.push(real_home.join(rel));
+                    }
+                }
+                let profile = profile::seatbelt_readonly_exec(rules, &hidden, readable, &writable)
                     .ok_or_else(|| "unusable read-only sandbox path".to_owned())?;
                 let mut a = vec!["-p".into(), profile.into(), program.into()];
                 a.extend(args);
@@ -339,6 +347,7 @@ impl Confine {
                 Some((steve_home, node_home)),
                 program,
                 args,
+                readable,
                 &writable,
                 chdir,
                 user_home,
@@ -503,6 +512,7 @@ impl Confine {
                 Some((steve_home, node_home)),
                 program,
                 args,
+                &[],
                 writable,
                 chdir,
                 user_home,
@@ -725,20 +735,30 @@ pub fn bwrap_readonly_standalone(
     chdir: Option<&Path>,
     user_home: &Path,
 ) -> (PathBuf, Vec<OsString>) {
-    bwrap_readonly_with_plan(bwrap, None, program, args, writable, chdir, user_home)
+    bwrap_readonly_with_plan(bwrap, None, program, args, &[], writable, chdir, user_home)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bwrap_readonly_with_plan(
     bwrap: &Path,
     homes: Option<(&Path, &Path)>,
     program: PathBuf,
     args: Vec<OsString>,
+    readable: &[PathBuf],
     writable: &[PathBuf],
     chdir: Option<&Path>,
     user_home: &Path,
 ) -> (PathBuf, Vec<OsString>) {
     let plan = homes.map(|(steve, node)| bwrap_plan(steve, node));
-    let args = profile::bwrap_readonly(plan.as_ref(), program, args, writable, chdir, user_home);
+    let args = profile::bwrap_readonly(
+        plan.as_ref(),
+        program,
+        args,
+        readable,
+        writable,
+        chdir,
+        user_home,
+    );
     (bwrap.to_path_buf(), args)
 }
 
@@ -5361,4 +5381,125 @@ fn git_common_dir_and_writable_places_reject_forged_dot_git_and_sensitive_target
     // Replace symlink with real `commondir` -> accepted!
     std::fs::write(valid_common.join("worktrees/wt1/commondir"), "../..\n").unwrap();
     assert_eq!(git_common_dir(&wt), Some(valid_common));
+}
+
+#[cfg(test)]
+#[test]
+fn readonly_exec_hides_sensitive_home_dirs_in_seatbelt_and_passes_readable_in_bwrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_home = dir.path().join("home");
+    let ssh_dir = user_home.join(".ssh");
+    let tmp_dir = dir.path().join("tmp");
+    let secret_dir = dir.path().join("secret-read");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let key_file = ssh_dir.join("id_ed25519");
+    std::fs::write(&key_file, "PRIVATE-KEY-SENTINEL\n").unwrap();
+
+    // Seatbelt backend emits deny rules for every SENSITIVE_HOME_DIRS entry (raw & canonical).
+    let sb = Confine {
+        sandbox: Backend::Seatbelt {
+            rules: String::new(),
+            steve_home: None,
+            node_home: None,
+        },
+        files: false,
+        env: None,
+    };
+    let (prog, args) = sb
+        .wrap_readonly_exec(
+            PathBuf::from("/bin/cat"),
+            vec![key_file.as_os_str().to_owned()],
+            std::slice::from_ref(&secret_dir),
+            &tmp_dir,
+            None,
+            &user_home,
+        )
+        .unwrap();
+    assert_eq!(prog, PathBuf::from(SANDBOX_EXEC));
+    let profile = args[1].to_string_lossy();
+    let real_home = std::fs::canonicalize(&user_home).unwrap();
+    for rel in SENSITIVE_HOME_DIRS {
+        let raw_entry = user_home.join(rel);
+        let real_entry = real_home.join(rel);
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* file-write* (literal \"{}\") (subpath \"{}\"))",
+                raw_entry.display(),
+                raw_entry.display()
+            )),
+            "Seatbelt readonly profile missing deny for {raw_entry:?}: {profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* file-write* (literal \"{}\") (subpath \"{}\"))",
+                real_entry.display(),
+                real_entry.display()
+            )),
+            "Seatbelt readonly profile missing canonical deny for {real_entry:?}: {profile}"
+        );
+    }
+
+    // On macOS hosts where `sandbox-exec` is usable, confirm reading `~/.ssh/id_ed25519` actually fails.
+    #[cfg(target_os = "macos")]
+    {
+        let probe = Confine::choose(
+            &dir.path().join("steve"),
+            &dir.path().join("node"),
+            Some("1".into()),
+        );
+        if probe.has_readonly_backend() {
+            let (p, a) = probe
+                .wrap_readonly_exec(
+                    PathBuf::from("/bin/cat"),
+                    vec![key_file.as_os_str().to_owned()],
+                    &[],
+                    &tmp_dir,
+                    None,
+                    &user_home,
+                )
+                .unwrap();
+            let out = std::process::Command::new(p).args(a).output().unwrap();
+            assert!(
+                !out.status.success(),
+                "sandbox-exec must refuse reading ~/.ssh/id_ed25519; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("PRIVATE-KEY-SENTINEL"),
+                "sensitive key contents leaked under Seatbelt readonly exec"
+            );
+        }
+    }
+
+    // Bwrap backend propagates explicit `readable` paths via `--ro-bind`.
+    let bw = Confine {
+        sandbox: Backend::Bwrap {
+            bwrap: PathBuf::from("/usr/bin/bwrap"),
+            steve_home: dir.path().join("steve"),
+            node_home: dir.path().join("node"),
+        },
+        files: false,
+        env: None,
+    };
+    let (bprog, bargs) = bw
+        .wrap_readonly_exec(
+            PathBuf::from("/bin/true"),
+            vec![],
+            std::slice::from_ref(&secret_dir),
+            &tmp_dir,
+            None,
+            &user_home,
+        )
+        .unwrap();
+    assert_eq!(bprog, PathBuf::from("/usr/bin/bwrap"));
+    let real_secret = std::fs::canonicalize(&secret_dir).unwrap();
+    let has_ro_bind = bargs.windows(3).any(|w| {
+        w[0] == "--ro-bind" && w[1] == real_secret.as_os_str() && w[2] == real_secret.as_os_str()
+    });
+    assert!(
+        has_ro_bind,
+        "bwrap readonly exec must pass readable paths via --ro-bind: {bargs:?}"
+    );
 }

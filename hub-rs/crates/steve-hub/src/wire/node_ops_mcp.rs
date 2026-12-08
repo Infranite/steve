@@ -3,7 +3,7 @@
 //! Exposed exclusively to owner-originated coordinator turns via `research_mcp::{listed, catalog}`.
 
 use serde_json::{Value, json};
-use steve_store::ThreadTask;
+use steve_store::{Members, Store, ThreadTask, UserRows};
 
 use super::mcp_extra::Extra;
 
@@ -105,31 +105,75 @@ pub fn descriptors() -> Vec<steve_node_api::ToolDescriptor> {
         .collect()
 }
 
-pub async fn call(
-    x: &Extra,
-    run: &ThreadTask,
-    name: &str,
-    args: &Value,
-    owner: &str,
-) -> Result<String, String> {
-    let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
-    let own = tokio::task::spawn_blocking(move || super::research_mcp::own_reader(&store, &origin))
+/// Authorize direct Node-channel MCP tools for `run` and resolve the caller's real actor ID.
+///
+/// Shared by `listed`/`catalog`/`authorize_cached_tool` and `call`:
+/// 1. Strictly requires `run.space == MAIN` and `origin_message_id` in the same workspace's `MAIN`
+///    conversation (all `chan:*` external channel spaces, including `owner_only` DMs, are refused).
+/// 2. Always uses `run.user_id` when present (never replaces a non-owner `run.user_id` with the
+///    workspace owner). Only single-user instances (`users.count() <= 1`) allow `None` fallback to
+///    the sole owner.
+/// 3. Verifies `Members::is_owner(&run.workspace_id, actor)`.
+pub(super) fn node_ops_actor(store: &Store, run: &ThreadTask) -> Result<Option<String>, String> {
+    if run.space != steve_core::thread::MAIN {
+        return Ok(None);
+    }
+    let Some(m) = store
+        .messages()
+        .get(&run.origin_message_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    if m.workspace_id != run.workspace_id || m.space != steve_core::thread::MAIN {
+        return Ok(None);
+    }
+    let run_user = run
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let single_user = if run_user.is_none() {
+        store.users().count().map_err(|e| e.to_string())? <= 1
+    } else {
+        false
+    };
+    store
+        .read(|r| -> steve_store::Result<Option<String>> {
+            let actor = match run_user {
+                Some(uid) => uid.to_string(),
+                None if single_user => {
+                    let Some(owner) = Members::new(r)
+                        .owner(&run.workspace_id)?
+                        .or(UserRows(r).first_owner()?)
+                    else {
+                        return Ok(None);
+                    };
+                    owner
+                }
+                None => return Ok(None),
+            };
+            if Members::new(r).is_owner(&run.workspace_id, &actor)? {
+                Ok(Some(actor))
+            } else {
+                Ok(None)
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+pub async fn call(x: &Extra, run: &ThreadTask, name: &str, args: &Value) -> Result<String, String> {
+    let (store, run_owned) = (x.store.clone(), run.clone());
+    let actor = tokio::task::spawn_blocking(move || node_ops_actor(&store, &run_owned))
         .await
         .map_err(|e| e.to_string())??;
-    if !own {
+    let Some(actor) = actor else {
         return Err(super::research_mcp::REFUSED.to_string());
-    }
+    };
+    let actor = actor.as_str();
     let Some(ops) = x.node_ops.as_ref() else {
         return Err("node operations service unavailable".into());
     };
-    let actor = if !owner.trim().is_empty() {
-        owner
-    } else {
-        run.user_id.as_deref().unwrap_or("")
-    };
-    if actor.trim().is_empty() {
-        return Err("owner identity unavailable".into());
-    }
     let ws = &run.workspace_id;
 
     if name == NODE_MAINTENANCE_LOG {
@@ -139,7 +183,7 @@ pub async fn call(
             .filter(|s| !s.is_empty());
         let limit = args["limit"].as_u64().and_then(|v| u32::try_from(v).ok());
         let resp = ops
-            .maintenance_log(actor, node_id, limit)
+            .maintenance_log(actor, ws, node_id, limit)
             .await
             .map_err(|e| e.to_string())?;
         return serde_json::to_string(&resp).map_err(|e| e.to_string());
@@ -155,7 +199,7 @@ pub async fn call(
         NODE_READ => match args["action"].as_str().unwrap_or("") {
             "list_roots" => {
                 let roots = ops
-                    .list_roots(actor, node_id)
+                    .list_roots(actor, ws, node_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 serde_json::to_string(&roots).map_err(|e| e.to_string())
@@ -165,6 +209,7 @@ pub async fn call(
                 let listed = ops
                     .list_dir(
                         actor,
+                        ws,
                         node_id,
                         args["root"].as_str(),
                         args["path"].as_str(),
@@ -182,7 +227,15 @@ pub async fn call(
                 let offset = args["offset"].as_u64();
                 let limit = args["limit"].as_u64().and_then(|v| u32::try_from(v).ok());
                 let file = ops
-                    .read_file(actor, node_id, args["root"].as_str(), path, offset, limit)
+                    .read_file(
+                        actor,
+                        ws,
+                        node_id,
+                        args["root"].as_str(),
+                        path,
+                        offset,
+                        limit,
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 serde_json::to_string(&file).map_err(|e| e.to_string())
@@ -348,6 +401,7 @@ mod tests {
                 to_reply_to: None,
                 files_json: None,
                 mentions_json: None,
+                refs_json: None,
                 reply_to_message_id: None,
                 forced_kind: None,
                 route_json: None,
@@ -459,6 +513,165 @@ mod tests {
         .unwrap();
         assert!(maint_out.contains("node.read_file"));
         assert!(maint_out.contains("node.exec_readonly"));
+
+        // Single-user mode (`users.count() <= 1`) allows `user_id: None` fallback to the sole owner.
+        let mut anon_single = owner_run.clone();
+        anon_single.user_id = None;
+        assert_eq!(
+            node_ops_actor(&store, &anon_single).unwrap().as_deref(),
+            Some(owner_id.as_str())
+        );
+
+        // `chan:*` DM marked `owner_only: true` MUST STILL be refused for direct node ops (P0-1).
+        let owner_dm_msg = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "run command from dm",
+                None,
+                &json!({"chan": {"owner_only": true, "connection": "conn_1"}}),
+                "chan:owner_dm",
+            )
+            .unwrap();
+        let owner_dm_run = thread_task("task_dm", "chan:owner_dm", owner_dm_msg, &owner_id);
+        assert!(
+            !super::super::research_mcp::listed(&extra, &owner_dm_run)
+                .await
+                .iter()
+                .any(|t| is(t["name"].as_str().unwrap_or("")))
+        );
+        assert_eq!(
+            super::super::research_mcp::call(
+                &extra,
+                &owner_dm_run,
+                NODE_READ,
+                &json!({"action": "list_roots", "node": "local"}),
+                &owner_id,
+            )
+            .await
+            .unwrap_err(),
+            super::super::research_mcp::REFUSED
+        );
+
+        // Add a non-owner member -> workspace is now shared & multi-user.
+        let member_id = store
+            .users()
+            .create("member", "Member", None, "member")
+            .unwrap();
+
+        // Multi-user mode refuses `user_id: None` fallback.
+        assert_eq!(node_ops_actor(&store, &anon_single).unwrap(), None);
+
+        // Shared workspace non-owner member in MAIN must neither see nor invoke `steve_node_*`,
+        // even when `owner` parameter carries the workspace owner ID (no owner impersonation).
+        let member_msg = store
+            .messages()
+            .add(
+                steve_store::WS,
+                "me",
+                "member tries node exec",
+                None,
+                &json!({}),
+                steve_core::thread::MAIN,
+            )
+            .unwrap();
+        let member_run = thread_task(
+            "task_member",
+            steve_core::thread::MAIN,
+            member_msg,
+            &member_id,
+        );
+        assert!(
+            !super::super::research_mcp::listed(&extra, &member_run)
+                .await
+                .iter()
+                .any(|t| is(t["name"].as_str().unwrap_or("")))
+        );
+        assert!(
+            !super::super::research_mcp::catalog(&extra, &member_run)
+                .await
+                .iter()
+                .any(|d| is(&d.name))
+        );
+        assert_eq!(
+            super::super::research_mcp::call(
+                &extra,
+                &member_run,
+                NODE_READ,
+                &json!({"action": "list_roots", "node": "local"}),
+                &owner_id,
+            )
+            .await
+            .unwrap_err(),
+            super::super::research_mcp::REFUSED
+        );
+
+        // Owner in a shared workspace cannot access a private remote Node via MCP (H1 isolation).
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::nodes::create_pairing_as(
+                    tx,
+                    "code_mcp_h1",
+                    &owner_id,
+                    1,
+                    9_999_999,
+                    true,
+                )?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    "code_mcp_h1",
+                    &steve_store::nodes::NewNode {
+                        node_id: "n_mcp_priv",
+                        name: "priv-remote",
+                        pubkey: &[9u8; 32],
+                        fingerprint: "fp_mcp_h1",
+                    },
+                    2,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let h1_err = super::super::research_mcp::call(
+            &extra,
+            &owner_run,
+            NODE_READ,
+            &json!({"action": "list_roots", "node": "n_mcp_priv"}),
+            &owner_id,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            h1_err.contains("shared workspace"),
+            "expected shared-workspace H1 refusal, got: {h1_err}"
+        );
+
+        // Origin message from another workspace is refused.
+        let other_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Other".into(),
+                    description: None,
+                    item_prefix: Some("OT".into()),
+                },
+                &owner_id,
+            )
+            .unwrap()
+            .id;
+        let other_msg = store
+            .messages()
+            .add(
+                &other_ws,
+                "me",
+                "other ws message",
+                None,
+                &json!({}),
+                steve_core::thread::MAIN,
+            )
+            .unwrap();
+        let cross_ws_run = thread_task("task_xws", steve_core::thread::MAIN, other_msg, &owner_id);
+        assert_eq!(node_ops_actor(&store, &cross_ws_run).unwrap(), None);
 
         worker_task.stop();
         wired.domain.shutdown().await;

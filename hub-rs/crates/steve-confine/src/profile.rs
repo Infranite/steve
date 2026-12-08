@@ -123,11 +123,13 @@ pub fn readonly_profile(writable: &[PathBuf]) -> Option<String> {
 }
 pub fn seatbelt_readonly_exec(
     rules: &str,
+    hidden: &[PathBuf],
     readable: &[PathBuf],
     writable: &[PathBuf],
 ) -> Option<String> {
     render_seatbelt(SeatbeltPolicy {
         writes: Writes::ReadOnly(writable),
+        hidden,
         control: Control::Fragment(rules),
         readable,
         ..Default::default()
@@ -303,6 +305,7 @@ pub(super) fn bwrap_readonly(
     plan: Option<&BwrapPlan>,
     program: PathBuf,
     args: Vec<OsString>,
+    readable: &[PathBuf],
     writable: &[PathBuf],
     cwd: Option<&Path>,
     user_home: &Path,
@@ -316,6 +319,7 @@ pub(super) fn bwrap_readonly(
             control: plan,
             readonly_runs: true,
             hidden: &hidden,
+            readable,
             writable,
             cwd,
             require_paths: true,

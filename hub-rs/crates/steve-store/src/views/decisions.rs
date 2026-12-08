@@ -69,7 +69,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
     }
     match d.subject_type.as_str() {
         // Permission approvals
-        "tool_call" | "secret_use" | "connection" => true,
+        "tool_call" | "secret_use" | "connection" | steve_types::NODE_ACTION_SUBJECT => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
         "mail_draft"

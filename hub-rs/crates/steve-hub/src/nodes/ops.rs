@@ -12,7 +12,7 @@ use steve_modules::decisions::{DecisionCx, DecisionHandler, DecisionOutcome, cho
 use steve_modules::{ApiError as ModulesApiError, ApiResult as ModulesApiResult};
 use steve_node_api::*;
 use steve_store::base::DecisionKind;
-use steve_store::{Decision, DecisionRows, NewDecision, Store, StoreError, UserRows, W, nodes};
+use steve_store::{Decision, DecisionRows, Members, NewDecision, Store, StoreError, W, nodes};
 use steve_types::ApprovalMode;
 use steve_types::devices::{
     MaintenanceLogCategory, MaintenanceLogOutcome, NodeMaintenanceLogEntry,
@@ -24,7 +24,7 @@ use crate::bus::Bus;
 use crate::error::ApiError;
 use crate::wire::modules::Job;
 
-pub const NODE_ACTION_SUBJECT: &str = "node_action";
+pub use steve_types::NODE_ACTION_SUBJECT;
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 60;
 const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -155,6 +155,14 @@ pub enum NodeExecOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeMaintainOutcome {
+    Started {
+        node: String,
+        harness: String,
+        action: String,
+        operation: String,
+        outcome: String,
+        detail: String,
+    },
     Completed {
         node: String,
         harness: String,
@@ -207,9 +215,35 @@ enum PendingNodeAction {
     },
 }
 
+impl PendingNodeAction {
+    fn ws(&self) -> &str {
+        match self {
+            Self::Exec { ws, .. }
+            | Self::HarnessInstall { ws, .. }
+            | Self::HarnessUpgrade { ws, .. } => ws.as_str(),
+        }
+    }
+
+    fn actor(&self) -> &str {
+        match self {
+            Self::Exec { actor, .. }
+            | Self::HarnessInstall { actor, .. }
+            | Self::HarnessUpgrade { actor, .. } => actor.as_str(),
+        }
+    }
+
+    fn node_id(&self) -> &str {
+        match self {
+            Self::Exec { node_id, .. }
+            | Self::HarnessInstall { node_id, .. }
+            | Self::HarnessUpgrade { node_id, .. } => node_id.as_str(),
+        }
+    }
+}
+
 struct ApprovedAction {
     decision_id: String,
-    action: PendingNodeAction,
+    subject_id: String,
 }
 
 pub struct NodeOpsService {
@@ -303,25 +337,63 @@ impl NodeOpsService {
         }
     }
 
-    fn record_audit(&self, node_id: Option<&str>, actor: Option<&str>, what: &str, detail: &str) {
+    async fn record_audit(
+        &self,
+        node_id: Option<&str>,
+        actor: Option<&str>,
+        what: &str,
+        detail: &str,
+    ) {
         let store = self.store.clone();
         let node = node_id.map(str::to_owned);
         let act = actor.map(str::to_owned);
         let what_s = what.to_owned();
         let safe = truncate_audit_detail(detail);
-        let _ = store.write::<_, StoreError>(|tx| {
-            nodes::audit(
-                tx,
-                node.as_deref(),
-                act.as_deref(),
-                &what_s,
-                Some(&safe),
-                crate::nodes::now(),
-            )
-        });
+        let node_log = node.clone();
+        let act_log = act.clone();
+        let what_log = what_s.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.write::<_, StoreError>(|tx| {
+                nodes::audit(
+                    tx,
+                    node.as_deref(),
+                    act.as_deref(),
+                    &what_s,
+                    Some(&safe),
+                    crate::nodes::now(),
+                )
+            })
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    node = ?node_log,
+                    actor = ?act_log,
+                    what = %what_log,
+                    error = %err,
+                    "failed to persist node_audit entry"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    node = ?node_log,
+                    actor = ?act_log,
+                    what = %what_log,
+                    error = %err,
+                    "node_audit spawn_blocking task failed"
+                );
+            }
+        }
     }
 
-    async fn resolve_target(&self, actor: &str, node_id: &str) -> Result<NodeTarget, NodeOpError> {
+    async fn resolve_target(
+        &self,
+        actor: &str,
+        ws: &str,
+        node_id: &str,
+    ) -> Result<NodeTarget, NodeOpError> {
         let trimmed = node_id.trim();
         if trimmed.is_empty() {
             return Err(NodeOpError::Invalid("node_id must not be empty".into()));
@@ -329,17 +401,22 @@ impl NodeOpsService {
         if trimmed == "local" {
             let store = self.store.clone();
             let me = actor.to_string();
-            let is_owner = tokio::task::spawn_blocking(move || {
+            let ws_owned = ws.to_string();
+            let (is_admin, is_ws_owner) = tokio::task::spawn_blocking(move || {
                 store.read(|r| {
-                    Ok::<_, StoreError>(UserRows(r).first_owner()?.as_deref() == Some(me.as_str()))
+                    Ok::<_, StoreError>((
+                        crate::api::is_hub_admin_in_db(r, &me)?,
+                        Members::new(r).is_owner(&ws_owned, &me)?,
+                    ))
                 })
             })
             .await
             .map_err(|e| NodeOpError::Internal(e.to_string()))?
             .map_err(|e| NodeOpError::Internal(e.to_string()))?;
-            if !is_owner {
+            if !is_admin || !is_ws_owner {
                 return Err(NodeOpError::Forbidden(
-                    "Only the instance owner may access local Node operations".into(),
+                    "Only the instance owner owning this workspace may access local Node operations"
+                        .into(),
                 ));
             }
             let local_remote = self.nodes.as_ref().and_then(|svc| {
@@ -349,7 +426,7 @@ impl NodeOpsService {
             });
             let (node, upgrade_only) = if let Some(rem) = local_remote {
                 let upg = rem.is_upgrade();
-                let n = (!upg && rem.ready_generation().is_some()).then(|| rem as Arc<dyn Node>);
+                let n = (!upg && rem.ready_generation().is_some()).then_some(rem as Arc<dyn Node>);
                 (n, upg)
             } else {
                 (self.local_node.clone(), false)
@@ -365,10 +442,22 @@ impl NodeOpsService {
 
         let store = self.store.clone();
         let nid_owned = trimmed.to_string();
-        let row = tokio::task::spawn_blocking(move || store.read(|r| nodes::get(r, &nid_owned)))
-            .await
-            .map_err(|e| NodeOpError::Internal(e.to_string()))?
-            .map_err(|e| NodeOpError::Internal(e.to_string()))?;
+        let ws_owned = ws.to_string();
+        let (row, admission) = tokio::task::spawn_blocking(move || {
+            store.read(|r| {
+                let row = nodes::get(r, &nid_owned)?;
+                let admission = match row.as_ref() {
+                    Some(n) => {
+                        steve_store::node_directory::workspace_admission(r, &n.node_id, &ws_owned)?
+                    }
+                    None => None,
+                };
+                Ok::<_, StoreError>((row, admission))
+            })
+        })
+        .await
+        .map_err(|e| NodeOpError::Internal(e.to_string()))?
+        .map_err(|e| NodeOpError::Internal(e.to_string()))?;
         let Some(row) = row else {
             return Err(NodeOpError::NotFound(format!("Node '{trimmed}' not found")));
         };
@@ -384,13 +473,44 @@ impl NodeOpsService {
                 row.name
             )));
         }
-        let paused = row.state == "paused";
+        // H1 remote Node workspace isolation: private remote Nodes require an active Node whose
+        // owner owns `ws` and no other members belong to `ws`.
+        let Some(admission) = admission else {
+            return Err(NodeOpError::Offline(format!(
+                "Node '{}' is not admitted in this workspace",
+                row.name
+            )));
+        };
+        if !admission.owner {
+            return Err(NodeOpError::Forbidden(format!(
+                "Only the owner of both workspace and Node '{}' may operate it here",
+                row.name
+            )));
+        }
+        if admission.shared {
+            return Err(NodeOpError::Forbidden(format!(
+                "Private remote Node '{}' cannot be accessed from a shared workspace",
+                row.name
+            )));
+        }
+        if row.state == "paused" {
+            return Err(NodeOpError::Paused(format!(
+                "Node '{}' is paused; resume it in Devices before running Node operations",
+                row.name
+            )));
+        }
+        if !admission.active {
+            return Err(NodeOpError::Offline(format!(
+                "Node '{}' is not active (state={})",
+                row.name, row.state
+            )));
+        }
         let (node, upgrade_only) =
             match (self.nodes.as_ref(), NodeId::new(row.node_id.clone()).ok()) {
                 (Some(svc), Some(nid)) => {
                     let rem = svc.fleet.remote(&nid);
                     let upg = rem.is_upgrade();
-                    let n = if !paused && !upg && rem.ready_generation().is_some() {
+                    let n = if !upg && rem.ready_generation().is_some() {
                         Some(rem as Arc<dyn Node>)
                     } else {
                         None
@@ -402,7 +522,7 @@ impl NodeOpsService {
         Ok(NodeTarget {
             id: row.node_id,
             name: row.name,
-            paused,
+            paused: false,
             upgrade_only,
             node,
         })
@@ -418,11 +538,12 @@ impl NodeOpsService {
     pub async fn list_roots(
         &self,
         actor: &str,
+        ws: &str,
         node_id: &str,
     ) -> Result<Vec<RootInfo>, NodeOpError> {
         let t0 = Instant::now();
         let res = async {
-            let target = self.resolve_target(actor, node_id).await?;
+            let target = self.resolve_target(actor, ws, node_id).await?;
             let node = target.require_ready()?;
             let caps = self.probe_caps(node).await?;
             self.record_audit(
@@ -430,7 +551,8 @@ impl NodeOpsService {
                 Some(actor),
                 "node.read_roots",
                 &format!("roots={}", caps.roots.len()),
-            );
+            )
+            .await;
             Ok(caps.roots)
         }
         .await;
@@ -438,9 +560,11 @@ impl NodeOpsService {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_dir(
         &self,
         actor: &str,
+        ws: &str,
         node_id: &str,
         root: Option<&str>,
         path: Option<&str>,
@@ -448,7 +572,7 @@ impl NodeOpsService {
     ) -> Result<NodeDirResult, NodeOpError> {
         let t0 = Instant::now();
         let res = async {
-            let target = self.resolve_target(actor, node_id).await?;
+            let target = self.resolve_target(actor, ws, node_id).await?;
             let node = target.require_ready()?;
             let caps = self.probe_caps(node).await?;
             let resolved = resolve_root_path(&caps.roots, root, path)?;
@@ -478,7 +602,8 @@ impl NodeOpsService {
                     resolved.rel.as_str(),
                     page.items.len()
                 ),
-            );
+            )
+            .await;
             Ok(NodeDirResult::Listed {
                 node: target.id,
                 root: resolved.root.as_str().to_string(),
@@ -496,6 +621,7 @@ impl NodeOpsService {
     pub async fn read_file(
         &self,
         actor: &str,
+        ws: &str,
         node_id: &str,
         root: Option<&str>,
         path: &str,
@@ -507,7 +633,7 @@ impl NodeOpsService {
             if path.trim().is_empty() {
                 return Err(NodeOpError::Invalid("file path is required".into()));
             }
-            let target = self.resolve_target(actor, node_id).await?;
+            let target = self.resolve_target(actor, ws, node_id).await?;
             let node = target.require_ready()?;
             let caps = self.probe_caps(node).await?;
             let resolved = resolve_root_path(&caps.roots, root, Some(path))?;
@@ -541,7 +667,8 @@ impl NodeOpsService {
                     off,
                     chunk.bytes.len()
                 ),
-            );
+            )
+            .await;
             let (content, binary) = match String::from_utf8(chunk.bytes.clone()) {
                 Ok(text) => (text, false),
                 Err(_) => (
@@ -612,7 +739,7 @@ impl NodeOpsService {
         if command.trim().is_empty() || command.contains('\0') {
             return Err(NodeOpError::Invalid("command must not be empty".into()));
         }
-        let target = self.resolve_target(actor, node_id).await?;
+        let target = self.resolve_target(actor, ws, node_id).await?;
         let node = target.require_ready()?;
         let caps = self.probe_caps(node).await?;
         if caps.capacity.execs == 0 {
@@ -621,7 +748,8 @@ impl NodeOpsService {
                 Some(actor),
                 "node.exec_refused",
                 &format!("reason=exec_disabled readonly={readonly}"),
-            );
+            )
+            .await;
             return Err(NodeOpError::ExecDisabled(format!(
                 "Node '{}' has exec_allowed=false in its host policy.json",
                 target.name
@@ -633,7 +761,8 @@ impl NodeOpsService {
                 Some(actor),
                 "node.exec_refused",
                 "reason=readonly_sandbox_unsupported",
-            );
+            )
+            .await;
             return Err(NodeOpError::Unsupported(format!(
                 "Node '{}' does not support fail-closed read-only exec sandbox ({FEATURE_EXEC_READONLY_SANDBOX})",
                 target.name
@@ -644,7 +773,7 @@ impl NodeOpsService {
             .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
             .clamp(1, MAX_EXEC_TIMEOUT_SECS);
         if !readonly && !approved {
-            let mode = self.workspace_approval_mode(ws)?;
+            let mode = self.workspace_approval_mode(ws).await?;
             if mode == ApprovalMode::Ask {
                 let preview = preview_command(command);
                 let question = steve_i18n::t!(
@@ -652,22 +781,24 @@ impl NodeOpsService {
                     node = target.name,
                     command = preview
                 );
-                let decision_id = self.open_approval_decision(
-                    ws,
-                    &question,
-                    Some(command.to_string()),
-                    PendingNodeAction::Exec {
-                        ws: ws.to_string(),
-                        actor: actor.to_string(),
-                        node_id: target.id.clone(),
-                        root_or_dir: root_or_dir.map(str::to_owned),
-                        command: command.to_string(),
-                        timeout_secs: secs,
-                    },
-                    &target.id,
-                    actor,
-                    &format!("op=exec cmd={preview}"),
-                )?;
+                let decision_id = self
+                    .open_approval_decision(
+                        ws,
+                        &question,
+                        Some(command.to_string()),
+                        PendingNodeAction::Exec {
+                            ws: ws.to_string(),
+                            actor: actor.to_string(),
+                            node_id: target.id.clone(),
+                            root_or_dir: root_or_dir.map(str::to_owned),
+                            command: command.to_string(),
+                            timeout_secs: secs,
+                        },
+                        &target.id,
+                        actor,
+                        &format!("op=exec cmd={preview}"),
+                    )
+                    .await?;
                 return Ok(NodeExecOutcome::PendingApproval {
                     node: target.id,
                     decision_id,
@@ -733,7 +864,7 @@ impl NodeOpsService {
                 env: vec![],
                 secrets: vec![],
                 unsandboxed: false,
-                env_mode: ExecEnvMode::Inherit,
+                env_mode: ExecEnvMode::Minimal,
             },
         };
         let mut receipt = tokio::time::timeout(RPC_TIMEOUT, node.exec(cmd))
@@ -782,7 +913,8 @@ impl NodeOpsService {
                         "exit={:?} truncated={} cmd={cmd_preview}",
                         res.exit_code, res.truncated
                     ),
-                );
+                )
+                .await;
                 Ok(NodeExecOutcome::Executed {
                     node: target.id,
                     readonly,
@@ -803,7 +935,8 @@ impl NodeOpsService {
                     Some(actor),
                     what,
                     &format!("outcome={outcome:?} err={err_msg} cmd={cmd_preview}"),
-                );
+                )
+                .await;
                 Err(error
                     .map(NodeOpError::from_node_error)
                     .unwrap_or_else(|| NodeOpError::Internal(err_msg)))
@@ -814,7 +947,8 @@ impl NodeOpsService {
                     Some(actor),
                     what,
                     &format!("state={:?} cmd={cmd_preview}", other.state_name()),
-                );
+                )
+                .await;
                 Err(NodeOpError::Offline(format!(
                     "exec ended in {}",
                     other.state_name()
@@ -872,7 +1006,7 @@ impl NodeOpsService {
                 harness
             )));
         }
-        let target = self.resolve_target(actor, node_id).await?;
+        let target = self.resolve_target(actor, ws, node_id).await?;
         let node = target.require_ready()?;
         let caps = self.probe_caps(node).await?;
         if caps.capacity.execs == 0 {
@@ -885,14 +1019,22 @@ impl NodeOpsService {
                     "node.harness_upgrade_refused"
                 },
                 &format!("harness={harness} reason=exec_disabled"),
-            );
+            )
+            .await;
             return Err(NodeOpError::ExecDisabled(format!(
                 "Node '{}' has exec_allowed=false in host policy.json",
                 target.name
             )));
         }
+        // Check cached upgradable components BEFORE opening an approval card in Ask mode so we
+        // never ask the owner to approve a no-op/unready upgrade.
+        let upgrade_plan = if is_install {
+            None
+        } else {
+            Some(collect_upgrade_plan(node, harness, &target.name).await?)
+        };
         let action_name = if is_install { "install" } else { "upgrade" };
-        if !approved && self.workspace_approval_mode(ws)? == ApprovalMode::Ask {
+        if !approved && self.workspace_approval_mode(ws).await? == ApprovalMode::Ask {
             let question = if is_install {
                 steve_i18n::t!(
                     "hub.node_action.question_harness_install",
@@ -921,15 +1063,17 @@ impl NodeOpsService {
                     harness: harness.to_string(),
                 }
             };
-            let decision_id = self.open_approval_decision(
-                ws,
-                &question,
-                None,
-                action,
-                &target.id,
-                actor,
-                &format!("op={action_name} harness={harness}"),
-            )?;
+            let decision_id = self
+                .open_approval_decision(
+                    ws,
+                    &question,
+                    None,
+                    action,
+                    &target.id,
+                    actor,
+                    &format!("op={action_name} harness={harness}"),
+                )
+                .await?;
             return Ok(NodeMaintainOutcome::PendingApproval {
                 node: target.id,
                 harness: harness.to_string(),
@@ -961,43 +1105,7 @@ impl NodeOpsService {
                 .map_err(|_| NodeOpError::Offline("Node harness install timed out".into()))?
                 .map_err(NodeOpError::from_node_error)?
         } else {
-            let report = tokio::time::timeout(INSTALL_TIMEOUT, node.harness_updates(false))
-                .await
-                .map_err(|_| NodeOpError::Offline("Node harness update check timed out".into()))?
-                .map_err(NodeOpError::from_node_error)?;
-            let mut versions = std::collections::BTreeMap::new();
-            let mut self_update = Vec::new();
-            if let Some(info) = report
-                .harnesses
-                .iter()
-                .find(|h| same_id(&h.harness, harness))
-            {
-                for comp in &info.components {
-                    if !comp.can_upgrade {
-                        continue;
-                    }
-                    if comp.upgrade_method == UpgradeMethod::SelfUpdate {
-                        self_update.push(comp.id.clone());
-                    } else if comp.state == ComponentUpdateState::Available
-                        && let Some(latest) = &comp.latest
-                    {
-                        versions.insert(comp.id.clone(), latest.clone());
-                    }
-                }
-            }
-            if versions.is_empty() && self_update.is_empty() {
-                if !report.checking {
-                    let _ = tokio::time::timeout(INSTALL_TIMEOUT, node.harness_updates(true)).await;
-                    return Err(NodeOpError::Conflict(format!(
-                        "No cached upgradable components found for '{harness}' on Node '{}'; started a fresh update check on the Node",
-                        target.name
-                    )));
-                }
-                return Err(NodeOpError::Conflict(format!(
-                    "Harness update check for '{harness}' on Node '{}' is still running; retry shortly",
-                    target.name
-                )));
-            }
+            let (versions, self_update) = upgrade_plan.expect("checked above");
             let cmd = Command {
                 id: op_id,
                 issued_at: Timestamp(now_ms),
@@ -1014,30 +1122,68 @@ impl NodeOpsService {
                 .map_err(|_| NodeOpError::Offline("Node harness upgrade timed out".into()))?
                 .map_err(NodeOpError::from_node_error)?
         };
-        self.invalidate_inventory(&target.id);
         let what = if is_install {
             "node.harness_install"
         } else {
             "node.harness_upgrade"
         };
-        let detail = format!(
-            "harness={harness} state={:?} op={}",
-            receipt.state.state_name(),
-            receipt.operation
-        );
-        self.record_audit(Some(&target.id), Some(actor), what, &detail);
-        Ok(NodeMaintainOutcome::Completed {
-            node: target.id,
-            harness: harness.to_string(),
-            action: action_name.to_string(),
-            outcome: receipt.state.state_name().to_string(),
-            detail,
-        })
+        let state_name = receipt.state.state_name().to_string();
+        let op_str = receipt.operation.to_string();
+        let detail = format!("harness={harness} state={state_name:?} op={op_str}");
+        match receipt.state {
+            Observed::Finished {
+                outcome: Outcome::Succeeded,
+                ..
+            } => {
+                self.invalidate_inventory(&target.id);
+                self.record_audit(Some(&target.id), Some(actor), what, &detail)
+                    .await;
+                Ok(NodeMaintainOutcome::Completed {
+                    node: target.id,
+                    harness: harness.to_string(),
+                    action: action_name.to_string(),
+                    outcome: state_name,
+                    detail,
+                })
+            }
+            Observed::Finished { outcome, error, .. } => {
+                self.invalidate_inventory(&target.id);
+                let err_msg = error
+                    .as_ref()
+                    .map(|e| e.safe_detail.clone())
+                    .unwrap_or_else(|| format!("harness {action_name} ended with {outcome:?}"));
+                self.record_audit(
+                    Some(&target.id),
+                    Some(actor),
+                    what,
+                    &format!("{detail} outcome={outcome:?} err={err_msg}"),
+                )
+                .await;
+                Err(error
+                    .map(NodeOpError::from_node_error)
+                    .unwrap_or_else(|| NodeOpError::Internal(err_msg)))
+            }
+            _ => {
+                // Still accepted/running on Node: report `Started` instead of `Completed` and wait
+                // for completion before invalidating cached inventory.
+                self.record_audit(Some(&target.id), Some(actor), what, &detail)
+                    .await;
+                Ok(NodeMaintainOutcome::Started {
+                    node: target.id,
+                    harness: harness.to_string(),
+                    action: action_name.to_string(),
+                    operation: op_str,
+                    outcome: state_name,
+                    detail,
+                })
+            }
+        }
     }
 
     pub async fn maintenance_log(
         &self,
         actor: &str,
+        ws: &str,
         node_id: Option<&str>,
         limit: Option<u32>,
     ) -> Result<NodeMaintenanceLogResponse, NodeOpError> {
@@ -1045,19 +1191,25 @@ impl NodeOpsService {
         let res = async {
             let store = self.store.clone();
             let me = actor.to_string();
-            let is_admin = tokio::task::spawn_blocking(move || {
-                store.read(|r| crate::api::is_hub_admin_in_db(r, &me))
+            let ws_owned = ws.to_string();
+            let (is_admin, is_ws_owner) = tokio::task::spawn_blocking(move || {
+                store.read(|r| {
+                    Ok::<_, StoreError>((
+                        crate::api::is_hub_admin_in_db(r, &me)?,
+                        Members::new(r).is_owner(&ws_owned, &me)?,
+                    ))
+                })
             })
             .await
             .map_err(|e| NodeOpError::Internal(e.to_string()))?
             .map_err(|e| NodeOpError::Internal(e.to_string()))?;
-            if !is_admin {
+            if !is_admin || !is_ws_owner {
                 return Err(NodeOpError::Forbidden(steve_i18n::t!(
                     "hub.nodes.maintenance_owner_only"
                 )));
             }
             let normalized_node = match node_id.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => Some(self.resolve_target(actor, raw).await?.id),
+                Some(raw) => Some(self.resolve_target(actor, ws, raw).await?.id),
                 None => None,
             };
             let page_limit = limit
@@ -1096,16 +1248,20 @@ impl NodeOpsService {
         res
     }
 
-    fn workspace_approval_mode(&self, ws: &str) -> Result<ApprovalMode, NodeOpError> {
-        let policy = self
-            .store
-            .read(|r| steve_store::approval::policy(r, ws))
-            .map_err(|e| NodeOpError::Internal(e.to_string()))?;
+    async fn workspace_approval_mode(&self, ws: &str) -> Result<ApprovalMode, NodeOpError> {
+        let store = self.store.clone();
+        let ws_owned = ws.to_string();
+        let policy = tokio::task::spawn_blocking(move || {
+            store.read(|r| steve_store::approval::policy(r, &ws_owned))
+        })
+        .await
+        .map_err(|e| NodeOpError::Internal(e.to_string()))?
+        .map_err(|e| NodeOpError::Internal(e.to_string()))?;
         Ok(policy.mode)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_approval_decision(
+    async fn open_approval_decision(
         &self,
         ws: &str,
         question: &str,
@@ -1131,28 +1287,42 @@ impl NodeOpsService {
             question: question.to_string(),
             question_template: None,
             draft,
-            options: Some(vec!["approve".to_string(), "deny".to_string()]),
+            options: Some(vec!["yes".to_string(), "no".to_string()]),
             requested_by: "steve".to_string(),
             source: None,
             wait: None,
         };
-        let opened = self.store.write::<_, StoreError>(|tx| {
-            let d = DecisionRows(tx).open(&new_decision)?;
-            nodes::audit(
-                tx,
-                Some(node_id),
-                Some(actor),
-                "node.action_requested",
-                Some(&truncate_audit_detail(&format!(
-                    "decision={} {audit_detail}",
-                    d.id
-                ))),
-                crate::nodes::now(),
-            )?;
-            Ok(d)
-        });
+        let store = self.store.clone();
+        let node_owned = node_id.to_string();
+        let actor_owned = actor.to_string();
+        let audit_owned = audit_detail.to_string();
+        let opened = tokio::task::spawn_blocking(move || {
+            store.write::<_, StoreError>(|tx| {
+                let d = DecisionRows(tx).open(&new_decision)?;
+                nodes::audit(
+                    tx,
+                    Some(&node_owned),
+                    Some(&actor_owned),
+                    "node.action_requested",
+                    Some(&truncate_audit_detail(&format!(
+                        "decision={} {audit_owned}",
+                        d.id
+                    ))),
+                    crate::nodes::now(),
+                )?;
+                Ok(d)
+            })
+        })
+        .await;
         match opened {
-            Ok(d) => Ok(d.id),
+            Ok(Ok(d)) => Ok(d.id),
+            Ok(Err(e)) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&subject_id);
+                Err(NodeOpError::Internal(e.to_string()))
+            }
             Err(e) => {
                 self.pending
                     .lock()
@@ -1162,6 +1332,85 @@ impl NodeOpsService {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self, subject_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(subject_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_test_exec_decision(
+        &self,
+        ws: &str,
+        actor: &str,
+        node_id: &str,
+        command: &str,
+    ) -> Result<String, NodeOpError> {
+        let question = format!("Approve running command on node “{node_id}”: `{command}`");
+        self.open_approval_decision(
+            ws,
+            &question,
+            Some(command.to_string()),
+            PendingNodeAction::Exec {
+                ws: ws.to_string(),
+                actor: actor.to_string(),
+                node_id: node_id.to_string(),
+                root_or_dir: None,
+                command: command.to_string(),
+                timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
+            },
+            node_id,
+            actor,
+            &format!("op=exec cmd={command}"),
+        )
+        .await
+    }
+}
+
+async fn collect_upgrade_plan(
+    node: &Arc<dyn Node>,
+    harness: &str,
+    target_name: &str,
+) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), NodeOpError> {
+    let report = tokio::time::timeout(INSTALL_TIMEOUT, node.harness_updates(false))
+        .await
+        .map_err(|_| NodeOpError::Offline("Node harness update check timed out".into()))?
+        .map_err(NodeOpError::from_node_error)?;
+    let mut versions = std::collections::BTreeMap::new();
+    let mut self_update = Vec::new();
+    if let Some(info) = report
+        .harnesses
+        .iter()
+        .find(|h| same_id(&h.harness, harness))
+    {
+        for comp in &info.components {
+            if !comp.can_upgrade {
+                continue;
+            }
+            if comp.upgrade_method == UpgradeMethod::SelfUpdate {
+                self_update.push(comp.id.clone());
+            } else if comp.state == ComponentUpdateState::Available
+                && let Some(latest) = &comp.latest
+            {
+                versions.insert(comp.id.clone(), latest.clone());
+            }
+        }
+    }
+    if versions.is_empty() && self_update.is_empty() {
+        if !report.checking {
+            let _ = tokio::time::timeout(INSTALL_TIMEOUT, node.harness_updates(true)).await;
+            return Err(NodeOpError::Conflict(format!(
+                "No cached upgradable components found for '{harness}' on Node '{target_name}'; started a fresh update check on the Node",
+            )));
+        }
+        return Err(NodeOpError::Conflict(format!(
+            "Harness update check for '{harness}' on Node '{target_name}' is still running; retry shortly",
+        )));
+    }
+    Ok((versions, self_update))
 }
 
 struct NodeActionDecisions(Arc<NodeOpsService>);
@@ -1174,24 +1423,64 @@ impl DecisionHandler for NodeActionDecisions {
         d: &Decision,
     ) -> ModulesApiResult<DecisionOutcome> {
         let approved = match cx.choice {
-            "approve" => true,
-            "deny" => false,
+            "yes" => true,
+            "no" => false,
             _ => return Err(ModulesApiError::invalid("choice")),
         };
+        if d.workspace_id != cx.ws {
+            return Err(ModulesApiError::forbidden(
+                "node action decision belongs to another workspace",
+            ));
+        }
+        if !Members::new(tx).is_owner(cx.ws, cx.actor)? {
+            return Err(ModulesApiError::forbidden(
+                "only the workspace owner may answer a node action card",
+            ));
+        }
+        // Peek BEFORE removing so authorization failures or DB write errors leave `pending` intact.
         let Some(action) = self
             .0
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&d.subject_id)
+            .get(&d.subject_id)
+            .cloned()
         else {
             return Ok(DecisionOutcome::Expired(json!({ "expired": true })));
         };
-        let node_id = match &action {
-            PendingNodeAction::Exec { node_id, .. }
-            | PendingNodeAction::HarnessInstall { node_id, .. }
-            | PendingNodeAction::HarnessUpgrade { node_id, .. } => node_id.as_str(),
-        };
+        if action.ws() != cx.ws {
+            return Err(ModulesApiError::forbidden("node action workspace mismatch"));
+        }
+        if action.actor() != cx.actor {
+            return Err(ModulesApiError::forbidden(
+                "only the requesting owner may answer this node action card",
+            ));
+        }
+        let node_id = action.node_id();
+        if node_id == "local" {
+            if !crate::api::is_hub_admin_in_db(tx, cx.actor)? {
+                return Err(ModulesApiError::forbidden(
+                    "only the instance owner may answer local node action cards",
+                ));
+            }
+        } else {
+            let owned = nodes::get(tx, node_id)?.is_some_and(|row| row.owner == cx.actor);
+            if !owned {
+                return Err(ModulesApiError::forbidden(
+                    "only the Node owner may answer this node action card",
+                ));
+            }
+            if approved {
+                let admitted =
+                    steve_store::node_directory::workspace_admission(tx, node_id, cx.ws)?
+                        .is_some_and(|a| a.active && a.owner && !a.shared);
+                if !admitted {
+                    return Err(ModulesApiError::forbidden(
+                        "remote Node is not admitted for this workspace",
+                    ));
+                }
+            }
+        }
         let what = if approved {
             "node.action_approved"
         } else {
@@ -1208,12 +1497,23 @@ impl DecisionHandler for NodeActionDecisions {
         .map_err(|e| ModulesApiError::Internal(e.to_string()))?;
 
         let mut res = choice_result(cx);
+        res["approved"] = json!(approved);
         res["node"] = json!(node_id);
         if approved {
+            // Keep `action` in `pending` until `run_approved_worker` acquires the DB write lock
+            // after this transaction commits (or aborts) and verifies `status == Resolved` +
+            // `approved == true`. If this transaction rolls back, `pending` stays untouched and
+            // nothing executes.
             let _ = self.0.action_tx.send(ApprovedAction {
                 decision_id: d.id.clone(),
-                action,
+                subject_id: d.subject_id.clone(),
             });
+        } else {
+            self.0
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&d.subject_id);
         }
         Ok(res.into())
     }
@@ -1232,14 +1532,9 @@ impl DecisionHandler for NodeActionDecisions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&d.subject_id)
         {
-            let node_id = match &action {
-                PendingNodeAction::Exec { node_id, .. }
-                | PendingNodeAction::HarnessInstall { node_id, .. }
-                | PendingNodeAction::HarnessUpgrade { node_id, .. } => node_id.as_str(),
-            };
             nodes::audit(
                 tx,
-                Some(node_id),
+                Some(action.node_id()),
                 None,
                 "node.action_expired",
                 Some(&format!("decision={}", d.id)),
@@ -1257,7 +1552,69 @@ async fn run_approved_worker(
 ) {
     while let Some(item) = rx.recv().await {
         let Some(svc) = weak.upgrade() else { break };
-        let result_json = match item.action {
+        // Serialize after the resolving write transaction by acquiring the writer lock and
+        // re-reading the committed decision row (matches `vault::use` commit-after discipline).
+        let store = svc.store.clone();
+        let decision_id = item.decision_id.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            store.write::<_, StoreError>(|w| DecisionRows(w).get(&decision_id))
+        })
+        .await;
+        let d = match committed {
+            Ok(Ok(Some(d))) => d,
+            Ok(Ok(None)) => {
+                tracing::warn!(
+                    decision = %item.decision_id,
+                    "skipping node_action execution: decision row not found after commit check"
+                );
+                continue;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    decision = %item.decision_id,
+                    error = %err,
+                    "skipping node_action execution: failed to re-read decision after commit"
+                );
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    decision = %item.decision_id,
+                    error = %err,
+                    "skipping node_action execution: commit-check task failed"
+                );
+                continue;
+            }
+        };
+        let is_committed_approval = d.status == steve_types::DecisionStatus::Resolved
+            && d.subject_type == NODE_ACTION_SUBJECT
+            && d.subject_id == item.subject_id
+            && d.result.get("approved").and_then(|v| v.as_bool()) == Some(true)
+            && d.result.get("choice").and_then(|v| v.as_str()) == Some("yes");
+        if !is_committed_approval {
+            tracing::warn!(
+                decision = %item.decision_id,
+                status = ?d.status,
+                "skipping node_action execution: decision not committed as approved"
+            );
+            continue;
+        }
+        let Some(action) = svc
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&item.subject_id)
+        else {
+            continue;
+        };
+        if action.ws() != d.workspace_id {
+            tracing::warn!(
+                decision = %item.decision_id,
+                "skipping node_action execution: workspace mismatch"
+            );
+            continue;
+        }
+        let result_json = match action {
             PendingNodeAction::Exec {
                 ws,
                 actor,
@@ -1321,10 +1678,31 @@ async fn run_approved_worker(
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             },
         };
-        let _ = svc
-            .store
-            .decisions()
-            .set_result(&item.decision_id, &result_json);
+        // Merge execution details into `decisions.result` so `choice`, `approved`, and `node`
+        // recorded at approval time are preserved on settled decision views.
+        let store = svc.store.clone();
+        let decision_id = item.decision_id.clone();
+        let merge_res = tokio::task::spawn_blocking(move || {
+            store.decisions().merge_result(&decision_id, &result_json)
+        })
+        .await;
+        match merge_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    decision = %item.decision_id,
+                    error = %err,
+                    "failed to merge node_action execution result"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    decision = %item.decision_id,
+                    error = %err,
+                    "node_action merge_result task failed"
+                );
+            }
+        }
     }
 }
 
@@ -1375,13 +1753,17 @@ fn resolve_root_path(
                     rel,
                 });
             }
-            if let Some(found) = roots.iter().find(|r| {
-                let disp = r.display.trim_end_matches('/');
-                !disp.is_empty()
-                    && spec
-                        .strip_prefix(disp)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }) {
+            if let Some(found) = roots
+                .iter()
+                .filter(|r| {
+                    let disp = r.display.trim_end_matches('/');
+                    !disp.is_empty()
+                        && spec
+                            .strip_prefix(disp)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|r| r.display.trim_end_matches('/').len())
+            {
                 let disp = found.display.trim_end_matches('/');
                 let base_rel = spec[disp.len()..].trim_matches('/');
                 let combined = match path
@@ -1782,19 +2164,32 @@ mod tests {
         let (_dir, store, ops, worker, owner_id, guest_id) = setup_service(&fake);
 
         // Non-owner is refused on local read and unified maintenance log.
-        let denied = ops.list_roots(&guest_id, "local").await.unwrap_err();
+        let denied = ops
+            .list_roots(&guest_id, steve_store::WS, "local")
+            .await
+            .unwrap_err();
         assert!(matches!(denied, NodeOpError::Forbidden(_)));
         let log_denied = ops
-            .maintenance_log(&guest_id, Some("local"), Some(10))
+            .maintenance_log(&guest_id, steve_store::WS, Some("local"), Some(10))
             .await
             .unwrap_err();
         assert!(matches!(log_denied, NodeOpError::Forbidden(_)));
 
         // Direct read_roots / list_dir / read_file work over Node channel and audit.
-        let roots = ops.list_roots(&owner_id, "local").await.unwrap();
+        let roots = ops
+            .list_roots(&owner_id, steve_store::WS, "local")
+            .await
+            .unwrap();
         assert_eq!(roots.len(), 1);
         let listed = ops
-            .list_dir(&owner_id, "local", Some("work"), Some("repo"), None)
+            .list_dir(
+                &owner_id,
+                steve_store::WS,
+                "local",
+                Some("work"),
+                Some("repo"),
+                None,
+            )
             .await
             .unwrap();
         let NodeDirResult::Listed { entries, .. } = listed;
@@ -1803,6 +2198,7 @@ mod tests {
         let file = ops
             .read_file(
                 &owner_id,
+                steve_store::WS,
                 "local",
                 Some("work"),
                 "repo/README.md",
@@ -1851,7 +2247,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(ro_unsup, NodeOpError::Unsupported(_)));
 
-        // Enable FEATURE_EXEC_READONLY_SANDBOX -> readonly exec runs immediately with SANDBOX_FS_READONLY.
+        // Enable FEATURE_EXEC_READONLY_SANDBOX -> readonly exec runs immediately with SANDBOX_FS_READONLY + Minimal env.
         fake.set_features(vec![FEATURE_EXEC_READONLY_SANDBOX.into()]);
         fake.answer_exec(ExecResult {
             exit_code: Some(0),
@@ -1888,8 +2284,9 @@ mod tests {
                 guarantees: vec![SANDBOX_FS_READONLY.into()]
             }
         );
+        assert_eq!(sent_reqs[0].env_mode, ExecEnvMode::Minimal);
 
-        // Mutating exec in Ask mode opens a decision card and waits until owner approves.
+        // Mutating exec in Ask mode opens a decision card (`yes`/`no`) and waits until owner approves.
         let pending = ops
             .exec(
                 &owner_id,
@@ -1916,6 +2313,48 @@ mod tests {
         });
         let handler = ops.decision_handler();
         let d = store.decisions().get(&decision_id).unwrap().unwrap();
+        assert_eq!(d.options, vec!["yes", "no"]);
+
+        // Non-owner is rejected with Forbidden and pending entry stays intact.
+        let guest_res = store.write::<_, steve_modules::ApiError>(|tx| {
+            let cx = DecisionCx {
+                ws: steve_store::WS,
+                actor: &guest_id,
+                choice: "yes",
+                text: "",
+            };
+            handler.resolve(tx, &cx, &d)
+        });
+        assert!(matches!(
+            guest_res,
+            Err(steve_modules::ApiError::Forbidden(_))
+        ));
+        assert!(ops.has_pending(&d.subject_id));
+
+        // Rolled-back transaction after `handler.resolve("yes")` must NOT execute or clear pending.
+        let rolled_back: std::result::Result<(), steve_modules::ApiError> = store.write(|tx| {
+            let cx = DecisionCx {
+                ws: steve_store::WS,
+                actor: &owner_id,
+                choice: "yes",
+                text: "",
+            };
+            let _ = handler.resolve(tx, &cx, &d)?;
+            Err(steve_modules::ApiError::conflict("simulated rollback"))
+        });
+        assert!(rolled_back.is_err());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fake.exec_requests().len(),
+            1,
+            "rolled-back approval must not execute command"
+        );
+        assert!(
+            ops.has_pending(&d.subject_id),
+            "rolled-back approval must keep pending entry"
+        );
+
+        // Committed owner approval runs background exec and merges result preserving `choice`/`approved`/`node`.
         let caller = Caller {
             ws: steve_store::WS.into(),
             me: owner_id.clone(),
@@ -1925,7 +2364,7 @@ mod tests {
                 let cx = DecisionCx {
                     ws: &caller.ws,
                     actor: &caller.me,
-                    choice: "approve",
+                    choice: "yes",
                     text: "",
                 };
                 let outcome = handler.resolve(tx, &cx, &d)?;
@@ -1943,8 +2382,9 @@ mod tests {
             })
             .unwrap();
 
-        for _ in 0..40 {
-            if fake.exec_requests().len() == 2 {
+        for _ in 0..80 {
+            let cur = store.decisions().get(&decision_id).unwrap().unwrap();
+            if cur.result.get("ok") == Some(&json!(true)) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1954,6 +2394,14 @@ mod tests {
             fake.exec_requests()[1].policy.sandbox,
             SandboxRequirement::None
         );
+        assert_eq!(fake.exec_requests()[1].env_mode, ExecEnvMode::Minimal);
+        let merged = store.decisions().get(&decision_id).unwrap().unwrap();
+        assert_eq!(merged.result["choice"], "yes");
+        assert_eq!(merged.result["approved"], true);
+        assert_eq!(merged.result["node"], "local");
+        assert_eq!(merged.result["ok"], true);
+        assert_eq!(merged.result["stdout"], "mutated\n");
+        assert!(!ops.has_pending(&d.subject_id));
 
         // Auto mode executes mutating exec immediately without creating a decision card.
         set_ws_mode(&store, &owner_id, ApprovalMode::Auto);
@@ -1984,8 +2432,22 @@ mod tests {
             }
         ));
 
-        // Harness install/upgrade honor Ask (card + deny audit) and Auto (direct execution).
+        // Harness install/upgrade honor Ask (card + deny audit) and Auto (`Started` for Running receipt).
         set_ws_mode(&store, &owner_id, ApprovalMode::Ask);
+        // Upgrade with no cached upgradable components fails fast in Ask mode without opening a card.
+        let no_upg = ops
+            .upgrade_harness(&owner_id, steve_store::WS, "local", "claude-code", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(no_upg, NodeOpError::Conflict(_)),
+            "expected Conflict when harness has no cached updates, got {no_upg:?}"
+        );
+        assert!(
+            store.decisions().open(steve_store::WS).unwrap().is_empty(),
+            "upgrade precheck failure must not open an approval card"
+        );
+
         let install_pending = ops
             .install_harness(&owner_id, steve_store::WS, "local", "codex", false)
             .await
@@ -1999,7 +2461,7 @@ mod tests {
                 let cx = DecisionCx {
                     ws: steve_store::WS,
                     actor: &owner_id,
-                    choice: "deny",
+                    choice: "no",
                     text: "",
                 };
                 let outcome = handler.resolve(tx, &cx, &d_install)?;
@@ -2016,6 +2478,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(!ops.has_pending(&d_install.subject_id));
 
         set_ws_mode(&store, &owner_id, ApprovalMode::Auto);
         let upgrade_ok = ops
@@ -2024,7 +2487,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             upgrade_ok,
-            NodeMaintainOutcome::Completed {
+            NodeMaintainOutcome::Started {
                 action,
                 harness,
                 ..
@@ -2033,7 +2496,7 @@ mod tests {
 
         // Unified maintenance log returns entries across node_maintenance_log and node_audit.
         let maint = ops
-            .maintenance_log(&owner_id, Some("local"), Some(50))
+            .maintenance_log(&owner_id, steve_store::WS, Some("local"), Some(50))
             .await
             .unwrap();
         assert!(!maint.entries.is_empty());
@@ -2055,5 +2518,125 @@ mod tests {
         assert_eq!(direct_rows.len(), maint.entries.len());
 
         worker.stop();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_enforces_h1_shared_workspace_isolation_and_actor_match() {
+        let fake = FakeNode::new("local");
+        let (_dir, store, ops, worker, owner_id, _guest_id) = setup_service(&fake);
+        let second_owner = store
+            .users()
+            .create("owner2", "Owner Two", None, "owner")
+            .unwrap();
+        // Register an active private remote Node owned by `owner_id`.
+        store
+            .write::<_, StoreError>(|tx| {
+                nodes::create_pairing_as(tx, "code_h1", &owner_id, 1, 9_999_999, true)?;
+                nodes::claim_pairing(
+                    tx,
+                    "code_h1",
+                    &nodes::NewNode {
+                        node_id: "n_priv_1",
+                        name: "private-box",
+                        pubkey: &[7u8; 32],
+                        fingerprint: "fp_h1_1",
+                    },
+                    2,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // `default` workspace is shared (has guest + second_owner) -> H1 forbids accessing `n_priv_1`.
+        let shared_err = ops
+            .list_roots(&owner_id, steve_store::WS, "n_priv_1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(shared_err, NodeOpError::Forbidden(_)),
+            "expected H1 Forbidden on shared workspace, got {shared_err:?}"
+        );
+
+        // Solo workspace owned exclusively by `owner_id` passes H1 admission (Offline since unlinked).
+        let solo_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Solo".into(),
+                    description: None,
+                    item_prefix: Some("SL".into()),
+                },
+                &owner_id,
+            )
+            .unwrap()
+            .id;
+        let solo_err = ops
+            .list_roots(&owner_id, &solo_ws, "n_priv_1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(solo_err, NodeOpError::Offline(_)),
+            "expected Offline (admitted) in solo workspace, got {solo_err:?}"
+        );
+
+        // A second workspace owner cannot approve a `node_action` requested by `owner_id`.
+        let dec_id = ops
+            .open_test_exec_decision(steve_store::WS, &owner_id, "local", "echo hi")
+            .await
+            .unwrap();
+        let d = store.decisions().get(&dec_id).unwrap().unwrap();
+        let handler = ops.decision_handler();
+        let wrong_actor = store.write::<_, steve_modules::ApiError>(|tx| {
+            let cx = DecisionCx {
+                ws: steve_store::WS,
+                actor: &second_owner,
+                choice: "yes",
+                text: "",
+            };
+            handler.resolve(tx, &cx, &d)
+        });
+        assert!(matches!(
+            wrong_actor,
+            Err(steve_modules::ApiError::Forbidden(_))
+        ));
+        assert!(ops.has_pending(&d.subject_id));
+
+        // Wrong workspace caller is refused with Forbidden without dropping `pending`.
+        let wrong_ws = store.write::<_, steve_modules::ApiError>(|tx| {
+            let cx = DecisionCx {
+                ws: &solo_ws,
+                actor: &owner_id,
+                choice: "yes",
+                text: "",
+            };
+            handler.resolve(tx, &cx, &d)
+        });
+        assert!(matches!(
+            wrong_ws,
+            Err(steve_modules::ApiError::Forbidden(_))
+        ));
+        assert!(ops.has_pending(&d.subject_id));
+
+        worker.stop();
+    }
+
+    #[test]
+    fn resolve_root_path_prefers_longest_display_prefix() {
+        let roots = vec![
+            RootInfo {
+                id: RootId::new("home").unwrap(),
+                display: "/srv/dev".into(),
+                access: RootAccess::ReadOnly,
+            },
+            RootInfo {
+                id: RootId::new("proj").unwrap(),
+                display: "/srv/dev/work/app".into(),
+                access: RootAccess::ReadWrite,
+            },
+        ];
+        let resolved =
+            resolve_root_path(&roots, Some("/srv/dev/work/app/src"), Some("main.rs")).unwrap();
+        assert_eq!(resolved.root.as_str(), "proj");
+        assert_eq!(resolved.rel.as_str(), "src/main.rs");
     }
 }

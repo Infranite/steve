@@ -1385,7 +1385,7 @@ async fn call_builtin_without_command_scope(
 ) -> Result<String, String> {
     let ws = run.workspace_id.clone();
     match name {
-        n if super::node_ops_mcp::is(n) => super::node_ops_mcp::call(x, run, n, args, owner).await,
+        n if super::node_ops_mcp::is(n) => super::node_ops_mcp::call(x, run, n, args).await,
         n if super::onboard_mcp::is(n) => super::onboard_mcp::call(x, run, n, args, owner).await,
         super::diagnostics::TOOL => {
             let (store, core, run, args) = (
@@ -2285,17 +2285,19 @@ pub(super) async fn authorize_cached_tool(
     true
 }
 
-/// Owner-initiated coordinator runs may directly inspect/operate connected Nodes via Node channel.
+/// Owner-initiated coordinator runs in the workspace's `MAIN` conversation may directly
+/// inspect/operate connected Nodes via Node channel (shared with `node_ops_mcp::call`).
 async fn node_ops_allowed(x: &Extra, run: &ThreadTask) -> bool {
     if x.node_ops.is_none() {
         return false;
     }
-    let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
-    tokio::task::spawn_blocking(move || own_reader(&store, &origin))
+    let (store, run) = (x.store.clone(), run.clone());
+    tokio::task::spawn_blocking(move || super::node_ops_mcp::node_ops_actor(&store, &run))
         .await
         .ok()
         .and_then(Result::ok)
-        .unwrap_or(false)
+        .flatten()
+        .is_some()
 }
 
 fn calendar_tools() -> Vec<Value> {

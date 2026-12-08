@@ -68,7 +68,7 @@ export default {
       targetNode: "目标节点：{{node}}",
       assignLabel: "指定当前工作空间 Bot 立即开工",
       assignAction: "指定并开工",
-      joinLabel: "选项一：把已有 Bot 加入当前工作空间并开工",
+      joinLabel: "把已有 Bot 加入当前工作空间并开工",
       joinAction: "加入工作空间并开工",
       pickJoinBot: "选择要加入的已有 Bot",
       retryDispatch: "让 Steve 重新派发",

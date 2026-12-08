@@ -292,8 +292,6 @@
   "hub.node.what.resolve_permission": "the permission answer",
   "hub.node.workspace_conflict": "The workspace preparation changed. The previous directory and history are retained. Choose Continue to create a new session in the current project.",
   "hub.node.workspace_conflict_question": "Could not start the session: The workspace preparation changed. The previous directory and history are retained. Choose Continue to create a new session in the current project.",
-  "hub.node_action.already_handled": "This node action was already handled",
-  "hub.node_action.expired": "This pending node action has expired",
   "hub.node_action.not_undoable": "This node action was already dispatched and cannot be undone",
   "hub.node_action.question_exec": "Approve running command on node “%{node}”: `%{command}`",
   "hub.node_action.question_harness_install": "Approve installing harness on node “%{node}”: %{harness}",

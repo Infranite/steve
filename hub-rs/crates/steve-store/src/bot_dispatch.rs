@@ -1121,35 +1121,41 @@ pub struct JoinableBotRow {
     pub bound_nodes: Vec<String>,
 }
 
+fn bot_owned_expr(actor: &str) -> sea_query::SimpleExpr {
+    let ws_owner_sub = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("bot_workspaces", "bw")
+        .join_as(
+            JoinType::InnerJoin,
+            "workspace_members",
+            "wm",
+            Expr::col(("wm", "workspace_id")).eq(Expr::col(("bw", "workspace_id"))),
+        )
+        .and_where(Expr::col(("bw", "bot_id")).eq(Expr::col(("b", "id"))))
+        .and_where(Expr::col(("wm", "user_id")).eq(actor))
+        .and_where(Expr::col(("wm", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
+        .take();
+    Expr::col(("b", "owner"))
+        .eq(actor)
+        .or(Expr::col(("b", "owner"))
+            .is_null()
+            .and(Expr::exists(ws_owner_sub)))
+}
+
 /// Check whether `actor` is allowed to join `bot_id` into another workspace they own:
 /// `b.owner == actor`, or (`b.owner IS NULL` and `actor` owns one of `bot_id`'s workspaces).
 pub fn bot_owned_by(r: &mut impl crate::Read, bot_id: &str, actor: &str) -> Result<bool> {
-    let owned: i64 = r.connection().query_row(
-        "SELECT EXISTS(
-            SELECT 1
-              FROM bots b
-             WHERE b.id = ?1
-               AND b.deleted = 0
-               AND (
-                    b.owner = ?2
-                    OR (
-                        b.owner IS NULL
-                        AND EXISTS(
-                            SELECT 1
-                              FROM bot_workspaces bw
-                              JOIN workspace_members wm
-                                ON wm.workspace_id = bw.workspace_id
-                             WHERE bw.bot_id = b.id
-                               AND wm.user_id = ?2
-                               AND wm.role = 'owner'
-                        )
-                    )
-               )
-        )",
-        params![bot_id, actor],
-        |row| row.get(0),
-    )?;
-    Ok(owned != 0)
+    Ok(r.one(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("bots", "b")
+            .and_where(Expr::col(("b", "id")).eq(bot_id))
+            .and_where(Expr::col(("b", "deleted")).eq(0_i64))
+            .and_where(bot_owned_expr(actor))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
 }
 
 /// List enabled non-main Bots owned by `owner_id` that are not yet members of `ws`.
@@ -1162,76 +1168,133 @@ pub fn joinable_bots_for_workspace(
     for n in crate::node_directory::workspace_candidates(r, ws)? {
         visible_nodes.insert(n.id);
     }
-    let c = r.connection();
-    let bots: Vec<crate::Bot> = {
-        let mut stmt = c.prepare(
-            "SELECT b.*
-               FROM bots b
-              WHERE b.deleted = 0
-                AND b.enabled = 1
-                AND b.main = 0
-                AND NOT EXISTS(
-                    SELECT 1
-                      FROM bot_workspaces bw
-                     WHERE bw.bot_id = b.id
-                       AND bw.workspace_id = ?1
-                )
-                AND (
-                    b.owner = ?2
-                    OR (
-                        b.owner IS NULL
-                        AND EXISTS(
-                            SELECT 1
-                              FROM bot_workspaces bw
-                              JOIN workspace_members wm
-                                ON wm.workspace_id = bw.workspace_id
-                             WHERE bw.bot_id = b.id
-                               AND wm.user_id = ?2
-                               AND wm.role = 'owner'
-                        )
-                    )
-                )
-              ORDER BY b.name ASC, b.id ASC",
-        )?;
-        let rows = stmt.query_map(params![ws, owner_id], crate::Bot::from_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let already_member = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("bot_workspaces", "bw")
+        .and_where(Expr::col(("bw", "bot_id")).eq(Expr::col(("b", "id"))))
+        .and_where(Expr::col(("bw", "workspace_id")).eq(ws))
+        .take();
+    let bots: Vec<crate::Bot> = r.all(
+        Query::select()
+            .columns([
+                ("b", "id"),
+                ("b", "workspace_id"),
+                ("b", "name"),
+                ("b", "role"),
+                ("b", "main"),
+                ("b", "harness"),
+                ("b", "model"),
+                ("b", "rules"),
+                ("b", "accept_mode"),
+                ("b", "perm_mode"),
+                ("b", "enabled"),
+                ("b", "revision"),
+                ("b", "updated"),
+                ("b", "persona"),
+                ("b", "proactive"),
+                ("b", "avatar"),
+                ("b", "prompt"),
+                ("b", "device"),
+                ("b", "owner"),
+                ("b", "reasoning_effort"),
+                ("b", "specialties"),
+            ])
+            .from_as("bots", "b")
+            .and_where(Expr::col(("b", "deleted")).eq(0_i64))
+            .and_where(Expr::col(("b", "enabled")).eq(1_i64))
+            .and_where(Expr::col(("b", "main")).eq(0_i64))
+            .and_where(Expr::exists(already_member).not())
+            .and_where(bot_owned_expr(owner_id))
+            .order_by(("b", "name"), Order::Asc)
+            .order_by(("b", "id"), Order::Asc),
+        |row| {
+            let avatar_raw: Option<String> = row.get(15)?;
+            let avatar = avatar_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<crate::Avatar>(s).ok())
+                .unwrap_or_default();
+            let effort_raw: Option<String> = row.get(19)?;
+            let reasoning_effort = effort_raw
+                .as_deref()
+                .and_then(steve_types::ReasoningEffort::parse)
+                .unwrap_or_default();
+            let specialties_raw: Option<String> = row.get(20)?;
+            let specialties = specialties_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            Ok(crate::Bot {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                name: row.get(2)?,
+                role: row.get(3)?,
+                main: row.get(4)?,
+                harness: row.get(5)?,
+                model: row.get(6)?,
+                rules: row.get(7)?,
+                accept_mode: row.get(8)?,
+                perm_mode: row.get(9)?,
+                enabled: row.get(10)?,
+                revision: row.get(11)?,
+                updated: row.get(12)?,
+                persona: row.get(13)?,
+                proactive: row.get(14)?,
+                avatar,
+                prompt: row.get(16)?,
+                device: row.get(17)?,
+                owner: row.get(18)?,
+                reasoning_effort,
+                specialties,
+            })
+        },
+    )?;
     let mut out = Vec::with_capacity(bots.len());
     for bot in bots {
-        let workspaces: Vec<(String, String)> = {
-            let mut stmt = c.prepare(
-                "SELECT w.id, w.name
-                   FROM bot_workspaces bw
-                   JOIN workspaces w ON w.id = bw.workspace_id
-                   JOIN workspace_members wm ON wm.workspace_id = w.id
-                  WHERE bw.bot_id = ?1
-                    AND wm.user_id = ?2
-                  ORDER BY w.name ASC, w.id ASC",
-            )?;
-            let rows = stmt.query_map(params![bot.id, owner_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let workspaces: Vec<(String, String)> = r.all(
+            Query::select()
+                .columns([("w", "id"), ("w", "name")])
+                .from_as("bot_workspaces", "bw")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "workspaces",
+                    "w",
+                    Expr::col(("w", "id")).eq(Expr::col(("bw", "workspace_id"))),
+                )
+                .join_as(
+                    JoinType::InnerJoin,
+                    "workspace_members",
+                    "wm",
+                    Expr::col(("wm", "workspace_id")).eq(Expr::col(("w", "id"))),
+                )
+                .and_where(Expr::col(("bw", "bot_id")).eq(bot.id.as_str()))
+                .and_where(Expr::col(("wm", "user_id")).eq(owner_id))
+                .order_by(("w", "name"), Order::Asc)
+                .order_by(("w", "id"), Order::Asc),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let raw_bindings: Vec<String> = r.all(
+            Query::select()
+                .column(("bnb", "nodes"))
+                .from_as("bot_node_bindings", "bnb")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "bot_workspaces",
+                    "bw",
+                    Expr::col(("bw", "workspace_id"))
+                        .eq(Expr::col(("bnb", "workspace_id")))
+                        .and(Expr::col(("bw", "bot_id")).eq(Expr::col(("bnb", "bot_id")))),
+                )
+                .and_where(Expr::col(("bnb", "bot_id")).eq(bot.id.as_str()))
+                .order_by(("bw", "created"), Order::Asc)
+                .order_by(("bnb", "workspace_id"), Order::Asc),
+            |row| row.get(0),
+        )?;
         let mut bound_nodes = Vec::new();
-        {
-            let mut stmt = c.prepare(
-                "SELECT bnb.nodes
-                   FROM bot_node_bindings bnb
-                   JOIN bot_workspaces bw
-                     ON bw.workspace_id = bnb.workspace_id
-                    AND bw.bot_id = bnb.bot_id
-                  WHERE bnb.bot_id = ?1
-                  ORDER BY bw.created ASC, bnb.workspace_id ASC",
-            )?;
-            let rows = stmt.query_map([&bot.id], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                let raw = row?;
-                let nodes: Vec<String> = serde_json::from_str(&raw)?;
-                for n in nodes {
-                    if visible_nodes.contains(&n) && !bound_nodes.contains(&n) {
-                        bound_nodes.push(n);
-                    }
+        for raw in raw_bindings {
+            let nodes: Vec<String> = serde_json::from_str(&raw)?;
+            for n in nodes {
+                if visible_nodes.contains(&n) && !bound_nodes.contains(&n) {
+                    bound_nodes.push(n);
                 }
             }
         }

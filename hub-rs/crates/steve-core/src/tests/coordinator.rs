@@ -984,6 +984,72 @@ fn remote_node_empty_workspace_opens_single_card_join_and_create_with_perm_mode(
         "joining bot must immediately dispatch and start the waiting session"
     );
 
+    // Joining a Bot that is already a member of the workspace is rejected with 409 without
+    // overwriting its existing node bindings (P1-3).
+    let bindings_before = store
+        .read(|r| bot_dispatch::bindings(r, &empty_ws_a, "ops-dev"))
+        .unwrap();
+    assert_eq!(bindings_before, vec!["n_remote_1".to_string()]);
+    k.rt.st()
+        .remote_nodes
+        .push(crate::runtime::RemoteNodeSnapshot {
+            id: "n_remote_2".into(),
+            name: "build-box".into(),
+            online: true,
+            paused: false,
+            upgrade_only: false,
+            offline_reason: None,
+            transport: Some("tailcat".into()),
+            rtt_ms: Some(12),
+            exec_allowed: Some(true),
+            confinement: Some(steve_node_api::ConfinementStatus::Confined {
+                backend: "bubblewrap".into(),
+            }),
+            ready_harnesses: vec!["claude-code".into(), "codex".into()],
+            unavailable_harnesses: vec![],
+        });
+    let _created_a2 = k
+        .core
+        .create_item(CreateItem {
+            ws: empty_ws_a.clone(),
+            actor: Some("u".into()),
+            title: "Check build-box logs".into(),
+            goal: "Read logs on build-box".into(),
+            node: Some("n_remote_2".into()),
+            project: Some(None),
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap();
+    let card_a2 = open_no_executor_cards_in(&k, &empty_ws_a)
+        .pop()
+        .expect("second no_executor card opened");
+    let err_dup = k
+        .core
+        .decision_command(
+            &Caller {
+                ws: empty_ws_a.clone(),
+                me: "u".into(),
+            },
+            &card_a2.id,
+            Some(card_a2.revision),
+            DecisionCommand::Resolve {
+                choice: "join_bot".into(),
+                text: "ops-dev".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_dup, crate::CoreError::Status(409, _)),
+        "expected 409 for already-joined bot, got {err_dup:?}"
+    );
+    let bindings_after = store
+        .read(|r| bot_dispatch::bindings(r, &empty_ws_a, "ops-dev"))
+        .unwrap();
+    assert_eq!(
+        bindings_after, bindings_before,
+        "failed duplicate join_bot must not overwrite existing bindings"
+    );
+
     // Case B: confirm_proposal with explicit perm_mode="plan" creates a plan-mode Bot.
     let empty_ws_b = create_empty_workspace(&k, "Empty B", "EB", "u");
     let created_b = k

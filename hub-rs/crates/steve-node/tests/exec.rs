@@ -919,3 +919,48 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
     );
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_strips_parent_env_and_hides_sensitive_home_dirs() {
+    let t = T::new();
+    let ssh_dir = t.root.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, "SSH-SECRET-SHOULD-NOT-LEAK\n").unwrap();
+    let n = t.node();
+    let caps = n.probe(true).await.unwrap();
+    if !caps.supports_exec_readonly_sandbox() {
+        n.shutdown().await;
+        return;
+    }
+    let w = workspace(&n).await;
+
+    // SAFETY: unique test-only env variable removed right after the exec completes.
+    unsafe {
+        std::env::set_var("STEVE_TEST_READONLY_ENV_SECRET_742", "hub-secret-742");
+    }
+    let cmd_str = format!(
+        "printf 'ENV=%s|SSH=' \"${{STEVE_TEST_READONLY_ENV_SECRET_742:-}}\"; if cat '{}' 2>/dev/null; then echo LEAKED; else echo DENIED; fi",
+        ssh_key.display()
+    );
+    let mut s = spec(&w, &cmd_str, Duration::from_secs(10));
+    s.env_mode = ExecEnvMode::Minimal;
+    s.policy.permissions = PermissionMode::Plan;
+    s.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, ran) = run(&n, "op_ro_sec_742", s).await;
+    unsafe {
+        std::env::remove_var("STEVE_TEST_READONLY_ENV_SECRET_742");
+    }
+    assert_eq!(outcome, Outcome::Succeeded, "{ran:?}");
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert_eq!(
+        ran.stdout.trim(),
+        "ENV=|SSH=DENIED",
+        "readonly exec with Minimal env must strip parent secrets and block ~/.ssh reads: {ran:?}"
+    );
+    assert!(!ran.stdout.contains("hub-secret-742"));
+    assert!(!ran.stdout.contains("SSH-SECRET-SHOULD-NOT-LEAK"));
+    n.shutdown().await;
+}
