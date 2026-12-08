@@ -1,5 +1,6 @@
-/* Personal reply reading uses a server snapshot, never a timestamp or the viewport's local new-message counter. */
+/* Personal reply reading and away tracking use server state, never a client-only timestamp. */
 import { modReq, qs } from "@/api"
+import type { AttentionSeenResponse, AttentionSinceResponse } from "@/gen"
 import { currentHub } from "@/hub"
 
 export type AttentionKind = "replies" | "pending" | "feed" | "channels"
@@ -19,12 +20,28 @@ export type AttentionPage = {
 export const attentionApi = {
   forWorkspace(workspace: string) {
     const scope = { workspace, hub: currentHub() }
-    const req = <T>(method: string, path: string, body: unknown, signal: AbortSignal) =>
-      modReq<T>(method, path, body, AbortSignal.any([signal, AbortSignal.timeout(30_000)]), scope)
+    const req = <T>(
+      method: string,
+      path: string,
+      body: unknown,
+      signal?: AbortSignal,
+      opts?: { keepalive?: boolean },
+    ) => {
+      // keepalive requests outlive document teardown; attaching AbortSignal.timeout
+      // aborts the in-flight request when the page unloads.
+      const effSignal = opts?.keepalive
+        ? signal
+        : signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+          : AbortSignal.timeout(30_000)
+      return modReq<T>(method, path, body, effSignal, scope, opts)
+    }
     return {
       replies: (cursor: string | undefined, signal: AbortSignal) => req<AttentionPage>("GET", "/me/attention" + qs({ kind: "replies", limit: 100, cursor }), undefined, signal),
       reply: (id: string, signal: AbortSignal) => req<{ id: string; created: number }>("GET", `/me/attention/replies/${encodeURIComponent(id)}`, undefined, signal),
       read: (snapshot: string, through_id: string, signal: AbortSignal) => req<unknown>("POST", "/me/attention/read", { snapshot, through_id }, signal),
+      seen: (signal?: AbortSignal, opts?: { keepalive?: boolean }) => req<AttentionSeenResponse>("PUT", "/me/attention/seen", {}, signal, opts),
+      since: (signal?: AbortSignal) => req<AttentionSinceResponse>("GET", "/me/attention/since", undefined, signal),
     }
   },
 }

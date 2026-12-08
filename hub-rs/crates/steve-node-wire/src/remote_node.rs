@@ -393,13 +393,18 @@ impl WorkspaceExecutor for RemoteNode {
             .reads
             .iter()
             .any(|r| matches!(r, GitRead::DiffSummary { .. } | GitRead::FileDiff { .. }));
-        if needs_bounded_diff
-            && !self
-                .ensure_capabilities()
-                .await?
-                .supports_git_bounded_diff()
-        {
-            return Err(self.capability_unavailable("git.bounded_diff"));
+        let needs_unpushed = q
+            .reads
+            .iter()
+            .any(|r| matches!(r, GitRead::BranchUnpushed { .. }));
+        if needs_bounded_diff || needs_unpushed {
+            let caps = self.ensure_capabilities().await?;
+            if needs_bounded_diff && !caps.supports_git_bounded_diff() {
+                return Err(self.capability_unavailable("git.bounded_diff"));
+            }
+            if needs_unpushed && !caps.supports_git_unpushed() {
+                return Err(self.capability_unavailable("git.unpushed"));
+            }
         }
         self.go(GIT_INSPECT, &q, None, false).await
     }

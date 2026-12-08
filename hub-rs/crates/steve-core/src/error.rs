@@ -47,6 +47,11 @@ pub enum CoreError {
     Msg(String),
     #[error("release.maintainer_workflow_required")]
     MaintainerWorkflowRequired,
+    #[error("delegated approval red-line blocked ({rule_code}): {reason}")]
+    DelegatedRedLineBlocked {
+        rule_code: &'static str,
+        reason: String,
+    },
     #[error("{0}")]
     Handoff(HandoffError),
     #[error("{0}")]

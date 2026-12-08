@@ -58,6 +58,7 @@ export default {
     wf_run: { retry: "重试这一步", revise: "修改脚本", cancel: "取消工作流", single_session: "改为单会话执行", add_budget: "增加预算" },
     project_node_access_alert: { recheck: "重新验证", unbind: "解绑节点" },
     project_node_binding_proposal: { confirm: "验证并绑定", reject: "拒绝" },
+    unpushed_commits: { open_pr: "开 PR", discard: "不要了" },
   },
   /* what became of an approved release */
   rel: {
@@ -84,6 +85,7 @@ export default {
     expired: "已过期",
     pass: "验收通过",
     rework: "返工：{{text}}",
+    unpushedDiscard: "不要了：{{text}}",
     merge: "合并",
     notSame: "不是同一个人",
     confirmYes: "确认",
@@ -128,6 +130,7 @@ export default {
     wf_run: { retry: "已安排重试工作流步骤", revise: "已交回修改脚本", cancel: "已取消工作流", single_session: "已切换为单会话执行", add_budget: "已增加工作流预算并继续" },
     project_node_access_alert: { recheck: "访问验证通过，绑定已恢复", unbind: "已解绑该节点", dismiss: "已暂时忽略，原因变化或恢复后再次失效会再提醒" },
     project_node_binding_proposal: { confirm: "已验证并启用节点绑定", reject: "已拒绝节点绑定提议" },
+    unpushed_commits: { open_pr: "已通知 Agent 推送并开 PR", discard: "已放弃未推送提交，事项完成" },
     any: { wait: "已安排等待配额恢复", pass: "已验收，事项完成", rework: "已发回返工", yes: "已确认", no: "已处理", continue: "已让它继续", delivered: "已确认交付并验收", look: "已暂停，等你处理", tosteve: "已交给 Steve", drop: "已放弃", deny: "已拒绝" },
     confirmYes: "已确认",
     confirmNo: "已记下：不对",
@@ -720,6 +723,8 @@ export default {
     rewriteFirst: "改写后再看",
     instructPlaceholder: "告诉它怎么回；或写好原话，点“按原文发”…",
     candidateDraft: "回复草稿",
+    unpushedChangesLabel: "未推送改动详情",
+    unpushedDiscardPlaceholder: "选择“不要了”时请写明原因…",
     draftNotSent: "尚未发送",
     originalMessage: "原消息",
     originalExcerpt: "原消息摘录",

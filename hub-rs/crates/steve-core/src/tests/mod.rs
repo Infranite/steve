@@ -360,3 +360,4 @@ impl Kit {
 
 #[path = "../../tests/fixtures/thread_replay.rs"]
 mod thread_replay;
+mod unpushed_guard;

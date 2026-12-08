@@ -25,8 +25,9 @@
 mod item_delivery;
 pub use item_delivery::{
     ClosePolicy, CloseRequest, DeliveryBaseline, DeliveryProof, DeliveryRef, DeliveryVersion,
-    PullProof,
+    PullProof, UNPUSHED_COMMITS, UnpushedCommitsChoice,
 };
+pub mod attention;
 pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
@@ -120,6 +121,10 @@ pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction}
 #[cfg(test)]
 mod r#gen;
 
+pub use attention::{
+    AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse, DigestState,
+    TodoDropReason,
+};
 pub use automation::{
     AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,
     SignalBlockKind, SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason,

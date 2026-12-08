@@ -541,6 +541,10 @@ impl Capabilities {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
 
+    pub fn supports_git_unpushed(&self) -> bool {
+        self.has_feature(FEATURE_GIT_UNPUSHED)
+    }
+
     pub fn supports_policy_control(&self) -> bool {
         self.has_feature(FEATURE_POLICY_CONTROL)
     }
@@ -585,6 +589,8 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports deterministic unpushed-branch inspection (`GitRead::BranchUnpushed`).
+pub const FEATURE_GIT_UNPUSHED: &str = "git-unpushed-v1";
 /// The Node supports live policy inspection, hot reload, and Hub-proposed policy change requests
 /// requiring local host confirmation.
 pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";

@@ -791,6 +791,18 @@ pub enum DecisionPrompt {
         reason: String,
     },
     WorkflowSingleSessionOverride,
+    UnpushedCommits {
+        branch: String,
+        head_sha: String,
+        #[cfg_attr(test, ts(type = "number"))]
+        unpushed_commits: u32,
+        #[cfg_attr(test, ts(type = "number"))]
+        files_changed: u32,
+        #[cfg_attr(test, ts(type = "number"))]
+        insertions: u64,
+        #[cfg_attr(test, ts(type = "number"))]
+        deletions: u64,
+    },
     ProjectNodeAccessAlert {
         project_id: ProjectId,
         project_name: String,
