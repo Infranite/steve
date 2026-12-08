@@ -2916,8 +2916,18 @@ mod tests {
                 &steve_store::NewItem {
                     title: "Sensitive gate test".into(),
                     goal: "Verify sensitive actions always ask".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()

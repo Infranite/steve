@@ -8140,8 +8140,20 @@ fn setup_preauth_plugin_test(
                 &steve_store::NewItem {
                     title: "Install plugin from configured store".into(),
                     goal: "Install echo plugin".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: owner.me.clone(),
+                        },
+                    },
                 },
             )
             .unwrap()
