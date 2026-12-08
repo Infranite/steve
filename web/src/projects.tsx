@@ -5,6 +5,7 @@ import { useViewKinds } from "@/data/sync"
 import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
 import { kb, type ProjectProposal } from "@/api/knowledge"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
+import { TagInput } from "@/components/affect/tag-input-clean"
 import { stats, statsSeed } from "@/api/stats"
 import type { GhOverview } from "@/api/github"
 import { Button } from "@/components/ui/button"
@@ -33,6 +34,18 @@ import { homeTilde } from "@/lib/path"
 import { useT } from "@/i18n"
 
 export const projectIcon = (kind: string) => (kind === "git" ? FolderGit2Icon : FolderIcon)
+
+function validateBuildArtifactPath(raw: string, t: ReturnType<typeof useT>): true | string {
+  const s = raw.trim().replace(/\/+$/, "")
+  if (!s) return t("pages:projects.artifactPathInvalid")
+  if (s.startsWith("/") || s.includes("\\")) return t("pages:projects.artifactPathInvalid")
+  const parts = s.split("/").filter(Boolean)
+  if (parts.some((seg) => seg === "." || seg === "..")) return t("pages:projects.artifactPathInvalid")
+  if (parts[0] === ".git" || parts[0] === "outputs" || (parts[0] === ".steve" && parts[1] === "outputs")) {
+    return t("pages:projects.artifactPathReserved")
+  }
+  return true
+}
 export function NewWorkspaceDialog() {
   const t = useT()
   const [n, setN] = useState(""), [d, setD] = useState(""), [p, setP] = useState("")
@@ -245,8 +258,8 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
 
 function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => void }) {
   const t = useT()
-  const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
-  useEffect(() => { setN(p.name); setD(p.description) }, [p.updated])
+  const [n, setN] = useState(p.name), [d, setD] = useState(p.description), [artifacts, setArtifacts] = useState<string[]>(p.build_artifact_paths ?? [])
+  useEffect(() => { setN(p.name); setD(p.description); setArtifacts(p.build_artifact_paths ?? []) }, [p.updated])
   const dirty = n.trim() !== p.name || d.trim() !== p.description
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-settings>
@@ -264,6 +277,23 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
           <Row title={t("pages:projects.defaultBot")} sub={t("pages:projects.defaultBotSub")}><Select align="end" testId="proj-bot" value={p.default_bot ?? "none"} onChange={(v) => patchProject(p.id, { default_bot: v === "none" ? null : v })} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Row>
           {p.kind === "git" && <Row title={t("pages:projects.worktree")} sub={t("pages:projects.worktreeSub")}><Switch checked={p.worktree} onCheckedChange={(v) => patchProject(p.id, { worktree: v })} data-proj-worktree /></Row>}
         </Panel>
+        <div className="mt-4 px-1" data-proj-artifact-paths>
+          <TagInput
+            value={artifacts}
+            onChange={(tags) => { setArtifacts(tags); patchProject(p.id, { build_artifact_paths: tags }) }}
+            label={t("pages:projects.artifactPaths")}
+            hint={t("pages:projects.artifactPathsSub")}
+            placeholder={t("pages:projects.artifactPathsPh")}
+            normalize={(tag) => tag.trim().replace(/\/+$/, "")}
+            validate={(tag) => validateBuildArtifactPath(tag, t)}
+            labels={{
+              more: t("pages:projects.artifactPathsMore"),
+              remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
+              max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
+              added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
+            }}
+          />
+        </div>
       </Section>
       {p.kind === "git" && <Section label="GitHub">
         {ghError ? <p role="alert" className="type-callout text-destructive">{ghError}</p> : gh ? <Panel><GitHubLine project={p.id} ov={gh} onOv={onGh} /></Panel> : <Loading />}
@@ -322,7 +352,7 @@ type TargetCheck = { key: string; path: string } | { key: string; error: string 
 
 export function NewProjectDialog() {
   const t = useT()
-  const [path, setPath] = useState(""), [n, setN] = useState(""), [d, setD] = useState(""), [bot, setBot] = useState("none"), [seenGit, setSeenGit] = useState<boolean | null>(null), [wt, setWt] = useState(true)
+  const [path, setPath] = useState(""), [n, setN] = useState(""), [d, setD] = useState(""), [bot, setBot] = useState("none"), [seenGit, setSeenGit] = useState<boolean | null>(null), [wt, setWt] = useState(true), [artifacts, setArtifacts] = useState<string[]>([])
   const [mode, setMode] = useState<ProjectMode>("existing")
   const [directory, setDirectory] = useState(""), [remoteUrl, setRemoteUrl] = useState(""), [branch, setBranch] = useState("")
   const [named, setNamed] = useState(false), [drafting, setDrafting] = useState(false), [submitting, setSubmitting] = useState(false)
@@ -380,6 +410,7 @@ export function NewProjectDialog() {
     const fields = {
       name: n.trim(), description: d.trim(), worktree: wt, default_bot: bot === "none" ? null : bot,
       node: "hub" as const,
+      build_artifact_paths: artifacts.length ? artifacts : undefined,
     }
     try {
       let id
@@ -453,6 +484,25 @@ export function NewProjectDialog() {
           <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("pages:projects.defaultBot")}</FieldLabel>
             <Select align="end" value={bot} onChange={setBot} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Field>
           {git && <Field orientation="horizontal" className="justify-between"><div><FieldLabel>{t("pages:projects.worktree")}</FieldLabel>{existing && <FieldDescription className="type-footnote">{t("pages:projects.gitDetected")}</FieldDescription>}</div><Switch checked={wt} onCheckedChange={setWt} /></Field>}
+          <Field className="gap-1.5">
+            <TagInput
+              value={artifacts}
+              onChange={setArtifacts}
+              label={t("pages:projects.artifactPaths")}
+              hint={t("pages:projects.artifactPathsSub")}
+              placeholder={t("pages:projects.artifactPathsPh")}
+              optional
+              normalize={(tag) => tag.trim().replace(/\/+$/, "")}
+              validate={(tag) => validateBuildArtifactPath(tag, t)}
+              labels={{
+                optional: t("pages:projects.artifactPathsOptional"),
+                more: t("pages:projects.artifactPathsMore"),
+                remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
+                max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
+                added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
+              }}
+            />
+          </Field>
         </FieldGroup>
         {error && <p className="rounded-lg border border-border p-3 type-callout text-destructive" role="alert" data-project-setup-error>{error}</p>}
         {submitting && <div role="status" className="flex items-center gap-2 type-callout text-muted-foreground" data-project-progress>

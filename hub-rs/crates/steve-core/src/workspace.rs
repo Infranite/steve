@@ -5,7 +5,7 @@
 //! (`steve-node/src/housekeeping.rs`). Core owns only item state, policy thresholds, and
 //! recording timeline/notification outcomes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,11 +14,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
+use serde_json::json;
 use steve_node_api::{
-    ApiResult, DiskInspectRequest, DiskInspectResponse, DiskReclaimRequest, DiskReclaimResponse,
-    ReclaimCacheTarget, ReclaimClosedTarget,
+    ApiResult, DiskInspectRequest, DiskInspectResponse, DiskInspectTarget, DiskReclaimRequest,
+    DiskReclaimResponse, REVIEW_WORKTREES_SUBDIR, ReclaimCacheTarget, ReclaimClosedTarget,
 };
+use steve_store::decision_repo::DecisionChange;
 pub use steve_toolchains::ITEM_BUILD_DIR;
+use steve_types::{DecisionPrompt, DiskReclaimCandidate};
 
 use crate::error::{CoreError, Result};
 use crate::util::now;
@@ -27,6 +30,18 @@ use crate::{Core, Tx};
 pub const GB: u64 = 1 << 30;
 /// How often the watcher asks the Node to reclaim disk space.
 const CHECK_EVERY: Duration = Duration::from_secs(600);
+/// Default free-space ratio below which the workspace low-disk alert fires (10% prevents sudden fills
+/// on multi-terabyte volumes before background reclaims catch up).
+pub const DISK_ALERT_MIN_FREE_RATIO_PCT: u64 = 10;
+/// Ceiling on the default low-disk alert threshold so multi-terabyte drives do not alert early.
+pub const DISK_ALERT_MAX_FREE_BYTES: u64 = 200 * GB;
+/// Per-item workspace usage threshold above which active items surface a disk warning banner.
+pub const ITEM_DISK_WARN_BYTES: u64 = 20 * GB;
+/// Maximum per-item reclaimable rows attached to one low-disk decision card for readability.
+pub const DISK_ALERT_MAX_CANDIDATES: usize = 20;
+/// Cooldown (ms) before re-opening a low-disk decision card after the owner selects "later", unless
+/// reclaimable build artifacts double in the meantime.
+pub const DISK_ALERT_DEFER_COOLDOWN_MS: i64 = 6 * 3_600_000;
 
 fn cache_names() -> &'static [String] {
     static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -60,7 +75,7 @@ pub trait NodeHousekeeping: Send + Sync {
 }
 
 /// The disk thresholds, for the volume the worktrees are on (`STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB`,
-/// `STEVE_WORKTREE_IDLE_HOURS`).
+/// `STEVE_WORKTREE_IDLE_HOURS`, `STEVE_DISK_ALERT_GB`, `STEVE_ITEM_DISK_WARN_GB`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DiskPolicy {
     /// Below this, no new worktree is made (bytes).
@@ -69,6 +84,11 @@ pub struct DiskPolicy {
     pub low: u64,
     /// An open item counts as idle after this long without a change (ms).
     pub idle_ms: i64,
+    /// Optional explicit low-disk inbox alert threshold override (bytes). When unset, computed as
+    /// `min(total * DISK_ALERT_MIN_FREE_RATIO_PCT / 100, DISK_ALERT_MAX_FREE_BYTES).max(low)`.
+    pub alert_bytes: Option<u64>,
+    /// Per-item disk occupancy warning threshold (bytes).
+    pub item_warn_bytes: u64,
 }
 
 impl Default for DiskPolicy {
@@ -77,6 +97,8 @@ impl Default for DiskPolicy {
             floor: steve_node_api::DEFAULT_DISK_FLOOR_BYTES,
             low: 40 * GB,
             idle_ms: 24 * 3_600_000,
+            alert_bytes: None,
+            item_warn_bytes: ITEM_DISK_WARN_BYTES,
         }
     }
 }
@@ -125,11 +147,30 @@ impl DiskPolicy {
         };
         let idle_ms = num("STEVE_WORKTREE_IDLE_HOURS", 3_600_000.0, i64::MAX as f64)?
             .map_or(d.idle_ms, |n| n as i64);
+        let alert_bytes = num("STEVE_DISK_ALERT_GB", GB as f64, u64::MAX as f64)?.map(|n| n as u64);
+        let item_warn_bytes = num("STEVE_ITEM_DISK_WARN_GB", GB as f64, u64::MAX as f64)?
+            .map_or(d.item_warn_bytes, |n| n as u64);
         Ok(DiskPolicy {
             floor,
             low,
             idle_ms,
+            alert_bytes,
+            item_warn_bytes,
         })
+    }
+
+    pub fn alert_threshold(&self, total: Option<u64>) -> u64 {
+        if let Some(explicit) = self.alert_bytes {
+            return explicit;
+        }
+        match total {
+            Some(t) => {
+                let pct =
+                    ((u128::from(t) * u128::from(DISK_ALERT_MIN_FREE_RATIO_PCT)) / 100) as u64;
+                pct.min(DISK_ALERT_MAX_FREE_BYTES).max(self.low)
+            }
+            None => self.low,
+        }
     }
 
     pub fn pressure(&self, free: u64) -> Pressure {
@@ -226,6 +267,48 @@ pub struct Orphan {
     pub bytes: u64,
 }
 
+/// Origin of a workspace/artifact reclamation pass, recorded into the `audit` ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimTrigger {
+    Periodic,
+    Manual,
+    ItemClose,
+    AlertCard,
+    ItemAction,
+    Backfill,
+}
+
+impl ReclaimTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Periodic => "periodic",
+            Self::Manual => "manual",
+            Self::ItemClose => "item_close",
+            Self::AlertCard => "alert_card",
+            Self::ItemAction => "item_action",
+            Self::Backfill => "backfill",
+        }
+    }
+
+    fn audit_action(self) -> &'static str {
+        match self {
+            Self::Backfill => "disk.backfill",
+            _ => "disk.reclaim",
+        }
+    }
+}
+
+/// Cached per-item workspace/scratch disk occupancy exposed on `GET /api/items/:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemDiskUsage {
+    pub bytes: u64,
+    pub cache_bytes: u64,
+    pub caches: Vec<String>,
+    pub warn_bytes: u64,
+    pub exceeds_warn: bool,
+    pub measured_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskReport {
     pub root: String,
@@ -236,11 +319,20 @@ pub struct DiskReport {
     pub git: Option<String>,
     pub trash: u64,
     pub entries: Vec<Entry>,
-    /// Items' scratch directories (items without a project); `caches` are what an ended item gives
-    /// back under pressure.
+    /// Items' scratch directories (items with files under `scratch/<id>`).
     pub scratch: Vec<Entry>,
     pub orphans: Vec<Orphan>,
     pub measured_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<steve_types::devices::VolumeVitals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_threshold: Option<u64>,
 }
 
 fn localize_kept_reason(code: &str) -> String {
@@ -268,6 +360,7 @@ impl Drop for ReclaimGuard {
 /// inspection and re-validated backend dispatch.
 struct ReclaimBackendCandidate {
     identity: crate::worktrees::WorktreeIdentity,
+    extra_artifact_paths: Vec<String>,
 }
 
 /// Snapshot collected under `Core::lock` for a closed worktree queued for `disk_reclaim`,
@@ -286,21 +379,40 @@ struct ReclaimIdleCandidate {
     target: ReclaimCacheTarget,
 }
 
-/// Snapshot collected under `Core::lock` for an ended scratch directory eligible for cache reclaim.
+/// Snapshot collected under `Core::lock` for a closed or ended scratch directory eligible for
+/// artifact reclaim.
 struct ReclaimScratchCandidate {
     item_id: String,
     cycle: i64,
     cwd: String,
+    closed: bool,
     target: ReclaimCacheTarget,
+}
+
+/// Snapshot collected under `Core::lock` for an explicit item workspace/scratch artifact target.
+struct ReclaimArtifactCandidate {
+    item_id: String,
+    cycle: i64,
+    target: ReclaimCacheTarget,
+}
+
+struct PreparedEntry {
+    entry: Entry,
+    extra_artifact_paths: Vec<String>,
+    explicit: bool,
+    is_review: bool,
 }
 
 /// Complete reclaim plan collected in Lock 1 before off-lock backend branch inspections.
 struct ReclaimPlan {
     worktrees_root: String,
+    scratch_root: Option<String>,
     low_bytes: u64,
     closed_worktrees: Vec<ReclaimClosedCandidate>,
     idle_worktrees: Vec<ReclaimIdleCandidate>,
     ended_scratch: Vec<ReclaimScratchCandidate>,
+    closed_scratch: Vec<ReclaimScratchCandidate>,
+    artifact_targets: Vec<ReclaimArtifactCandidate>,
     extra_kept: Vec<Kept>,
     backend_candidates: Vec<ReclaimBackendCandidate>,
 }
@@ -409,68 +521,97 @@ fn build_reclaimed(mut extra_kept: Vec<Kept>, resp: &DiskReclaimResponse) -> Rec
 
 fn build_disk_inspect_request(
     root: &str,
-    entries: &[Entry],
-    scratch: &[Entry],
+    scratch_root: &str,
+    entries: &[PreparedEntry],
+    scratch: &[PreparedEntry],
 ) -> DiskInspectRequest {
+    let to_target = |p: &PreparedEntry| DiskInspectTarget {
+        item: p.entry.item.clone(),
+        path: p.entry.path.clone(),
+        repo: String::new(),
+        branch: String::new(),
+        extra_artifact_paths: p.extra_artifact_paths.clone(),
+    };
     DiskInspectRequest {
         worktrees_root: root.to_string(),
-        entries: entries
-            .iter()
-            .map(|e| steve_node_api::DiskInspectTarget {
-                item: e.item.clone(),
-                path: e.path.clone(),
-                repo: String::new(),
-                branch: String::new(),
-            })
-            .collect(),
-        scratch: scratch
-            .iter()
-            .map(|e| steve_node_api::DiskInspectTarget {
-                item: e.item.clone(),
-                path: e.path.clone(),
-                repo: String::new(),
-                branch: String::new(),
-            })
-            .collect(),
+        entries: entries.iter().map(to_target).collect(),
+        scratch: scratch.iter().map(to_target).collect(),
         skip_sizes: false,
         skip_orphans: false,
+        scratch_root: Some(scratch_root.to_string()),
     }
 }
 
-fn build_scoped_inspect_request(
-    entries: Vec<steve_node_api::DiskInspectTarget>,
-) -> DiskInspectRequest {
+fn build_scoped_inspect_request(entries: Vec<DiskInspectTarget>) -> DiskInspectRequest {
     DiskInspectRequest {
         worktrees_root: String::new(),
         entries,
         scratch: vec![],
         skip_sizes: true,
         skip_orphans: true,
+        scratch_root: None,
     }
 }
 
 fn finish_disk_report(
+    core: &Core,
     root: String,
     pol: DiskPolicy,
-    mut entries: Vec<Entry>,
-    mut scratch: Vec<Entry>,
+    mut entries: Vec<PreparedEntry>,
+    mut scratch_prep: Vec<PreparedEntry>,
     resp: DiskInspectResponse,
 ) -> DiskReport {
-    let apply = |list: &mut [Entry], measures: Vec<steve_node_api::DiskEntryMeasure>| {
+    let apply = |list: &mut [PreparedEntry], measures: Vec<steve_node_api::DiskEntryMeasure>| {
         let mut by_item: HashMap<String, steve_node_api::DiskEntryMeasure> =
             measures.into_iter().map(|m| (m.item.clone(), m)).collect();
-        for e in list {
-            if let Some(m) = by_item.remove(&e.item) {
-                e.exists = m.exists;
-                e.bytes = m.bytes;
-                e.cache_bytes = m.cache_bytes;
-                e.caches = m.caches;
-                e.in_use = m.in_use;
+        for p in list {
+            if let Some(m) = by_item.remove(&p.entry.item) {
+                p.entry.exists = m.exists;
+                p.entry.bytes = m.bytes;
+                p.entry.cache_bytes = m.cache_bytes;
+                p.entry.caches = m.caches;
+                p.entry.in_use = m.in_use;
             }
         }
     };
     apply(&mut entries, resp.entries);
-    apply(&mut scratch, resp.scratch);
+    apply(&mut scratch_prep, resp.scratch);
+    scratch_prep.retain(|p| p.entry.exists || p.explicit);
+
+    let measured_at = now();
+    {
+        let mut by_item: HashMap<String, ItemDiskUsage> = HashMap::new();
+        for p in entries
+            .iter()
+            .filter(|p| !p.is_review && p.entry.exists)
+            .chain(scratch_prep.iter().filter(|p| p.entry.exists))
+        {
+            let u = by_item
+                .entry(p.entry.item.clone())
+                .or_insert_with(|| ItemDiskUsage {
+                    bytes: 0,
+                    cache_bytes: 0,
+                    caches: vec![],
+                    warn_bytes: pol.item_warn_bytes,
+                    exceeds_warn: false,
+                    measured_at,
+                });
+            u.bytes = u.bytes.saturating_add(p.entry.bytes);
+            u.cache_bytes = u.cache_bytes.saturating_add(p.entry.cache_bytes);
+            for c in &p.entry.caches {
+                if !u.caches.contains(c) {
+                    u.caches.push(c.clone());
+                }
+            }
+            u.exceeds_warn = u.bytes >= pol.item_warn_bytes;
+        }
+        *core
+            .0
+            .item_disk_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = by_item;
+    }
+
     DiskReport {
         root,
         free: resp.free,
@@ -479,8 +620,8 @@ fn finish_disk_report(
         policy: pol,
         git: resp.git,
         trash: resp.trash,
-        entries,
-        scratch,
+        entries: entries.into_iter().map(|p| p.entry).collect(),
+        scratch: scratch_prep.into_iter().map(|p| p.entry).collect(),
         orphans: resp
             .orphans
             .into_iter()
@@ -489,7 +630,12 @@ fn finish_disk_report(
                 bytes: o.bytes,
             })
             .collect(),
-        measured_at: now(),
+        measured_at,
+        volume_id: resp.volume_id,
+        mount_point: resp.mount_point,
+        volume_name: resp.volume_name,
+        volumes: resp.volumes,
+        alert_threshold: Some(pol.alert_threshold(resp.total)),
     }
 }
 
@@ -576,6 +722,46 @@ impl Core {
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
     }
 
+    /// Returns the most recently cached disk usage for `item_id`, recomputing `exceeds_warn` against
+    /// the current [`DiskPolicy::item_warn_bytes`].
+    pub fn item_disk_usage(&self, item_id: &str) -> Option<ItemDiskUsage> {
+        let warn_bytes = self.config().disk.item_warn_bytes;
+        let mut usage = self
+            .0
+            .item_disk_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(item_id)
+            .cloned()?;
+        usage.warn_bytes = warn_bytes;
+        usage.exceeds_warn = usage.bytes >= warn_bytes;
+        Some(usage)
+    }
+
+    fn apply_reclaimed_to_usage_cache(&self, resp: &DiskReclaimResponse) {
+        let warn_bytes = self.config().disk.item_warn_bytes;
+        let mut map = self
+            .0
+            .item_disk_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for f in &resp.freed {
+            if let Some(u) = map.get_mut(&f.item) {
+                u.bytes = u.bytes.saturating_sub(f.bytes);
+                u.cache_bytes = u.cache_bytes.saturating_sub(f.bytes);
+                u.caches.retain(|c| !f.caches.contains(c));
+                u.warn_bytes = warn_bytes;
+                u.exceeds_warn = u.bytes >= warn_bytes;
+                u.measured_at = now();
+            }
+        }
+        for id in &resp.removed {
+            if map.get(id).is_some_and(|u| u.bytes == 0) {
+                map.remove(id);
+            }
+        }
+    }
+
     /// Async counterpart to [`Self::inspect_branch`]: asks the colocated Node whether `branch` in
     /// `repo` is merged into its default base and what its short head SHA is (`None` head means
     /// the branch no longer exists). Bounded by `housekeeping_inspect_timeout`.
@@ -593,6 +779,7 @@ impl Core {
                 path: String::new(),
                 repo: repo.to_string(),
                 branch: branch.to_string(),
+                extra_artifact_paths: vec![],
             }])
             .await
             .ok()?;
@@ -617,6 +804,7 @@ impl Core {
                 path: String::new(),
                 repo: repo.to_string(),
                 branch: branch.to_string(),
+                extra_artifact_paths: vec![],
             }])
             .ok()?;
         let m = resp.entries.into_iter().next()?;
@@ -624,12 +812,27 @@ impl Core {
     }
 
     /// Async counterpart to [`Self::reclaim_single_closed`]: deterministically reclaims a single
-    /// closed item's worktree and branch on the colocated Node, bounded by
+    /// closed item's worktree, branch, and/or scratch artifacts on the colocated Node, bounded by
     /// `housekeeping_reclaim_timeout`. Must never be called while holding `Core::lock`.
     pub(crate) async fn reclaim_single_closed_async(
         &self,
-        target: ReclaimClosedTarget,
+        target: Option<ReclaimClosedTarget>,
+        closed_scratch: Option<ReclaimCacheTarget>,
     ) -> Result<DiskReclaimResponse> {
+        if target.is_none() && closed_scratch.is_none() {
+            return Ok(DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            });
+        }
         let Some(port) = self.node_housekeeping() else {
             return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
                 "core.workspace.node_unconnected_clean"
@@ -638,20 +841,40 @@ impl Core {
         let req = DiskReclaimRequest {
             worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
             git_projects: vec![],
-            closed_worktrees: vec![target],
+            closed_worktrees: target.into_iter().collect(),
             idle_worktrees: vec![],
             ended_scratch: vec![],
+            closed_scratch: closed_scratch.into_iter().collect(),
+            artifact_targets: vec![],
             low_bytes: u64::MAX,
+            scratch_root: Some(self.config().scratch.to_string_lossy().into_owned()),
         };
-        call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await
+        let resp = call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await?;
+        self.apply_reclaimed_to_usage_cache(&resp);
+        Ok(resp)
     }
 
-    /// Deterministically reclaim a single closed item's worktree and branch on the colocated Node.
-    /// Must never be called while holding `Core::lock`.
+    /// Deterministically reclaim a single closed item's worktree, branch, and/or scratch artifacts
+    /// on the colocated Node. Must never be called while holding `Core::lock`.
     pub(crate) fn reclaim_single_closed(
         &self,
-        target: ReclaimClosedTarget,
+        target: Option<ReclaimClosedTarget>,
+        closed_scratch: Option<ReclaimCacheTarget>,
     ) -> Result<DiskReclaimResponse> {
+        if target.is_none() && closed_scratch.is_none() {
+            return Ok(DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            });
+        }
         let Some(port) = self.node_housekeeping() else {
             return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
                 "core.workspace.node_unconnected_clean"
@@ -660,14 +883,140 @@ impl Core {
         let req = DiskReclaimRequest {
             worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
             git_projects: vec![],
-            closed_worktrees: vec![target],
+            closed_worktrees: target.into_iter().collect(),
             idle_worktrees: vec![],
             ended_scratch: vec![],
+            closed_scratch: closed_scratch.into_iter().collect(),
+            artifact_targets: vec![],
             low_bytes: u64::MAX,
+            scratch_root: Some(self.config().scratch.to_string_lossy().into_owned()),
         };
         let timeout = self.housekeeping_reclaim_timeout();
-        crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
-            .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))?
+        let resp = crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
+            .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))??;
+        self.apply_reclaimed_to_usage_cache(&resp);
+        Ok(resp)
+    }
+
+    /// Native async counterpart to [`Self::run_backfill_reclaim`]: reclaims closed item
+    /// scratch/worktree build artifacts during one-time backfill off lock, then records timeline
+    /// entries, usage-cache adjustments, and `disk.backfill` audit logs in a short blocking section.
+    pub(crate) async fn run_backfill_reclaim_async(
+        &self,
+        closed_scratch: Vec<ReclaimCacheTarget>,
+        artifact_targets: Vec<ReclaimCacheTarget>,
+    ) -> Result<DiskReclaimResponse> {
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        };
+        let req = DiskReclaimRequest {
+            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
+            git_projects: vec![],
+            closed_worktrees: vec![],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+            closed_scratch,
+            artifact_targets,
+            low_bytes: u64::MAX,
+            scratch_root: Some(self.config().scratch.to_string_lossy().into_owned()),
+        };
+        let resp = call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await?;
+        self.record_free(resp.free_after.or(resp.free_before));
+        self.apply_reclaimed_to_usage_cache(&resp);
+        let this = self.clone();
+        let commit_resp = resp.clone();
+        tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            let t = this.tx();
+            t.note_freed(&commit_resp.freed)?;
+            t.record_disk_reclaim_audit(ReclaimTrigger::Backfill, "system", &commit_resp)
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("backfill commit task: {e}")))??;
+        Ok(resp)
+    }
+
+    /// Reclaims closed item scratch/worktree build artifacts during one-time backfill, recording
+    /// timeline entries, usage-cache adjustments, and `disk.backfill` audit logs.
+    pub(crate) fn run_backfill_reclaim(
+        &self,
+        closed_scratch: Vec<ReclaimCacheTarget>,
+        artifact_targets: Vec<ReclaimCacheTarget>,
+    ) -> Result<DiskReclaimResponse> {
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        };
+        let req = DiskReclaimRequest {
+            worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
+            git_projects: vec![],
+            closed_worktrees: vec![],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+            closed_scratch,
+            artifact_targets,
+            low_bytes: u64::MAX,
+            scratch_root: Some(self.config().scratch.to_string_lossy().into_owned()),
+        };
+        let timeout = self.housekeeping_reclaim_timeout();
+        let resp = crate::node_git::block_on(call_disk_reclaim(port, req, timeout))
+            .ok_or_else(|| CoreError::Msg("workspace reclaim runtime unavailable".into()))??;
+        self.record_free(resp.free_after.or(resp.free_before));
+        self.apply_reclaimed_to_usage_cache(&resp);
+        let t = self.tx();
+        t.note_freed(&resp.freed)?;
+        t.record_disk_reclaim_audit(ReclaimTrigger::Backfill, "system", &resp)?;
+        Ok(resp)
+    }
+
+    /// Native async counterpart to [`Self::reclaim_item_artifacts`].
+    pub async fn reclaim_item_artifacts_async(
+        &self,
+        item_id: &str,
+        actor: &str,
+    ) -> Result<Reclaimed> {
+        let this = self.clone();
+        let wanted = item_id.to_string();
+        let resolved_id = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            let t = this.tx();
+            let item = t
+                .db()
+                .item(&wanted)?
+                .ok_or_else(|| steve_modules::ApiError::not_found(&wanted))?;
+            let sessions = t.db().sessions_of_item(&item.id)?;
+            if sessions.iter().any(|s| t.busy(&s.id)) {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.workspace.item_busy"),
+                ));
+            }
+            Ok(item.id)
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("reclaim item check task: {e}")))??;
+        let ids = [resolved_id];
+        self.reclaim_workspaces_as_async(ReclaimTrigger::ItemAction, actor, Some(&ids), true)
+            .await
+    }
+
+    /// Reclaims build artifacts for one item (worktree and/or scratch) on explicit user request.
+    pub fn reclaim_item_artifacts(&self, item_id: &str, actor: &str) -> Result<Reclaimed> {
+        let item = self
+            .tx()
+            .db()
+            .item(item_id)?
+            .ok_or_else(|| steve_modules::ApiError::not_found(item_id))?;
+        let sessions = self.tx().db().sessions_of_item(&item.id)?;
+        if sessions.iter().any(|s| self.tx().busy(&s.id)) {
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.workspace.item_busy"),
+            ));
+        }
+        let ids = [item.id];
+        self.reclaim_workspaces_as(ReclaimTrigger::ItemAction, actor, Some(&ids), true)
     }
 
     /// Native async counterpart to [`Self::reclaim_workspaces`]: acquires `Core::lock` only in
@@ -675,23 +1024,39 @@ impl Core {
     /// full identity immediately before `disk_reclaim`, and apply verified outcomes, while awaiting
     /// bounded Node housekeeping RPCs natively off the lock.
     pub async fn reclaim_workspaces_async(&self) -> Result<Reclaimed> {
+        self.reclaim_workspaces_as_async(ReclaimTrigger::Periodic, "system", None, true)
+            .await
+    }
+
+    /// Parameterized native async workspace/artifact reclaim entry point recording trigger & actor in
+    /// `audit` and optionally scoping reclaim to `item_filter` (`artifact_targets`).
+    pub async fn reclaim_workspaces_as_async(
+        &self,
+        trigger: ReclaimTrigger,
+        actor: &str,
+        item_filter: Option<&[String]>,
+        sync_alert: bool,
+    ) -> Result<Reclaimed> {
         if self.0.reclaiming.swap(true, Ordering::SeqCst) {
             return Ok(Reclaimed {
                 skipped: true,
                 ..Default::default()
             });
         }
-        let _guard = ReclaimGuard(self.clone());
+        let guard = ReclaimGuard(self.clone());
         let Some(port) = self.node_housekeeping() else {
             return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
                 "core.workspace.node_unconnected_reclaim"
             )));
         };
         let this = self.clone();
-        let mut plan =
-            tokio::task::spawn_blocking(steve_i18n::carry(move || this.tx().build_reclaim_plan()))
-                .await
-                .map_err(|e| CoreError::Msg(format!("reclaim prepare task: {e}")))??;
+        let filter_owned = item_filter.map(|s| s.to_vec());
+        let mut plan = tokio::task::spawn_blocking(steve_i18n::carry(move || match filter_owned {
+            Some(ids) => this.tx().build_targeted_reclaim_plan(&ids),
+            None => this.tx().build_reclaim_plan(),
+        }))
+        .await
+        .map_err(|e| CoreError::Msg(format!("reclaim prepare task: {e}")))??;
         let backend_candidates = std::mem::take(&mut plan.backend_candidates);
         for cand in backend_candidates {
             let keep_branch = match cand.identity.branch.as_deref() {
@@ -719,6 +1084,7 @@ impl Core {
                         repo: id.repo.clone(),
                         branch: id.branch.clone().unwrap_or_default(),
                         keep_unmerged: false,
+                        extra_artifact_paths: dispatch.0.extra_artifact_paths,
                     },
                     identity: id,
                 });
@@ -736,14 +1102,21 @@ impl Core {
         let resp = call_disk_reclaim(port, req, self.housekeeping_reclaim_timeout()).await?;
         let reclaimed = build_reclaimed(extra_kept, &resp);
         self.record_free(reclaimed.free_after.or(reclaimed.free_before));
+        self.apply_reclaimed_to_usage_cache(&resp);
         let this = self.clone();
+        let actor_owned = actor.to_string();
         tokio::task::spawn_blocking(steve_i18n::carry(move || {
             let t = this.tx();
             t.note_freed_verified(&resp.freed, &identities.cycles)?;
-            t.note_reclaim_outcomes(&resp, &identities.closed)
+            t.note_reclaim_outcomes(&resp, &identities.closed)?;
+            t.record_disk_reclaim_audit(trigger, &actor_owned, &resp)
         }))
         .await
         .map_err(|e| CoreError::Msg(format!("reclaim commit task: {e}")))??;
+        drop(guard);
+        if sync_alert && let Err(e) = self.sync_disk_alert_decision_async().await {
+            tracing::warn!(error = %e, "disk alert sync after reclaim failed");
+        }
         Ok(reclaimed)
     }
 
@@ -751,28 +1124,55 @@ impl Core {
     /// pressure sheds idle worktree and ended scratch caches until free space exceeds `DiskPolicy::low`.
     /// One pass at a time; a second caller gets `skipped`.
     pub fn reclaim_workspaces(&self) -> Result<Reclaimed> {
+        self.reclaim_workspaces_as(ReclaimTrigger::Periodic, "system", None, true)
+    }
+
+    /// Parameterized workspace/artifact reclaim entry point recording trigger & actor in `audit` and
+    /// optionally scoping reclaim to `item_filter` (`artifact_targets`).
+    pub fn reclaim_workspaces_as(
+        &self,
+        trigger: ReclaimTrigger,
+        actor: &str,
+        item_filter: Option<&[String]>,
+        sync_alert: bool,
+    ) -> Result<Reclaimed> {
         if self.0.reclaiming.swap(true, Ordering::SeqCst) {
             return Ok(Reclaimed {
                 skipped: true,
                 ..Default::default()
             });
         }
-        let _guard = ReclaimGuard(self.clone());
-        let (reclaimed, resp, identities) = self.reclaim_pass()?;
+        let guard = ReclaimGuard(self.clone());
+        let (reclaimed, resp, identities) = self.reclaim_pass(item_filter)?;
         self.record_free(reclaimed.free_after.or(reclaimed.free_before));
-        let t = self.tx();
-        t.note_freed_verified(&resp.freed, &identities.cycles)?;
-        t.note_reclaim_outcomes(&resp, &identities.closed)?;
+        self.apply_reclaimed_to_usage_cache(&resp);
+        {
+            let t = self.tx();
+            t.note_freed_verified(&resp.freed, &identities.cycles)?;
+            t.note_reclaim_outcomes(&resp, &identities.closed)?;
+            t.record_disk_reclaim_audit(trigger, actor, &resp)?;
+        }
+        drop(guard);
+        if sync_alert && let Err(e) = self.sync_disk_alert_decision() {
+            tracing::warn!(error = %e, "disk alert sync after reclaim failed");
+        }
         Ok(reclaimed)
     }
 
-    fn reclaim_pass(&self) -> Result<(Reclaimed, DiskReclaimResponse, RevalidatedIdentities)> {
+    fn reclaim_pass(
+        &self,
+        item_filter: Option<&[String]>,
+    ) -> Result<(Reclaimed, DiskReclaimResponse, RevalidatedIdentities)> {
         let Some(port) = self.node_housekeeping() else {
             return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
                 "core.workspace.node_unconnected_reclaim"
             )));
         };
-        let mut plan = self.tx().build_reclaim_plan()?;
+        let mut plan = if let Some(ids) = item_filter {
+            self.tx().build_targeted_reclaim_plan(ids)?
+        } else {
+            self.tx().build_reclaim_plan()?
+        };
         let backend_candidates = std::mem::take(&mut plan.backend_candidates);
         // Dispatch Node-managed closed worktrees through the Node workspace ledger (`tidy_workspace`)
         // while keeping branch inspection off the Core lock; anything the backend does not own falls
@@ -796,6 +1196,7 @@ impl Core {
                         repo: id.repo.clone(),
                         branch: id.branch.clone().unwrap_or_default(),
                         keep_unmerged: false,
+                        extra_artifact_paths: cand.extra_artifact_paths,
                     },
                     identity: id,
                 });
@@ -819,26 +1220,35 @@ impl Core {
             )));
         };
         let root = self.config().worktrees.to_string_lossy().into_owned();
+        let scratch_root = self.config().scratch.to_string_lossy().into_owned();
         let this = self.clone();
         let (entries, scratch) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
             let t = this.tx();
-            Ok::<_, CoreError>((t.workspace_entries()?, t.scratch_entries()?))
+            Ok::<_, CoreError>((
+                t.workspace_entries_prepared()?,
+                t.scratch_entries_prepared()?,
+            ))
         }))
         .await
         .map_err(|e| CoreError::Msg(format!("disk report prepare task: {e}")))??;
-        let req = build_disk_inspect_request(&root, &entries, &scratch);
+        let req = build_disk_inspect_request(&root, &scratch_root, &entries, &scratch);
         let resp = call_disk_inspect(port, req, self.housekeeping_inspect_timeout()).await?;
         self.record_free(resp.free);
-        Ok(finish_disk_report(
-            root,
-            self.config().disk,
-            entries,
-            scratch,
-            resp,
-        ))
+        let report = finish_disk_report(self, root, self.config().disk, entries, scratch, resp);
+        let this = self.clone();
+        let alert_report = report.clone();
+        if let Err(e) = tokio::task::spawn_blocking(steve_i18n::carry(move || {
+            this.sync_disk_alert_from_report(&alert_report)
+        }))
+        .await
+        .unwrap_or_else(|e| Err(CoreError::Msg(format!("disk alert sync task: {e}"))))
+        {
+            tracing::warn!(error = %e, "disk alert sync failed");
+        }
+        Ok(report)
     }
 
-    /// Every worktree of an item, its size, caches and state, and what is in the folder besides,
+    /// Every worktree and scratch directory of items, their size, caches and state, and volume totals
     /// inspected by the colocated Node.
     pub fn disk_report(&self) -> Result<DiskReport> {
         let Some(port) = self.node_housekeeping() else {
@@ -847,27 +1257,242 @@ impl Core {
             )));
         };
         let root = self.config().worktrees.to_string_lossy().into_owned();
+        let scratch_root = self.config().scratch.to_string_lossy().into_owned();
         let (entries, scratch) = {
             let t = self.tx();
-            (t.workspace_entries()?, t.scratch_entries()?)
+            (
+                t.workspace_entries_prepared()?,
+                t.scratch_entries_prepared()?,
+            )
         };
-        let req = build_disk_inspect_request(&root, &entries, &scratch);
+        let req = build_disk_inspect_request(&root, &scratch_root, &entries, &scratch);
         let timeout = self.housekeeping_inspect_timeout();
         let resp = crate::node_git::block_on(call_disk_inspect(port, req, timeout))
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))??;
         self.record_free(resp.free);
-        Ok(finish_disk_report(
-            root,
-            self.config().disk,
-            entries,
-            scratch,
-            resp,
-        ))
+        let report = finish_disk_report(self, root, self.config().disk, entries, scratch, resp);
+        if let Err(e) = self.sync_disk_alert_from_report(&report) {
+            tracing::warn!(error = %e, "disk alert sync failed");
+        }
+        Ok(report)
     }
 
-    /// At boot, then every ten minutes: reclaim build caches of finished and idle items.
-    /// Per-volume disk low-watermark alerting and auto-recovery belong exclusively to Hub's
-    /// unified health watch (`health.watch`).
+    /// Native async counterpart to [`Self::sync_disk_alert_decision`].
+    pub async fn sync_disk_alert_decision_async(&self) -> Result<()> {
+        self.disk_report_async().await.map(|_| ())
+    }
+
+    /// Inspects disk state on the colocated Node and reconciles `DecisionPrompt::DiskLow` alert cards
+    /// across workspaces.
+    pub fn sync_disk_alert_decision(&self) -> Result<()> {
+        self.disk_report().map(|_| ())
+    }
+
+    pub(crate) fn sync_disk_alert_from_report(&self, report: &DiskReport) -> Result<()> {
+        let primary = report
+            .volumes
+            .iter()
+            .find(|v| v.is_primary)
+            .or_else(|| report.volumes.first());
+        let (volume_id, volume_name, mount_point, free, total) = match primary {
+            Some(v) => (
+                v.volume_id.clone(),
+                v.name.clone(),
+                v.mount_point.clone(),
+                Some(v.free),
+                Some(v.total),
+            ),
+            None => (
+                report
+                    .volume_id
+                    .clone()
+                    .unwrap_or_else(|| report.root.clone()),
+                report
+                    .volume_name
+                    .clone()
+                    .or_else(|| report.mount_point.clone())
+                    .unwrap_or_else(|| report.root.clone()),
+                report
+                    .mount_point
+                    .clone()
+                    .unwrap_or_else(|| report.root.clone()),
+                report.free,
+                report.total,
+            ),
+        };
+        let Some(free) = free else {
+            return Ok(());
+        };
+        let threshold = report
+            .alert_threshold
+            .unwrap_or_else(|| report.policy.alert_threshold(total));
+        let subject_id = if volume_id.is_empty() {
+            report.root.as_str()
+        } else {
+            volume_id.as_str()
+        };
+
+        #[derive(Default)]
+        struct Acc {
+            workspace: String,
+            title: String,
+            phase: String,
+            has_worktree: bool,
+            has_scratch: bool,
+            reclaimable_bytes: u64,
+            paths: BTreeSet<String>,
+        }
+        let mut by_item: BTreeMap<String, Acc> = BTreeMap::new();
+        let tx = self.tx();
+        for e in &report.entries {
+            if !e.exists || e.busy || e.cache_bytes == 0 || tx.is_review_checkout(&e.path) {
+                continue;
+            }
+            let acc = by_item.entry(e.item.clone()).or_default();
+            acc.workspace = e.workspace.clone();
+            acc.title = e.title.clone();
+            acc.phase = e.phase.clone();
+            acc.has_worktree = true;
+            acc.reclaimable_bytes = acc.reclaimable_bytes.saturating_add(e.cache_bytes);
+            acc.paths.extend(e.caches.iter().cloned());
+        }
+        for e in &report.scratch {
+            if !e.exists || e.busy || e.cache_bytes == 0 {
+                continue;
+            }
+            let acc = by_item.entry(e.item.clone()).or_default();
+            if acc.workspace.is_empty() {
+                acc.workspace = e.workspace.clone();
+                acc.title = e.title.clone();
+                acc.phase = e.phase.clone();
+            }
+            acc.has_scratch = true;
+            acc.reclaimable_bytes = acc.reclaimable_bytes.saturating_add(e.cache_bytes);
+            acc.paths.extend(e.caches.iter().cloned());
+        }
+
+        let workspaces = tx.db().workspace_ids()?;
+        let store = tx.db().store().clone();
+        drop(tx);
+
+        for ws in workspaces {
+            let mut ws_items: Vec<DiskReclaimCandidate> = by_item
+                .iter()
+                .filter(|(_, acc)| acc.workspace == ws && acc.reclaimable_bytes > 0)
+                .map(|(item_id, acc)| DiskReclaimCandidate {
+                    item_id: item_id.clone().into(),
+                    title: acc.title.clone(),
+                    phase: acc.phase.clone(),
+                    location: match (acc.has_worktree, acc.has_scratch) {
+                        (true, true) => "both",
+                        (true, false) => "worktree",
+                        _ => "scratch",
+                    }
+                    .into(),
+                    reclaimable_bytes: acc.reclaimable_bytes,
+                    paths: acc.paths.iter().cloned().collect(),
+                })
+                .collect();
+            let reclaimable_total_bytes: u64 = ws_items.iter().map(|c| c.reclaimable_bytes).sum();
+            ws_items.sort_by(|a, b| {
+                b.reclaimable_bytes
+                    .cmp(&a.reclaimable_bytes)
+                    .then_with(|| a.item_id.cmp(&b.item_id))
+            });
+            ws_items.truncate(DISK_ALERT_MAX_CANDIDATES);
+
+            let should_alert =
+                free < threshold && reclaimable_total_bytes > 0 && !ws_items.is_empty();
+            let deferred_recent = if should_alert {
+                let cutoff = now() - DISK_ALERT_DEFER_COOLDOWN_MS;
+                store
+                    .decisions()
+                    .recent(&ws, cutoff)?
+                    .into_iter()
+                    .find(|d| d.subject_type == steve_types::DISK_LOW && d.subject_id == subject_id)
+            } else {
+                None
+            };
+
+            store.write::<_, CoreError>(|w| {
+                let mut rows = steve_store::DecisionRows(w);
+                let open = rows.open_for(&ws, steve_types::DISK_LOW, subject_id)?;
+                if !should_alert {
+                    if let Some(existing) = open {
+                        let reason = if free >= threshold {
+                            "disk_recovered"
+                        } else {
+                            "no_reclaimable_artifacts"
+                        };
+                        rows.apply(
+                            &existing,
+                            DecisionChange::Expire,
+                            &json!({ "reason": reason }),
+                            None,
+                        )?;
+                    }
+                    return Ok(());
+                }
+
+                let template = DecisionPrompt::DiskLow {
+                    volume: volume_name.clone(),
+                    mount_point: mount_point.clone(),
+                    free_bytes: free,
+                    total_bytes: total.unwrap_or(0),
+                    threshold_bytes: threshold,
+                    reclaimable_total_bytes,
+                    items: ws_items.clone(),
+                };
+                let options = vec!["reclaim_all".to_string(), "later".to_string()];
+                if let Some(existing) = open {
+                    if existing.question_template.as_ref() != Some(&template) {
+                        rows.update_template(&existing.id, &template, &options)?;
+                    }
+                    return Ok(());
+                }
+
+                if let Some(prev) = deferred_recent.as_ref()
+                    && prev.result.get("choice").and_then(|c| c.as_str()) == Some("later")
+                {
+                    let prev_reclaimable = match prev.question_template.as_ref() {
+                        Some(DecisionPrompt::DiskLow {
+                            reclaimable_total_bytes,
+                            ..
+                        }) => *reclaimable_total_bytes,
+                        _ => 0,
+                    };
+                    if prev_reclaimable > 0
+                        && reclaimable_total_bytes < prev_reclaimable.saturating_mul(2)
+                    {
+                        return Ok(());
+                    }
+                }
+
+                let _ = rows.open_in(&steve_store::NewDecision {
+                    workspace_id: ws.clone(),
+                    kind: "ask".into(),
+                    subject_type: steve_types::DISK_LOW.into(),
+                    subject_id: subject_id.to_string(),
+                    item_id: None,
+                    session_id: None,
+                    question: String::new(),
+                    question_template: Some(template),
+                    draft: None,
+                    options: Some(options),
+                    requested_by: "steve".into(),
+                    source: Some(steve_store::DecisionSource::Revision {
+                        revision: format!("disk_low:{subject_id}:{}", now()),
+                    }),
+                    wait: None,
+                })?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// At boot, then every ten minutes: run the one-time closed-artifact backfill if not yet marked
+    /// completed, then reclaim build caches of finished and idle items and sync low-disk alerts.
     pub fn watch_workspaces(self) -> steve_runtime::Task {
         let clock = self
             .modules()
@@ -881,7 +1506,23 @@ impl Core {
             move || {
                 let this = self.clone();
                 async move {
-                    let r = match this.reclaim_workspaces_async().await {
+                    match this.backfill_closed_artifacts_async().await {
+                        Ok(report) if report.skipped => {}
+                        Ok(report) => tracing::info!(
+                            scanned = report.scanned,
+                            cleaned_items = report.cleaned_items,
+                            freed_bytes = report.freed_bytes,
+                            "one-time closed artifacts backfill finished"
+                        ),
+                        Err(CoreError::NoNodeAvailable(why)) => {
+                            tracing::debug!("artifacts backfill skipped: {why}");
+                        }
+                        Err(e) => tracing::warn!("artifacts backfill skipped or failed: {e}"),
+                    }
+                    let r = match this
+                        .reclaim_workspaces_as_async(ReclaimTrigger::Periodic, "system", None, true)
+                        .await
+                    {
                         Ok(r) => r,
                         Err(CoreError::NoNodeAvailable(why)) => {
                             tracing::debug!("reclaim skipped: {why}");
@@ -907,13 +1548,160 @@ impl Core {
 }
 
 impl Tx<'_> {
-    fn under_root(&self, cwd: &str) -> bool {
+    pub(crate) fn under_root(&self, cwd: &str) -> bool {
         self.under_worktrees(cwd)
     }
 
+    /// Whether `cwd` lives inside the shared per-repository review checkout bucket
+    /// (`STEVE_HOME/worktrees/.review`).
+    pub(crate) fn is_review_checkout(&self, cwd: &str) -> bool {
+        let review_root = self.cfg().worktrees.join(REVIEW_WORKTREES_SUBDIR);
+        crate::worktrees::path_under_root(&review_root, Path::new(cwd))
+    }
+
     /// Whether `cwd` is an item's own scratch directory (`STEVE_HOME/scratch/<id>`).
-    fn own_scratch(&self, item: &str, cwd: &str) -> bool {
+    pub(crate) fn own_scratch(&self, item: &str, cwd: &str) -> bool {
         Path::new(cwd) == self.cfg().scratch.join(item)
+    }
+
+    pub(crate) fn project_artifact_paths(&self, project_id: Option<&str>) -> Result<Vec<String>> {
+        Ok(self
+            .db()
+            .project(project_id)?
+            .map(|p| p.build_artifact_paths)
+            .unwrap_or_default())
+    }
+
+    /// Records non-empty build artifact or worktree reclamation into the `audit` ledger (`disk.reclaim` /
+    /// `disk.backfill`) for every workspace with an affected item, falling back to `default`.
+    pub(crate) fn record_disk_reclaim_audit(
+        &self,
+        trigger: ReclaimTrigger,
+        actor: &str,
+        resp: &DiskReclaimResponse,
+    ) -> Result<()> {
+        let freed_bytes: u64 = resp.freed.iter().map(|f| f.bytes).sum();
+        if freed_bytes == 0 && resp.removed.is_empty() {
+            return Ok(());
+        }
+        let mut by_ws: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        let mut removed_by_ws: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in &resp.freed {
+            if f.bytes == 0 {
+                continue;
+            }
+            let ws = self
+                .db()
+                .item(&f.item)?
+                .map(|i| i.workspace_id)
+                .unwrap_or_else(|| crate::repo::WS.to_string());
+            by_ws.entry(ws).or_default().push(json!({
+                "item": f.item,
+                "bytes": f.bytes,
+                "caches": f.caches,
+            }));
+        }
+        for id in &resp.removed {
+            let ws = self
+                .db()
+                .item(id)?
+                .map(|i| i.workspace_id)
+                .unwrap_or_else(|| crate::repo::WS.to_string());
+            removed_by_ws.entry(ws).or_default().push(id.clone());
+        }
+        let mut workspaces: BTreeSet<String> = by_ws.keys().cloned().collect();
+        workspaces.extend(removed_by_ws.keys().cloned());
+        if workspaces.is_empty() {
+            workspaces.insert(crate::repo::WS.to_string());
+        }
+        for ws in workspaces {
+            let items = by_ws.remove(&ws).unwrap_or_default();
+            let removed = removed_by_ws.remove(&ws).unwrap_or_default();
+            let ws_freed: u64 = items
+                .iter()
+                .filter_map(|v| v.get("bytes").and_then(|b| b.as_u64()))
+                .sum();
+            let detail = json!({
+                "trigger": trigger.as_str(),
+                "freed_bytes": ws_freed,
+                "items": items,
+                "removed": removed,
+            });
+            self.db()
+                .audit(actor, trigger.audit_action(), "disk", &detail, &ws)?;
+        }
+        Ok(())
+    }
+
+    fn build_targeted_reclaim_plan(&self, item_ids: &[String]) -> Result<ReclaimPlan> {
+        let wanted: BTreeSet<&str> = item_ids.iter().map(String::as_str).collect();
+        let mut artifact_targets = Vec::new();
+        let mut seen_paths = BTreeSet::new();
+        let mut extra_cache: HashMap<String, Vec<String>> = HashMap::new();
+
+        for ws in self.db().workspace_ids()? {
+            for p in self.db().projects(&ws)? {
+                extra_cache.insert(p.id, p.build_artifact_paths);
+            }
+            for i in self.db().items_all(&ws)? {
+                if !wanted.contains(i.id.as_str()) {
+                    continue;
+                }
+                let sessions = self.db().sessions_of_item(&i.id)?;
+                if sessions.iter().any(|s| self.busy(&s.id)) {
+                    continue;
+                }
+                let extra = i
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| extra_cache.get(pid))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(cwd) = i.cwd.as_deref().filter(|c| self.under_root(c))
+                    && !self.is_review_checkout(cwd)
+                    && seen_paths.insert(cwd.to_string())
+                {
+                    artifact_targets.push(ReclaimArtifactCandidate {
+                        item_id: i.id.clone(),
+                        cycle: i.cycle,
+                        target: ReclaimCacheTarget {
+                            item: i.id.clone(),
+                            path: cwd.to_string(),
+                            extra_artifact_paths: extra.clone(),
+                        },
+                    });
+                }
+                let sc = self
+                    .cfg()
+                    .scratch
+                    .join(&i.id)
+                    .to_string_lossy()
+                    .into_owned();
+                if seen_paths.insert(sc.clone()) {
+                    artifact_targets.push(ReclaimArtifactCandidate {
+                        item_id: i.id.clone(),
+                        cycle: i.cycle,
+                        target: ReclaimCacheTarget {
+                            item: i.id,
+                            path: sc,
+                            extra_artifact_paths: extra,
+                        },
+                    });
+                }
+            }
+        }
+        Ok(ReclaimPlan {
+            worktrees_root: self.cfg().worktrees.to_string_lossy().into_owned(),
+            scratch_root: Some(self.cfg().scratch.to_string_lossy().into_owned()),
+            low_bytes: u64::MAX,
+            closed_worktrees: vec![],
+            idle_worktrees: vec![],
+            ended_scratch: vec![],
+            closed_scratch: vec![],
+            artifact_targets,
+            extra_kept: vec![],
+            backend_candidates: vec![],
+        })
     }
 
     fn build_reclaim_plan(&self) -> Result<ReclaimPlan> {
@@ -923,23 +1711,61 @@ impl Tx<'_> {
         let mut backend_candidates = Vec::new();
         let mut idle_worktrees: Vec<(i64, ReclaimIdleCandidate)> = Vec::new();
         let mut ended_scratch: Vec<(i64, ReclaimScratchCandidate)> = Vec::new();
+        let mut closed_scratch: Vec<ReclaimScratchCandidate> = Vec::new();
         let mut extra_kept = Vec::new();
+        let mut project_cache: HashMap<String, crate::repo::Project> = HashMap::new();
 
         for ws in self.db().workspace_ids()? {
+            for p in self.db().projects(&ws)? {
+                project_cache.insert(p.id.clone(), p);
+            }
             for i in self.db().items_all(&ws)? {
                 let sessions = self.db().sessions_of_item(&i.id)?;
                 let busy = sessions.iter().any(|s| self.busy(&s.id));
                 if busy {
                     continue;
                 }
-                if let Some(cwd) = i.cwd.as_deref().filter(|c| self.under_root(c)) {
-                    if i.is_closed() {
-                        let mut releasing = false;
-                        for s in &sessions {
-                            if self.rt().release(&s.id)? != crate::Released::Gone {
-                                releasing = true;
-                            }
+                let project = i
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| project_cache.get(pid))
+                    .cloned();
+                let extra = project
+                    .as_ref()
+                    .map(|p| p.build_artifact_paths.clone())
+                    .unwrap_or_default();
+
+                if i.is_closed() {
+                    let mut releasing = false;
+                    for s in &sessions {
+                        if self.rt().release(&s.id)? != crate::Released::Gone {
+                            releasing = true;
                         }
+                    }
+                    if !releasing {
+                        // Every closed item unconditionally sheds rebuildable artifacts in its scratch dir.
+                        let scratch_path = self
+                            .cfg()
+                            .scratch
+                            .join(&i.id)
+                            .to_string_lossy()
+                            .into_owned();
+                        closed_scratch.push(ReclaimScratchCandidate {
+                            item_id: i.id.clone(),
+                            cycle: i.cycle,
+                            cwd: scratch_path.clone(),
+                            closed: true,
+                            target: ReclaimCacheTarget {
+                                item: i.id.clone(),
+                                path: scratch_path,
+                                extra_artifact_paths: extra.clone(),
+                            },
+                        });
+                    }
+                    if i.cwd
+                        .as_deref()
+                        .is_some_and(|c| self.under_root(c) && !self.is_review_checkout(c))
+                    {
                         if releasing {
                             extra_kept.push(Kept {
                                 item: i.id.clone(),
@@ -951,7 +1777,10 @@ impl Tx<'_> {
                             continue;
                         };
                         if !identity.repo.is_empty() && self.has_backend_workspace(&i.id)? {
-                            backend_candidates.push(ReclaimBackendCandidate { identity });
+                            backend_candidates.push(ReclaimBackendCandidate {
+                                identity,
+                                extra_artifact_paths: extra,
+                            });
                             continue;
                         }
                         closed_worktrees.push(ReclaimClosedCandidate {
@@ -961,10 +1790,17 @@ impl Tx<'_> {
                                 repo: identity.repo.clone(),
                                 branch: identity.branch.clone().unwrap_or_default(),
                                 keep_unmerged: false,
+                                extra_artifact_paths: extra,
                             },
                             identity,
                         });
-                    } else if at - i.updated >= pol.idle_ms {
+                    }
+                } else if let Some(cwd) = i
+                    .cwd
+                    .as_deref()
+                    .filter(|c| self.under_root(c) && !self.is_review_checkout(c))
+                {
+                    if at - i.updated >= pol.idle_ms {
                         idle_worktrees.push((
                             i.updated,
                             ReclaimIdleCandidate {
@@ -974,13 +1810,14 @@ impl Tx<'_> {
                                 target: ReclaimCacheTarget {
                                     item: i.id.clone(),
                                     path: cwd.to_string(),
+                                    extra_artifact_paths: extra,
                                 },
                             },
                         ));
                     }
                 } else if let Some(cwd) = i.cwd.as_deref().filter(|c| self.own_scratch(&i.id, c))
-                    && i.is_closed()
-                    && self.db().project(i.project_id.as_deref())?.is_none()
+                    && at - i.updated >= pol.idle_ms
+                    && project.is_none()
                 {
                     ended_scratch.push((
                         i.updated,
@@ -988,9 +1825,11 @@ impl Tx<'_> {
                             item_id: i.id.clone(),
                             cycle: i.cycle,
                             cwd: cwd.to_string(),
+                            closed: false,
                             target: ReclaimCacheTarget {
                                 item: i.id.clone(),
                                 path: cwd.to_string(),
+                                extra_artifact_paths: extra,
                             },
                         },
                     ));
@@ -1001,10 +1840,13 @@ impl Tx<'_> {
         ended_scratch.sort_by_key(|(u, _)| *u);
         Ok(ReclaimPlan {
             worktrees_root: self.cfg().worktrees.to_string_lossy().into_owned(),
+            scratch_root: Some(self.cfg().scratch.to_string_lossy().into_owned()),
             low_bytes: pol.low,
             closed_worktrees,
             idle_worktrees: idle_worktrees.into_iter().map(|(_, t)| t).collect(),
             ended_scratch: ended_scratch.into_iter().map(|(_, t)| t).collect(),
+            closed_scratch,
+            artifact_targets: vec![],
             extra_kept,
             backend_candidates,
         })
@@ -1031,14 +1873,19 @@ impl Tx<'_> {
         let mut closed_worktrees = Vec::with_capacity(plan.closed_worktrees.len());
         let mut idle_worktrees = Vec::with_capacity(plan.idle_worktrees.len());
         let mut ended_scratch = Vec::with_capacity(plan.ended_scratch.len());
+        let mut closed_scratch = Vec::with_capacity(plan.closed_scratch.len());
+        let mut artifact_targets = Vec::with_capacity(plan.artifact_targets.len());
         let mut identities = RevalidatedIdentities::default();
 
-        for cand in plan.closed_worktrees {
+        for mut cand in plan.closed_worktrees {
             let Some(item) = self.db().item(&cand.identity.item_id)? else {
                 continue;
             };
             let current = self.recorded_worktree_identity(&item)?;
-            if !item.is_closed() || current.as_ref() != Some(&cand.identity) {
+            if !item.is_closed()
+                || current.as_ref() != Some(&cand.identity)
+                || self.is_review_checkout(&cand.identity.cwd)
+            {
                 tracing::info!(
                     item = %cand.identity.item_id,
                     expected_cycle = cand.identity.cycle,
@@ -1077,6 +1924,8 @@ impl Tx<'_> {
                 );
                 continue;
             }
+            cand.target.extra_artifact_paths =
+                self.project_artifact_paths(item.project_id.as_deref())?;
             identities
                 .cycles
                 .insert(cand.identity.item_id.clone(), cand.identity.cycle);
@@ -1095,6 +1944,7 @@ impl Tx<'_> {
                 && item.cycle == cand.cycle
                 && item.cwd.as_deref() == Some(cand.cwd.as_str())
                 && self.under_root(&cand.cwd)
+                && !self.is_review_checkout(&cand.cwd)
                 && at - item.updated >= pol.idle_ms
                 && !sessions.iter().any(|s| self.busy(&s.id));
             if !still_idle {
@@ -1116,10 +1966,12 @@ impl Tx<'_> {
                 continue;
             };
             let sessions = self.db().sessions_of_item(&item.id)?;
-            let still_ended_scratch = item.is_closed()
+            let still_ended_scratch = !item.is_closed()
+                && !cand.closed
                 && item.cycle == cand.cycle
                 && item.cwd.as_deref() == Some(cand.cwd.as_str())
                 && self.own_scratch(&item.id, &cand.cwd)
+                && at - item.updated >= pol.idle_ms
                 && self.db().project(item.project_id.as_deref())?.is_none()
                 && !sessions.iter().any(|s| self.busy(&s.id));
             if !still_ended_scratch {
@@ -1136,6 +1988,63 @@ impl Tx<'_> {
             ended_scratch.push(cand.target);
         }
 
+        for cand in plan.closed_scratch {
+            let Some(item) = self.db().item(&cand.item_id)? else {
+                continue;
+            };
+            let sessions = self.db().sessions_of_item(&item.id)?;
+            let mut releasing = false;
+            if item.is_closed() && !sessions.iter().any(|s| self.busy(&s.id)) {
+                for s in &sessions {
+                    if self.rt().release(&s.id)? != crate::Released::Gone {
+                        releasing = true;
+                    }
+                }
+            } else {
+                releasing = true;
+            }
+            let still_closed_scratch = cand.closed
+                && item.is_closed()
+                && item.cycle == cand.cycle
+                && Path::new(&cand.cwd) == self.cfg().scratch.join(&item.id)
+                && !releasing;
+            if !still_closed_scratch {
+                tracing::info!(
+                    item = %cand.item_id,
+                    expected_cycle = cand.cycle,
+                    current_cycle = item.cycle,
+                    current_phase = %item.phase.as_str(),
+                    "dropping stale closed_scratch before disk_reclaim after item state changed"
+                );
+                continue;
+            }
+            identities.cycles.insert(cand.item_id, cand.cycle);
+            closed_scratch.push(cand.target);
+        }
+
+        for cand in plan.artifact_targets {
+            let Some(item) = self.db().item(&cand.item_id)? else {
+                continue;
+            };
+            let sessions = self.db().sessions_of_item(&item.id)?;
+            let busy = sessions.iter().any(|s| self.busy(&s.id));
+            let is_scratch = Path::new(&cand.target.path) == self.cfg().scratch.join(&item.id);
+            let is_worktree = item.cwd.as_deref() == Some(cand.target.path.as_str())
+                && self.under_root(&cand.target.path)
+                && !self.is_review_checkout(&cand.target.path);
+            if busy || item.cycle != cand.cycle || (!is_scratch && !is_worktree) {
+                tracing::info!(
+                    item = %cand.item_id,
+                    expected_cycle = cand.cycle,
+                    current_cycle = item.cycle,
+                    "dropping stale artifact_target before disk_reclaim after item state changed"
+                );
+                continue;
+            }
+            identities.cycles.insert(cand.item_id, cand.cycle);
+            artifact_targets.push(cand.target);
+        }
+
         Ok((
             DiskReclaimRequest {
                 worktrees_root: plan.worktrees_root,
@@ -1143,7 +2052,10 @@ impl Tx<'_> {
                 closed_worktrees,
                 idle_worktrees,
                 ended_scratch,
+                closed_scratch,
+                artifact_targets,
                 low_bytes: plan.low_bytes,
+                scratch_root: plan.scratch_root,
             },
             identities,
         ))
@@ -1205,70 +2117,80 @@ impl Tx<'_> {
         }
     }
 
-    fn scratch_entries(&self) -> Result<Vec<Entry>> {
+    fn collect_prepared_entries(&self, scratch_mode: bool) -> Result<Vec<PreparedEntry>> {
         let mut out = vec![];
+        let mut extra_cache: HashMap<String, Vec<String>> = HashMap::new();
         for ws in self.db().workspace_ids()? {
+            for p in self.db().projects(&ws)? {
+                extra_cache.insert(p.id, p.build_artifact_paths);
+            }
             for i in self.db().items_all(&ws)? {
-                let Some(cwd) = i.cwd.as_deref().filter(|c| self.own_scratch(&i.id, c)) else {
-                    continue;
+                let (path, branch, explicit, is_review) = if scratch_mode {
+                    let explicit = i.cwd.as_deref().is_some_and(|c| self.own_scratch(&i.id, c));
+                    (
+                        self.cfg()
+                            .scratch
+                            .join(&i.id)
+                            .to_string_lossy()
+                            .into_owned(),
+                        None,
+                        explicit,
+                        false,
+                    )
+                } else {
+                    let Some(cwd) = i.cwd.as_deref().filter(|c| self.under_root(c)) else {
+                        continue;
+                    };
+                    (
+                        cwd.to_string(),
+                        i.branch.clone(),
+                        true,
+                        self.is_review_checkout(cwd),
+                    )
                 };
                 let busy = self
                     .db()
                     .sessions_of_item(&i.id)?
                     .iter()
                     .any(|s| self.busy(&s.id));
-                out.push(Entry {
-                    item: i.id.clone(),
-                    workspace: ws.clone(),
-                    title: i.title.clone(),
-                    phase: i.phase.as_str().into(),
-                    archived: i.archived,
-                    branch: None,
-                    path: cwd.into(),
-                    exists: false,
-                    bytes: 0,
-                    cache_bytes: 0,
-                    caches: vec![],
-                    busy,
-                    in_use: None,
-                    updated: i.updated,
+                let extra_artifact_paths = i
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| extra_cache.get(pid))
+                    .cloned()
+                    .unwrap_or_default();
+                out.push(PreparedEntry {
+                    entry: Entry {
+                        item: i.id.clone(),
+                        workspace: ws.clone(),
+                        title: i.title.clone(),
+                        phase: i.phase.as_str().into(),
+                        archived: i.archived,
+                        branch,
+                        path,
+                        exists: false,
+                        bytes: 0,
+                        cache_bytes: 0,
+                        caches: vec![],
+                        busy,
+                        in_use: None,
+                        updated: i.updated,
+                    },
+                    extra_artifact_paths,
+                    explicit,
+                    is_review,
                 });
             }
         }
         Ok(out)
     }
 
-    fn workspace_entries(&self) -> Result<Vec<Entry>> {
-        let mut out = vec![];
-        for ws in self.db().workspace_ids()? {
-            for i in self.db().items_all(&ws)? {
-                let Some(cwd) = i.cwd.as_deref().filter(|c| self.under_root(c)) else {
-                    continue;
-                };
-                let busy = self
-                    .db()
-                    .sessions_of_item(&i.id)?
-                    .iter()
-                    .any(|s| self.busy(&s.id));
-                out.push(Entry {
-                    item: i.id.clone(),
-                    workspace: ws.clone(),
-                    title: i.title.clone(),
-                    phase: i.phase.as_str().into(),
-                    archived: i.archived,
-                    branch: i.branch.clone(),
-                    path: cwd.into(),
-                    exists: false,
-                    bytes: 0,
-                    cache_bytes: 0,
-                    caches: vec![],
-                    busy,
-                    in_use: None,
-                    updated: i.updated,
-                });
-            }
-        }
-        Ok(out)
+    fn scratch_entries_prepared(&self) -> Result<Vec<PreparedEntry>> {
+        self.collect_prepared_entries(true)
+    }
+
+    fn workspace_entries_prepared(&self) -> Result<Vec<PreparedEntry>> {
+        self.collect_prepared_entries(false)
     }
 
     /// One timeline note per item for the space its caches freed.
@@ -1464,6 +2386,8 @@ mod policy_tests {
                 "STEVE_DISK_FLOOR_GB" => Some("1.5".into()),
                 "STEVE_DISK_LOW_GB" => Some("2".into()),
                 "STEVE_WORKTREE_IDLE_HOURS" => Some("0.5".into()),
+                "STEVE_DISK_ALERT_GB" => Some("25".into()),
+                "STEVE_ITEM_DISK_WARN_GB" => Some("12".into()),
                 _ => None,
             }
         })
@@ -1473,7 +2397,9 @@ mod policy_tests {
             [
                 "STEVE_DISK_FLOOR_GB",
                 "STEVE_DISK_LOW_GB",
-                "STEVE_WORKTREE_IDLE_HOURS"
+                "STEVE_WORKTREE_IDLE_HOURS",
+                "STEVE_DISK_ALERT_GB",
+                "STEVE_ITEM_DISK_WARN_GB",
             ]
         );
         assert_eq!(
@@ -1481,13 +2407,17 @@ mod policy_tests {
             DiskPolicy {
                 floor: GB * 3 / 2,
                 low: GB * 2,
-                idle_ms: 1_800_000
+                idle_ms: 1_800_000,
+                alert_bytes: Some(GB * 25),
+                item_warn_bytes: GB * 12,
             }
         );
         for var in [
             "STEVE_DISK_FLOOR_GB",
             "STEVE_DISK_LOW_GB",
             "STEVE_WORKTREE_IDLE_HOURS",
+            "STEVE_DISK_ALERT_GB",
+            "STEVE_ITEM_DISK_WARN_GB",
         ] {
             for invalid in ["", "oops", "NaN", "inf", "-1", "1e99"] {
                 let error = DiskPolicy::from_vars(|name| (name == var).then(|| invalid.into()))
@@ -1498,7 +2428,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn default_low_follows_floor_but_an_explicit_lower_value_is_rejected() {
+    fn default_low_follows_floor_and_alert_threshold_scales_with_capacity() {
         assert_eq!(
             DiskPolicy::from_vars(|_| None).unwrap(),
             DiskPolicy::default()
@@ -1507,6 +2437,9 @@ mod policy_tests {
             DiskPolicy::from_vars(|var| (var == "STEVE_DISK_FLOOR_GB").then(|| "50".into()))
                 .unwrap();
         assert_eq!((policy.floor, policy.low), (50 * GB, 50 * GB));
+        assert_eq!(policy.alert_threshold(Some(1000 * GB)), 100 * GB);
+        assert_eq!(policy.alert_threshold(Some(3000 * GB)), 200 * GB);
+        assert_eq!(policy.alert_threshold(Some(100 * GB)), 50 * GB);
         let error = DiskPolicy::from_vars(|var| match var {
             "STEVE_DISK_FLOOR_GB" => Some("50".into()),
             "STEVE_DISK_LOW_GB" => Some("40".into()),

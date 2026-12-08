@@ -96,6 +96,7 @@ impl Test {
                 display: "project".into(),
                 path: project.clone(),
                 access: RootAccess::ReadOnly,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -136,6 +137,7 @@ impl Test {
                         display: "project".into(),
                         path: project.clone(),
                         access: RootAccess::ReadOnly,
+                        category: None,
                     }])
                 }),
             }),
@@ -387,6 +389,7 @@ fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
         updated: 1,
         remote_url: None,
         default_branch: None,
+        build_artifact_paths: vec![],
     }
 }
 

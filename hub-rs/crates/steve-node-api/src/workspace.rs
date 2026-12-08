@@ -14,6 +14,17 @@ pub struct RootPath {
     pub rel: RelPath,
 }
 
+/// Hard cap on simultaneously existing git worktrees per repository so runaway items or
+/// unclosed PR worktrees cannot exhaust host disk space or git metadata.
+pub const MAX_CONCURRENT_WORKTREES_PER_REPO: usize = 12;
+
+/// Maximum concurrent shared review checkouts per repository; review branches switch in-place
+/// inside the shared checkout to reuse `CARGO_TARGET_DIR` and incremental build artifacts.
+pub const MAX_CONCURRENT_REVIEW_WORKTREES_PER_REPO: usize = 1;
+
+/// Subdirectory under `worktrees` storing per-repository shared review checkouts and build caches.
+pub const REVIEW_WORKTREES_SUBDIR: &str = ".review";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PrepareKind {
@@ -24,6 +35,8 @@ pub enum PrepareKind {
     /// A worktree of `repository` on `branch` (created from `base` when the branch is new), at
     /// `at` when given (a directory that need not exist yet, under a read-write root; one that is
     /// there already is adopted only if it is that worktree), else where the Node keeps its own.
+    /// When `review` is true, checks out in the per-repository shared review working copy and shares
+    /// toolchain build directories (`CARGO_TARGET_DIR`) across branches/PRs.
     Worktree {
         repository: RootPath,
         branch: String,
@@ -31,6 +44,8 @@ pub enum PrepareKind {
         base: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<RootPath>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
     },
 }
 
@@ -727,6 +742,8 @@ pub struct HostRoot {
     pub display: String,
     /// A read-only root is listed, read and scanned; no workspace is prepared in it.
     pub access: crate::discovery::RootAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::RootCategory>,
 }
 
 /// Where a prepared workspace lives on the colocated machine.
@@ -973,7 +990,7 @@ impl ProjectSetupStatus {
 }
 
 /// One worktree or scratch directory to measure on the colocated Node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectTarget {
     pub item: String,
     pub path: String,
@@ -981,6 +998,9 @@ pub struct DiskInspectTarget {
     pub repo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    /// Project-configured relative build artifact directories in addition to toolchain definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -998,9 +1018,11 @@ pub struct DiskInspectRequest {
     /// volume space query.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_orphans: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_root: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskEntryMeasure {
     pub item: String,
     pub exists: bool,
@@ -1016,13 +1038,13 @@ pub struct DiskEntryMeasure {
     pub branch_head: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskOrphan {
     pub path: String,
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free: Option<u64>,
@@ -1037,24 +1059,36 @@ pub struct DiskInspectResponse {
     pub scratch: Vec<DiskEntryMeasure>,
     #[serde(default)]
     pub orphans: Vec<DiskOrphan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::VolumeVitals>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReclaimClosedTarget {
     pub item: String,
     pub path: String,
     pub repo: String,
     pub branch: String,
     pub keep_unmerged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReclaimCacheTarget {
     pub item: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskReclaimRequest {
     pub worktrees_root: String,
     #[serde(default)]
@@ -1065,7 +1099,16 @@ pub struct DiskReclaimRequest {
     pub idle_worktrees: Vec<ReclaimCacheTarget>,
     #[serde(default)]
     pub ended_scratch: Vec<ReclaimCacheTarget>,
+    /// Closed items' scratch directories whose build artifacts are always reclaimed while
+    /// preserving source files and deliveries, regardless of free disk space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_scratch: Vec<ReclaimCacheTarget>,
+    /// Explicit item workspaces/scratch dirs whose build artifacts should be reclaimed immediately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_targets: Vec<ReclaimCacheTarget>,
     pub low_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

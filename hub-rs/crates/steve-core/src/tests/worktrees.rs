@@ -149,6 +149,8 @@ fn below_the_floor_the_backends_refusal_reads_as_steves() {
             floor: u64::MAX,
             low: u64::MAX,
             idle_ms: i64::MAX,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         }
     });
     {
@@ -716,6 +718,10 @@ impl crate::workspace::NodeHousekeeping for HangingHousekeeping {
             entries: vec![],
             scratch: vec![],
             orphans: vec![],
+            volume_id: None,
+            mount_point: None,
+            volume_name: None,
+            volumes: vec![],
         })
     }
 
@@ -963,6 +969,10 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
             entries,
             scratch: vec![],
             orphans: vec![],
+            volume_id: None,
+            mount_point: None,
+            volume_name: None,
+            volumes: vec![],
         })
     }
 
@@ -1002,6 +1012,8 @@ async fn reclaim_revalidates_before_disk_reclaim_dropping_reopened_and_busy_item
             low: 1 << 30,
             floor: 1 << 20,
             idle_ms: 0,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         };
     });
     {
@@ -1739,4 +1751,105 @@ async fn cycle_change_while_closed_aborts_stale_cleanup_and_skips_notes() {
             "stale cycle-1 reclaim_workspaces cache note must not pollute closed cycle-2 timeline: {tl:?}"
         );
     }
+}
+
+#[test]
+fn backfill_closed_artifacts_reclaims_once_keeps_outputs_and_retries_when_node_unavailable() {
+    let k = Kit::new();
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let p = k
+        .db()
+        .project_create(
+            crate::repo::WS,
+            "CustomApp",
+            "",
+            k.dir.path().to_str().unwrap(),
+            "dir",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .projects()
+        .patch(
+            &p.id,
+            &steve_store::ProjectPatch {
+                build_artifact_paths: Some(vec!["custom-dist".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+
+    let closed_id = k.item("done", "收尾", Some(&p.id));
+    let closed_sc = k.core.config().scratch.join(&closed_id);
+    std::fs::create_dir_all(closed_sc.join("target/debug")).unwrap();
+    std::fs::write(closed_sc.join("target/debug/bin"), vec![9u8; 512 * 1024]).unwrap();
+    std::fs::create_dir_all(closed_sc.join("custom-dist")).unwrap();
+    std::fs::write(
+        closed_sc.join("custom-dist/bundle.js"),
+        vec![7u8; 64 * 1024],
+    )
+    .unwrap();
+    std::fs::create_dir_all(closed_sc.join("src")).unwrap();
+    std::fs::write(closed_sc.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(closed_sc.join("outputs")).unwrap();
+    std::fs::write(closed_sc.join("outputs/deliverable.txt"), "ok\n").unwrap();
+
+    let open_id = k.item("run", "执行", None);
+    let open_sc = k.core.config().scratch.join(&open_id);
+    std::fs::create_dir_all(open_sc.join("target/debug")).unwrap();
+    std::fs::write(open_sc.join("target/debug/open.bin"), vec![5u8; 64 * 1024]).unwrap();
+
+    // Without a Node housekeeping port, backfill must fail and leave the marker unset for retry.
+    let no_node = crate::Core::new(
+        k.db().clone(),
+        k.rt.clone(),
+        k.gw.clone(),
+        k.core.config().clone(),
+    );
+    let err = no_node.backfill_closed_artifacts().unwrap_err();
+    assert!(matches!(err, crate::error::CoreError::NoNodeAvailable(_)));
+    assert!(
+        !k.db()
+            .store()
+            .settings()
+            .maintenance_done(crate::CLOSED_ARTIFACTS_BACKFILL_KEY)
+            .unwrap()
+    );
+
+    let rep = k.core.backfill_closed_artifacts().unwrap();
+    assert!(!rep.skipped);
+    assert!(rep.scanned >= 1);
+    assert!(rep.cleaned_items >= 1);
+    assert!(rep.freed_bytes > 0, "{rep:?}");
+    assert!(!closed_sc.join("target").exists());
+    assert!(!closed_sc.join("custom-dist").exists());
+    assert!(closed_sc.join("src/main.rs").exists(), "source stays");
+    assert!(
+        closed_sc.join("outputs/deliverable.txt").exists(),
+        "deliveries stay"
+    );
+    assert!(
+        open_sc.join("target/debug/open.bin").exists(),
+        "open item caches untouched by backfill"
+    );
+
+    let audits = k
+        .db()
+        .store()
+        .audit_page(crate::repo::WS, "u", None, 20)
+        .unwrap()
+        .entries;
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "disk.backfill" && a.target == "disk"),
+        "{audits:?}"
+    );
+
+    let second = k.reopened().backfill_closed_artifacts().unwrap();
+    assert!(second.skipped, "marker makes backfill strictly one-time");
 }

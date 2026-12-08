@@ -320,6 +320,7 @@ pub async fn get_one(
     own_item(&st, &c.ws, &id).await?;
     let lifecycle = st.domain.lifecycle_view(&id).await?;
     let dependency_wait = st.domain.dependency_get(&id).await?;
+    let disk_usage = st.domain.item_disk_usage(&id);
     let dispatch = super::bot_dispatch::store(&st).and_then(|s| {
         super::bot_dispatch::item_dispatch(s, &id, &c.ws)
             .inspect_err(|e| tracing::warn!(item = %id, "item dispatch detail unavailable: {e}"))
@@ -341,6 +342,12 @@ pub async fn get_one(
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);
+        }
+        if let Some(usage) = disk_usage {
+            out.insert(
+                "disk_usage".into(),
+                serde_json::to_value(usage).map_err(|e| ApiError::internal(e.to_string()))?,
+            );
         }
         if let Some(l) = lifecycle {
             out.insert("lifecycle".into(), l);
@@ -1933,6 +1940,16 @@ pub async fn git_diff(
     }
 }
 
+/// Reclaim build artifacts inside one item's worktree and/or scratch directory while keeping source and deliverables.
+pub async fn reclaim_artifacts(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    ok(st.domain.reclaim_item_artifacts(&id, &c.me).await?)
+}
+
 /// Routes mounted behind the shared API login and body-limit layers.
 pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
@@ -1949,6 +1966,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/items/{id}/git", get(items::git))
         .route("/items/{id}/git/diff", get(items::git_diff))
         .route("/items/{id}/actions", post(items::actions))
+        .route(
+            "/items/{id}/reclaim-artifacts",
+            post(items::reclaim_artifacts),
+        )
         .route("/items/{id}/lifecycle", post(items::lifecycle))
         .route(
             "/items/{id}/dependency-wait",

@@ -108,12 +108,14 @@ pub use stream::StreamControl;
 pub use view::{
     ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
     CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
-    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
-    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
-    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, ReleaseOutcome,
-    ReleaseTargetKind, Said, SessionLiveVitals, SessionView, SessionWaiting, Snapshot,
-    SnapshotViews, View, ViewKind, WfBudgetScope,
+    DecisionTier, DecisionView, DiskReclaimCandidate, FoldReason, GH_CI_RERUN, ItemOutcome,
+    ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView,
+    ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
+    PatchTag, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
+    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
+/// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
+pub const DISK_LOW: &str = "disk_low";
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
@@ -137,7 +139,8 @@ pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+    AdminNodesResponse, DevicesEvent, NodeReason, RootCategory, SessionOpenReason, VolumeLocation,
+    VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;

@@ -124,6 +124,8 @@ pub(super) struct Registration {
     description: String,
     worktree: Option<bool>,
     default_bot: Option<String>,
+    #[serde(default)]
+    build_artifact_paths: Vec<String>,
 }
 
 impl Registration {
@@ -133,6 +135,9 @@ impl Registration {
         }
         if !check_len(&self.description, 0, 1000) {
             bad.push("description".into());
+        }
+        if steve_store::validate_build_artifact_paths(&self.build_artifact_paths).is_err() {
+            bad.push("build_artifact_paths".into());
         }
     }
 
@@ -156,7 +161,11 @@ impl Registration {
             description,
             worktree,
             default_bot,
+            build_artifact_paths,
         } = self;
+        let build_artifact_paths =
+            steve_store::validate_build_artifact_paths(&build_artifact_paths)
+                .map_err(|_| ApiError::Invalid(vec!["build_artifact_paths".into()]))?;
         st.write(move |r| {
             if r.project_by_path(&c.ws, &path)?.is_some() {
                 return Err(already_project());
@@ -172,6 +181,7 @@ impl Registration {
                     worktree: git && worktree.unwrap_or(true),
                     default_bot,
                     release: None,
+                    build_artifact_paths,
                 },
             )?;
             let id = x.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -204,6 +214,7 @@ struct PatchBody {
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
+    build_artifact_paths: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -332,6 +343,14 @@ pub async fn patch_one(
     }
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
+    }
+    if let Some(paths) = req.build_artifact_paths {
+        match steve_store::validate_build_artifact_paths(&paths) {
+            Ok(cleaned) => {
+                p.insert("build_artifact_paths".into(), json!(cleaned));
+            }
+            Err(_) => bad.push("build_artifact_paths".into()),
+        }
     }
     let mut release_audit: Option<(&'static str, Value)> = None;
     match req.release {

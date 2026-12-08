@@ -12,6 +12,7 @@ import { MailDraftCard } from "@/mail/draft"
 import { CardTools, ChannelApproval, InlineDecision, isChannelApproval, isPlainApproval, isToolCall, mapDecision, PlainApproval, ToolApproval } from "@/thread/decide"
 import { PeopleDecisionBody } from "@/people/pending"
 import { NoExecutorDecisionBody } from "@/bot-dispatch"
+import { DiskLowDecisionBody } from "@/disk-decision"
 import { HealthAlertDecisionBody } from "@/health/alert-card"
 
 export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?: Item["wait"] & {}; showItem?: boolean }) {
@@ -24,7 +25,7 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
     <CardHeader className="flex min-w-0 flex-col gap-2 pt-4 pb-3">
       <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
       <CardDescription className="flex min-w-0 max-w-full items-center gap-2 type-footnote">
-        <StatusDot s={w.type === "propose" ? "prop" : w.type === "fail" ? "fail" : "wait"} /><span className="shrink-0 whitespace-nowrap font-medium text-foreground/80">{w.subject === "tool_call" ? t("core:wait.tool") : w.subject === "release" ? t("core:wait.release") : w.subject === "no_executor" ? t("core:wait.noExecutor") : w.subject === "health_alert" ? t("core:wait.healthAlert") : WT[w.type]}</span>
+        <StatusDot s={w.type === "propose" ? "prop" : w.type === "fail" ? "fail" : "wait"} /><span className="shrink-0 whitespace-nowrap font-medium text-foreground/80">{w.subject === "tool_call" ? t("core:wait.tool") : w.subject === "release" ? t("core:wait.release") : w.subject === "no_executor" ? t("core:wait.noExecutor") : w.subject === "disk_low" ? t("core:wait.diskLow") : w.subject === "health_alert" ? t("core:wait.healthAlert") : WT[w.type]}</span>
         {showItem && (i.id ? <><span className="text-tertiary">·</span><a href={"#/items/" + i.id} className="min-w-0 truncate hover:text-foreground hover:underline"><span className="font-mono tabular-nums">{i.id}</span> {i.t}</a></>
           : w.session ? <><span className="text-tertiary">·</span><a href={"#/sessions/" + w.session} className="min-w-0 truncate hover:text-foreground hover:underline" data-orphan-session={w.session}>{t("core:card.sessionTitle", { title: i.t })}</a></> : null)}
       </CardDescription>
@@ -39,6 +40,7 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
   let body: ReactNode = null
   if (FLOW_SUBJECTS.includes(w.subject)) body = <FlowDecisionBody w={w} act={(c) => void act(c)} busy={busy} head={head} foot={foot} />
   else if (w.subject === "no_executor") body = <NoExecutorDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
+  else if (w.subject === "disk_low") body = <DiskLowDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
   else if (w.subject === "health_alert") body = <HealthAlertDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
   else if (w.type === "confirm" && w.subject === "mem") body = <>{head(memAsk(w.q))}<MemConfirm q={w.q} draft={w.draft} busy={busy} act={(c, t) => void act(c, t)} /></>
   else if (isPeopleDecision(w)) body = <>{head(w.q)}<PeopleDecisionBody w={w} busy={busy} act={(c) => void act(c)} /></>

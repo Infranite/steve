@@ -2561,6 +2561,7 @@ mod tests {
                 id: steve_node_api::RootId::new("worktrees").unwrap(),
                 display: "~/worktrees".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 16,

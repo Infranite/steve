@@ -1002,6 +1002,21 @@ fn parent_item_bot_is_excluded_from_independent_review_gate() {
             review_call_id: rev2_call_id,
         }
     );
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).is_review_item("child-work-parent-excl"))
+            .unwrap()
+    );
+    assert!(
+        t.store
+            .read(|r| WorkflowRuns(r).is_review_item("child-rev-third-bot"))
+            .unwrap()
+    );
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).is_review_item("nonexistent-item"))
+            .unwrap()
+    );
 }
 
 #[test]

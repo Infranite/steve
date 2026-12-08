@@ -9,6 +9,85 @@ use steve_node_api::*;
 
 /// A directory the Node lets the Hub use, by logical id.
 pub use steve_node_api::HostRoot as Root;
+pub(crate) use steve_node_api::REVIEW_WORKTREES_SUBDIR;
+
+pub(crate) fn repo_hash(repo: &Path) -> String {
+    let real = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let h = hex::encode(sha2::Sha256::digest(real.to_string_lossy().as_bytes()));
+    h[..16].to_string()
+}
+
+pub(crate) fn review_checkout_dir(worktrees_root: &Path, repo: &Path) -> PathBuf {
+    worktrees_root
+        .join(REVIEW_WORKTREES_SUBDIR)
+        .join(repo_hash(repo))
+        .join("checkout")
+}
+
+/// Returns the shared build directory sibling (`<worktrees>/.review/<repo_hash>/build`) when
+/// `checkout` is a shared review working copy.
+pub(crate) fn review_build_dir(checkout: &Path) -> Option<PathBuf> {
+    if checkout.file_name().and_then(|n| n.to_str()) != Some("checkout") {
+        return None;
+    }
+    let bucket = checkout.parent()?;
+    let review_root = bucket.parent()?;
+    if review_root.file_name().and_then(|n| n.to_str()) == Some(REVIEW_WORKTREES_SUBDIR) {
+        Some(bucket.join("build"))
+    } else {
+        None
+    }
+}
+
+/// Where a review checkout directory goes under `at`: allows missing intermediate directories
+/// (such as `.review/<repo_hash>/`) to be validated and created safely inside `at.root`.
+pub(crate) fn target_with_parents(roots: &[Root], at: &RootPath) -> ApiResult<PathBuf> {
+    let root_path = RootPath {
+        root: at.root.clone(),
+        rel: RelPath::new("").expect("empty rel path"),
+    };
+    let base = resolve(roots, &root_path, true)?;
+    let rel = Path::new(at.rel.as_str());
+    if rel
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::new(Code::Invalid, "a relative path inside the root"));
+    }
+    let Some(name) = rel.file_name() else {
+        return Err(Error::new(
+            Code::Invalid,
+            "a directory inside the root, not the root",
+        ));
+    };
+    let mut cur = base.clone();
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let Component::Normal(seg) = comp else {
+                continue;
+            };
+            cur = cur.join(seg);
+            if cur.exists() {
+                let real = cur
+                    .canonicalize()
+                    .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+                if real != cur || !real.starts_with(&base) {
+                    return Err(Error::new(Code::Forbidden, "outside the root"));
+                }
+            }
+        }
+    }
+    let p = cur.join(name);
+    if p.exists() {
+        let real = p
+            .canonicalize()
+            .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+        if real != p || !real.starts_with(&base) {
+            return Err(Error::new(Code::Forbidden, "outside the root"));
+        }
+    }
+    Ok(p)
+}
 
 /// The directory name for a resource: readable when it is simple, always unique (a hash suffix).
 pub(crate) fn dir_name(resource: &str) -> String {
@@ -1849,9 +1928,92 @@ pub(crate) fn add_worktree(
 /// How many bytes are free where a worktree goes (`None`: it cannot be told).
 pub(crate) type FreeBytes = Box<dyn Fn() -> Option<u64> + Send>;
 
-/// [`add_worktree`], refused (`exhausted`, "disk low") when the worktree would be new on a new
-/// branch while fewer than the floor's bytes are free there: a new item waits for disk space, one
-/// whose branch is there gets its sources back (megabytes).
+/// Counts active (non-main, non-prunable) git worktrees attached to `repo`.
+pub(crate) fn count_repo_worktrees(
+    commands: &Commands,
+    repo: &Path,
+    exclude: Option<&Path>,
+) -> usize {
+    let Ok(listing) = commands.read_text(repo, &["worktree", "list", "--porcelain"]) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    let mut cur_path: Option<PathBuf> = None;
+    let mut prunable = false;
+    let mut flush = |cur_path: &mut Option<PathBuf>, prunable: &mut bool| {
+        if let Some(wt) = cur_path.take()
+            && !*prunable
+            && !same_dir(&wt, repo)
+            && !exclude.is_some_and(|ex| same_dir(&wt, ex))
+        {
+            count += 1;
+        }
+        *prunable = false;
+    };
+    for line in listing.lines() {
+        if line.is_empty() {
+            flush(&mut cur_path, &mut prunable);
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(p));
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            prunable = true;
+        }
+    }
+    flush(&mut cur_path, &mut prunable);
+    count
+}
+
+fn checkout_on_shadow(commands: &Commands, worktree: &Path, args: &[&str]) -> ApiResult<()> {
+    let path_canon = worktree
+        .canonicalize()
+        .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
+    let homes = commands.host_git_homes();
+    let wt_shadow = AuditedShadowGitDir::build_for_repo(&path_canon, homes, commands.user_home())?;
+    let ran = commands.write_audited_on_shadow(
+        &path_canon,
+        &wt_shadow,
+        vec![
+            path_canon.clone(),
+            wt_shadow.common_dir.clone(),
+            wt_shadow.real_gitdir.clone(),
+        ],
+        args,
+        &[],
+        HOST_GIT_SMALL_OUTPUT_CAP,
+        DEADLINE,
+    )?;
+    match ran.code {
+        Some(0) => {}
+        Some(_) => {
+            return Err(Error::new(
+                Code::Invalid,
+                format!("git checkout: {}", ran.stderr),
+            ));
+        }
+        None => return Err(Error::new(Code::Internal, "git cancelled or timed out")),
+    }
+    sync_regular_file_atomic(
+        &wt_shadow.shadow_dir.join("HEAD"),
+        &wt_shadow.real_gitdir.join("HEAD"),
+    )
+    .map_err(|e| Error::new(Code::Invalid, format!("git checkout: {e}")))?;
+    let wt_shadow_index = wt_shadow.shadow_dir.join("index");
+    if let Ok(m) = std::fs::symlink_metadata(&wt_shadow_index)
+        && !m.file_type().is_symlink()
+        && m.is_file()
+    {
+        sync_regular_file_atomic(&wt_shadow_index, &wt_shadow.real_gitdir.join("index"))
+            .map_err(|e| Error::new(Code::Invalid, format!("git checkout: {e}")))?;
+    }
+    sync_shadow_packed_refs(&wt_shadow)
+        .map_err(|e| Error::new(Code::Invalid, format!("git checkout: {e}")))?;
+    Ok(())
+}
+
+/// [`add_worktree`], refused (`exhausted`) if either the repository's concurrent worktree limit is
+/// reached or a new branch worktree would be created below the disk floor.
 pub(crate) fn add_worktree_above(
     commands: &Commands,
     repo: &Path,
@@ -1859,7 +2021,20 @@ pub(crate) fn add_worktree_above(
     branch: &str,
     base: Option<&str>,
     floor: Option<(u64, FreeBytes)>,
+    max_worktrees: usize,
 ) -> ApiResult<String> {
+    if !path.exists() {
+        let existing = count_repo_worktrees(commands, repo, None);
+        if existing >= max_worktrees {
+            return Err(Error::new(
+                Code::Exhausted,
+                format!(
+                    "worktree limit reached ({existing}/{max_worktrees}) for {}; close or tidy finished items first",
+                    display(repo)
+                ),
+            ));
+        }
+    }
     let actual_branch = choose_worktree_branch(commands, repo, path, branch);
     if let Some((floor, free)) = floor
         && !path.exists()
@@ -1883,6 +2058,96 @@ pub(crate) fn add_worktree_above(
         ));
     }
     add_worktree(commands, repo, path, &actual_branch, base)
+}
+
+/// Prepares or reuses the single shared review working copy (`<worktrees>/.review/<repo_hash>/checkout`)
+/// so base and PR reviews switch branches in-place and share incremental build artifacts under full
+/// [`AuditedShadowGitDir`] confinement.
+pub(crate) fn prepare_review_worktree(
+    commands: &Commands,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base: Option<&str>,
+    floor: Option<(u64, FreeBytes)>,
+    max_worktrees: usize,
+) -> ApiResult<String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
+        }
+        return add_worktree_above(commands, repo, path, branch, base, floor, max_worktrees);
+    }
+
+    let path_canon = path
+        .canonicalize()
+        .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
+    let homes = commands.host_git_homes();
+    let user_home = commands.user_home();
+    let (wt_root, _, wt_common) = resolve_audited_repo_dirs(&path_canon, homes, user_home)?;
+    let (_, _, repo_common) = resolve_audited_repo_dirs(repo, homes, user_home)?;
+    if wt_common != repo_common || wt_root != path_canon {
+        return Err(Error::new(
+            Code::Conflict,
+            format!(
+                "{} is not a review worktree of {}",
+                display(path),
+                display(repo)
+            ),
+        ));
+    }
+    let dirty = commands
+        .read_text(&path_canon, &["status", "--porcelain"])
+        .map_err(|e| Error::new(Code::Invalid, e))?;
+    if !dirty.is_empty() {
+        return Err(Error::new(
+            Code::Busy,
+            format!(
+                "shared review worktree {} has uncommitted changes; clean or commit before switching",
+                display(path)
+            ),
+        ));
+    }
+
+    let actual_branch = choose_worktree_branch(commands, repo, &path_canon, branch);
+    let head_ref = format!("refs/heads/{actual_branch}");
+    if commands
+        .read_text(repo, &["rev-parse", "--verify", "--quiet", &head_ref])
+        .is_ok()
+    {
+        checkout_on_shadow(
+            commands,
+            &path_canon,
+            &["checkout", "--quiet", &actual_branch],
+        )?;
+        Ok(actual_branch)
+    } else {
+        let start_point = match base {
+            Some(b) => b.to_string(),
+            None => fresh_base(commands, repo)?,
+        };
+        checkout_on_shadow(
+            commands,
+            &path_canon,
+            &[
+                "checkout",
+                "--quiet",
+                "--no-track",
+                "-b",
+                &actual_branch,
+                &start_point,
+            ],
+        )?;
+        if base.is_some()
+            && let Ok(base_sha) =
+                commands.read_text(&path_canon, &["rev-parse", "--verify", "HEAD^{commit}"])
+            && let Err(err) = commands.set_branch_base_config(repo, &actual_branch, &base_sha)
+        {
+            tracing::warn!(branch = %actual_branch, error = %err, "failed to record branch cut-off base");
+        }
+        Ok(actual_branch)
+    }
 }
 
 /// `path` is a worktree of `repo` with `branch` checked out.
@@ -1920,7 +2185,8 @@ pub(crate) fn check_worktree(
 
 /// Removes a worktree or a scratch directory; a directory the workspace only adopted (an existing
 /// project directory) is never removed. Returns what could not be done (a branch git would not
-/// delete), never swallowing it.
+/// delete), never swallowing it. Shared review checkouts (`review: true`) keep their working copy
+/// and build artifacts across reviews and only detach/prune the review branch.
 pub(crate) fn remove(
     commands: &Commands,
     kind: &PrepareKind,
@@ -1929,7 +2195,7 @@ pub(crate) fn remove(
     branch: Option<&str>,
     keep_branch: bool,
 ) -> Result<Option<String>, String> {
-    match kind {
+    let out = match kind {
         PrepareKind::Existing { .. } => Ok(None),
         PrepareKind::Scratch => {
             if path.exists() {
@@ -1937,7 +2203,30 @@ pub(crate) fn remove(
             }
             Ok(None)
         }
-        PrepareKind::Worktree { .. } => {
+        PrepareKind::Worktree { review: true, .. } => {
+            let repo = repo.ok_or("no repository")?;
+            if path.exists()
+                && !keep_branch
+                && branch.is_some()
+                && commands
+                    .read_text(path, &["status", "--porcelain"])
+                    .is_ok_and(|s| s.is_empty())
+            {
+                let _ = checkout_on_shadow(
+                    commands,
+                    path,
+                    &["checkout", "--quiet", "--detach", "HEAD"],
+                );
+            }
+            match (keep_branch, branch) {
+                (false, Some(b)) => Ok(commands
+                    .branch_delete(repo, b)
+                    .err()
+                    .map(|e| format!("branch {b} kept: {e}"))),
+                _ => Ok(None),
+            }
+        }
+        PrepareKind::Worktree { review: false, .. } => {
             let repo = repo.ok_or("no repository")?;
             let homes = commands.host_git_homes();
             let user_home = commands.user_home();
@@ -1947,6 +2236,25 @@ pub(crate) fn remove(
                 user_home,
                 roots: None,
             };
+            if path.exists() {
+                // Shed build artifacts before removing the worktree so even dirty/kept worktrees
+                // release multi-GB build directories immediately.
+                let trash = path
+                    .parent()
+                    .map(crate::housekeeping::trash_dir)
+                    .unwrap_or_else(|| crate::housekeeping::trash_dir(&commands.inner.cfg.home));
+                let item = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("worktree");
+                let _ = crate::housekeeping::reclaim_workspace_artifacts_in(
+                    &trash,
+                    item,
+                    path,
+                    &[],
+                    ctx,
+                );
+            }
             match verify_and_remove_linked_worktree(repo, path, ctx, |_common| {
                 commands.worktree_prune(repo)
             }) {
@@ -1963,7 +2271,9 @@ pub(crate) fn remove(
                 _ => Ok(None),
             }
         }
-    }
+    };
+    crate::housekeeping::invalidate_cache_for_path(path);
+    out
 }
 
 /// A recorded workspace path is still a directory, and (for one under a root) still inside a root
@@ -4438,6 +4748,7 @@ mod tests {
             display: "r1".into(),
             path: dir.path().to_path_buf(),
             access: RootAccess::ReadWrite,
+            category: None,
         };
         let err = resolve(
             &[root],
@@ -4500,6 +4811,51 @@ mod tests {
         let first_branch =
             add_worktree(&commands, &repo, &first_wt, "steve/st-1", Some("main")).unwrap();
         assert_eq!(first_branch, "steve/st-1");
+
+        // Shared review worktrees reuse the same checkout across branches and share a build dir.
+        let review_wt = review_checkout_dir(&tmp.path().join("worktrees"), &repo);
+        let review_branch_a = prepare_review_worktree(
+            &commands,
+            &repo,
+            &review_wt,
+            "steve/rev-a",
+            Some("main"),
+            None,
+            MAX_CONCURRENT_WORKTREES_PER_REPO,
+        )
+        .unwrap();
+        assert_eq!(review_branch_a, "steve/rev-a");
+        let review_branch_b = prepare_review_worktree(
+            &commands,
+            &repo,
+            &review_wt,
+            "steve/rev-b",
+            Some("main"),
+            None,
+            MAX_CONCURRENT_WORKTREES_PER_REPO,
+        )
+        .unwrap();
+        assert_eq!(review_branch_b, "steve/rev-b");
+        assert!(review_wt.exists());
+        assert_eq!(
+            review_build_dir(&review_wt).unwrap(),
+            review_wt.parent().unwrap().join("build")
+        );
+
+        // Concurrent worktree cap rejects creating a new worktree beyond max_worktrees.
+        let active_count = count_repo_worktrees(&commands, &repo, None);
+        let overflow_wt = first_parent.join("ST-OVERFLOW");
+        let cap_err = add_worktree_above(
+            &commands,
+            &repo,
+            &overflow_wt,
+            "steve/overflow",
+            Some("main"),
+            None,
+            active_count,
+        )
+        .unwrap_err();
+        assert_eq!(cap_err.code, Code::Exhausted);
 
         // Re-running on the same Unicode worktree directory preserves `steve/st-1`.
         let reused = add_worktree(&commands, &repo, &first_wt, "steve/st-1", Some("main")).unwrap();
@@ -4789,6 +5145,7 @@ mod tests {
                 path: root.clone(),
                 display: "root".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: Capacity::SESSIONS_DEFAULT,
@@ -5110,6 +5467,7 @@ mod tests {
                 display: "r1".into(),
                 path: root.clone(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: Capacity::SESSIONS_DEFAULT,

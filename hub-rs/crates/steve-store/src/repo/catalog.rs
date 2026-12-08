@@ -42,6 +42,8 @@ pub struct NewProject {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -71,6 +73,8 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Release>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_artifact_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
     #[serde(
@@ -134,11 +138,12 @@ impl Projects<'_> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let build_artifact_paths = to_json(&p.build_artifact_paths)?;
             let transaction = w.tx()?;
             let tx = transaction.connection();
             tx.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, t, t],
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, build_artifact_paths, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, build_artifact_paths, t, t],
             )?;
             if !p.path.is_empty()
                 && let Some(node_id) = crate::types::project_checkout_node(&p.device_id)
@@ -184,6 +189,7 @@ impl Projects<'_> {
                 };
                 let remote_url = trimmed_opt(&p.remote_url);
                 let default_branch = trimmed_opt(&p.default_branch);
+                let build_artifact_paths = p.build_artifact_paths.as_ref().map(to_json).transpose()?;
                 let mut s = Sets::default();
                 s.val("name", p.name.clone())
                     .val("description", p.description.clone())
@@ -193,6 +199,7 @@ impl Projects<'_> {
                     .val("worktree", p.worktree)
                     .null("default_bot", p.default_bot.clone())
                     .null("release", release)
+                    .val("build_artifact_paths", build_artifact_paths)
                     .val("archived", p.archived)
                     .null("remote_url", remote_url)
                     .null("default_branch", default_branch);

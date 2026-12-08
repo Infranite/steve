@@ -674,6 +674,21 @@ pub enum OutboundDisclosureWarning {
     Unchecked,
 }
 
+/// Per-item reclaimable build artifacts summarized on [`DecisionPrompt::DiskLow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DiskReclaimCandidate {
+    pub item_id: ItemId,
+    pub title: String,
+    pub phase: String,
+    /// `"worktree"`, `"scratch"`, or `"both"`.
+    pub location: String,
+    pub reclaimable_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub paths: Vec<String>,
+}
+
 /// Machine-authored prompts carry their arguments separately from the UI text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -797,6 +812,15 @@ pub enum DecisionPrompt {
     /// Contact merge proposal prompt carrying its structured reason and distinguishing party cards
     /// instead of stuffing JSON in `draft`. Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     PartyMerge(Box<crate::people::PartyMergePrompt>),
+    DiskLow {
+        volume: String,
+        mount_point: String,
+        free_bytes: u64,
+        total_bytes: u64,
+        threshold_bytes: u64,
+        reclaimable_total_bytes: u64,
+        items: Vec<DiskReclaimCandidate>,
+    },
 }
 
 /// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).

@@ -315,6 +315,7 @@ impl LocalNodeGit {
                 path: root.to_path_buf(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,

@@ -7,9 +7,12 @@
 # dirs      caches and outputs. scope: item (each item its own), seed (an item's own, started from a
 #           seed later), person (shared by one person's items: only caches the tool locks itself).
 #           env + value: the variable that moves it and what it is set to ({item} = the item's
-#           .steve/build/<id>, {person} = that person's cache for <id>); in_tree: where it stays
-#           when it is not moved. disposable: a whole directory that is only a cache, safe to give
-#           back when the disk is low
+#           .steve/build/<id>, {person} = that person's cache for <id>);
+#           in_tree: where it stays when it is not moved. default_in_tree: default in-tree directory
+#           when env is not overridden. disposable: a whole directory that is only a cache, safe to
+#           give back when the disk is low. reclaimable: build/dependency output directory safe to
+#           reclaim on item close or disk pressure. requires_marker: generic folder name that also
+#           requires the toolchain's detect marker in the parent directory outside git trees.
 # env       what Steve sets besides
 # options   what a project may switch, each with its variables and default
 #
@@ -22,7 +25,7 @@ detect = ["Cargo.toml"]
 key = ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"]
 lockfiles = ["Cargo.lock"]
 dirs = [
-  { name = "target", scope = "seed", env = "CARGO_TARGET_DIR", value = "{item}/target" },
+  { name = "target", scope = "seed", env = "CARGO_TARGET_DIR", value = "{item}/target", default_in_tree = "target", reclaimable = true },
 ]
 # lighter debug builds for agents, on by default (path model v2, decision 4)
 options = { light = { default = true, env = { CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "line-tables-only" } } }
@@ -69,7 +72,7 @@ id = "pip"
 detect = ["requirements*.txt", "pyproject.toml"]
 key = ["requirements.txt", "pyproject.toml"]
 dirs = [
-  { name = "venv", scope = "seed", in_tree = ".venv" },
+  { name = "venv", scope = "seed", in_tree = ".venv", reclaimable = true },
   { name = "cache", scope = "person", env = "PIP_CACHE_DIR", value = "{person}", concurrent_safe = true },
 ]
 
@@ -79,7 +82,7 @@ detect = ["uv.lock"]
 key = ["uv.lock", ".python-version"]
 lockfiles = ["uv.lock"]
 dirs = [
-  { name = "venv", scope = "seed", in_tree = ".venv" },
+  { name = "venv", scope = "seed", in_tree = ".venv", reclaimable = true },
   { name = "cache", scope = "person", env = "UV_CACHE_DIR", value = "{person}", concurrent_safe = true },
 ]
 
@@ -89,7 +92,7 @@ detect = ["poetry.lock"]
 key = ["poetry.lock"]
 lockfiles = ["poetry.lock"]
 dirs = [
-  { name = "venv", scope = "seed", in_tree = ".venv" },
+  { name = "venv", scope = "seed", in_tree = ".venv", reclaimable = true },
   { name = "cache", scope = "person", env = "POETRY_CACHE_DIR", value = "{person}", concurrent_safe = true },
 ]
 
@@ -116,7 +119,7 @@ id = "gradle"
 detect = ["build.gradle*", "settings.gradle*"]
 key = ["gradle/libs.versions.toml", "gradle/wrapper/gradle-wrapper.properties"]
 dirs = [
-  { name = "build", scope = "item", in_tree = "build" },
+  { name = "build", scope = "item", in_tree = "build", reclaimable = true, requires_marker = true },
   { name = "gradle", scope = "item", in_tree = ".gradle", disposable = true },
 ]
 
@@ -125,7 +128,7 @@ id = "maven"
 detect = ["pom.xml"]
 key = ["pom.xml"]
 dirs = [
-  { name = "target", scope = "item", in_tree = "target" },
+  { name = "target", scope = "item", in_tree = "target", reclaimable = true },
 ]
 
 [[toolchain]]
@@ -133,7 +136,7 @@ id = "swiftpm"
 detect = ["Package.swift"]
 key = ["Package.resolved"]
 dirs = [
-  { name = "build", scope = "seed", in_tree = ".build" },
+  { name = "build", scope = "seed", in_tree = ".build", reclaimable = true },
 ]
 
 [[toolchain]]
@@ -147,7 +150,7 @@ id = "cocoapods"
 detect = ["Podfile"]
 key = ["Podfile.lock"]
 dirs = [
-  { name = "pods", scope = "seed", in_tree = "Pods" },
+  { name = "pods", scope = "seed", in_tree = "Pods", reclaimable = true },
 ]
 
 [[toolchain]]
@@ -161,7 +164,7 @@ id = "cmake-make"
 detect = ["CMakeLists.txt", "Makefile"]
 key = []
 dirs = [
-  { name = "build", scope = "seed", in_tree = "build" },
+  { name = "build", scope = "seed", in_tree = "build", reclaimable = true, requires_marker = true },
 ]
 
 [[toolchain]]
@@ -169,8 +172,8 @@ id = "dotnet"
 detect = ["*.csproj", "*.sln", "*.fsproj"]
 key = ["packages.lock.json"]
 dirs = [
-  { name = "bin", scope = "item", in_tree = "bin" },
-  { name = "obj", scope = "item", in_tree = "obj" },
+  { name = "bin", scope = "item", in_tree = "bin", reclaimable = true, requires_marker = true },
+  { name = "obj", scope = "item", in_tree = "obj", reclaimable = true, requires_marker = true },
   { name = "http", scope = "person", env = "NUGET_HTTP_CACHE_PATH", value = "{person}/http", concurrent_safe = true },
 ]
 
@@ -187,7 +190,7 @@ id = "dart"
 detect = ["pubspec.yaml"]
 key = ["pubspec.lock"]
 dirs = [
-  { name = "dart_tool", scope = "seed", in_tree = ".dart_tool" },
+  { name = "dart_tool", scope = "seed", in_tree = ".dart_tool", reclaimable = true },
 ]
 
 [[toolchain]]
@@ -195,8 +198,8 @@ id = "mix"
 detect = ["mix.exs"]
 key = ["mix.lock"]
 dirs = [
-  { name = "build", scope = "seed", in_tree = "_build" },
-  { name = "deps", scope = "seed", in_tree = "deps" },
+  { name = "build", scope = "seed", in_tree = "_build", reclaimable = true },
+  { name = "deps", scope = "seed", in_tree = "deps", reclaimable = true },
 ]
 
 [[toolchain]]

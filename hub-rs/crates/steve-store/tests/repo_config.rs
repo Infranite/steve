@@ -669,9 +669,22 @@ fn projects() {
         )
         .unwrap();
     assert!(q.release.is_none() && q.archived);
+    assert!(q.build_artifact_paths.is_empty());
     assert!(s.projects().list(WS, false).unwrap().is_empty());
     assert_eq!(s.projects().list(WS, true).unwrap().len(), 1);
     s.fixture_write(|c| Ok(assert_eq!(count(c, r#"SELECT count(*) FROM revisions WHERE object_type = 'project' AND patch = '{"release":null,"archived":true}'"#), 1))).unwrap();
+    let updated = s
+        .projects()
+        .patch(
+            &p.id,
+            &ProjectPatch {
+                build_artifact_paths: Some(vec!["dist".into(), ".next".into()]),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    assert_eq!(updated.build_artifact_paths, vec!["dist", ".next"]);
     assert_eq!(
         s.projects()
             .patch("prj_x", &ProjectPatch::default(), "me")
@@ -1402,6 +1415,7 @@ fn project_node_binding_due_checks_and_decision_tiers() {
                 release: None,
                 default_branch: Some("main".into()),
                 remote_url: Some("https://github.com/example/live.git".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1616,6 +1630,7 @@ fn project_node_binding_due_checks_and_decision_tiers() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                ..Default::default()
             },
         )
         .unwrap();

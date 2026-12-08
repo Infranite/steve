@@ -99,6 +99,7 @@ fn route_ctx(c: &Ctx) -> RouteCtx {
                 updated: 0,
                 remote_url: None,
                 default_branch: None,
+                build_artifact_paths: vec![],
             })
             .collect(),
         tags: c

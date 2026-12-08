@@ -420,6 +420,7 @@ pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()>
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
         || d.subject_type == steve_types::HEALTH_ALERT
+        || d.subject_type == steve_types::DISK_LOW
         || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
         && !d.options.is_empty()
         && !d.options.iter().any(|option| {
@@ -1038,6 +1039,7 @@ impl Core {
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
+                | steve_types::DISK_LOW
                 | crate::workflow_run::WF_RUN_SUBJECT
                 | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
                 | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
@@ -1128,6 +1130,7 @@ impl Core {
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
+                | steve_types::DISK_LOW
                 | steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
                 | crate::workflow_run::WF_RUN_SUBJECT
         ) && self
@@ -1341,6 +1344,18 @@ impl Core {
         delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
         gather_git: bool,
     ) -> Result<Decision> {
+        if delegated.is_none()
+            && let Ok(Some(d)) = self.store().decision(id)
+            && d.revision == revision
+            && d.subject_type == steve_types::DISK_LOW
+            && !self
+                .store()
+                .store()
+                .read(|r| steve_modules::decisions::replay(r, &d, revision, actor, choice, text))
+                .unwrap_or(false)
+        {
+            return self.resolve_disk_low_decision(&d, revision, choice, text, actor);
+        }
         /* an acceptance (or a release, or a failure's choice about the result) decides on an
          * item's result: on a Node, on what its Node says now. The gathering is one or two git
          * reads on the Node and the answer waits for it, so only those wait: a permission card
@@ -1355,6 +1370,64 @@ impl Core {
         }
         self.tx()
             .resolve_at_with_delegated(id, revision, choice, text, actor, delegated)
+    }
+
+    fn resolve_disk_low_decision(
+        &self,
+        d: &Decision,
+        revision: i64,
+        choice: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<Decision> {
+        let result = if choice == "reclaim_all" {
+            let item_ids: Vec<String> = match d.question_template.as_ref() {
+                Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => items
+                    .iter()
+                    .map(|i| i.item_id.as_str().to_string())
+                    .collect(),
+                _ => vec![],
+            };
+            let reclaimed = self.reclaim_workspaces_as(
+                crate::workspace::ReclaimTrigger::AlertCard,
+                actor,
+                (!item_ids.is_empty()).then_some(item_ids.as_slice()),
+                false,
+            )?;
+            json!({
+                "choice": "reclaim_all",
+                "freed_bytes": reclaimed.freed_bytes(),
+                "removed_count": reclaimed.removed.len(),
+                "text": text,
+            })
+        } else {
+            json!({ "choice": choice, "text": text })
+        };
+        let tx = self.tx();
+        let db = tx.db();
+        let current = db
+            .decision(&d.id)?
+            .filter(|cur| cur.revision == revision)
+            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+        let cx = steve_modules::decisions::DecisionCx {
+            ws: &current.workspace_id,
+            actor,
+            choice,
+            text,
+        };
+        db.store().write::<_, CoreError>(|w| {
+            settle_answer_in(
+                w,
+                &current,
+                &cx,
+                result,
+                DecisionChange::Resolve,
+                None,
+                None,
+            )
+        })?;
+        db.decision(&d.id)?
+            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
     }
     pub fn undo_decision(&self, id: &str, actor: &str) -> Result<Decision> {
         let d = self
@@ -1820,7 +1893,7 @@ impl Core {
         &self,
         item_id: &str,
     ) -> Result<crate::worktrees::TidyOutcome> {
-        use crate::worktrees::TidyPrep;
+        use crate::worktrees::{TidyOutcome, TidyPrep};
 
         let started = std::time::Instant::now();
         let plan = match self.tx().prepare_tidy_branch(item_id)? {
@@ -1828,28 +1901,42 @@ impl Core {
             TidyPrep::Proceed(plan) => plan,
         };
 
+        let Some(ref wt_identity) = plan.identity else {
+            let resp = self.reclaim_single_closed(None, Some(plan.scratch_target.clone()))?;
+            return self
+                .tx()
+                .apply_tidy_scratch_only_response(item_id, &plan, &resp);
+        };
+
         if plan.backend_owned {
-            let keep_branch = plan.identity.branch.as_deref().is_none_or(|b| {
+            let keep_branch = wt_identity.branch.as_deref().is_none_or(|b| {
                 !self
-                    .inspect_branch(&plan.identity.repo, b)
+                    .inspect_branch(&wt_identity.repo, b)
                     .is_some_and(|(merged, _)| merged)
             });
             if let Some(outcome) =
                 self.tx()
                     .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?
             {
+                if outcome == TidyOutcome::Dispatched {
+                    let scratch_resp =
+                        self.reclaim_single_closed(None, Some(plan.scratch_target.clone()))?;
+                    self.tx()
+                        .apply_tidy_scratch_only_response(item_id, &plan, &scratch_resp)?;
+                }
                 return Ok(outcome);
             }
         }
 
         let target = steve_node_api::ReclaimClosedTarget {
-            item: plan.identity.item_id.clone(),
-            path: plan.identity.cwd.clone(),
-            repo: plan.identity.repo.clone(),
-            branch: plan.identity.branch.clone().unwrap_or_default(),
+            item: wt_identity.item_id.clone(),
+            path: wt_identity.cwd.clone(),
+            repo: wt_identity.repo.clone(),
+            branch: wt_identity.branch.clone().unwrap_or_default(),
             keep_unmerged: false,
+            extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
-        let resp = self.reclaim_single_closed(target)?;
+        let resp = self.reclaim_single_closed(Some(target), Some(plan.scratch_target.clone()))?;
         self.tx()
             .apply_tidy_reclaim_response(item_id, &plan, resp, started)
     }
@@ -1858,7 +1945,7 @@ impl Core {
         &self,
         item_id: &str,
     ) -> Result<crate::worktrees::TidyOutcome> {
-        use crate::worktrees::TidyPrep;
+        use crate::worktrees::{TidyOutcome, TidyPrep};
 
         let started = std::time::Instant::now();
         let this = self.clone();
@@ -1873,10 +1960,25 @@ impl Core {
             TidyPrep::Proceed(plan) => plan,
         };
 
+        if plan.identity.is_none() {
+            let resp = self
+                .reclaim_single_closed_async(None, Some(plan.scratch_target.clone()))
+                .await?;
+            let this = self.clone();
+            let item_owned = item_id.to_string();
+            return tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                this.tx()
+                    .apply_tidy_scratch_only_response(&item_owned, &plan, &resp)
+            }))
+            .await
+            .map_err(|e| CoreError::Msg(format!("tidy_branch scratch apply task: {e}")))?;
+        }
+
         let plan = if plan.backend_owned {
-            let keep_branch = match plan.identity.branch.as_deref() {
+            let wt_identity = plan.identity.as_ref().expect("checked");
+            let keep_branch = match wt_identity.branch.as_deref() {
                 Some(b) => !self
-                    .inspect_branch_async(&plan.identity.repo, b)
+                    .inspect_branch_async(&wt_identity.repo, b)
                     .await
                     .is_some_and(|(merged, _)| merged),
                 None => true,
@@ -1892,6 +1994,24 @@ impl Core {
             .await
             .map_err(|e| CoreError::Msg(format!("tidy_branch dispatch task: {e}")))??;
             if let Some(outcome) = outcome {
+                if outcome == TidyOutcome::Dispatched {
+                    let scratch_resp = self
+                        .reclaim_single_closed_async(None, Some(plan.scratch_target.clone()))
+                        .await?;
+                    let this = self.clone();
+                    let item_owned = item_id.to_string();
+                    tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                        this.tx().apply_tidy_scratch_only_response(
+                            &item_owned,
+                            &plan,
+                            &scratch_resp,
+                        )
+                    }))
+                    .await
+                    .map_err(|e| {
+                        CoreError::Msg(format!("tidy_branch backend scratch apply task: {e}"))
+                    })??;
+                }
                 return Ok(outcome);
             }
             plan
@@ -1899,14 +2019,18 @@ impl Core {
             plan
         };
 
+        let wt_identity = plan.identity.as_ref().expect("checked");
         let target = steve_node_api::ReclaimClosedTarget {
-            item: plan.identity.item_id.clone(),
-            path: plan.identity.cwd.clone(),
-            repo: plan.identity.repo.clone(),
-            branch: plan.identity.branch.clone().unwrap_or_default(),
+            item: wt_identity.item_id.clone(),
+            path: wt_identity.cwd.clone(),
+            repo: wt_identity.repo.clone(),
+            branch: wt_identity.branch.clone().unwrap_or_default(),
             keep_unmerged: false,
+            extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
-        let resp = self.reclaim_single_closed_async(target).await?;
+        let resp = self
+            .reclaim_single_closed_async(Some(target), Some(plan.scratch_target.clone()))
+            .await?;
         let this = self.clone();
         let item_owned = item_id.to_string();
         tokio::task::spawn_blocking(steve_i18n::carry(move || {
@@ -5324,11 +5448,8 @@ impl Tx<'_> {
         if !i.is_closed() {
             return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
-        let Some(identity) = self.item_worktree_identity(&i)? else {
-            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
-        };
-        /* only once no harness can be in the worktree any more: a release on its way (a Node's) is
-         * asked about again later */
+        /* only once no harness can be in the worktree or scratch any more: a release on its way
+         * (a Node's) is asked about again later */
         let ss = self.db().sessions_of_item(item_id)?;
         if ss.iter().any(|s| self.busy(&s.id)) {
             return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
@@ -5341,11 +5462,57 @@ impl Tx<'_> {
             return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
 
-        let backend_owned = !identity.repo.is_empty() && self.has_backend_workspace(&i.id)?;
+        let extra_artifact_paths = self.project_artifact_paths(i.project_id.as_deref())?;
+        let scratch_target = steve_node_api::ReclaimCacheTarget {
+            item: item_id.to_string(),
+            path: self
+                .cfg()
+                .scratch
+                .join(item_id)
+                .to_string_lossy()
+                .into_owned(),
+            extra_artifact_paths: extra_artifact_paths.clone(),
+        };
+
+        let raw_identity = self.item_worktree_identity(&i)?;
+        // Shared review checkouts stay intact across reviews to preserve incremental build artifacts.
+        let identity = raw_identity.filter(|id| !self.is_review_checkout(&id.cwd));
+        let backend_owned = identity.as_ref().is_some_and(|id| {
+            !id.repo.is_empty() && self.has_backend_workspace(&i.id).unwrap_or(false)
+        });
         Ok(TidyPrep::Proceed(TidyPlan {
+            cycle: i.cycle,
             identity,
             backend_owned,
+            extra_artifact_paths,
+            scratch_target,
         }))
+    }
+
+    pub(crate) fn apply_tidy_scratch_only_response(
+        &mut self,
+        item_id: &str,
+        plan: &crate::worktrees::TidyPlan,
+        resp: &steve_node_api::DiskReclaimResponse,
+    ) -> Result<crate::worktrees::TidyOutcome> {
+        use crate::worktrees::TidyOutcome;
+
+        let identity_matches = self
+            .db()
+            .item(item_id)?
+            .is_some_and(|i| i.is_closed() && i.cycle == plan.cycle);
+        if identity_matches {
+            self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                resp,
+            )?;
+            if resp.freed.iter().any(|f| f.bytes > 0) {
+                return Ok(TidyOutcome::Cleaned);
+            }
+        }
+        Ok(TidyOutcome::Noop)
     }
 
     /// Phase 3a of [`Core::tidy_branch_outcome`]: re-validates that the item is still closed with
@@ -5362,21 +5529,24 @@ impl Tx<'_> {
     ) -> Result<Option<crate::worktrees::TidyOutcome>> {
         use crate::worktrees::TidyOutcome;
 
+        let Some(ref expected_identity) = plan.identity else {
+            return Ok(Some(TidyOutcome::Noop));
+        };
         let Some(i) = self.db().item(item_id)? else {
             return Ok(Some(TidyOutcome::Noop));
         };
         let current = self.item_worktree_identity(&i)?;
-        if !i.is_closed() || current.as_ref() != Some(&plan.identity) {
+        if !i.is_closed() || current.as_ref() != Some(expected_identity) {
             tracing::info!(
                 item = item_id,
-                expected_cycle = plan.identity.cycle,
+                expected_cycle = expected_identity.cycle,
                 current_cycle = i.cycle,
                 current_phase = %i.phase.as_str(),
-                expected_branch = ?plan.identity.branch,
+                expected_branch = ?expected_identity.branch,
                 current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
-                expected_cwd = %plan.identity.cwd,
+                expected_cwd = %expected_identity.cwd,
                 current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
-                expected_repo = %plan.identity.repo,
+                expected_repo = %expected_identity.repo,
                 current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
                 "aborting stale tidy_branch backend dispatch after item identity changed"
             );
@@ -5395,8 +5565,8 @@ impl Tx<'_> {
         }
         if self.tidy_by_backend_with_branch(
             &i,
-            plan.identity.branch.as_deref(),
-            &plan.identity.cwd,
+            expected_identity.branch.as_deref(),
+            &expected_identity.cwd,
             keep_branch,
         )? {
             metrics::histogram!("steve_worktree_cleanup_duration_seconds", "backend" => "node")
@@ -5418,24 +5588,27 @@ impl Tx<'_> {
     ) -> Result<crate::worktrees::TidyOutcome> {
         use crate::worktrees::TidyOutcome;
 
+        let Some(ref expected_identity) = plan.identity else {
+            return self.apply_tidy_scratch_only_response(item_id, plan, &resp);
+        };
         let elapsed = started.elapsed().as_secs_f64();
-        let cwd = &plan.identity.cwd;
-        let branch = plan.identity.branch.as_deref();
+        let cwd = &expected_identity.cwd;
+        let branch = expected_identity.branch.as_deref();
         let identity_matches = match self.db().item(item_id)? {
             Some(ref i) => {
                 let current = self.item_worktree_identity(i)?;
-                let matches = i.is_closed() && current.as_ref() == Some(&plan.identity);
+                let matches = i.is_closed() && current.as_ref() == Some(expected_identity);
                 if !matches {
                     tracing::info!(
                         item = item_id,
-                        expected_cycle = plan.identity.cycle,
+                        expected_cycle = expected_identity.cycle,
                         current_cycle = i.cycle,
                         current_phase = %i.phase.as_str(),
-                        expected_branch = ?plan.identity.branch,
+                        expected_branch = ?expected_identity.branch,
                         current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
-                        expected_cwd = %plan.identity.cwd,
+                        expected_cwd = %expected_identity.cwd,
                         current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
-                        expected_repo = %plan.identity.repo,
+                        expected_repo = %expected_identity.repo,
                         current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
                         "skipping stale tidy_branch timeline notes after item identity changed"
                     );
@@ -5444,8 +5617,14 @@ impl Tx<'_> {
             }
             None => false,
         };
+        let freed_any = resp.freed.iter().any(|f| f.bytes > 0);
         if identity_matches {
             self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                &resp,
+            )?;
         }
 
         if let Some(kept) = resp.kept.into_iter().find(|k| k.item == item_id) {
@@ -5598,6 +5777,8 @@ impl Tx<'_> {
                 error: err,
             };
             ("failed", "delete_failed", Some(note), TidyOutcome::Failed)
+        } else if freed_any && identity_matches {
+            return Ok(TidyOutcome::Cleaned);
         } else {
             return Ok(TidyOutcome::Noop);
         };

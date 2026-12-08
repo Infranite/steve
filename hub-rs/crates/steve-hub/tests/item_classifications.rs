@@ -410,6 +410,7 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -429,6 +430,7 @@ async fn project_pending_next_session_matches_cleared_cwd_with_open_session() {
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                ..Default::default()
             },
         )
         .unwrap();

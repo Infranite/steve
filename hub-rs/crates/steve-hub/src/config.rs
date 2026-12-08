@@ -299,7 +299,8 @@ pub struct Config {
     pub takeover_same_refusals: Option<u32>,
     /// `STEVE_PROVIDER_ERROR_HANDOFF_THRESHOLD`: consecutive errors on one surface before switching fallback (`None`: core default).
     pub provider_error_handoff_threshold: Option<u32>,
-    /// `STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB`, `STEVE_WORKTREE_IDLE_HOURS` (task workspaces).
+    /// `STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB`, `STEVE_DISK_ALERT_GB`,
+    /// `STEVE_ITEM_DISK_WARN_GB`, `STEVE_WORKTREE_IDLE_HOURS` (task workspaces).
     pub disk: steve_core::workspace::DiskPolicy,
     /// `STEVE_GH`: the GitHub CLI that follows Release builds (`None`: looked up by the core).
     pub gh: Option<PathBuf>,

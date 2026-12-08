@@ -2998,6 +2998,7 @@ mod tests {
             updated: 0,
             remote_url: None,
             default_branch: None,
+            build_artifact_paths: vec![],
         }
     }
     fn ctx() -> RouteCtx {
