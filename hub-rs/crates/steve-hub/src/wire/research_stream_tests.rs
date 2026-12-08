@@ -437,6 +437,7 @@ fn sample_request(root: &Path, run: &str, models: &[&str]) -> ResearchRequest {
             effort: None,
         },
         ui: false,
+        turn_cause: Default::default(),
     }
 }
 

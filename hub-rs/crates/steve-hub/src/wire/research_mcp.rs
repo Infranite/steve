@@ -852,6 +852,11 @@ fn known_metric_tool(name: &str) -> &'static str {
         steve_calendar::tools::SEARCH => steve_calendar::tools::SEARCH,
         steve_calendar::tools::GET => steve_calendar::tools::GET,
         steve_calendar::tools::FIND_TIME => steve_calendar::tools::FIND_TIME,
+        steve_digest::todo_tools::LIST => steve_digest::todo_tools::LIST,
+        steve_digest::todo_tools::ADD => steve_digest::todo_tools::ADD,
+        steve_digest::todo_tools::UPDATE => steve_digest::todo_tools::UPDATE,
+        steve_digest::todo_tools::COMPLETE => steve_digest::todo_tools::COMPLETE,
+        super::outside_mcp::ITEM_CREATE => super::outside_mcp::ITEM_CREATE,
         n if super::onboard_mcp::is(n) => "steve_onboard",
         _ => "unknown",
     }
@@ -1005,6 +1010,7 @@ pub(super) async fn call_builtin_direct(
             bot_id: "steve".into(),
             item_id: None,
             session_id: None,
+            ..Default::default()
         };
         return steve_channels::im_mcp::call(&x.tools.channels, &cx, name, args).await;
     }
@@ -1028,6 +1034,23 @@ async fn call_builtin_without_command_scope(
     owner: &str,
 ) -> Result<String, String> {
     let ws = run.workspace_id.clone();
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        let user = run.user_id.clone().unwrap_or_else(|| owner.to_owned());
+        if steve_digest::todo_tools::handles(name) {
+            let cx = steve_modules::contacts::mcp::McpCx {
+                ws,
+                user,
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: None,
+                turn_cause: steve_types::TurnCause::GoalTick,
+            };
+            return steve_digest::todo_tools::call(&x.modules, &cx, name, args).await;
+        }
+        if name == super::outside_mcp::ITEM_CREATE {
+            return super::outside_mcp::create_item_for(x, &ws, &user, "goal_tick", args).await;
+        }
+    }
     match name {
         n if super::onboard_mcp::is(n) => super::onboard_mcp::call(x, run, n, args, owner).await,
         super::diagnostics::TOOL => {
@@ -1059,6 +1082,7 @@ async fn call_builtin_without_command_scope(
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: None,
+                ..Default::default()
             };
             steve_knowledge::tools::call(&x.modules, &x.kb, &cx, name, args).await
         }
@@ -1191,6 +1215,7 @@ async fn call_calendar(
         bot_id: "steve".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     };
     let scope = steve_calendar::tools::CalendarReadScope {
         allowed_connections: Some(grant.allowed_connections),
@@ -1573,6 +1598,7 @@ pub async fn call(
                         bot_id: "steve".into(),
                         item_id: None,
                         session_id: None,
+                        ..Default::default()
                     };
                     let r = steve_channels::im_mcp::call(&x.tools.channels, &cx, IM_READ, args)
                         .await
@@ -1730,11 +1756,15 @@ pub(super) async fn calendar_grant(
 }
 
 fn descriptor_of(t: Value) -> steve_node_api::ToolDescriptor {
+    let read_only = t
+        .pointer("/annotations/readOnlyHint")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     steve_node_api::ToolDescriptor {
         name: t["name"].as_str().unwrap_or_default().to_string(),
         description: t["description"].as_str().unwrap_or_default().to_string(),
         input_schema: t["inputSchema"].clone(),
-        read_only: true,
+        read_only,
         annotations: serde_json::Value::Null,
     }
 }
@@ -1987,6 +2017,10 @@ async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::tools());
     }
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        list.extend(steve_digest::todo_tools::tools());
+        list.push(super::outside_mcp::item_create_tool());
+    }
     list
 }
 
@@ -2020,6 +2054,14 @@ pub async fn catalog(x: &Extra, run: &ThreadTask) -> Vec<steve_node_api::ToolDes
     }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::descriptors());
+    }
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        list.extend(
+            steve_digest::todo_tools::tools()
+                .into_iter()
+                .map(descriptor_of),
+        );
+        list.push(descriptor_of(super::outside_mcp::item_create_tool()));
     }
     list
 }
@@ -2723,6 +2765,7 @@ mod tests {
                     receipt_id: None,
                     created: 1,
                     claimed_at: None,
+                    turn_cause: "user_message".into(),
                     updated: 1,
                 };
                 let scope = CommandToolScope {

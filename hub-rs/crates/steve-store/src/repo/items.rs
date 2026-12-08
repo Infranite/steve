@@ -1135,10 +1135,11 @@ pub fn lifecycle_write_in(
     }
     w.emit(steve_types::DomainEvent::from(
         steve_types::WorkEvent::Item {
-            ws: ws.into(),
+            ws: ws.as_str().into(),
             id: id.into(),
         },
     ));
+    crate::goals::maybe_emit_item_watch(w, &ws, id)?;
     one(w.conn, ITEM, [id], Item::from_row)
 }
 

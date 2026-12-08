@@ -268,6 +268,7 @@ fn cx(item: Option<&str>, bot: &str) -> McpCx {
         bot_id: bot.into(),
         item_id: item.map(Into::into),
         session_id: Some(SESSION.into()),
+        ..Default::default()
     }
 }
 

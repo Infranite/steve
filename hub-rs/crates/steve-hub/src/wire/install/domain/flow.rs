@@ -88,6 +88,8 @@ install! { install(reg, cx) [conns, declared, digest, gh, item_events, late, mai
         // a todo's reminder and snooze wake-up, a member's morning brief (`time_alarms`)
         .alarm_source(Arc::new(steve_digest::todo_alarms::TodoAlarms))
         .alarm_source(Arc::new(steve_digest::brief::BriefAlarms))
+        .alarm_source(Arc::new(steve_digest::goals::GoalStepAlarms))
+        .alarm_source(Arc::new(steve_digest::goals::GoalTickAlarms))
         .schedule_guard(Arc::new(KnowledgeStewardGuard));
     let flow = setup.build(modules.clone(), Arc::new(steve_flow::GraphEngine));
     mail_events.bind(&flow);

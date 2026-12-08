@@ -1,5 +1,23 @@
 use super::*;
 
+struct CoreGoalTickSink(steve_core::Core);
+
+impl steve_digest::goals::GoalTickSink for CoreGoalTickSink {
+    fn enqueue_goal_tick(
+        &self,
+        ws: &str,
+        owner: &str,
+        goal_id: &str,
+        triggers: &[String],
+        now: i64,
+    ) -> Result<(), String> {
+        self.0
+            .enqueue_goal_tick(ws, owner, goal_id, triggers, now)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 install! { install(reg, cx) [flow, gh, mail, outbox, ov] => [dispatcher, flow, gh, mail, outbox] {
     let Env { store, core, .. } = cx.clone();
     // registered now, before boot resumes sessions or the API listens: no finish happens earlier
@@ -12,6 +30,11 @@ install! { install(reg, cx) [flow, gh, mail, outbox, ov] => [dispatcher, flow, g
     module_consumers.extend(steve_channels::notifications::AlarmIntake::all());
     // a member's morning brief, made when its alarm fires
     module_consumers.push(Arc::new(steve_digest::brief::BriefIntake));
+    // Steve goal watches & internal time/stale/tick alarms (#1206)
+    module_consumers.push(Arc::new(steve_digest::goals::GoalWatchConsumer::default()));
+    module_consumers.push(Arc::new(steve_digest::goals::GoalAlarmConsumer::new(
+        Arc::new(CoreGoalTickSink(core.clone())),
+    )));
     let mirror = steve_knowledge::openviking::Mirror::ID;
     let mirrored_before = store
         .read(|c| steve_store::outbox::is_registered(c, mirror))

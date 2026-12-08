@@ -450,6 +450,7 @@ fn request(w: &World, run: &str, ws: &str, question: &str) -> ResearchRequest {
         mcp: None,
         models: Default::default(),
         ui: false,
+        turn_cause: Default::default(),
     }
 }
 

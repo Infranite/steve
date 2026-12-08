@@ -174,6 +174,7 @@ struct List {
     packet: Option<String>,
     limit: Option<usize>,
     kind: Option<String>,
+    assignee: Option<String>,
     parent: Option<String>,
 }
 impl List {
@@ -407,11 +408,13 @@ async fn todos(
         let f = todo::Filter {
             states: p.state.clone().into_iter().collect(),
             kind: p.kind.clone(),
+            assignee: p.assignee.clone(),
             parent: p.parent.clone(),
             limit: p.limit(),
         };
+        let now = m.clock.now();
         Ok(Json(
-            json!({"todos": m.store.read(|c| todo::list_by(c, &who.ws, &who.me, &f))?}),
+            json!({"todos": m.store.read(|c| todo::list_by_at(c, &who.ws, &who.me, &f, now))?}),
         ))
     })
     .await
@@ -436,9 +439,10 @@ async fn read_todo(
 ) -> ApiResult<Json<Value>> {
     m.blocking(move |m| {
         member(m, &who)?;
+        let now = m.clock.now();
         m.store
             .read::<_, steve_store::StoreError>(|c| {
-                let Some(mut t) = todo::get_own(c, &who.ws, &who.me, &id)? else {
+                let Some(mut t) = todo::get_own_at(c, &who.ws, &who.me, &id, now)? else {
                     return Ok(None);
                 };
                 if t["kind"] == "goal" {
@@ -447,9 +451,12 @@ async fn read_todo(
                         limit: 500,
                         ..Default::default()
                     };
-                    t["children"] = json!(todo::list_by(c, &who.ws, &who.me, &f)?);
+                    t["children"] = json!(todo::list_by_at(c, &who.ws, &who.me, &f, now)?);
                     // items belong to the workspace and every member reads them: the ids are enough
                     t["items"] = json!(todo::linked_items(c, &who.ws, &id)?);
+                    if t["assignee"] == "steve" {
+                        t["goal_log"] = json!(crate::goals::goal_log(c, &who.ws, &id)?);
+                    }
                 }
                 Ok(Some(Json(t)))
             })?
@@ -477,6 +484,9 @@ struct TodoBody {
     refs: Vec<(ConvRef, String)>,
     #[serde(default)]
     parties: Vec<String>,
+    assignee: Option<steve_types::TodoAssignee>,
+    #[serde(default)]
+    waits: Vec<steve_types::StepWait>,
 }
 async fn new_todo(
     State(m): State<Modules>,
@@ -507,6 +517,8 @@ async fn new_todo(
                     writer: &who.me,
                     refs: b.refs,
                     parties: b.parties,
+                    assignee: b.assignee.unwrap_or_default(),
+                    waits: b.waits,
                     ..Default::default()
                 },
                 now,
@@ -647,7 +659,7 @@ pub(crate) fn set_todo_state(
         return Err(ApiError::invalid("reason"));
     }
     let prev_state = t["state"].as_str().unwrap_or("");
-    let next = todo::complete(tx, ws, id, state, item, now).map_err(todo_error)?;
+    let next = todo::complete_by(tx, ws, id, state, item, writer, now).map_err(todo_error)?;
     let next_updated = match &next {
         Some(n) => todo::fields(tx, ws, n)?.map(|x| x.2),
         None => None,

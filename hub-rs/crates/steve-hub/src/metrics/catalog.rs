@@ -893,6 +893,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "GitHub Actions workflow YAML fetches via the Contents API used for structured DAG and timeout triage. Labels: outcome (ok, not_found, invalid_path, too_large, decode_error, error).",
     ),
+    MetricSpec::histogram(
+        "steve_goal_plan_turn_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of one silent GoalTick planning turn.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_stale_total",
+        Count,
+        "Goal steps transitioned to stuck by the deterministic stale alarm or check.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_state_total",
+        Count,
+        "Derived step states observed when goal watches recompute steps. Labels: state (not_started, running, waiting, needs_owner, stuck, waiting_until, waiting_on, done, cancelled).",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_coalesced_total",
+        Count,
+        "Goal wake-ups coalesced into an existing pending planning tick within GOAL_TICK_COALESCE_MS.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_total",
+        Count,
+        "Silent GoalTick planning turns dispatched after coalescing. Labels: trigger (step_done, step_cancelled, step_stuck, time_due, party_replied, goal_ready, other).",
+    ),
     MetricSpec::counter(
         "steve_handoff_outcomes_total",
         Count,
@@ -2283,6 +2309,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_todo_closed_total",
         Count,
         "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_created_total",
+        Count,
+        "Todos and goals created. Labels: assignee (owner, steve), source (steve, you, agent, other).",
     ),
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",

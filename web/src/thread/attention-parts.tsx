@@ -3,8 +3,11 @@ import { useEffect, useRef, useState, type MouseEventHandler, type ReactNode } f
 import { cn } from "cn"
 import { CheckIcon, ChevronDownIcon, XIcon } from "lucide-react"
 import { calendarApi } from "@/api/calendar"
-import type { Agenda } from "@/calendar/model"
+import { dayIn, hmIn, resolveTodayTz, type Agenda } from "@/calendar/model"
+import type { BadgeTone } from "@/components/affect/badge-clean"
+import type { GoalSummary, StepState, StepWaitRow } from "@/gen"
 import { useT } from "@/i18n"
+import { monthDayShort } from "@/i18n/format"
 import { useHubEvents } from "@/store"
 import { useTodos } from "@/todos/data"
 import type { Todo } from "@/todos/model"
@@ -246,5 +249,116 @@ export function CalendarRangeReader({
   }, [from, to, userTz]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useHubEvents(["calendar", "settings"], fetchRange, 400)
+  return null
+}
+
+type TranslateFn = ReturnType<typeof useT>
+
+export function stepStateBadgeTone(state: StepState): BadgeTone {
+  switch (state.state) {
+    case "stuck":
+      return "danger"
+    case "needs_owner":
+      return "warning"
+    case "done":
+      return "success"
+    case "running":
+      return "info"
+    default:
+      return "neutral"
+  }
+}
+
+export function stepStateDotClass(state: StepState): string {
+  switch (state.state) {
+    case "stuck":
+      return "bg-destructive"
+    case "needs_owner":
+      return "bg-attention"
+    case "done":
+      return "bg-success"
+    case "running":
+      return "bg-blue"
+    default:
+      return "bg-tertiary/70"
+  }
+}
+
+export function formatStepStateLabel(
+  t: TranslateFn,
+  state: StepState,
+  waits: readonly StepWaitRow[],
+  tz?: string | null,
+  nowMs = Date.now(),
+): string {
+  switch (state.state) {
+    case "not_started":
+      return t("pages:chatTodos.steveGoal.stepState.not_started")
+    case "running":
+      return t("pages:chatTodos.steveGoal.stepState.running")
+    case "waiting":
+      return t("pages:chatTodos.steveGoal.stepState.waiting")
+    case "needs_owner":
+      return t("pages:chatTodos.steveGoal.stepState.needs_owner")
+    case "stuck":
+      return t("pages:chatTodos.steveGoal.stepState.stuck")
+    case "waiting_until": {
+      const zone = resolveTodayTz(tz)
+      const sameDay = dayIn(state.value, zone) === dayIn(nowMs, zone)
+      const time = sameDay
+        ? hmIn(state.value, zone)
+        : `${monthDayShort(state.value, zone)} ${hmIn(state.value, zone)}`
+      return t("pages:chatTodos.steveGoal.stepState.waiting_until", { time })
+    }
+    case "waiting_on": {
+      const party =
+        waits.find((w) => w.wait.kind === "party" && w.wait.ref === state.value)?.label ||
+        state.value
+      return t("pages:chatTodos.steveGoal.stepState.waiting_on", { party })
+    }
+    case "done":
+      return t("pages:chatTodos.steveGoal.stepState.done")
+    case "cancelled":
+      return t("pages:chatTodos.steveGoal.stepState.cancelled")
+  }
+}
+
+export function formatStepDoneVia(
+  t: TranslateFn,
+  doneVia: string | null | undefined,
+): string | null {
+  switch (doneVia) {
+    case "rule:item":
+      return t("pages:chatTodos.steveGoal.doneVia.item")
+    case "rule:decision":
+      return t("pages:chatTodos.steveGoal.doneVia.decision")
+    case "rule:time":
+      return t("pages:chatTodos.steveGoal.doneVia.time")
+    case "rule:party":
+      return t("pages:chatTodos.steveGoal.doneVia.party")
+    case "manual":
+      return `✓ ${t("pages:chatTodos.steveGoal.stepState.done")}`
+    default:
+      return null
+  }
+}
+
+export function goalSummaryExceptionBadge(
+  t: TranslateFn,
+  summary: Pick<GoalSummary, "stuck_count" | "needs_owner_count" | "cancelled_count">,
+): { tone: BadgeTone; text: string; kind: "stuck" | "needs_owner" | "cancelled" } | null {
+  if (summary.stuck_count > 0) {
+    return { tone: "danger", text: t("pages:chatTodos.steveGoal.stuck"), kind: "stuck" }
+  }
+  if (summary.needs_owner_count > 0) {
+    return {
+      tone: "warning",
+      text: t("pages:chatTodos.steveGoal.needsYou", { count: summary.needs_owner_count }),
+      kind: "needs_owner",
+    }
+  }
+  if (summary.cancelled_count > 0) {
+    return { tone: "neutral", text: t("pages:chatTodos.steveGoal.cancelled"), kind: "cancelled" }
+  }
   return null
 }

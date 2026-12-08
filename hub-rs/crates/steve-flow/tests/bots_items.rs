@@ -302,6 +302,7 @@ fn mcp_cx(item: Option<&str>) -> McpCx {
         bot_id: "steve".into(),
         item_id: item.map(String::from),
         session_id: Some("ses_1".into()),
+        ..Default::default()
     }
 }
 

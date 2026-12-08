@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::{ApiError, ApiResult, Modules};
 use steve_store::StoreError;
-use steve_store::digest::NewChange;
+use steve_store::digest::{NewChange, Todos};
+use steve_store::goals::{GoalProposals, NewGoalProposal};
+use steve_store::{DecisionRows, NewDecision};
+use steve_types::{GOAL_PROPOSAL_SUBJECT_TYPE, StepWait, TodoAssignee, TurnCause};
 
 use crate::todo;
 
@@ -53,9 +56,19 @@ pub fn tools() -> Vec<Value> {
                 json!({"type": t, "description": d})
             }
         };
+        let wait_schema = json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["item", "decision", "time", "party"]},
+                "ref": {}
+            },
+            "required": ["kind", "ref"],
+            "additionalProperties": false
+        });
         json!({
             "text": {"type": "string", "minLength": 1, "maxLength": todo::TEXT_MAX},
             "kind": {"type": "string", "enum": todo::KINDS, "description": "goal: a result with a target date that todos and items are split into"},
+            "assignee": n("string", "who executes this item: owner (default) or steve"),
             "goal": n("string", "the id of one of the person's goals this todo belongs to (one level)"),
             "due": n("string", &format!("deadline of a todo: {WHEN}")),
             "target_date": n("string", "a goal's date, YYYY-MM-DD"),
@@ -65,6 +78,8 @@ pub fn tools() -> Vec<Value> {
             "star": {"type": "boolean"},
             "recur": n("string", "repeat: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY with optional ;INTERVAL=n; needs a due"),
             "matter": n("string", "a matter id from the workspace owner's digest; only the owner's todos take one"),
+            "wait": if nullable_ok { json!({"oneOf": [wait_schema, {"type": "null"}]}) } else { wait_schema.clone() },
+            "waits": if nullable_ok { json!({"oneOf": [{"type": "array", "items": wait_schema}, {"type": "null"}]}) } else { json!({"type": "array", "items": wait_schema}) },
         })
     };
     let mut update = fields(true);
@@ -76,6 +91,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "state": {"type": "string", "enum": ["open", "done", "dropped", "handed", "all"]},
                 "kind": {"type": "string", "enum": todo::KINDS},
+                "assignee": {"type": "string", "enum": ["owner", "steve"]},
                 "goal": {"type": "string", "description": "only the todos under this goal"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": LIST_MAX},
             }),
@@ -162,11 +178,18 @@ fn view(z: todo::Zone, t: &Value) -> Value {
         _ => Value::Null,
     };
     let mut v = json!({
-        "id": t["id"], "text": t["text"], "kind": t["kind"], "state": t["state"], "due": due,
+        "id": t["id"], "text": t["text"], "kind": t["kind"], "assignee": t["assignee"],
+        "state": t["state"], "due": due,
         "remind_at": at("remind_at"), "snooze_until": at("snooze_until"),
         "pri": t["pri"], "star": t["star"], "recur": t["recur"], "source": t["source"],
     });
-    for (k, src) in [("goal", "parent"), ("matter", "matter")] {
+    for (k, src) in [
+        ("goal", "parent"),
+        ("matter", "matter"),
+        ("waits", "waits"),
+        ("step_state", "step_state"),
+        ("goal_summary", "goal_summary"),
+    ] {
         if !t[src].is_null() {
             v[k] = t[src].clone();
         }
@@ -184,6 +207,7 @@ fn view(z: todo::Zone, t: &Value) -> Value {
 struct ListArgs {
     state: Option<String>,
     kind: Option<String>,
+    assignee: Option<String>,
     goal: Option<String>,
     limit: Option<usize>,
 }
@@ -193,6 +217,7 @@ struct ListArgs {
 struct AddArgs {
     text: String,
     kind: Option<String>,
+    assignee: Option<TodoAssignee>,
     goal: Option<String>,
     due: Option<String>,
     target_date: Option<String>,
@@ -204,6 +229,9 @@ struct AddArgs {
     star: bool,
     recur: Option<String>,
     matter: Option<String>,
+    wait: Option<StepWait>,
+    #[serde(default)]
+    waits: Vec<StepWait>,
 }
 
 fn opt<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -218,6 +246,7 @@ struct UpdateArgs {
     todo: String,
     text: Option<String>,
     kind: Option<String>,
+    assignee: Option<TodoAssignee>,
     #[serde(default, deserialize_with = "opt")]
     goal: Option<Option<String>>,
     #[serde(default, deserialize_with = "opt")]
@@ -234,6 +263,10 @@ struct UpdateArgs {
     recur: Option<Option<String>>,
     #[serde(default, deserialize_with = "opt")]
     matter: Option<Option<String>>,
+    #[serde(default, deserialize_with = "opt")]
+    wait: Option<Option<StepWait>>,
+    #[serde(default, deserialize_with = "opt")]
+    waits: Option<Option<Vec<StepWait>>>,
 }
 
 #[derive(Deserialize)]
@@ -282,6 +315,7 @@ pub fn call_sync(m: &Modules, cx: &McpCx, name: &str, args: &Value) -> ApiResult
         run: &run,
         writer: &writer,
         zone,
+        turn_cause: cx.turn_cause,
     };
     let out = match name {
         LIST => call.list(args)?,
@@ -301,6 +335,7 @@ struct TodoCall<'a> {
     run: &'a str,
     writer: &'a str,
     zone: todo::Zone,
+    turn_cause: TurnCause,
 }
 
 impl TodoCall<'_> {
@@ -327,10 +362,11 @@ impl TodoCall<'_> {
         let f = todo::Filter {
             states: if state == "all" { vec![] } else { vec![state] },
             kind: a.kind,
+            assignee: a.assignee,
             parent: a.goal,
             limit: a.limit.unwrap_or(50).clamp(1, LIST_MAX),
         };
-        let rows = m.store.read(|c| todo::list_by(c, ws, me, &f))?;
+        let rows = m.store.read(|c| todo::list_by_at(c, ws, me, &f, now))?;
         Ok(json!({
             "todos": rows.iter().map(|t| view(zone, t)).collect::<Vec<_>>(),
             "now": zone.show(now), "zone": zone.name(),
@@ -365,14 +401,70 @@ impl TodoCall<'_> {
             .map(moment)
             .transpose()
             .map_err(bad)?;
+        let kind_str = a.kind.as_deref().unwrap_or("todo");
+        if self.turn_cause == TurnCause::GoalTick && kind_str == "goal" {
+            let (proposal_id, decision_id) = m.store.write(|tx| {
+                let proposal_id = GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: me,
+                    text: &a.text,
+                    target_date: a.target_date.as_deref(),
+                    matter_id: a.matter.as_deref(),
+                    reason: Some("Discovered during goal planning tick"),
+                    now,
+                })?;
+                let (decision, _) = DecisionRows(tx).open_in(&NewDecision {
+                    workspace_id: ws.to_owned(),
+                    kind: "propose".into(),
+                    subject_type: GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                    subject_id: proposal_id.clone(),
+                    item_id: None,
+                    session_id: None,
+                    question: steve_i18n::t!("digest.todo.goal_proposal_question", goal = &a.text),
+                    question_template: None,
+                    draft: None,
+                    options: Some(vec!["accept".into(), "dismiss".into()]),
+                    requested_by: "steve".into(),
+                    source: None,
+                    wait: None,
+                })?;
+                GoalProposals(tx).set_decision(&proposal_id, &decision.id, now)?;
+                Ok::<_, ApiError>((proposal_id, decision.id))
+            })?;
+            return Ok(json!({
+                "proposed": true,
+                "proposal_id": proposal_id,
+                "decision_id": decision_id,
+                "note": "GoalTick turns propose discovered goals instead of creating them directly; accept the decision card in Decide to activate it."
+            }));
+        }
+        let mut waits = a.waits;
+        if let Some(w) = a.wait {
+            waits.push(w);
+        }
         let (id, change) = m.store.write(|tx| {
+            let assignee = match a.assignee {
+                Some(explicit) => explicit,
+                None => match a.goal.as_deref() {
+                    Some(goal_id)
+                        if Todos(tx)
+                            .get(ws, goal_id)?
+                            .is_some_and(|g| g.fields.assignee == TodoAssignee::Steve.as_str()) =>
+                    {
+                        TodoAssignee::Steve
+                    }
+                    _ => TodoAssignee::Owner,
+                },
+            };
             let id = todo::create(
                 tx,
                 &todo::NewTodo {
                     ws,
                     owner: me,
                     text: &a.text,
-                    kind: a.kind.as_deref().unwrap_or("todo"),
+                    kind: kind_str,
+                    assignee,
+                    waits,
                     parent: a.goal.as_deref(),
                     matter: a.matter.as_deref(),
                     due,
@@ -422,9 +514,17 @@ impl TodoCall<'_> {
                 When::Day(d) => (None, Some(Some(d))),
             },
         };
+        let waits_patch = match (&a.waits, &a.wait) {
+            (Some(ws_opt), _) => ws_opt.clone().or_else(|| Some(Vec::new())),
+            (None, Some(Some(w))) => Some(vec![w.clone()]),
+            (None, Some(None)) => Some(Vec::new()),
+            (None, None) => None,
+        };
         let p = todo::Patch {
             text: a.text,
             kind: a.kind,
+            assignee: a.assignee,
+            waits: waits_patch,
             parent: a.goal,
             matter: a.matter,
             target_date: a.target_date,

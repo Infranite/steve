@@ -64,6 +64,7 @@ fn cx() -> McpCx {
         bot_id: "steve".into(),
         item_id: Some("ST-1".into()),
         session_id: None,
+        ..Default::default()
     }
 }
 

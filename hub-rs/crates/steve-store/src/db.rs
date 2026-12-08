@@ -386,6 +386,9 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/185.sql"),
     // 186: per-member attention last-seen timestamp for cross-device away summary (#1205).
     include_str!("../migrations/186.sql"),
+    // 187: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
+    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    include_str!("../migrations/187.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

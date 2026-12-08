@@ -225,6 +225,7 @@ async fn mcp_draft_and_revision_use_the_same_final_send_check() {
         bot_id: "mail".into(),
         item_id: Some("ST-1".into()),
         session_id: Some("ses_mail".into()),
+        ..Default::default()
     };
     for body in ["MCP initial", "MCP revision"] {
         steve_mail::mcp::call(&h.mail, &cx, steve_mail::mcp::DRAFT, &json!({"body":body}))

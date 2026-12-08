@@ -47,7 +47,7 @@ export function TodosView({ query }: { query?: string }) {
   const tab: Tab = view === "all" || view === "goals" ? view : "today"
   const { todos, gate } = useListState()
   const [autoFocus] = useState(takeQuickAdd)
-  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal"), [todos])
+  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal" && x.assignee !== "steve"), [todos])
   const open = goals.filter((g) => g.state === "open")
   const gs = todos ? groups(todos, tab === "all" ? "all" : "today", now) : []
   const goalColumn = (
@@ -90,7 +90,7 @@ function TodoGroup({ b, xs, now, recent }: { b: Bucket; xs: Todo[]; now: number;
 
 function GoalsTab({ todos, now }: { todos: Todo[]; now: number }) {
   const t = useT()
-  const goals = todos.filter((x) => x.kind === "goal"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
+  const goals = todos.filter((x) => x.kind === "goal" && x.assignee !== "steve"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
   return (
     <div className="flex flex-col gap-8">
       <QuickAdd goals={goals} kind="goal" />
@@ -138,7 +138,7 @@ function Line({ label, children, k }: { label: string; children: ReactNode; k: s
 
 function TodoDetail({ x }: { x: Todo }) {
   const t = useT(), now = useMinute(), due = useDueText(), s = useTodos()
-  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && (g.state === "open" || g.id === x.parent?.id))
+  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && g.assignee !== "steve" && (g.state === "open" || g.id === x.parent?.id))
   const save = (p: Parameters<typeof todosApi.patch>[1], done = t("common:state.saved")) => change(todosApi.patch(x.id, p), done)
   const time = x.due != null ? new Date(x.due) : null, day = x.due_date ?? (time ? dayOf(time) : null)
   const hm = time ? `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}` : null

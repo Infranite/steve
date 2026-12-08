@@ -138,6 +138,7 @@ async fn mcp_draft(Extension(f): F, Json(b): Json<Value>) -> ApiResult<Json<Valu
         bot_id: "mail".into(),
         item_id: Some("ST-1".into()),
         session_id: Some("ses_mail".into()),
+        ..Default::default()
     };
     let result = mcp::call(&f.h.mail, &cx, mcp::DRAFT, &b)
         .await

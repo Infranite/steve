@@ -89,7 +89,8 @@ fn undo_todo_state(
         todo::delete(tx, ws, next)?;
     }
     let item = before.get("item").and_then(Value::as_str);
-    todo::set_state(tx, ws, &t, &text(before, "state"), item, now)?;
+    let prev_writer = before.get("writer").and_then(Value::as_str);
+    todo::set_state_with_writer(tx, ws, &t, &text(before, "state"), item, prev_writer, now)?;
     Ok(())
 }
 

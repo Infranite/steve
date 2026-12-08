@@ -385,6 +385,7 @@ fn session_cx(store: &Store, s: &steve_store::Session) -> Result<mcp::McpCx, Str
         bot_id: s.bot_id.clone().unwrap_or_else(|| "agent".into()),
         item_id: s.item_id.clone(),
         session_id: Some(s.id.clone()),
+        ..Default::default()
     })
 }
 
@@ -987,6 +988,7 @@ mod devices_tests {
             bot_id: "steve".into(),
             item_id: Some(item.id.clone()),
             session_id: None,
+            ..Default::default()
         };
         let schema = devices_tool();
         assert_eq!(schema["inputSchema"]["properties"]["tags"]["type"], "array");
@@ -1363,6 +1365,7 @@ mod upgrade_tests {
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: Some("sess-owner".into()),
+                ..Default::default()
             },
             &json!({"action": "status"}),
         )
@@ -1445,6 +1448,7 @@ mod upgrade_tests {
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: Some("sess-member".into()),
+                ..Default::default()
             },
             &json!({"action": "status"}),
         )
@@ -1468,6 +1472,7 @@ mod upgrade_tests {
                     bot_id: "steve".into(),
                     item_id: None,
                     session_id: Some("sess-shared".into()),
+                    ..Default::default()
                 },
                 &json!({"action": "status"}),
             )
@@ -1489,6 +1494,7 @@ mod upgrade_tests {
                     bot_id: "steve".into(),
                     item_id: None,
                     session_id: Some("sess-spoof".into()),
+                    ..Default::default()
                 },
                 &json!({"action": "status"}),
             )

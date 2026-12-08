@@ -339,6 +339,14 @@ fn bindings_match() {
         AttentionSeenResponse,
         AttentionSinceResponse,
         TodoDropReason,
+        TodoAssignee,
+        StepWait,
+        StepWaitRow,
+        StepState,
+        TurnCause,
+        GoalStepPreview,
+        GoalSummary,
+        GoalLogEntry,
     );
     let index = files
         .keys()

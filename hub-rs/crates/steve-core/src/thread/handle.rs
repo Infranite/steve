@@ -213,30 +213,33 @@ impl Core {
                 }
             }
         };
+        let is_goal_tick = task.turn_cause == steve_types::TurnCause::GoalTick.as_str();
         let t0 = now();
-        let is_main = !conv.guest() && space == super::MAIN;
-        let live_space = (!is_main).then_some(space);
+        let is_main = !conv.guest() && space == super::MAIN && !is_goal_tick;
+        let live_space = (!conv.guest() && space != super::MAIN).then_some(space);
         if is_main {
             self.begin_live_main(ws, &task.id, Some(&task.origin_message_id), t0);
         }
-        self.store().store().publish(steve_types::LiveEvent::from(
-            steve_types::WorkLiveEvent::SteveThinking {
-                on: true,
-                ws: ws.to_owned().into(),
-                space: live_space.map(str::to_owned),
-                mid: Some(task.origin_message_id.clone().into()),
-                phase: None,
-                started_at: Some(steve_types::Millis(t0)),
-                at: Some(steve_types::Millis(t0)),
-            },
-        ));
+        if !is_goal_tick {
+            self.store().store().publish(steve_types::LiveEvent::from(
+                steve_types::WorkLiveEvent::SteveThinking {
+                    on: true,
+                    ws: ws.to_owned().into(),
+                    space: live_space.map(str::to_owned),
+                    mid: Some(task.origin_message_id.clone().into()),
+                    phase: None,
+                    started_at: Some(steve_types::Millis(t0)),
+                    at: Some(steve_types::Millis(t0)),
+                },
+            ));
+        }
         let _thinking = ThinkingGuard {
             core: self,
             ws,
             space: live_space,
             mid: &task.origin_message_id,
             task_id: &task.id,
-            active: true,
+            active: !is_goal_tick,
             is_main,
         };
         let steps = Mutex::new(Steps::default());
@@ -245,7 +248,8 @@ impl Core {
             .await
         {
             tracing::error!(task = %task.id, ws, space, "thread task failed: {e}");
-            let text = format!("（出错了：{}）", js_head(&format_thread_error(&e), 120));
+            let reply_text = (!is_goal_tick)
+                .then(|| format!("（出错了：{}）", js_head(&format_thread_error(&e), 120)));
             let mut meta = Map::new();
             meta.insert("origin".into(), json!(task.origin_message_id));
             meta.insert("error".into(), json!(true));
@@ -256,11 +260,11 @@ impl Core {
                 lease,
                 false,
                 "failed",
-                Some(&text),
+                reply_text.as_deref(),
                 None,
                 Value::Object(meta),
                 &RouteInfo {
-                    kind: "unknown".into(),
+                    kind: if is_goal_tick { "goal_tick" } else { "unknown" }.into(),
                     model_kind: "unknown".into(),
                     ..Default::default()
                 },
@@ -344,7 +348,9 @@ impl Core {
                     turns: 0,
                     first_text_ms: None,
                     error_detail,
-                    record_attention_commit: task.space == super::MAIN && task.user_id.is_some(),
+                    record_attention_commit: task.space == super::MAIN
+                        && task.user_id.is_some()
+                        && task.turn_cause != steve_types::TurnCause::GoalTick.as_str(),
                 },
             )
         })?;
@@ -511,6 +517,10 @@ impl Core {
 
         if stop.is_stopped() || task.cancel_requested_at.is_some() {
             return self.commit_stopped(task, lease, steps, t0, &RouteInfo::default());
+        }
+
+        if task.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+            return self.execute_goal_tick(task, lease, stop, t0).await;
         }
 
         let Some(om) = db.message(mid)? else {
