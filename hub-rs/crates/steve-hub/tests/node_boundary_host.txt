@@ -61,7 +61,6 @@ Fs	steve-hub/src/backup/repository.rs	15
 Fs	steve-hub/src/check.rs	5
 Fs	steve-hub/src/config.rs	4
 Fs	steve-hub/src/deliveries/mod.rs	12
-Fs	steve-hub/src/extension.rs	1
 Fs	steve-hub/src/files.rs	6
 Fs	steve-hub/src/harnesses.rs	4
 Fs	steve-hub/src/health_watch/inspect.rs	7

@@ -190,12 +190,17 @@ impl Projection {
 }
 
 /// One patch frame (or several, when large) for `ws`, as of `rev`.
+/// Non-final frames carry `more: true` so clients wait for the trailing frame before advancing
+/// their workspace-wide stream revision watermark.
 fn publish(bus: &Bus, ws: &str, rev: u64, ops: Vec<(steve_types::PatchOp, usize)>) {
     let mut frame = Vec::new();
     let mut bytes = 0;
     for (op, size) in ops {
         if !frame.is_empty() && bytes + size > FRAME_BYTES {
-            bus.publish_patch(Patch::new(ws.into(), std::mem::take(&mut frame)), Rev(rev));
+            bus.publish_patch(
+                Patch::new(ws.into(), std::mem::take(&mut frame)).with_more(true),
+                Rev(rev),
+            );
             bytes = 0;
         }
         bytes += size;
@@ -1443,5 +1448,57 @@ mod tests {
         assert_eq!(boot_snap.len(), 2);
         assert!(boot_snap.iter().any(|v| v.id.as_str() == good.id));
         assert!(boot_snap.iter().any(|v| v.id.as_str() == good_after.id));
+    }
+
+    #[tokio::test]
+    async fn publish_sets_more_only_on_non_final_chunks() {
+        let bus = Bus::with_window(64, 4 << 20);
+        let mut rx = bus.subscribe();
+        async fn recv_patches(
+            rx: &mut tokio::sync::broadcast::Receiver<Arc<crate::bus::Delivery>>,
+            count: usize,
+        ) -> Vec<Value> {
+            let mut out = Vec::with_capacity(count);
+            while out.len() < count {
+                let f = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("expected patch frame before timeout")
+                    .unwrap();
+                if matches!(f.envelope.event, BusEvent::Patch(_)) {
+                    let bytes = crate::api::stream::encode_event(&f.envelope);
+                    out.push(serde_json::from_slice(&bytes).unwrap());
+                }
+            }
+            out
+        }
+        let mk_op = |id: &str| steve_types::PatchOp {
+            kind: ViewKind::Item,
+            op: steve_types::Op::Remove,
+            id: id.into(),
+            view: None,
+        };
+        let chunk = FRAME_BYTES / 2 + 1;
+        publish(
+            &bus,
+            "default",
+            42,
+            vec![
+                (mk_op("ST-1"), chunk),
+                (mk_op("ST-2"), chunk),
+                (mk_op("ST-3"), chunk),
+            ],
+        );
+        let frames = recv_patches(&mut rx, 3).await;
+        for f in &frames {
+            assert_eq!(f["rev"], 42);
+        }
+        assert_eq!(frames[0].get("more"), Some(&json!(true)));
+        assert_eq!(frames[1].get("more"), Some(&json!(true)));
+        assert_eq!(frames[2].get("more"), None, "final frame must omit `more`");
+
+        publish(&bus, "default", 43, vec![(mk_op("ST-4"), 128)]);
+        let single = recv_patches(&mut rx, 1).await;
+        assert_eq!(single[0]["rev"], 43);
+        assert_eq!(single[0].get("more"), None, "single frame must omit `more`");
     }
 }

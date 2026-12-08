@@ -408,6 +408,7 @@ mod tests {
                 offer_json: None,
                 prev_receipt_id: None,
                 read_task_intent_key: None,
+                turn_cause: "user_message".into(),
                 receipt_id: None,
                 created: 0,
                 claimed_at: None,

@@ -103,6 +103,9 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemId>>", optional))]
     pub deps: Vec<ItemId>,
+    #[serde(skip_serializing_if = "zero")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub relations_count: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemWait>>", optional))]
     pub waits: Vec<ItemWait>,
@@ -553,6 +556,28 @@ pub struct DecisionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub release_status: Option<ItemReleaseStatus>,
+    /// Internal owning member id for member-scoped subjects (e.g. `goal_proposal`);
+    /// filtered before API/SSE egress and never serialized.
+    #[serde(default, skip_serializing)]
+    #[cfg_attr(test, ts(skip))]
+    pub owner_user: Option<String>,
+}
+
+impl DecisionView {
+    /// Whether this decision is scoped to a single workspace member.
+    /// Includes `goal_proposal` unconditionally so orphaned rows (missing ledger row) fail closed.
+    pub fn is_member_scoped(&self) -> bool {
+        self.owner_user.is_some() || self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE
+    }
+
+    /// Whether `user` may observe this decision view (fail-closed for `goal_proposal`).
+    pub fn is_visible_to(&self, user: Option<&str>) -> bool {
+        if self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE {
+            user.is_some() && self.owner_user.as_deref() == user
+        } else {
+            self.owner_user.as_deref().is_none_or(|u| Some(u) == user)
+        }
+    }
 }
 
 /// The text shown on a decision card.
@@ -1208,6 +1233,11 @@ pub struct Patch {
     pub tag: PatchTag,
     pub ws: WorkspaceId,
     pub ops: Vec<PatchOp>,
+    /// True when more patch frames of the same workspace flush follow with the same envelope `rev`.
+    /// Omitted on single-frame patches and the final frame of a split flush.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub more: bool,
 }
 
 impl Patch {
@@ -1216,7 +1246,13 @@ impl Patch {
             tag: PatchTag::Patch,
             ws,
             ops,
+            more: false,
         }
+    }
+
+    pub fn with_more(mut self, more: bool) -> Self {
+        self.more = more;
+        self
     }
 }
 

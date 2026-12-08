@@ -1130,6 +1130,33 @@ impl Core {
         }
     }
 
+    /// Enqueues a silent `TurnCause::GoalTick` planning turn in `(ws, MAIN)` and wakes the space worker.
+    pub fn enqueue_goal_tick(
+        &self,
+        ws: &str,
+        owner: &str,
+        goal_id: &str,
+        triggers: &[String],
+        _now: i64,
+    ) -> Result<String> {
+        let payload = serde_json::json!({
+            "goal_id": goal_id,
+            "triggers": triggers,
+        })
+        .to_string();
+        let task = self
+            .store()
+            .store()
+            .write(|w| thread::enqueue_goal_tick_task(w, ws, owner, goal_id, &payload, now()))?;
+        self.wake_space(ws, MAIN);
+        Ok(task.id)
+    }
+
+    /// Wakes the per-space serial worker for `(ws, MAIN)`.
+    pub fn wake_main_space(&self, ws: &str) {
+        self.wake_space(ws, MAIN);
+    }
+
     /// Wake (or start) the per-space serial worker for `(ws, space)`.
     pub(crate) fn wake_space(&self, ws: &str, space: &str) {
         if self.store().store().maintenance() {

@@ -964,3 +964,70 @@ async fn readonly_exec_strips_parent_env_and_hides_sensitive_home_dirs() {
     assert!(!ran.stdout.contains("SSH-SECRET-SHOULD-NOT-LEAK"));
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_in_scratch_under_default_dot_steve_home_succeeds_and_denies_ssh() {
+    let t = T::new();
+    let steve_home = t.root.join(".steve");
+    let node_home = steve_home.join("data/node");
+    let secrets_dir = steve_home.join("secrets");
+    let ssh_dir = t.root.join(".ssh");
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let ssh_key = ssh_dir.join("id_ed25519");
+    let secret_file = secrets_dir.join("token.key");
+    std::fs::write(&ssh_key, "SSH-SENTINEL-742\n").unwrap();
+    std::fs::write(&secret_file, "STEVE-SECRET-742\n").unwrap();
+
+    let mut cfg = t.config(4);
+    cfg.acp.steve_home = steve_home;
+    cfg.home = node_home;
+    let n = LocalNode::open(cfg).unwrap();
+    n.connect(Arc::new(RecordingSink::default()), None);
+    let caps = n.probe(true).await.unwrap();
+    if !caps.supports_exec_readonly_sandbox() {
+        n.shutdown().await;
+        return;
+    }
+
+    n.prepare_workspace(now_cmd(
+        "op_prep_scratch_742",
+        Prepare {
+            resource: "nodeop:scratch:local:default".into(),
+            kind: PrepareKind::Scratch,
+        },
+    ))
+    .await
+    .unwrap();
+    let w = match finished(&n, "op_prep_scratch_742").await {
+        Observed::Finished {
+            result: Some(OperationResult::Workspace(v)),
+            ..
+        } => v.workspace,
+        other => panic!("prepare scratch: {other:?}"),
+    };
+
+    let cmd_str = format!(
+        "pwd >/dev/null && ls -a . >/dev/null && printf 'OK|' && (cat '{}' 2>/dev/null && printf 'SSH_LEAK|' || printf 'SSH_DENIED|') && (cat '{}' 2>/dev/null && printf 'SEC_LEAK' || printf 'SEC_DENIED')",
+        ssh_key.display(),
+        secret_file.display(),
+    );
+    let mut s = spec(&w, &cmd_str, Duration::from_secs(10));
+    s.env_mode = ExecEnvMode::Minimal;
+    s.policy.permissions = PermissionMode::Plan;
+    s.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, ran) = run(&n, "op_ro_scratch_742", s).await;
+    assert_eq!(
+        outcome,
+        Outcome::Succeeded,
+        "readonly Scratch exec under $HOME/.steve must not fail with getcwd EPERM: {ran:?}"
+    );
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert_eq!(ran.stdout.trim(), "OK|SSH_DENIED|SEC_DENIED", "{ran:?}");
+    assert!(!ran.stdout.contains("SSH-SENTINEL-742"));
+    assert!(!ran.stdout.contains("STEVE-SECRET-742"));
+    n.shutdown().await;
+}

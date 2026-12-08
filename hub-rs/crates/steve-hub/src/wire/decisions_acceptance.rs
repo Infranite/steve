@@ -1816,12 +1816,168 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
     }
 
-    // 19. node_action (module)
+    // 19. goal_proposal (module)
+    {
+        use steve_store::digest::Todos;
+        use steve_store::goals::{GoalProposals, NewGoalProposal};
+
+        covered_modules.insert(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into());
+        let gp_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Automate release verification",
+                    target_date: Some("2026-12-20"),
+                    matter_id: None,
+                    reason: Some("Repeated manual check"),
+                    now: 1000,
+                })
+            })
+            .unwrap();
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "propose".into(),
+                subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                subject_id: gp_id.clone(),
+                question: "Create Steve goal?".into(),
+                options: Some(vec!["accept".into(), "dismiss".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Record),
+                ..Default::default()
+            },
+        );
+        store
+            .write(|tx| GoalProposals(tx).set_decision(&gp_id, &d.id, 1001))
+            .unwrap();
+
+        // Non-owner member cannot resolve or dismiss another member's goal proposal.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller(ws, "member"),
+            &d.id,
+            d.revision,
+            "accept",
+            "",
+            "goal_proposal non-owner resolve",
+        );
+        let non_owner_dismiss = h.w.core.decision_command(
+            &caller(ws, "member"),
+            &d.id,
+            Some(d.revision),
+            DecisionCommand::Dismiss,
+        );
+        assert!(
+            non_owner_dismiss.is_err(),
+            "non-owner dismiss must be refused"
+        );
+
+        // Invalid choice is rejected explicitly rather than treated as silent rejection.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            d.revision,
+            "bogus",
+            "",
+            "goal_proposal invalid choice",
+        );
+
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "accept",
+            "dismiss",
+            "goal_proposal",
+        );
+        let accepted = store
+            .read(|r| GoalProposals(r).get(&gp_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.state, "accepted");
+        let created_goal_id = accepted.goal_id.as_deref().expect("goal_id persisted");
+        let created_goal = store
+            .read(|r| Todos(r).get(ws, created_goal_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(created_goal.fields.kind, "goal");
+        assert_eq!(created_goal.fields.assignee, "steve");
+
+        // Non-owner cannot undo another member's settled goal proposal.
+        let settled_rev = store.decisions().get(&d.id).unwrap().unwrap().revision;
+        assert!(
+            h.w.core
+                .decision_command(
+                    &caller(ws, "member"),
+                    &d.id,
+                    Some(settled_rev),
+                    DecisionCommand::Undo,
+                )
+                .is_err(),
+            "non-owner undo must be refused"
+        );
+
+        // Owner Dismiss routes through GoalProposalDecisions and rejects proposal atomically.
+        let gp_dismiss_id = store
+            .write(|tx| {
+                GoalProposals(tx).insert(&NewGoalProposal {
+                    ws,
+                    owner: "owner",
+                    text: "Dismissed goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: 2000,
+                })
+            })
+            .unwrap();
+        let d_dismiss = store
+            .write(|tx| {
+                let (d, _) = DecisionRows(tx).open_in(&NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "propose".into(),
+                    subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+                    subject_id: gp_dismiss_id.clone(),
+                    question: "Create dismissed goal?".into(),
+                    options: Some(vec!["accept".into(), "dismiss".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                })?;
+                GoalProposals(tx).set_decision(&gp_dismiss_id, &d.id, 2001)?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss");
+        assert_eq!(dismissed.status, DecisionStatus::Resolved);
+        let rejected = store
+            .read(|r| GoalProposals(r).get(&gp_dismiss_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.state, "rejected");
+        assert!(rejected.goal_id.is_none());
+    }
+
+    // 20. node_action (module)
     {
         covered_modules.insert(crate::nodes::ops::NODE_ACTION_SUBJECT.into());
         let ops = h.w.node_ops.as_ref().expect("node_ops wired");
 
-        // 19a. Approve ("yes") path + invalid choice + non-owner 403 + cross-workspace + stale revision + replay + conflict.
+        // 20a. Approve ("yes") path + invalid choice + non-owner 403 + cross-workspace + stale revision + replay + conflict.
         let id_yes = ops
             .open_test_exec_decision(ws, "owner", "local", "echo accept-yes")
             .await
@@ -1884,7 +2040,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert_eq!(settled_yes.result["approved"], true);
         assert_eq!(settled_yes.result["node"], "local");
 
-        // 19b. Deny ("no") path clears pending immediately + replay + conflict.
+        // 20b. Deny ("no") path clears pending immediately + replay + conflict.
         let id_no = ops
             .open_test_exec_decision(ws, "owner", "local", "echo accept-no")
             .await
@@ -1906,7 +2062,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             "denying node_action must clear pending entry"
         );
 
-        // 19c. Dismiss refuses non-owner (403, keeps pending) and clears pending for owner.
+        // 20c. Dismiss refuses non-owner (403, keeps pending) and clears pending for owner.
         let id_dismiss = ops
             .open_test_exec_decision(ws, "owner", "local", "echo accept-dismiss")
             .await
@@ -1941,6 +2097,51 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             !ops.has_pending(&d_dismiss.subject_id),
             "dismissing node_action must clear pending entry"
         );
+
+        // 20d. Missing in-memory `pending` (simulated Hub restart) settles cleanly to Expired
+        // for `yes`, `no`, and `Dismiss`.
+        for (tag, cmd) in [
+            (
+                "yes",
+                DecisionCommand::Resolve {
+                    choice: "yes".into(),
+                    text: String::new(),
+                },
+            ),
+            (
+                "no",
+                DecisionCommand::Resolve {
+                    choice: "no".into(),
+                    text: String::new(),
+                },
+            ),
+            ("dismiss", DecisionCommand::Dismiss),
+        ] {
+            let orphan = open_with_dedupe(
+                store,
+                NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "approve".into(),
+                    subject_type: crate::nodes::ops::NODE_ACTION_SUBJECT.into(),
+                    subject_id: format!("na_orphan_{tag}"),
+                    question: format!("Orphaned node action ({tag})?"),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                },
+            );
+            let expired =
+                h.w.core
+                    .decision_command(&owner, &orphan.id, Some(orphan.revision), cmd)
+                    .expect("orphaned node_action settles to Expired");
+            assert_eq!(
+                expired.status,
+                DecisionStatus::Expired,
+                "expected Expired for orphaned node_action {tag}"
+            );
+            assert_eq!(expired.result["expired"], true);
+        }
     }
 
     assert_eq!(

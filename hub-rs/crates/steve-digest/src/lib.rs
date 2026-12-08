@@ -40,6 +40,7 @@ pub mod changes;
 pub mod chunk;
 pub mod conv;
 pub mod facts;
+pub mod goals;
 pub mod job;
 pub mod matter;
 pub mod memindex;

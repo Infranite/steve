@@ -854,6 +854,7 @@ async fn single_user_mail_references_keep_workspace_and_viewer_free_index_bounda
             bot_id: "fixture".into(),
             item_id: None,
             session_id: None,
+            ..Default::default()
         },
         steve_knowledge::steward::LIST,
         &json!({}),

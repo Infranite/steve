@@ -8,4 +8,9 @@ import type { WorkspaceId } from "./WorkspaceId";
  * What changed in one workspace's views, as of the `rev` of the envelope it travels in (an SSE
  * frame `{"type":"patch","ws":…,"ops":[…],"rev":…}`).
  */
-export type Patch = { type: PatchTag, ws: WorkspaceId, ops: Array<PatchOp>, };
+export type Patch = { type: PatchTag, ws: WorkspaceId, ops: Array<PatchOp>, 
+/**
+ * True when more patch frames of the same workspace flush follow with the same envelope `rev`.
+ * Omitted on single-frame patches and the final frame of a split flush.
+ */
+more?: boolean, };

@@ -1310,14 +1310,6 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
     // Install the in-memory recorder only after `startup_gate` commits so any gate or vault-probe
     // failure persists its observation to `.backup-observations/` before the candidate exits.
     crate::metrics::install_with_backup(cfg.home.clone(), cfg.db_path());
-    // After commit (post-startup_gate), migrate any legacy shell-wrapper Hub service definition
-    // (Linux systemd unit or macOS LaunchAgent plist) to launch `steve-hub` directly.
-    if std::env::var("STEVE_MANAGED").as_deref() == Ok("1")
-        && let Ok(current) = std::fs::canonicalize(cfg.home.join("current"))
-        && let Err(e) = steve_install::service::sync_hub_service_definition(&cfg.home, &current)
-    {
-        tracing::warn!("sync hub service definition after upgrade: {e:#}");
-    }
     let caches = Arc::new(steve_runtime::cache::Caches::new(cfg.cache));
     let bus = Bus::new(caches);
     let w =

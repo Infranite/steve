@@ -970,6 +970,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "GitHub Actions workflow YAML fetches via the Contents API used for structured DAG and timeout triage. Labels: outcome (ok, not_found, invalid_path, too_large, decode_error, error).",
     ),
+    MetricSpec::histogram(
+        "steve_goal_plan_turn_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of one silent GoalTick planning turn.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_stale_total",
+        Count,
+        "Goal steps transitioned to stuck by the deterministic stale alarm or check.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_state_total",
+        Count,
+        "Derived step states observed when goal watches recompute steps. Labels: state (not_started, running, waiting, needs_owner, stuck, waiting_until, waiting_on, done, cancelled).",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_coalesced_total",
+        Count,
+        "Goal wake-ups coalesced into an existing pending planning tick within GOAL_TICK_COALESCE_MS.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_total",
+        Count,
+        "Silent GoalTick planning turns dispatched after coalescing. Labels: trigger (step_done, step_cancelled, step_stuck, time_due, party_replied, goal_ready, other).",
+    ),
     MetricSpec::counter(
         "steve_handoff_outcomes_total",
         Count,
@@ -1248,6 +1274,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_item_proposals_open",
         Count,
         "Currently open item_proposal decisions in the workspace.",
+    ),
+    MetricSpec::counter(
+        "steve_item_relation_total",
+        Count,
+        "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
     ),
     MetricSpec::counter(
         "steve_item_stale_delivery_total",
@@ -2433,7 +2464,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_todo_created_total",
         Count,
-        "Todos created via Steve digest/owner paths. Labels: origin, source_kind.",
+        "Todos and goals created. Labels: assignee (owner, steve), origin (steve, you, agent, other), source_kind.",
     ),
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",

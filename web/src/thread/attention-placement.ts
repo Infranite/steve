@@ -3,7 +3,7 @@
  * exercise the exact production logic directly. */
 import { isBannerEvent, isMeeting, onDay, plusDays, resolveTodayTz, todayKeyIn, type CalEvent } from "../calendar/model.ts"
 import { itemState, type StateItem } from "../item-state.ts"
-import { dueDay, isOverdue, isSnoozed, type Todo } from "../todos/model.ts"
+import { dueDay, goalExceptionRank, isGoalException, isOverdue, isSnoozed, sortSteveGoals, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { SessionView } from "../gen/SessionView.ts"
 
@@ -11,6 +11,10 @@ import type { SessionView } from "../gen/SessionView.ts"
 export const DECIDE_VISIBLE_MAX = 3
 /** Matches the morning brief section cap (`SECTION_MAX = 5`) across My to-dos / Running / Idle. */
 export const MY_TODO_VISIBLE_MAX = 5
+/** Cap visible Steve goals in `Left.Running` before overflow fold (`#1206` §6.5). */
+export const STEVE_GOALS_VISIBLE_MAX = 3
+/** Show at most 1 inline step preview per collapsed Steve goal (`#1206` §6.5). */
+export const STEP_PREVIEW_PER_GOAL = 1
 /** About one afternoon of meetings and deadlines in the Today panel before overflow fold. */
 export const TODAY_UPCOMING_MAX = 6
 /** Compact "Today · next" pointer shows at most 2 rows (overdue first, then upcoming). */
@@ -103,6 +107,13 @@ export function placement(thing: PlacementThing, now: number, tz?: string | null
 
     case "todo": {
       const { todo } = thing
+      if (todo.assignee === "steve") {
+        // Steve-assigned goals live exclusively in `Left.Running`; child steps and completed Steve goals stay out of personal owner buckets.
+        if (todo.kind === "goal" && todo.state === "open" && !isSnoozed(todo, now)) {
+          return "Left.Running"
+        }
+        return "None"
+      }
       if (todo.state === "done") {
         const closedAt = todo.closed ?? todo.updated
         return closedAt && todayKeyIn(closedAt, resolvedTz) === today ? "Left.DoneToday" : "None"
@@ -161,11 +172,14 @@ export function countTomorrowItems(input: {
     if (isVisibleMeeting(e) && onDay(e, tomorrow, resolvedTz)) count++
   }
   for (const td of input.todos) {
+    if (td.assignee === "steve") continue
     if (td.kind !== "todo" || td.state !== "open" || isSnoozed(td, input.nowMs)) continue
     if (dueDay(td, resolvedTz) === tomorrow) count++
   }
   return count
 }
+
+export { goalExceptionRank, isGoalException, sortSteveGoals }
 
 export const DEFAULT_COLLAPSED_SLOT_KEYS = ["running", "idle", "done"] as const
 

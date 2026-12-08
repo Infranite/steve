@@ -124,6 +124,25 @@ impl<C: Read> Changes<'_, C> {
             row,
         )
     }
+
+    pub fn for_targets(
+        &mut self,
+        ws: &str,
+        targets: &[String],
+        limit: usize,
+    ) -> Result<Vec<Change>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0.all(
+            changes(ws)
+                .and_where(Expr::col("target").is_in(targets.iter().map(String::as_str)))
+                .order_by("created", Order::Desc)
+                .order_by("id", Order::Desc)
+                .limit(limit.clamp(1, 500) as u64),
+            row,
+        )
+    }
 }
 
 impl Changes<'_, W<'_>> {

@@ -112,22 +112,30 @@ pub(crate) fn reply_on(c: &Connection, ws: &str, user: &str, id: &str) -> Result
 }
 
 /// Exact pendingCards semantics: every open wait on an unsnoozed/unarchived item, plus
-/// orphan waits, excluding only confirm/mem. Status is immaterial once an item has a wait.
+/// orphan waits, excluding confirm/mem and other members' (or orphaned) `goal_proposal` waits.
 /// This follows web/src/store.ts pending()/allCards()/pendingCards(), not openDecisions count.
 pub(crate) fn pending_on(c: &Connection, ws: &str, user: &str, now: i64) -> Result<Vec<Entry>> {
     feed::member_on(c, ws, user)?;
-    let mut st = c.prepare_cached("SELECT d.id,d.created FROM decisions d
+    let mut st = c.prepare_cached(
+        "SELECT d.id,d.created FROM decisions d
        LEFT JOIN items i ON i.id=d.item_id AND i.workspace_id=d.workspace_id
+       LEFT JOIN goal_proposals gp
+         ON gp.id=d.subject_id AND gp.workspace_id=d.workspace_id AND d.subject_type=?4
        WHERE d.workspace_id=?1 AND d.status='open' AND NOT(d.kind='confirm' AND d.subject_type='mem')
+         AND (d.subject_type<>?4 OR gp.owner=?3)
          AND (i.id IS NULL OR (i.archived=0 AND NOT(
            json_valid(i.snooze) AND coalesce(json_extract(i.snooze,'$.until'),0)>?2
            AND coalesce(json_extract(i.snooze,'$.label'),'')<>'')))
-       ORDER BY d.created DESC,d.id DESC")?;
+       ORDER BY d.created DESC,d.id DESC",
+    )?;
     Ok(st
-        .query_map(params![ws, now], |r| {
-            let id: String = r.get(0)?;
-            Ok(Entry::new(id.clone(), r.get(1)?, "inbox", id))
-        })?
+        .query_map(
+            params![ws, now, user, steve_types::GOAL_PROPOSAL_SUBJECT_TYPE],
+            |r| {
+                let id: String = r.get(0)?;
+                Ok(Entry::new(id.clone(), r.get(1)?, "inbox", id))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -511,6 +519,7 @@ pub fn since_counts(
             d.status == DecisionStatus::Open
                 && d.tier == DecisionTier::Decide
                 && !(d.kind == "confirm" && d.subject_type == "mem")
+                && d.is_visible_to(Some(user))
                 && d.item_id
                     .as_ref()
                     .is_none_or(|id| !hidden_items.contains(id.as_str()))
@@ -658,6 +667,32 @@ mod tests {
                            ('dec_old','default','ask','item','ST-1','ST-1','Old?','[\"yes\"]','open','steve',?2)",
                     params![since + 600, since - 10],
                 )?;
+
+                // Goal proposal owned by u1 counts in u1's away decisions; u2's proposal must not leak to u1.
+                let gp_u1 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u1",
+                    text: "Alice goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 650,
+                })?;
+                let gp_u2 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u2",
+                    text: "Bob goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 650,
+                })?;
+                w.conn.execute(
+                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,options,status,requested_by,created)
+                     VALUES('dec_gp_u1','default','propose','goal_proposal',?1,NULL,'Goal u1?','[\"accept\",\"dismiss\"]','open','steve',?3),
+                           ('dec_gp_u2','default','propose','goal_proposal',?2,NULL,'Goal u2?','[\"accept\",\"dismiss\"]','open','steve',?3)",
+                    params![gp_u1, gp_u2, since + 660],
+                )?;
                 Ok::<(), crate::StoreError>(())
             })
             .unwrap();
@@ -671,8 +706,103 @@ mod tests {
                 done_count: 2, // td_done + ST-1
                 new_todos_count: 2,
                 inferred_todos_count: 1,
-                new_decisions_count: 1,
+                new_decisions_count: 2, // dec_new + dec_gp_u1 (dec_gp_u2 isolated)
             }
         );
+    }
+
+    #[test]
+    fn pending_and_pending_count_isolate_goal_proposals_and_fail_closed_on_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let since = 10_000_i64;
+        let now = since + 60_000;
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "INSERT INTO workspaces(id, name, created) VALUES ('ws_other', 'Other', 1)",
+                    [],
+                )?;
+                UserRows(w).insert("u1", "default", "sub1", "Alice", "owner", 1)?;
+                UserRows(w).insert("u2", "default", "sub2", "Bob", "member", 1)?;
+                w.members().add("default", "u1", "owner", 1)?;
+                w.members().add("default", "u2", "member", 1)?;
+                w.members().add("ws_other", "u1", "owner", 1)?;
+
+                let gp_u1 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u1",
+                    text: "Alice goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 100,
+                })?;
+                let gp_u2 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u2",
+                    text: "Bob goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 100,
+                })?;
+                let gp_foreign_ws =
+                    crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                        ws: "ws_other",
+                        owner: "u1",
+                        text: "Other workspace goal",
+                        target_date: None,
+                        matter_id: None,
+                        reason: None,
+                        now: since + 100,
+                    })?;
+
+                w.conn.execute(
+                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,options,status,requested_by,created)
+                     VALUES('dec_shared','default','ask','item','ST-shared',NULL,'Shared?','[\"yes\"]','open','steve',?4),
+                           ('dec_gp_u1','default','propose','goal_proposal',?1,NULL,'Goal u1?','[\"accept\",\"dismiss\"]','open','steve',?4),
+                           ('dec_gp_u2','default','propose','goal_proposal',?2,NULL,'Goal u2?','[\"accept\",\"dismiss\"]','open','steve',?4),
+                           ('dec_gp_orphan','default','propose','goal_proposal','gp_missing',NULL,'Orphan?','[\"accept\",\"dismiss\"]','open','steve',?4),
+                           ('dec_gp_cross_ws','default','propose','goal_proposal',?3,NULL,'Cross ws?','[\"accept\",\"dismiss\"]','open','steve',?4)",
+                    params![gp_u1, gp_u2, gp_foreign_ws, since + 200],
+                )?;
+                Ok::<(), crate::StoreError>(())
+            })
+            .unwrap();
+
+        let (mut u1_ids, u1_count, u1_since) = store
+            .read(|r| {
+                let ids = pending(r, "default", "u1", now)?
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>();
+                let count = crate::AttentionReads(r).pending_count("default", "u1", now)?;
+                let away = since_counts(r, "default", "u1", since, now)?;
+                Ok::<_, crate::StoreError>((ids, count, away.new_decisions_count))
+            })
+            .unwrap();
+        u1_ids.sort();
+        assert_eq!(u1_ids, vec!["dec_gp_u1", "dec_shared"]);
+        assert_eq!(u1_count, 2);
+        assert_eq!(u1_since, 2);
+
+        let (mut u2_ids, u2_count, u2_since) = store
+            .read(|r| {
+                let ids = pending(r, "default", "u2", now)?
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>();
+                let count = crate::AttentionReads(r).pending_count("default", "u2", now)?;
+                let away = since_counts(r, "default", "u2", since, now)?;
+                Ok::<_, crate::StoreError>((ids, count, away.new_decisions_count))
+            })
+            .unwrap();
+        u2_ids.sort();
+        assert_eq!(u2_ids, vec!["dec_gp_u2", "dec_shared"]);
+        assert_eq!(u2_count, 2);
+        assert_eq!(u2_since, 2);
     }
 }

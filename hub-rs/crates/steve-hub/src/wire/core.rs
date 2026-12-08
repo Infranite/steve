@@ -1859,6 +1859,109 @@ impl CoreDomain {
         );
         blocking(move || c.rm_dep(&id, &dep, &actor)).await
     }
+    pub async fn item_relations(
+        &self,
+        ws: &str,
+        id: &str,
+    ) -> BResult<Vec<steve_types::ItemRelation>> {
+        let (c, ws, id) = (self.core.clone(), ws.to_string(), id.to_string());
+        blocking(move || c.item_relations(&ws, &id)).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        reason: &str,
+        source: &str,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, reason, source, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            reason.to_string(),
+            source.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.add_item_relation(&ws, &id, &target, kind, &reason, &source, &actor, None)
+        })
+        .await
+    }
+    pub async fn apply_item_relations(
+        &self,
+        ws: &str,
+        id: &str,
+        relations: Vec<(String, steve_types::ItemRelationKind, String, String)>,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.apply_item_relations(&ws, &id, &relations, &actor);
+            Ok(())
+        })
+        .await
+    }
+    pub async fn remove_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || c.remove_item_relation(&ws, &id, &target, kind, direction, &actor)).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retype_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        from_kind: steve_types::ItemRelationKind,
+        to_kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        reason: Option<String>,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.retype_item_relation(
+                &ws,
+                &id,
+                &target,
+                from_kind,
+                to_kind,
+                direction,
+                reason.as_deref(),
+                &actor,
+            )
+        })
+        .await
+    }
 
     pub async fn session_message(
         &self,

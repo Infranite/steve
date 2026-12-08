@@ -1217,9 +1217,39 @@ impl NodeOpsService {
                 .unwrap_or(DEFAULT_MAINTENANCE_LIMIT)
                 .clamp(1, MAX_MAINTENANCE_LIMIT);
             let store = self.store.clone();
+            let ws_for_read = ws.to_string();
+            let actor_for_read = actor.to_string();
             let rows = tokio::task::spawn_blocking(move || {
                 store.read(|r| {
-                    nodes::list_maintenance_log(r, normalized_node.as_deref(), page_limit)
+                    let allowed = match normalized_node {
+                        Some(id) => vec![id],
+                        None => {
+                            let mut ids = Vec::new();
+                            if is_admin {
+                                ids.push("local".to_owned());
+                            }
+                            for entry in
+                                steve_store::node_directory::workspace_nodes_for_inspection(
+                                    r,
+                                    &ws_for_read,
+                                )?
+                            {
+                                let owned = nodes::get(r, &entry.id)?
+                                    .is_some_and(|row| row.owner == actor_for_read);
+                                let admitted = steve_store::node_directory::workspace_admission(
+                                    r,
+                                    &entry.id,
+                                    &ws_for_read,
+                                )?
+                                .is_some_and(|a| a.active && a.owner && !a.shared);
+                                if owned && admitted {
+                                    ids.push(entry.id);
+                                }
+                            }
+                            ids
+                        }
+                    };
+                    nodes::list_maintenance_log_for_nodes(r, &allowed, page_limit)
                 })
             })
             .await
@@ -1451,26 +1481,26 @@ impl DecisionHandler for NodeActionDecisions {
         if action.ws() != cx.ws {
             return Err(ModulesApiError::forbidden("node action workspace mismatch"));
         }
-        if action.actor() != cx.actor {
-            return Err(ModulesApiError::forbidden(
-                "only the requesting owner may answer this node action card",
-            ));
-        }
         let node_id = action.node_id();
-        if node_id == "local" {
-            if !crate::api::is_hub_admin_in_db(tx, cx.actor)? {
+        if approved {
+            if action.actor() != cx.actor {
                 return Err(ModulesApiError::forbidden(
-                    "only the instance owner may answer local node action cards",
+                    "only the requesting owner may answer this node action card",
                 ));
             }
-        } else {
-            let owned = nodes::get(tx, node_id)?.is_some_and(|row| row.owner == cx.actor);
-            if !owned {
-                return Err(ModulesApiError::forbidden(
-                    "only the Node owner may answer this node action card",
-                ));
-            }
-            if approved {
+            if node_id == "local" {
+                if !crate::api::is_hub_admin_in_db(tx, cx.actor)? {
+                    return Err(ModulesApiError::forbidden(
+                        "only the instance owner may answer local node action cards",
+                    ));
+                }
+            } else {
+                let owned = nodes::get(tx, node_id)?.is_some_and(|row| row.owner == cx.actor);
+                if !owned {
+                    return Err(ModulesApiError::forbidden(
+                        "only the Node owner may answer this node action card",
+                    ));
+                }
                 let admitted =
                     steve_store::node_directory::workspace_admission(tx, node_id, cx.ws)?
                         .is_some_and(|a| a.active && a.owner && !a.shared);
@@ -2616,6 +2646,203 @@ mod tests {
             Err(steve_modules::ApiError::Forbidden(_))
         ));
         assert!(ops.has_pending(&d.subject_id));
+
+        // P2-3: Another workspace owner may still deny ("no") the card so demotion cannot wedge it.
+        let co_owner_deny = store
+            .write::<_, steve_modules::ApiError>(|tx| {
+                let cx = DecisionCx {
+                    ws: steve_store::WS,
+                    actor: &second_owner,
+                    choice: "no",
+                    text: "",
+                };
+                handler.resolve(tx, &cx, &d)
+            })
+            .expect("co-owner may deny pending node_action");
+        assert!(matches!(co_owner_deny, DecisionOutcome::Resolved(_)));
+        assert!(!ops.has_pending(&d.subject_id));
+
+        // P2-3: Missing `pending` entry (simulated restart) settles cleanly as Expired for yes/no.
+        for choice in ["yes", "no"] {
+            let outcome = store
+                .write::<_, steve_modules::ApiError>(|tx| {
+                    let cx = DecisionCx {
+                        ws: steve_store::WS,
+                        actor: &owner_id,
+                        choice,
+                        text: "",
+                    };
+                    handler.resolve(tx, &cx, &d)
+                })
+                .expect("missing pending resolves to Expired");
+            match outcome {
+                DecisionOutcome::Expired(v) => assert_eq!(v["expired"], true),
+                _ => panic!("expected Expired for choice={choice}"),
+            }
+        }
+
+        worker.stop();
+    }
+
+    #[tokio::test]
+    async fn maintenance_log_unfiltered_enforces_h1_isolation_ownership_and_sql_limit() {
+        let fake = FakeNode::new("local");
+        let (_dir, store, ops, worker, owner_id, _guest_id) = setup_service(&fake);
+        // `other_owner`: regular instance user (`role = "member"`, NOT hub admin) who owns a
+        // separate remote node `n_other` and their own workspace `other_ws`.
+        let other_owner = store
+            .users()
+            .create("other_owner_sub", "Other Owner", None, "member")
+            .unwrap();
+        let other_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Other Solo".into(),
+                    description: None,
+                    item_prefix: Some("OT".into()),
+                },
+                &other_owner,
+            )
+            .unwrap()
+            .id;
+        let solo_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Solo Logs".into(),
+                    description: None,
+                    item_prefix: Some("LG".into()),
+                },
+                &owner_id,
+            )
+            .unwrap()
+            .id;
+
+        store
+            .write::<_, StoreError>(|tx| {
+                // `n_mine`: active private remote node owned by `owner_id`.
+                nodes::create_pairing_as(tx, "code_mine", &owner_id, 1, 9_999_999, true)?;
+                nodes::claim_pairing(
+                    tx,
+                    "code_mine",
+                    &nodes::NewNode {
+                        node_id: "n_mine",
+                        name: "my-box",
+                        pubkey: &[3u8; 32],
+                        fingerprint: "fp_mine",
+                    },
+                    2,
+                )?;
+                // `n_other`: active private remote node owned by `other_owner`.
+                nodes::create_pairing_as(tx, "code_other", &other_owner, 1, 9_999_999, true)?;
+                nodes::claim_pairing(
+                    tx,
+                    "code_other",
+                    &nodes::NewNode {
+                        node_id: "n_other",
+                        name: "other-box",
+                        pubkey: &[4u8; 32],
+                        fingerprint: "fp_other",
+                    },
+                    3,
+                )?;
+                // Older permitted rows on `local` and `n_mine`.
+                nodes::append_maintenance_log(
+                    tx,
+                    nodes::NewMaintenanceLog {
+                        at: 100,
+                        node_id: "local",
+                        actor: &owner_id,
+                        category: "exec",
+                        action: "readonly",
+                        target: None,
+                        outcome: "ok",
+                        summary: "local older",
+                        detail: Some("cmd=uptime"),
+                    },
+                )?;
+                nodes::append_maintenance_log(
+                    tx,
+                    nodes::NewMaintenanceLog {
+                        at: 200,
+                        node_id: "n_mine",
+                        actor: &owner_id,
+                        category: "exec",
+                        action: "readonly",
+                        target: None,
+                        outcome: "ok",
+                        summary: "mine entry",
+                        detail: Some("cmd=uname"),
+                    },
+                )?;
+                // Many NEWER rows on `n_other` and `n_mine` that would crowd out `local` if LIMIT ran before filter.
+                for i in 0..5 {
+                    nodes::append_maintenance_log(
+                        tx,
+                        nodes::NewMaintenanceLog {
+                            at: 1000 + i,
+                            node_id: "n_other",
+                            actor: &other_owner,
+                            category: "exec",
+                            action: "readonly",
+                            target: None,
+                            outcome: "ok",
+                            summary: "other secret",
+                            detail: Some("cmd=secret-other"),
+                        },
+                    )?;
+                }
+                nodes::audit(
+                    tx,
+                    Some("n_other"),
+                    Some(&other_owner),
+                    "node.audit_other",
+                    Some("secret-audit"),
+                    2000,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Shared workspace (`default` has owner + guest + other_owner): only `local` is returned,
+        // and `limit=2` is NOT emptied by newer `n_other` / `n_mine` rows.
+        let shared = ops
+            .maintenance_log(&owner_id, steve_store::WS, None, Some(2))
+            .await
+            .expect("shared workspace maintenance_log(None)");
+        assert!(
+            !shared.entries.is_empty(),
+            "newer foreign rows must not crowd out local rows"
+        );
+        assert!(
+            shared.entries.iter().all(|e| e.node_id == "local"),
+            "shared workspace must only expose local node logs: {:?}",
+            shared.entries
+        );
+        assert!(shared.entries.iter().any(|e| e.summary == "local older"));
+
+        // Solo workspace owned exclusively by `owner_id`: returns `local` + `n_mine`, never `n_other`,
+        // and `limit=2` fills with allowed rows despite newer `n_other` entries.
+        let solo = ops
+            .maintenance_log(&owner_id, &solo_ws, None, Some(2))
+            .await
+            .expect("solo workspace maintenance_log(None)");
+        assert_eq!(solo.entries.len(), 2, "{:?}", solo.entries);
+        assert!(
+            solo.entries.iter().all(|e| e.node_id != "n_other"),
+            "foreign node logs leaked: {:?}",
+            solo.entries
+        );
+        assert_eq!(solo.entries[0].node_id, "n_mine");
+        assert_eq!(solo.entries[1].node_id, "local");
+
+        // Non-admin workspace owner is still refused on `maintenance_log(None)`.
+        let non_admin = ops
+            .maintenance_log(&other_owner, &other_ws, None, Some(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(non_admin, NodeOpError::Forbidden(_)));
 
         worker.stop();
     }
